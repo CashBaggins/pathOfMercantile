@@ -1,0 +1,229 @@
+"""Replay the existing wallet and bag evidence. No writes or trading inputs."""
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime
+import json
+import sqlite3
+
+from gold_activities import map_scene
+
+
+def counts(data):
+    if not isinstance(data, dict) or any(
+        not k or not isinstance(v, int) or isinstance(v, bool) or v < 0
+        for k, v in data.items()
+    ):
+        raise ValueError("Invalid currency counts")
+    return {k: v for k, v in data.items() if v}
+
+
+def paired(audit, wallet):
+    """A manually corrected read might disagree with one or both OCR panels."""
+    if not audit or audit.get("warnings") or "stash" not in audit or "bag" not in audit:
+        return None
+    bag = counts(audit["bag"])
+    total = Counter(counts(audit["stash"])) + Counter(bag)
+    if any(
+        wallet.get(k, 0) != total[k]
+        for k in audit["stash"].keys() | audit["bag"].keys()
+    ):
+        return None
+    return bag
+
+
+def anchors(db, receipts, start, end, states):
+    """Join even unchanged checks to the last ledger quantities. Old checks have no split."""
+    events = []
+    audited = set()
+    initial = None
+    for t, wallet, audit in receipts:
+        if t < start:
+            initial = wallet
+        elif t <= end:
+            events.append((t, wallet, paired(audit, wallet)))
+            if audit:
+                audited.add(audit.get("at"))
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='currency_checks'"
+    ).fetchone():
+        columns = {r[1] for r in db.execute("PRAGMA table_info(currency_checks)")}
+        split = "bag" if "bag" in columns else "NULL"
+        for at, raw in db.execute(f"SELECT first_utc,{split} FROM currency_checks"):
+            t = datetime.fromisoformat(at).timestamp()
+            if at in audited or not start <= t <= end:
+                continue
+            bag = counts(json.loads(raw)) if raw else None
+            if bag is None:
+                # Before split persistence only trust a stash observation covering that instant.
+                for s in states:
+                    if s["a"] <= t < s["b"] and s.get("bag"):
+                        view = json.loads(s["bag"])
+                        if view["stash"]:
+                            bag = counts(view["counts"])
+                        break
+            events.append((t, None, bag))
+    return initial, sorted(events, key=lambda e: e[0])
+
+
+def settled(movements, before, after, stamp):
+    """Move supported units to first sight. Leave the unexplained remainder at sync."""
+    by_item = defaultdict(list)
+    for m in movements:
+        by_item[m["item"]].append(m)
+    for item, group in by_item.items():
+        actual = after.get(item, 0) - before.get(item, 0)
+        total = sum(m["delta"] for m in group)
+        # No guessing which observation survived a reversal or a partial mismatch.
+        if actual and (
+            total == actual
+            or (
+                abs(total) < abs(actual) and all(m["delta"] * actual > 0 for m in group)
+            )
+        ):
+            for m in group:
+                yield dict(m, confirmed=stamp)
+
+
+def replay(states, initial, events, *, live):
+    """Walk a single session. A panel or recording gap breaks the bag comparison."""
+    wallet = initial
+    previous = zone = None
+    from_check = False
+    interrupted = False
+    moves = []
+    pending = Counter()
+    queue = iter(events)
+    event = next(queue, None)
+    last_end = None
+    for s in [*states, None]:
+        while event and (s is None or event[0] <= s["a"]):
+            stamp, updated, bag = event
+            if updated is None:  # unchanged paired check
+                updated = wallet
+            if wallet is not None and updated is not None and bag is not None:
+                yield from settled(moves, wallet, updated, stamp)
+            moves.clear()
+            pending.clear()
+            wallet = updated
+            previous = (
+                bag
+                if wallet is not None
+                and bag is not None
+                and all(n <= wallet.get(k, 0) for k, n in bag.items())
+                else None
+            )
+            from_check = previous is not None
+            zone = None
+            interrupted = True
+            event = next(queue, None)
+        if s is None:
+            break
+        place = (s["code"], s["scene"])
+        gap = last_end is not None and s["a"] > last_end
+        last_end = s["b"]
+        if gap or s["focus"] == "unobserved":
+            previous = None
+        if place != zone or s["focus"] != "foreground" or map_scene(place[1]):
+            interrupted = True
+        view = json.loads(s["bag"]) if s.get("bag") else None
+        if s["panel"] not in (None, "map") or (view and view["stash"]):
+            if (
+                from_check
+                and view
+                and view["stash"]
+                and s["panel"] in (None, "stash")
+                and counts(view["counts"]) == previous
+            ):
+                continue
+            previous = None
+            from_check = False
+            continue
+        if (
+            not view
+            or wallet is None
+            or s["focus"] != "foreground"
+            or s["wallet"] != "visible"
+        ):
+            continue
+        if view.get("stash") is not False:
+            raise ValueError("Ambiguous inventory source")
+        bag = counts(view["counts"])
+        if previous is not None:
+            for name in sorted(previous.keys() | bag.keys()):
+                delta = bag.get(name, 0) - previous.get(name, 0)
+                if not delta or wallet.get(name, 0) + pending[name] + delta < 0:
+                    continue
+                pending[name] += delta
+                exact = not interrupted and all(place)
+                moves.append(
+                    dict(
+                        t=s["a"],
+                        item=name,
+                        delta=delta,
+                        seen=place[1],
+                        area=place[0] if exact else None,
+                        scene=place[1] if exact else None,
+                        confirmed=None,
+                    )
+                )
+        previous, zone, interrupted = bag, place, False
+        from_check = False
+    if live:
+        yield from moves
+
+
+def for_session(db, receipts, states, start, end, live):
+    initial, events = anchors(db, receipts, start, end, states)
+    return list(replay(states, initial, events, live=live))
+
+
+def recent(folder, changes):
+    """Include closed sessions crossing a rolling cutoff, but never carry estimates across sessions."""
+    if not changes.session or not changes.receipts:
+        return []
+    path = (folder / "observations.sqlite3").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(path, uri=True, timeout=0.1)) as db:
+        db.execute("BEGIN")
+        if "bag" not in {r[1] for r in db.execute("PRAGMA table_info(gold_states)")}:
+            return []
+        db.row_factory = sqlite3.Row
+        moves = []
+        sessions = db.execute(
+            """SELECT * FROM gold_sessions WHERE seen>=? OR id=? ORDER BY start""",
+            (changes.starts["7 days"], changes.session[0]),
+        )
+        for row in sessions:
+            # Preserve boundaries and panel evidence without decoding screenshots.
+            states = list(
+                map(
+                    dict,
+                    db.execute(
+                        """
+                SELECT start AS a, stop AS b, focus, wallet_state AS wallet, area AS code,
+                       scene, panel, bag FROM gold_states WHERE session=? ORDER BY start""",
+                        (row["id"],),
+                    ),
+                )
+            )
+            if any(s["bag"] for s in states):
+                live = row["ended"] is None and row["id"] == changes.session[0]
+                end = max(row["seen"], changes.receipts[-1][0]) if live else row["seen"]
+                moves.extend(
+                    for_session(db, changes.receipts, states, row["start"], end, live)
+                )
+        return moves
+
+
+def adjusted(wallet, moves, cutoff=None):
+    """At cutoff, include units already seen whose ledger receipt had not arrived yet."""
+    out = Counter(wallet)
+    for m in moves:
+        if cutoff is None:
+            include = m["confirmed"] is None
+        else:
+            include = m["t"] < cutoff and (
+                m["confirmed"] is None or cutoff <= m["confirmed"]
+            )
+        if include:
+            out[m["item"]] += m["delta"]
+    return {k: v for k, v in out.items() if v}

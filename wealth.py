@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 
 from ascan_settings import read_json
 from gold_sessions import period_starts
+import inventory_value
 
 
 DIV, EX = "Divine Orb", "Exalted Orb"
@@ -109,6 +110,7 @@ class _Changes:
         self.opening = self.previous = self.current = self.changed_at = None
         self.starts = period_starts(now or datetime.now())
         self.bases = {}
+        self.receipts = []
 
     def observe(self, row):
         # Price events can carry stale balances, especially historical replays.
@@ -123,6 +125,14 @@ class _Changes:
                 return
             if stamp <= start or self.opening is None:
                 self.opening = counts
+        if counts != self.current or row.get("Event") in ("Edit", "Inventory"):
+            audit = None
+            if row.get("Event") == "Inventory" and row.get("BalanceRead"):
+                try:
+                    audit = json.loads(row["BalanceRead"])
+                except ValueError:
+                    pass  # A damaged audit still resets the bag baseline.
+            self.receipts.append((stamp, counts, audit))
         # An event exactly at the cutoff belongs to this period, like a gold read.
         # For windows older than the ledger, the first wallet is the baseline.
         for name, start in self.starts.items():
@@ -132,23 +142,38 @@ class _Changes:
             self.previous, self.current = self.current, counts
             self.changed_at = stamp if self.previous is not None else None
 
-    def totals(self, wallet, rates):
+    def totals(self, wallet, rates, moves=()):
         # Price differences in quantities at one set of rates. Unchanged unpriced
         # items cancel out. A changed unpriced item makes that comparison unknown.
         if self.current != {k: n for k, n in wallet.items() if n}:
             return {}
+        current = inventory_value.adjusted(self.current, moves)
         def change(base):
             if base is None or EX not in rates:
                 return None
-            diff = {k: self.current.get(k, 0) - base.get(k, 0) for k in self.current.keys() | base.keys()}
+            diff = {k: current.get(k, 0) - base.get(k, 0) for k in current.keys() | base.keys()}
             if any(n and k not in rates for k, n in diff.items()):
                 return None
             return math.fsum(n * rates[k] for k, n in diff.items() if n) / rates[EX]
+        pending = [m for m in moves if m["confirmed"] is None]
+        stamp, previous = self.changed_at, self.previous
+        if pending:
+            stamp = pending[-1]["t"]
+            previous = inventory_value.adjusted(self.current, pending, stamp)
+        elif previous is not None and stamp is not None:
+            matched = [m for m in moves if m["confirmed"] == stamp]
+            if matched:
+                # Only the residual is new at sync. A pure deposit keeps its sighting time.
+                previous = inventory_value.adjusted(previous, matched, stamp)
+                if previous == current:
+                    stamp = max(m["t"] for m in matched)
+                    previous = inventory_value.adjusted(self.previous, matched, stamp)
         return dict(SessionID=self.session[0] if self.session else None,
                     SessionStart=self.session[1] if self.session else None,
-                    SessionEx=change(self.opening), ChangeEx=change(self.previous),
-                    ChangedAt=self.changed_at, PeriodStarts=self.starts,
-                    PeriodEx={name: change(base) for name, base in self.bases.items()})
+                    SessionEx=change(self.opening), ChangeEx=change(previous),
+                    ChangedAt=stamp, PeriodStarts=self.starts,
+                    PeriodEx={name: change(inventory_value.adjusted(base, moves, self.starts[name]))
+                              for name, base in self.bases.items()})
 
 
 def recent(folder, *, changes=None):
@@ -349,8 +374,18 @@ def report(folder):
     history, market = recent(folder, changes=changes)
     reference, stamp = latest_reference(folder, datetime.now(timezone.utc))
     rates = market.rates if market else {}
-    mark = value_wallet(wallet, reference, rates)
-    mark.update(changes.totals(wallet, mark["rates"]))
+    moves = []
+    if changes.current == {k: n for k, n in wallet.items() if n}:
+        try:
+            moves = inventory_value.recent(folder, changes)
+        except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, OSError):
+            pass  # Never lose the confirmed display if the recorder is unavailable.
+    projected = inventory_value.adjusted(wallet, moves)
+    mark = value_wallet(projected or {DIV: 0}, reference, rates)
+    if any(m["confirmed"] is None for m in moves):
+        mark["BagEstimate"] = True
+        mark["Projected"] = projected
+    mark.update(changes.totals(wallet, mark["rates"], moves))
     entries = []
     for row in reversed(history):
         event = row.get("Event") or "Edit"
@@ -370,7 +405,7 @@ def report(folder):
 
 def display_lines(folder, *, details=False):
     view = report(folder)
-    wallet, mark, market = view.wallet, view.mark, view.market
+    wallet, mark, market = view.mark.get("Projected", view.wallet), view.mark, view.market
     total, ex = mark["TotalDiv"], mark["TotalEx"]
     lines = []
     if details:
@@ -389,6 +424,8 @@ def display_lines(folder, *, details=False):
     if ex is not None:
         lines[-1] += f"  |  {ex:,.2f} Ex"
     lines.append(f"{mark['Priced']}/{mark['Held']} priced  |  {len(mark['missing'])} excluded")
+    if mark.get("BagEstimate"):
+        lines.append("Includes inventory estimate pending a combined check")
     lines.append(f"Wallet saved  |  {local_time(view.saved)}")
     if not market:
         lines.append("Awaiting first complete scan")

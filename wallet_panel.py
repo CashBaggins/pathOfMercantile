@@ -73,7 +73,10 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
     text(190, 26, amount, 30, TEXT, BOLD, limit=342)
     checked = datetime.fromisoformat(last_read).astimezone().strftime("%b %d   %H:%M:%S") if last_read else "—"
     text(28, 60, "Last read   " + checked, 15, TEAL if last_read else MUTED)
-    text(260, 60, "Balances saved   " + clock(view.saved), 15, MUTED)
+    if mark.get("BagEstimate"):
+        text(260, 60, "Includes bag estimate", 15, AMBER)
+    else:
+        text(260, 60, "Balances saved   " + clock(view.saved), 15, MUTED)
     if mark["missing"]:
         text(633, 60, f"{len(mark['missing'])} unpriced", 15, AMBER, BOLD, "rm", 121)
     for i, name in enumerate(("Div", "Ex")):

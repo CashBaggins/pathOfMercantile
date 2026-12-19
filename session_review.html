@@ -436,7 +436,7 @@
         <nav aria-label="Review type">
           <button data-mode="Gold">Gold changes</button><button data-mode="Visits">Focus &amp; zones</button
           ><button data-mode="Screens">Screen evidence</button><button data-mode="Bag">Bag changes</button>
-          <button data-mode="Currency">Currency</button>
+          <button data-mode="Currency">Currency</button><button data-mode="Timing">Currency timing</button>
         </nav>
         <p class="note" id="hint"></p>
         <div class="tools">
@@ -981,7 +981,7 @@
         },
         Bag: {
           hint: D.bag.length
-            ? "Carried currency includes transfers and spending. The area shows where you opened the bag. The interval covers the time since the preceding clear view. Only a full wallet check updates wealth."
+            ? "Carried currency includes transfers and spending. The area shows where you opened the bag. See Currency timing for the amounts counted toward wealth."
             : "No stable bag quantities recorded in this session.",
           headers: ["Seen", "Where seen", "Item", "In bag", "Change", "Interval", "Observation"],
           list: D.bag.map((r) => ({
@@ -998,8 +998,19 @@
             ],
           })),
         },
+        Timing: {
+          hint: "A clear bag change counts at first sight. Only uninterrupted observations within one area receive area credit. Unmatched amounts stay at confirmation. Div uses closing prices where available.",
+          headers: ["Counted", "Area credited", "First seen in", "Quantity", "Closing Div", "Confirmed"],
+          list: D.earnings.map((m) => ({
+            t: m.t,
+            group: m.confirmed == null ? "Estimated" : m.t === m.confirmed ? "At check" : "Earlier inventory",
+            columns: [m.scene || "Unassigned", m.seen || "Unknown", signed(m.delta) + " " + m.item,
+                      m.div == null ? "—" : m.div.toFixed(5),
+                      m.confirmed == null ? "Estimated" : time(m.confirmed)],
+          })),
+        },
         Currency: {
-          hint: "Recorded Div uses prices at the time. Closing Div uses a single set of rates. Quantity changes compare adjacent records. An item seen earlier is counted only at sync.",
+          hint: "Recorded Div uses prices at the time. Closing Div uses a single set of rates. Currency timing shows the earlier inventory observations credited to each period.",
           headers: ["Logged", "Event", "Recorded Div", "Closing Div", "Quantities", "Observation window"],
           list: D.currency
             .map((m, i) => {

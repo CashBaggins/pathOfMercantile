@@ -13,6 +13,7 @@ from archive_wire import atomic
 from gold_activities import activity, map_scene
 from gold_sessions import iso
 import wealth
+import inventory_value
 
 
 HUBS = {"town", "hideout"}
@@ -293,7 +294,7 @@ def csv_rows(path):
                 yield item
 
 
-def fixed_prices(folder, rows, history, wallets):
+def fixed_prices(folder, rows, history, wallets, prices=None):
     """Use only the precise closing reference and scan recorded in this session."""
     last = rows[-1]
     ref = {}
@@ -327,6 +328,8 @@ def fixed_prices(folder, rows, history, wallets):
         )
     ):
         return None
+    if prices is not None:
+        prices.update(values[-1]["rates"])
     return [v["TotalDiv"] for v in values]
 
 
@@ -418,8 +421,12 @@ def locate(marker, audit, lower, states, evidence):
             marker["links"].append(hit)
 
 
-def currency(folder, start, end, warnings, states, evidence):
+def currency(folder, start, end, warnings, states, evidence, *, balances=None, prices=None):
     history = list(csv_rows(wealth.ledger(folder)))
+    if balances is not None:
+        for r in history:
+            if epoch(r["Timestamp"]) <= end:
+                balances.observe(r)
     rows = sorted(
         (r for r in history if start <= epoch(r["Timestamp"]) <= end),
         key=lambda r: epoch(r["Timestamp"]),
@@ -428,7 +435,7 @@ def currency(folder, start, end, warnings, states, evidence):
         return []
     wallets = [wealth._counts(r) for r in rows]
     try:
-        fixed = fixed_prices(folder, rows, history, wallets)
+        fixed = fixed_prices(folder, rows, history, wallets, prices)
     except BAD_DATA:
         fixed = None
     if fixed is None:
@@ -530,6 +537,26 @@ def link_bag_changes(markers, movements):
                 m.setdefault("bag_seen", []).append(candidates[0])
 
 
+def earning_times(db, balances, states, start, end, live, prices):
+    """Partition each receipt into earlier observations and a residual at confirmation."""
+    moves = inventory_value.for_session(db, balances.receipts, states, start, end, live)
+    matched = Counter()
+    for m in moves:
+        matched[m["confirmed"], m["item"]] += m["delta"]
+    previous = None
+    for t, wallet, audit in balances.receipts:
+        if t >= start and previous is not None:
+            for name in sorted(previous.keys() | wallet.keys()):
+                n = wallet.get(name, 0) - previous.get(name, 0) - matched[t, name]
+                if n:
+                    moves.append(dict(t=t, item=name, delta=n, seen="Wallet check" if audit else "Edit",
+                                      area=None, scene=None, confirmed=t))
+        previous = wallet
+    for m in moves:
+        m["div"] = m["delta"] * prices[m["item"]] if m["item"] in prices else None
+    return sorted(moves, key=lambda m: m["t"])
+
+
 def review(db, folder, session_id=None):
     cur = db.cursor()
     cur.row_factory = sqlite3.Row
@@ -561,13 +588,21 @@ def review(db, folder, session_id=None):
     except BAD_DATA:
         evidence = []
         warnings.append("Invalid recording annotations. No sightings linked.")
+    earnings = []
+    balances, prices = wealth._Changes((s["id"], start, end)), {}
     try:
-        markers = currency(folder, start, end, warnings, states, evidence)
+        markers = currency(folder, start, end, warnings, states, evidence,
+                           balances=balances, prices=prices)
     except BAD_DATA:
         markers = []
         warnings.append(
             "Currency history incomplete. Rebuild after the wallet writer finishes."
         )
+    else:
+        try:
+            earnings = earning_times(db, balances, states, start, end, s["ended"] is None, prices)
+        except BAD_DATA:
+            warnings.append("Inventory timing unavailable. Confirmed wallet entries are unchanged.")
     if len(evidence) != sum(len(m.get("links", [])) for m in markers):
         warnings.append(
             "Some recording sightings had no unique match. No quantities were added."
@@ -619,6 +654,7 @@ def review(db, folder, session_id=None):
         visits=visits,
         changes=changes,
         currency=markers,
+        earnings=earnings,
         bag=movements,
         checks=checks,
         warnings=warnings,

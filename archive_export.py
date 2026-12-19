@@ -60,7 +60,7 @@ def records(folder, league):
                 if "currency_checks" in names:
                     for r in db.execute("SELECT * FROM currency_checks"):
                         yield record(league, "check", [r["first_utc"], r["confirmed_utc"]],
-                                     r["confirmed_utc"], dict(r))
+                                     r["confirmed_utc"], {k: v for k, v in dict(r).items() if v is not None})
                 if "gold_sessions" in names:
                     for r in db.execute("SELECT * FROM gold_sessions"):
                         yield record(league, "session", [r["id"], r["seen"], r["ended"]], utc(r["seen"]), dict(r))

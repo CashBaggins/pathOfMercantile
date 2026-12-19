@@ -581,6 +581,12 @@ class WealthTrackerWindow(tk.Toplevel):
                 self.update_wealth_display()
                 if self.on_balance_change:
                     self.after(400, self.on_balance_change)
+            elif self.sync.matches == 3 and not self.sync.pending:
+                # A check can retract an estimate even when saved quantities didn't change.
+                self.update_wealth_display()
+            elif bag is not None and not bag["stash"] and self.bag_tracker.matches == 3:
+                # Publish first. The recorder attaches area and panel evidence on its next tick.
+                self.after(750, self.update_wealth_display)
             status = "Audit open" if paused else self.sync.display_status(self.source.status)
             if not paused and self.source.status == "Bag":
                 status = self.bag_tracker.status

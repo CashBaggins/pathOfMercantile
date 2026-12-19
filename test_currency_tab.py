@@ -538,6 +538,34 @@ class CurrencyTabTests(unittest.TestCase):
         from archive_export import records
         self.assertEqual(len([r for r in records(self.root,"Test") if r[1]=="check"]),2)
 
+    def test_unchanged_transfer_preserves_paired_bag_and_legacy_archive(self):
+        import campaign_gold
+        from archive_export import records
+        path = self.root / "observations.sqlite3"
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        campaign_gold.initialize(db)
+        db.execute("CREATE TABLE currency_checks(first_utc TEXT PRIMARY KEY,confirmed_utc TEXT NOT NULL)")
+        old = "2025-01-01T00:00:00+00:00"
+        with db:
+            db.execute("INSERT INTO currency_checks VALUES (?,?)", (old, old))
+        def packets():
+            return [r for r in records(self.root, "Test") if r[1] == "check"]
+        original, = packets()
+        sync = BalanceSync(self.root)
+        reading = self.reader.from_image(self.frame)
+        for _ in range(3):
+            sync.observe(reading)
+        saved = wealth.ledger(self.root).read_bytes()
+        withdrawn = Reading({**reading.stash, E:reading.stash[E]-1},
+                            {**reading.bag, E:reading.bag[E]+1}, ())
+        for _ in range(3):
+            self.assertFalse(sync.observe(withdrawn))
+        self.assertEqual(wealth.ledger(self.root).read_bytes(), saved)
+        self.assertIn(original, packets())
+        bag = db.execute("SELECT bag FROM currency_checks WHERE first_utc=?", (sync.visit,)).fetchone()
+        self.assertEqual(json.loads(bag[0])[E], reading.bag[E]+1)
+
     @unittest.skipUnless(sys.platform == "win32", "Desktop capture")
     def test_only_foreground_game_and_unobscured_panels(self):
         import cv2

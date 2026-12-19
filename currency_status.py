@@ -28,7 +28,8 @@ class CurrencyFeed:
                     session_ex=mark.get("SessionEx") if confirmed else None, change_ex=mark.get("ChangeEx"),
                     changed_at=mark.get("ChangedAt"),
                     priced=mark.get("Priced"), held=mark.get("Held"),
-                    last_read=read_at, bag=bag, periods_ex=periods)
+                    last_read=read_at, bag=bag, periods_ex=periods,
+                    estimated=bool(mark.get("BagEstimate")))
         payload = json.dumps(data, allow_nan=False).encode("ascii")
         self.buffer[:] = payload.ljust(self.SIZE, b"\0")
 

@@ -4,6 +4,7 @@ The reader never sends input. Only a pair of visible panels can produce a balanc
 """
 from collections import Counter
 from contextlib import closing
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -516,16 +517,18 @@ class BalanceSync:
         self.matches = 0
 
     def _checkpoint(self):
-        """Only times, once at confirmation and once on leaving the view."""
+        """Preserve the paired bag baseline even when only the stash split changed."""
         if not self.visit or not self.db_path.is_file():
             return
         try:
             with closing(sqlite3.connect(self.db_path.resolve().as_uri()+"?mode=rw", uri=True, timeout=.1)) as db, db:
                 db.execute("""CREATE TABLE IF NOT EXISTS currency_checks(
-                    first_utc TEXT PRIMARY KEY, confirmed_utc TEXT NOT NULL)""")
-                db.execute("""INSERT INTO currency_checks VALUES (?,?)
+                    first_utc TEXT PRIMARY KEY, confirmed_utc TEXT NOT NULL, bag TEXT)""")
+                if "bag" not in {r[1] for r in db.execute("PRAGMA table_info(currency_checks)")}:
+                    db.execute("ALTER TABLE currency_checks ADD COLUMN bag TEXT")
+                db.execute("""INSERT INTO currency_checks(first_utc,confirmed_utc,bag) VALUES (?,?,?)
                               ON CONFLICT(first_utc) DO UPDATE SET confirmed_utc=excluded.confirmed_utc""",
-                           (self.visit, self.last_read))
+                           (self.visit, self.last_read, self.visit_bag))
         except sqlite3.Error as error:
             print(f"Could not record currency check: {error}", flush=True)
 
@@ -534,6 +537,8 @@ class BalanceSync:
         self.checked = (self.last_read, balances)
         if self.visit is None:
             self.visit = self.last_read
+            self.visit_bag = json.dumps({k:n for k,n in self.previous.bag.items() if n},
+                                        sort_keys=True, separators=(",", ":"))
             self._checkpoint()
 
     def display_status(self, source_status):

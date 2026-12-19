@@ -328,7 +328,7 @@ def ex_change(n):
 
 
 def draw_currency(p, reading, now, session=None):
-    p.frame("CURRENCY TAB")
+    p.frame("WALLET EST." if reading.get("estimated") else "CURRENCY TAB")
     state = reading.get("state", "ascan offline")
     color = MINT if state.startswith(("Reading", "Saved", "Checked", "Bag +", "Bag -", "Bag checked", "Bag ·")) else {
         "Away": SUB, "Watching": GOLD, "ascan offline": RED, "Reader offline": RED
