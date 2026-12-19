@@ -4,6 +4,21 @@ Open the project in VS Code. Run these commands from the desktop PowerShell term
 
 See [Campaign Gold and NAS archive](GOLD.md) for optional passive observation and PostgreSQL setup.
 
+## Desktop sessions
+
+From desktop PowerShell, use one terminal for the gold tracker, teleprompter, ascan alert, wallet reader and arbitrage watcher.
+
+```powershell
+Set-Location -LiteralPath D:\github\pathOfMercantile
+python .\session.py start
+```
+
+Leave the terminal open. Start PoE 2 before or after the command. The launcher waits for the game window before starting a fresh session. Switching focus, minimizing or zoning keeps the same session. Exiting or crashing the attached game process ends it, flushes the gold history and closes the desktop trackers. Run the command again after a crash. For a final balance, let the currency tab and inventory reach **Checked** or **Saved** before quitting.
+
+Use Ctrl+C in the launcher or `python .\session.py stop` in another terminal to finish early. `python .\session.py status` checks the launcher, gold recorder and desktop ascan. Starting twice leaves existing trackers alone. Close standalone trackers before starting a combined session. Ctrl+Shift+F9 twice still closes just ascan. The teleprompter menu's **Close overlays** hides the displays and keeps the recorder running.
+
+The laptop processing share must be connected for ascan. A combined launch retries an unavailable share every 30 seconds while gold tracking continues. For exchange scans, [start laptop OCR](#optional-in-game-scan) if needed and confirm **SERVICE RUNNING**. Scans still require Ctrl+Shift+F8. The desktop launcher leaves laptop services, recording, transcription and scheduled archive jobs alone.
+
 ## Operating boundaries
 
 ascan is private desktop automation with laptop OCR. Ted controls capture, trades and infrastructure decisions. The desktop repo owns the source and league metadata. The staged laptop config owns the active scan checklist. Keep the originals, the website price archive and the live order books separate.

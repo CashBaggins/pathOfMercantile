@@ -36,6 +36,9 @@ def save_scan_id(new_id):
 if __name__ == '__main__':
     if SETTINGS.profile:
         from ascan import check_live
+        from session import scan_stopping, wait_or_stop
+        if scan_stopping():
+            sys.exit("Scan cancelled before startup.")
         check_live(SETTINGS.profile, SHARED)
     # --- Load all configuration from the JSON file ---
     try:
@@ -66,6 +69,7 @@ if __name__ == '__main__':
     
     # --- Main Loop ---
     for cycle_num in range(NUMBER_OF_CYCLES):
+        nav.require_game_focus()
         last_id = load_or_initialize_scan_id()
         current_scan_id = last_id + 1
         print(f"\n{'='*60}\n--- STARTING CYCLE {cycle_num + 1}/{NUMBER_OF_CYCLES} | SCAN ID: {current_scan_id} ---\n{'='*60}")
@@ -122,6 +126,10 @@ if __name__ == '__main__':
         if cycle_num < NUMBER_OF_CYCLES - 1:
             print(f"\n--- CYCLE {cycle_num + 1} COMPLETE ---")
             print(f"--- WAITING for {CYCLE_WAIT_SECONDS} seconds before next cycle ---")
-            time.sleep(CYCLE_WAIT_SECONDS)
+            if SETTINGS.profile:
+                if wait_or_stop(CYCLE_WAIT_SECONDS):
+                    sys.exit("Scan cancelled between cycles.")
+            else:
+                time.sleep(CYCLE_WAIT_SECONDS)
 
     print(f"\n{'='*60}\n--- ALL {NUMBER_OF_CYCLES} CYCLES COMPLETE. SCRIPT FINISHED. ---\n{'='*60}")

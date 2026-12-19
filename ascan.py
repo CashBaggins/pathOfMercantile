@@ -187,20 +187,42 @@ def check_live(profile=PROFILE, shared=SHARED):
 
 def live():
     """Run the desktop watcher with the overlay. Ctrl+Shift+F8 requests a scan."""
-    check_live()
+    import win32event
+    from session import desktop_stop, signaled
+
+    desktop = desktop_stop()
+    while True:
+        try:
+            check_live()
+            break
+        except OSError as error:
+            if desktop is None or not error.filename or not Path(error.filename).is_relative_to(SHARED):
+                raise
+            print(f"Waiting for the laptop share. Retrying in 30 seconds. {error}", flush=True)
+            if win32event.WaitForSingleObject(desktop, 30000) == win32event.WAIT_OBJECT_0:
+                return
+    if desktop is not None and signaled(desktop):
+        return
     (PROFILE / "live").mkdir(exist_ok=True)
     # Redirected Windows logs otherwise inherit the ANSI code page, which
     # cannot print the route arrows and can abort analysis after capture.
     env = dict(os.environ, POM_PROFILE=str(PROFILE), POM_SHARED=str(SHARED), POM_SESSION=uuid4().hex,
                PYTHONIOENCODING="utf-8:backslashreplace", PYTHONUNBUFFERED="1")
     root = PROFILE.parents[1]
+    env["POM_ASCAN_STOP"] = "Local\\PathOfMercantileScan-" + env["POM_SESSION"]
+    stop = win32event.CreateEvent(None, True, False, env["POM_ASCAN_STOP"])
     watcher = subprocess.Popen([sys.executable, "arbitrage_opportunity.py"], cwd=root, env=env)
     try:
         subprocess.run([sys.executable, "gui.py"], cwd=root, env=env, check=True)
     finally:
-        if watcher.poll() is None:
+        win32event.SetEvent(stop)
+        try:
+            watcher.wait(timeout=8)
+        except subprocess.TimeoutExpired:
             watcher.terminate()
-        watcher.wait()
+            watcher.wait()
+        finally:
+            stop.Close()
 
 
 if __name__ == "__main__":
@@ -235,7 +257,9 @@ if __name__ == "__main__":
         elif args.check:
             check_live()
         elif args.live:
-            live()
+            from session import scanner_lock
+            with scanner_lock():
+                live()
         elif args.trades:
             import trade_log
             report = "\n".join(trade_log.display_lines(PROFILE))

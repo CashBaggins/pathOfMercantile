@@ -28,7 +28,14 @@ except FileNotFoundError:
 
 def game_is_focused():
     import win32gui
-    return win32gui.GetWindowText(win32gui.GetForegroundWindow()) == "Path of Exile 2"
+    import win32process
+    from session import scan_stopping
+    if scan_stopping():
+        raise SystemExit("Scan cancelled. The overlay has closed.")
+    hwnd = win32gui.GetForegroundWindow()
+    pid = os.environ.get("POM_DESKTOP_GAME") or os.environ.get("POM_CAPTURE_PID")
+    return (bool(hwnd) and win32gui.GetWindowText(hwnd) == "Path of Exile 2"
+            and (not pid or win32process.GetWindowThreadProcessId(hwnd)[1] == int(pid)))
 
 
 def require_game_focus():
@@ -68,6 +75,7 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
 
         # --- Preserving the special case for the NPC ---
         if config_key == "trader_npc":            
+            require_game_focus()
             random_x_movement = random_int(1,10)
             random_x_movement_return = random_x_movement - random_int(0,3)
             random_y_movement = random_int(-3,3)
@@ -198,7 +206,13 @@ def select_currency(currency_name, window_config_key):
         human_like_delay(0.125, 0.25)
         print(f"[ACTION] Typing: '{currency_name}'")
         require_game_focus()
-        pyautogui.typewrite(currency_name, interval=secs_between_keys())
+        if get_settings().profile:
+            interval = secs_between_keys()
+            for character in currency_name:
+                require_game_focus()
+                pyautogui.typewrite(character, interval=interval, _pause=False)
+        else:
+            pyautogui.typewrite(currency_name, interval=secs_between_keys())
         human_like_delay(0.125, 0.25)
         retry_action(_find_and_click_currency, currency_name=currency_name)
     human_like_delay(0.125, 0.25)
@@ -208,8 +222,10 @@ def select_currency(currency_name, window_config_key):
 def capture_market_data(scan_id, screenshot_index, currency_want, currency_have):
     """Hovers, presses ALT, finds the anchor, and takes a screenshot."""
     print("\n--- Capturing Market Data ---")
+    alt_down = False
     try:
         retry_action(_find_and_click, config_key="pre_screenshot_hover_target", action='hover')
+        require_game_focus()
         random_x_movement = random_int(1,10)
         random_x_movement_return = random_x_movement - random_int(0,3)
         random_y_movement = random_int(-3,3)
@@ -219,10 +235,14 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
         
         require_game_focus()
         pyautogui.keyDown('alt')
+        alt_down = True
         print("  [INFO] ALT key down.")
         human_like_delay(0.095, 0.13)
         pyautogui.keyUp('alt')
+        alt_down = False
+        require_game_focus()
         pyautogui.keyDown('alt')
+        alt_down = True
         human_like_delay(0.095, 0.13)
 
         anchor_location = retry_action(
@@ -273,8 +293,9 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
         
 
     finally:
-        pyautogui.keyUp('alt')
-        print("  [INFO] ALT key up.")
+        if alt_down:
+            pyautogui.keyUp('alt')
+            print("  [INFO] ALT key up.")
 
 def close_trade_window():
     """Presses the Escape key to close the main trade window."""

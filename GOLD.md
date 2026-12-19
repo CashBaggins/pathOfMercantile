@@ -2,7 +2,9 @@
 
 ## Desktop
 
-Run `python campaign_gold.py --watch` in the project. It starts the wallet observer and five independent widgets. Use Ctrl+C in that terminal to end the session and close its widgets. Exiting the attached game process also ends the session. Run again to begin a new one. No startup task is installed.
+Use [`python .\session.py start`](ASCAN.md#desktop-sessions) to launch both desktop trackers in one terminal. Exiting or crashing PoE 2 closes both and saves the session. The next launch starts fresh.
+
+For gold alone, run `python campaign_gold.py --watch` in the project. It starts the wallet observer and five independent widgets. Use Ctrl+C in that terminal to end the session and close its widgets. Exiting the attached game process also ends the session. Run again to begin a new one. No startup task is installed for gold tracking.
 
 Each launch assumes one wallet and one league. Stop and restart before switching to an unrelated wallet, even within the same game process. No character identification is attempted. The observer keeps the last confirmed balance through alt-tabs, menus, hidden inventory and zone changes, even for long interruptions. A new session starts from its own opening reading. An ordinary focus change discards incomplete samples and leaves the previous balance intact.
 

@@ -1,0 +1,212 @@
+"""Desktop lifecycle tests. All game windows, capture and user input are simulated."""
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+if sys.platform == "win32":
+    import win32event
+    import session
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows desktop lifecycle")
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.prefix = "Local\\MercantileTest-" + uuid4().hex
+        self.enterContext(patch.multiple(session, STOP=self.prefix, ASCAN=self.prefix + "-a",
+                                         GOLD=self.prefix + "-g"))
+        self.enterContext(patch.dict(os.environ, POM_DESKTOP_GAME="", POM_ASCAN_STOP=""))
+        self.addCleanup(session.scan_stop.cache_clear)
+
+    def event(self):
+        return self.enterContext(closing(win32event.CreateEvent(None, True, False, session.STOP)))
+
+    def test_launch_before_game_and_stop_while_waiting(self):
+        with (patch.object(session.win32gui, "FindWindow", return_value=0),
+              patch.object(session.time, "sleep", side_effect=lambda _: session.request_stop()),
+              patch.object(session, "start_pair") as launch):
+            session.start()
+            launch.assert_not_called()
+
+    def test_repeat_launch_cannot_close_or_duplicate_the_first(self):
+        with session.scanner_lock():
+            self.assertTrue(session.running(session.ASCAN))
+            with self.assertRaises(ValueError):
+                with session.scanner_lock():
+                    self.fail("second scanner entered")
+            with self.assertRaises(SystemExit):
+                session.start()
+        self.assertFalse(session.running(session.ASCAN))
+        event = self.event()
+        with self.assertRaises(SystemExit):
+            session.start()
+        self.assertFalse(session.signaled(event))
+
+    def test_one_process_even_if_window_disappears(self):
+        with (patch.object(session.win32gui, "FindWindow", side_effect=[0, 42]) as find,
+              patch.object(session.win32process, "GetWindowThreadProcessId", return_value=(1, 123)),
+              patch.object(session.win32api, "OpenProcess", return_value=17) as opened,
+              patch.object(session, "signaled", side_effect=[False, False, True])):
+            game = session.Game()
+            self.assertFalse(game.ended())
+            self.assertFalse(game.ended())
+            self.assertFalse(game.ended())
+            self.assertTrue(game.ended())
+        self.assertEqual(find.call_count, 2)
+        opened.assert_called_once_with(session.SYNCHRONIZE, False, 123)
+
+    def test_real_process_exit_signals_both_helpers(self):
+        # Exercise actual Windows process and event handles without a game, GUI,
+        # production named objects, input hooks or the laptop.
+        worker = """
+from pathlib import Path
+import sys, session, win32event
+session.STOP = sys.argv[1]
+stop = session.desktop_stop()
+Path(sys.argv[2]).touch()
+if win32event.WaitForSingleObject(stop, 10000) != 0:
+    raise SystemExit(7)
+Path(sys.argv[2] + '.closed').touch()
+"""
+        fake_game = """
+from pathlib import Path
+import sys, time
+deadline = time.monotonic() + 6
+while not all(Path(p).exists() for p in sys.argv[1:]):
+    if time.monotonic() >= deadline: sys.exit(8)
+    time.sleep(.02)
+sys.exit(17)
+"""
+        stop = self.event()
+        popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as temp:
+            marks = [str(Path(temp) / name) for name in ("campaign_gold.py", "ascan.py")]
+            def launch(command, **options):
+                self.assertEqual(options["env"]["POM_DESKTOP_GAME"], str(source.pid))
+                return popen([sys.executable, "-B", "-c", worker, session.STOP, str(Path(temp) / command[2])],
+                             cwd=options["cwd"], env=options["env"], creationflags=subprocess.CREATE_NO_WINDOW)
+            with (popen([sys.executable, "-B", "-c", fake_game, *marks],
+                        creationflags=subprocess.CREATE_NO_WINDOW) as source,
+                  patch.object(session.win32gui, "FindWindow", return_value=42),
+                  patch.object(session.win32process, "GetWindowThreadProcessId", return_value=(1, source.pid)),
+                  patch.object(session.subprocess, "Popen", side_effect=launch)):
+                game = session.Game()
+                self.assertTrue(game.attach())
+                session.start_pair(game, stop)
+                self.assertEqual(source.wait(), 17)
+                self.assertTrue(all(Path(p + ".closed").exists() for p in marks))
+
+    def test_failed_second_launch_signals_and_joins_first(self):
+        stop = self.event()
+        gold = Mock()
+        with patch.object(session.subprocess, "Popen", side_effect=[gold, OSError("failed")]):
+            with self.assertRaises(OSError):
+                session.start_pair(Mock(pid=20, ended=lambda: False), stop)
+        self.assertTrue(session.signaled(stop))
+        gold.wait.assert_called_once()
+        gold.terminate.assert_not_called()
+
+    def test_gui_ends_on_game_exit_or_manual_stop(self):
+        import gui
+        close, root = Mock(), Mock()
+        with patch.object(session, "Game") as game:
+            game.return_value.pid = 92
+            game.return_value.ended.side_effect = [False, True]
+            gui.watch_game(root, close)
+            close.assert_not_called()
+            root.after.call_args.args[1]()
+            close.assert_called_once()
+        stop = self.event()
+        os.environ["POM_DESKTOP_GAME"] = "92"
+        session.request_stop()
+        self.assertTrue(session.signaled(stop))
+        with patch.object(session, "Game"):
+            gui.watch_game(root, close)
+        self.assertEqual(close.call_count, 2)
+
+    def test_laptop_share_retry_is_interruptible(self):
+        import ascan
+        os.environ["POM_DESKTOP_GAME"] = "92"
+        event = self.event()
+        def missing():
+            win32event.SetEvent(event)
+            raise FileNotFoundError(2, "offline", str(ascan.SHARED / "league.json"))
+        with (patch.object(ascan, "check_live", side_effect=missing),
+              patch.object(ascan.subprocess, "Popen") as launch):
+            ascan.live()
+        launch.assert_not_called()
+
+    def test_combined_stop_persists_session_end_and_next_launch_starts_fresh(self):
+        import campaign_gold as gold
+        import ascan
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(gold, "DB", Path(temp) / "observations.sqlite3"),
+              patch.object(gold, "STOP_EVENT", self.prefix + "-gold"),
+              patch.object(sys, "argv", ["campaign_gold.py", "--watch", "--no-overlay"]),
+              patch.object(gold, "get_settings", return_value=SimpleNamespace(client_log=Path(temp) / "missing")),
+              patch.object(ascan, "league_clock"),
+              patch("mss.mss"),
+              patch.object(session.win32gui, "FindWindow", return_value=0),
+              patch.object(gold.time, "sleep", side_effect=lambda _: session.request_stop())):
+            os.environ["POM_DESKTOP_GAME"] = "42"
+            for _ in range(2):
+                with closing(win32event.CreateEvent(None, True, False, session.STOP)):
+                    gold.main()
+            with closing(sqlite3.connect(gold.DB)) as db:
+                rows = db.execute("SELECT id,start,ended FROM gold_sessions").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertNotEqual(rows[0][0], rows[1][0])
+            self.assertTrue(all(end is not None and end >= start for _, start, end in rows))
+
+    def test_ascan_shutdown_notifies_owned_watcher_before_wait(self):
+        import ascan
+        worker = Mock()
+        def launch(*args, **kwargs):
+            stop = self.enterContext(closing(win32event.OpenEvent(
+                session.SYNCHRONIZE, False, kwargs["env"]["POM_ASCAN_STOP"])))
+            self.assertFalse(session.signaled(stop))
+            worker.wait.side_effect = lambda **opts: self.assertTrue(session.signaled(stop))
+            return worker
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(ascan, "PROFILE", Path(temp) / "league" / "test"),
+              patch.object(ascan, "check_live"),
+              patch.object(ascan.subprocess, "Popen", side_effect=launch),
+              patch.object(ascan.subprocess, "run")):
+            ascan.PROFILE.mkdir(parents=True)
+            ascan.live()
+        worker.wait.assert_called_once()
+        worker.terminate.assert_not_called()
+
+    def test_no_input_to_a_relaunched_game_or_after_cancellation(self):
+        import game_gui_navigator as nav
+        stop = self.event()
+        os.environ.update(POM_ASCAN_STOP=session.STOP, POM_DESKTOP_GAME="123")
+        with (patch.object(session.win32gui, "GetForegroundWindow", return_value=1),
+              patch.object(session.win32gui, "GetWindowText", return_value="Path of Exile 2"),
+              patch.object(session.win32process, "GetWindowThreadProcessId", return_value=(1, 99)),
+              patch.object(nav, "get_settings", return_value=SimpleNamespace(profile=True))):
+            with self.assertRaises(SystemExit):
+                nav.require_game_focus()
+            win32event.SetEvent(stop)
+            self.assertTrue(session.wait_or_stop(5))
+            with self.assertRaises(SystemExit):
+                nav.game_is_focused()
+
+    def test_cancel_in_capture_releases_alt(self):
+        import game_gui_navigator as nav
+        with (patch.object(nav, "pyautogui") as inputs,
+              patch.object(nav, "retry_action"),
+              patch.object(nav, "human_like_delay", side_effect=SystemExit),
+              patch.object(nav, "require_game_focus")):
+            with self.assertRaises(SystemExit):
+                nav.capture_market_data(1, 0, "A", "B")
+            inputs.keyDown.assert_called_once_with("alt")
+            inputs.keyUp.assert_called_once_with("alt")
+            inputs.screenshot.assert_not_called()

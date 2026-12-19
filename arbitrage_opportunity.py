@@ -880,6 +880,7 @@ def run_analysis(scan_id, *, replay_limits=None):
 # --- Main Watcher Loop ---
 def main():
     """Main watcher loop."""
+    from session import scan_stopping, wait_or_stop
     print("="*80)
     print("--- Arbitrage Watcher Service STARTED ---")
     print(f"--- {datetime.now().isoformat()} ---")
@@ -887,7 +888,7 @@ def main():
     print(f"Checking every {POLL_INTERVAL_SECONDS} seconds. Press CTRL+C to stop.")
     print("="*80)
 
-    while True:
+    while not scan_stopping():
         try:
             my_last_scan = get_last_processed_scan()
             latest_complete_scan = get_latest_complete_scan()
@@ -898,7 +899,7 @@ def main():
                 set_last_processed_scan(latest_complete_scan)
                 print(f"[WATCHER] Analysis complete. Waiting for next scan (>{latest_complete_scan})...")
 
-            time.sleep(POLL_INTERVAL_SECONDS)
+            wait_or_stop(POLL_INTERVAL_SECONDS)
 
         except KeyboardInterrupt:
             print("\n[WATCHER] Shutdown signal received. Stopping service...")
@@ -911,7 +912,7 @@ def main():
             traceback.print_exc()
             print("!"*80)
             print("[WATCHER] Restarting watcher in 10 seconds...")
-            time.sleep(10)
+            wait_or_stop(10)
 
 if __name__ == "__main__":
     main()

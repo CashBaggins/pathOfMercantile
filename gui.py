@@ -850,6 +850,25 @@ def open_config_in_notepad():
         messagebox.showerror("Error", f"Could not open config file: {e}")
 
 # --- [ MODIFIED ] ---
+def watch_game(root, close):
+    """After the game first appears, close on process exit even during an alt-tab."""
+    from session import Game, desktop_stop, signaled
+
+    stop = desktop_stop()
+    game = Game()
+
+    def check():
+        if (stop is not None and signaled(stop)) or game.ended():
+            print("Play session ended. Closing ascan.", flush=True)
+            close()
+            return
+        if game.pid:
+            os.environ["POM_CAPTURE_PID"] = str(game.pid)
+        root.after(250, check)
+
+    check()
+
+
 def on_closing(overlay, wealth_window, root):
     """Handles closing of the application."""
     print("Closing application...")
@@ -973,6 +992,8 @@ if __name__ == "__main__":
 
     # --- [ MODIFIED ] ---
     overlay.protocol("WM_DELETE_WINDOW", lambda: on_closing(overlay, wealth_window, root))
+    if SETTINGS.profile:
+        root.after(0, watch_game, root, lambda: on_closing(overlay, wealth_window, root))
     # --- [ END MODIFIED ] ---
 
     try:

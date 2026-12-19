@@ -3,6 +3,8 @@ market data, pricing models, and other utilities
 
 ## ascan
 
+For a normal play session, run `python .\session.py start` in desktop PowerShell from this directory. Open PoE 2 before or after the command. Leave the terminal open. The gold recorder, teleprompter and ascan overlays close together when the game exits or crashes. See [desktop sessions](ASCAN.md#desktop-sessions) for the laptop OCR step and manual controls.
+
 Start with [the desktop and laptop runbook](ASCAN.md). For a read-only check of the current league and staged laptop files, run `python ascan.py --check`. Use `python ascan.py --wealth` for the [same wallet estimate and history](ASCAN.md#wallet-estimate) as the desktop panel, offline.
 
 [Passive wallet observation and private archive setup](GOLD.md) covers gold tracking and archive deployment from Windows PowerShell. After the initial database setup, run `python .\automation.py install` once from the desktop for [scheduled prices, backfill, sync and tested backups](GOLD.md#scheduled-archive).

@@ -177,7 +177,10 @@ def observe(db, session, stop=None):
     from PIL import Image
     from ascan import league_clock
     from ascan_settings import read_json
+    from session import desktop_stop, signaled
 
+    desktop = desktop_stop()
+    expected_pid = int(os.environ.get("POM_DESKTOP_GAME", "0"))
     config = read_json(PROFILE / "league.json")
     league_clock(config, datetime.now(timezone.utc))
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -190,6 +193,8 @@ def observe(db, session, stop=None):
     print("Waiting for PoE 2 at 2560 x 1440. Alt-tab freely. End with Ctrl+C.", flush=True)
     with mss.mss() as grabber:
         while stop is None or win32event.WaitForSingleObject(stop, 0) != 0:
+            if desktop is not None and signaled(desktop):
+                return
             now = time.time()
             if now - last_tick > 3:
                 ledger.interrupt()
@@ -205,6 +210,8 @@ def observe(db, session, stop=None):
                     visibility = "waiting"
                     continue
                 pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+                if expected_pid and pid != expected_pid:
+                    continue
                 if game_pid is None:
                     game = win32api.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
                     game_pid = pid
@@ -324,7 +331,8 @@ def main():
         import win32api
         import winerror
 
-        _mutex = win32event.CreateMutex(None, False, r"Local\PathOfMercantileWallet")
+        from session import GOLD
+        _mutex = win32event.CreateMutex(None, False, GOLD)
         if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
             parser.error("The wallet observer is already running")
         with closing(win32event.CreateEvent(None, True, False, STOP_EVENT)) as stop, closing(sqlite3.connect(DB)) as db:
