@@ -1,0 +1,50 @@
+name: mercantile-jobs
+x-job: &job
+  restart: unless-stopped
+  user: "${JOB_UID}:${JOB_GID}"
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,noexec,nosuid
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "3"
+x-health: &health
+  interval: 15s
+  timeout: 5s
+  retries: 6
+services:
+  collector:
+    <<: *job
+    build:
+      context: .
+      target: collector
+    volumes:
+      - ../../prices:/prices
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "-c", "import os,time,sys; sys.exit(time.time()-os.stat('/prices/collector.json').st_mtime > 900)"]
+  maintenance:
+    <<: *job
+    build:
+      context: .
+      target: maintenance
+    network_mode: "container:${ARCHIVE_DB:?Missing archive container}"
+    environment:
+      PGHOST: "127.0.0.1"
+      PGUSER: mercantile
+      PGDATABASE: mercantile
+      PGCLIENTENCODING: UTF8
+      PGCONNECT_TIMEOUT: "10"
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Missing existing archive password}"
+    volumes:
+      - ../../prices:/prices
+      - ../../desktop:/desktop
+      - ../../results:/results
+      - ../../backups:/backups
+    healthcheck:
+      <<: *health
+      test: ["CMD-SHELL", "pg_isready -q && python3 -c \"import os,time,sys; sys.exit(time.time()-os.stat('/results/maintenance.json').st_mtime > 1200)\""]

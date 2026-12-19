@@ -1,0 +1,150 @@
+"""Desktop launcher for the Mercantile price, archive and recovery jobs."""
+import argparse
+import json
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+
+import archive_export as archive
+import archive_sync
+from archive_wire import digest, encode, now, read, save
+from ascan_settings import PROFILE, ROOT, WALLET_CATEGORIES, get_settings, read_json
+
+WORKERS = archive.BUNDLE / "automation"
+
+
+def configuration():
+    from currency_tab import SAMPLE_ICONS
+    profile = read_json(PROFILE / "league.json")
+    extras = read_json(ROOT / "currency_extras.json")
+    names = set(SAMPLE_ICONS) | set(read_json(PROFILE / "my_currency.json"))
+    for group, items in extras.items():
+        if group != "Unquoted":
+            names.update(items)
+    return {**profile, "profile": profile, "categories": list(WALLET_CATEGORIES),
+            "names": sorted(names - set(extras.get("Unquoted", {})))}
+
+
+def release(config):
+    paths = [WORKERS / name for name in
+             ("compose.yaml", "install.sh", "Dockerfile", "collector.py", "maintenance.py", "003_reference.sql")]
+    paths += [archive.BUNDLE / "import.sql", ROOT / "archive_wire.py", ROOT / "market_reference.py"]
+    files = {p.name: p.read_bytes().replace(b"\r\n", b"\n") for p in paths}
+    files["config.json"] = encode(config)
+    files["manifest"] = "".join(f"{digest(data)}  {name}\n" for name, data in sorted(files.items())).encode()
+    return files
+
+
+def stage(target, files):
+    archive.check_scripts(target)
+    key = digest(files["manifest"])
+    dest = target / "automation" / "releases" / key
+    if not dest.exists():
+        tmp = dest.with_name(uuid4().hex + ".partial")
+        tmp.mkdir(parents=True)
+        for name, data in files.items():
+            (tmp / name).write_bytes(data)
+        tmp.rename(dest)
+    if {p.name for p in dest.iterdir()} != set(files) or any(
+            (dest / name).read_bytes() != data for name, data in files.items()):
+        raise ValueError(f"Release content mismatch at {dest}")
+    return key
+
+
+def remote_command(key, action):
+    root = archive.REMOTE_SCRIPT.rsplit("/", 1)[0]
+    command = (f"cd {root}/automation/releases/{key} && "
+               f"echo '{key}  manifest' | sha256sum -c - && sha256sum -c manifest && "
+               f"sudo bash ./install.sh {action}")
+    return [*archive.SSH, command]
+
+
+def scheduler(mode):
+    subprocess.run(["powershell.exe", "-NoProfile", "-File",
+                    str(ROOT / "schedule_sync.ps1"), "-Mode", mode,
+                    "-Python", str(Path(sys.executable).with_name("pythonw.exe"))], check=True)
+
+
+def report(local, jobs):
+    def local_time(stamp):
+        return datetime.fromisoformat(stamp).astimezone().strftime("%b %d %H:%M") if stamp else "waiting"
+
+    failed = False
+    for title, path, stamp, minutes in [
+            ("Desktop", local / "status.json", "finished", 15),
+            ("Prices", jobs / "prices" / "collector.json", "heartbeat", 15),
+            ("Archive", jobs / "results" / "maintenance.json", "heartbeat", 20)]:
+        try:
+            state = read(path)
+            if not state:
+                print(title, "awaiting first cycle")
+                failed = True
+                continue
+            stale = (now() - datetime.fromisoformat(state[stamp])).total_seconds() > minutes * 60
+            if title == "Prices" and state.get("current"):
+                stale |= (now() - datetime.fromisoformat(state["current"])).total_seconds() > 3600
+            if title == "Desktop" and state.get("oldest"):
+                stale |= (now() - datetime.fromisoformat(state["oldest"])).total_seconds() > 1200
+            if title == "Archive" and state.get("published"):
+                stale |= (now() - datetime.fromisoformat(state["published"])).total_seconds() > 4500
+            issue = bool(state.get("error") or state.get("errors") or state.get("missing") or stale)
+            failed |= issue
+            print(title, "STALE" if stale else "CHECK" if issue else "OK", "|", local_time(state[stamp]))
+            if title == "Desktop":
+                print("  New rows", state.get("new"), "| Awaiting receipt", state.get("pending"),
+                      "| Local backup", state.get("recovery") or "waiting")
+                if state.get("book", "").startswith("Laptop"):
+                    print(" ", state["book"])
+            elif title == "Prices":
+                items = state.get("catalog", {})
+                done = sum(state.get("done", {}).get(name) == now().date().isoformat() for name in items)
+                print("  Latest", local_time(state.get("current")), "| Prices", state.get("prices", 0),
+                      "| Daily histories today (UTC)", f"{done}/{len(items)}")
+            else:
+                print("  Desktop commit", local_time(state.get("desktop_commit")),
+                      "| Published prices", local_time(state.get("published")))
+                print("  Backup", state.get("backup", "waiting"),
+                      "| Restore verified", local_time(state.get("verified")))
+            for key in ("errors", "error", "retry_at", "missing", "unlisted"):
+                if state.get(key):
+                    print(" ", key, state[key])
+        except (OSError, KeyError, ValueError) as error:
+            print(title, "unavailable", error)
+            failed = True
+    return int(failed)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["install", "status", "sync", "reconcile", "disable"])
+    action = parser.parse_args(argv).action
+    target = get_settings().archive_share
+    if action == "status":
+        scheduler("status")
+        return report(archive_sync.LOCAL, target / "automation")
+    if action in ("install", "disable"):
+        scheduler("check")
+        files = release(configuration())
+        key = stage(target, files)
+        print(f"Verified release {key[:12]}. Connecting to the NAS.", flush=True)
+        subprocess.run(remote_command(key, action), check=True)
+        scheduler(action)
+        if action == "disable":
+            return 0
+    result = archive_sync.sync(reconcile=action == "reconcile")
+    print(json.dumps(result, indent=2))
+    if action == "install":
+        print("Check python .\\automation.py status after the first two five-minute cycles.")
+    return int(bool(result["errors"]))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as failure:
+        if sys.argv[1:] == ["sync"]:
+            save(archive_sync.LOCAL / "status.json", dict(finished=now().isoformat(),
+                 errors={"fatal": str(failure)}))
+        raise
