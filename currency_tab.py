@@ -20,6 +20,7 @@ from ascan_settings import read_json
 
 SAMPLES = Path(__file__).with_name("currency_stack_samples.npz")
 EXTRAS = SAMPLES.with_name("currency_extra_samples.npz")
+BAG_EXCLUSIONS = SAMPLES.with_name("bag_exclusions.npz")
 # Upper left of a 68 px square, in game client coordinates. Never identify a
 # flexible slot or a bag item by its position.
 FIXED = {
@@ -123,21 +124,33 @@ def calibrate(path, second, dest=SAMPLES, *, resin_slot=None):
     np.savez_compressed(dest, **samples)
 
 
+def _sprite(icon):
+    if icon.shape != (108, 108, 4):
+        raise ValueError(f"Unexpected icon size {icon.shape}")
+    # The 1440p client draws 70 px sprites on a blue slot.
+    alpha = icon[:, :, 3:4] / 255
+    rgb = 255 * (icon[:, :, :3] / 255) ** .75
+    tile = (rgb * alpha + (1-alpha) * [5, 5, 37]).astype(np.uint8)
+    return cv2.resize(tile, (70, 70), interpolation=cv2.INTER_AREA)
+
+
 def calibrate_extras(art, dest=EXTRAS):
     """Build local templates from 108 px RGBA icons, away from the live read loop."""
     templates = {}
     for group in read_json(SAMPLES.with_name("currency_extras.json")).values():
         for name in group:
-            icon = art[name]
-            if icon.shape != (108, 108, 4):
-                raise ValueError(f"Unexpected icon size for {name}")
-            # The 1440p client draws 70 px sprites on a blue slot. Match the
-            # lower strip only, allowing the same offsets as the original icons.
-            alpha = icon[:, :, 3:4] / 255
-            rgb = 255 * (icon[:, :, :3] / 255) ** .75
-            tile = (rgb * alpha + (1-alpha) * [5, 5, 37]).astype(np.uint8)
-            templates[name] = cv2.resize(tile, (70, 70), interpolation=cv2.INTER_AREA)[26:61, 9:62]
+            templates[name] = _sprite(art[name])[26:61, 9:62]
     np.savez_compressed(dest, **templates)
+
+
+def calibrate_bag_exclusions(art, dest=BAG_EXCLUSIONS):
+    """Offline reference strips for numbered runes and essences outside the wallet."""
+    refs = {}
+    for name, icon in sorted(art.items()):
+        if not (name.endswith(" Rune") or "Essence of " in name):
+            raise ValueError(f"Unexpected bag exclusion {name}")
+        refs[name] = cv2.resize(_sprite(icon)[26:60, 8:60], (26, 17), interpolation=cv2.INTER_AREA)
+    np.savez_compressed(dest, **refs)
 
 
 @dataclass(frozen=True)
@@ -145,6 +158,7 @@ class Reading:
     stash: dict
     bag: dict
     warnings: tuple
+    diagnostics: tuple = ()
 
     def combined(self, saved):
         # Entries outside the calibrated set belong to the manual editor.
@@ -165,7 +179,13 @@ class Reader:
                     self.backgrounds.setdefault(name, inputs[key])
         with np.load(extras, allow_pickle=False) as inputs:
             self.icons.update(inputs)
+        with np.load(BAG_EXCLUSIONS, allow_pickle=False) as inputs:
+            self.bag_exclusions = [
+                cv2.resize(cv2.GaussianBlur(inputs[k], (3, 3), .55), (52, 34))
+                for k in inputs if k not in self.icons
+            ]
         self._matches = {}
+        self._excluded = {}
         self.widths = sorted({mask.shape[1] for mask in self.digits.values()})
 
     def matches(self, image, index):
@@ -266,12 +286,22 @@ class Reader:
         # by iteration order when the margin is too close to trust.
         return (name if best >= .89 and best-second >= .018 else None), best
 
+    def excluded_bag_stack(self, tile, position, digest):
+        """All qualifying matches have the same meaning. Never infer a subtype or price."""
+        cached = self._excluded.get(position)
+        if cached is None or cached[0] != digest:
+            region = cv2.GaussianBlur(tile[20:67, 2:67], (5, 5), 1.25)
+            matched = any(cv2.minMaxLoc(cv2.matchTemplate(
+                region, ref, cv2.TM_CCOEFF_NORMED))[1] >= .93 for ref in self.bag_exclusions)
+            cached = self._excluded[position] = (digest, matched)
+        return cached[1]
+
     def read(self, tab, pack):
         if not all(self.matches(crop(tab, box, TAB), i) for i, box in enumerate(ANCHORS[:3])):
             return None
         if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
             return None
-        stash, bag, warnings = Counter(), Counter(), []
+        stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
 
         def visit(surface, origin, location, position, totals, fixed=None):
             x, y = position
@@ -292,8 +322,14 @@ class Reader:
             count = self.count(tile, name)
             if name and count:
                 totals[name] += count
+            elif (totals is bag and count and score <= .72
+                  and self.excluded_bag_stack(tile, position, digest)):
+                # A plausible wallet icon, even with unreadable digits, always
+                # takes precedence. Never apply bag exclusions to the stash.
+                return
             elif fixed or name or count or score > .72:
                 warnings.append(f"{location} ({fixed or name or 'unknown stack'})")
+                diagnostics.append(f"{location} icon={digest.hex()[:12]} match={score:.3f} count={count}")
 
         for name, pos in FIXED.items():
             visit(tab, TAB, "Tab", pos, stash, name)
@@ -301,7 +337,8 @@ class Reader:
             visit(tab, TAB, f"Extra {i+1}", pos, stash)
         for i, pos in enumerate(BAG):
             visit(pack, PACK, f"Bag R{i//12+1} C{i%12+1}", pos, bag)
-        return Reading({k: stash[k] for k in self.icons}, {k: bag[k] for k in self.icons}, tuple(warnings))
+        return Reading({k: stash[k] for k in self.icons}, {k: bag[k] for k in self.icons},
+                       tuple(warnings), tuple(diagnostics))
 
     def from_image(self, image):
         if not self.matches(crop(image, ANCHORS[3]), 3):
@@ -422,21 +459,39 @@ class BalanceSync:
             warnings = self.audit["warnings"]
             if not warnings:
                 return "Review changes"
+            if source_status in ("Move cursor", "Covered", "Open inventory", "Check panels", "Check tab"):
+                return source_status
             if len(warnings) == 2:
                 locations = [w.partition(" (")[0] for w in warnings]
                 if all(loc.startswith(("Extra ", "Bag R")) for loc in locations):
                     return "Check " + " + ".join(locations)
             if len(warnings) > 1:
                 return f"Check {len(warnings)} slots"
-            place, _, item = warnings[0].partition(" (")
+            place, _, item = warnings[0].removesuffix(")").partition(" (")
             if place == "Tab" and item:
-                return "Check " + item.rstrip(")")
+                return "Check " + item
+            if place.startswith("Bag ") and item:
+                reason = "icon" if item == "unknown stack" else "count"
+                prefix = "Check" if source_status == "Reading" else "Held"
+                return f"{prefix} {place[4:]} {reason}"
             if place.startswith(("Bag ", "Extra ")):
                 return "Check " + place
             return "Check reading"
         if source_status == "Reading":
             return self.status.split(" ", 1)[0] if self.status.startswith(("Saved", "Checked")) else "Checked"
         return source_status
+
+    def _log_hold(self, at, warnings, diagnostics):
+        """Bounded local troubleshooting log. Failed reads never enter wallet history."""
+        path = self.folder / "live" / "currency_holds.log"
+        try:
+            path.parent.mkdir(exist_ok=True)
+            if path.exists() and path.stat().st_size >= 65536:
+                path.replace(path.with_suffix(".log.1"))
+            with path.open("a", encoding="utf-8") as log:
+                print(at, *warnings, *diagnostics, sep=" | ", file=log)
+        except OSError as error:
+            print(f"Could not log currency warning: {error}", flush=True)
 
     def observe(self, reading):
         if reading is None or reading != self.previous:
@@ -471,6 +526,8 @@ class BalanceSync:
         changed = False
         if self.pending:
             self.status = "Check reading" if warnings else "Review changes"
+            if warnings:
+                self._log_hold(self.audit["at"], warnings, reading.diagnostics)
         else:
             changed = wealth.save_balances(self.folder, saved, updated, audit=self.audit)
             self._confirm(now, updated)

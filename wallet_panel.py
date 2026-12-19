@@ -103,7 +103,7 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
     draw.line((141, height-15, 149, height-23), fill=GOLD, width=2)
     draw.line((142, height-23, 149, height-23, 149, height-16), fill=GOLD, width=2)
     color = (TEAL if status in ("Checked", "Saved") else AMBER if status.startswith(
-        ("Check", "Review", "Reader", "Covered", "Move", "Open")) else MUTED)
+        ("Check", "Held", "Review", "Reader", "Covered", "Move", "Open")) else MUTED)
     text(175, height-19, status, 14, color, limit=200)
     if partial:
         text(390, height-19, "* Partial", 14, AMBER)

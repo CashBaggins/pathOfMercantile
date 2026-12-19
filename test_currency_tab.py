@@ -17,7 +17,7 @@ import ascan
 import arbitrage_opportunity as arb
 from ascan_settings import PROFILE, expected_pairs, read_json
 from balance_audit import audit_rows
-from currency_tab import ANCHORS, BAG, FIXED, FLEX, BalanceSync, Reader, Reading, ScreenSource
+from currency_tab import ANCHORS, BAG, BAG_EXCLUSIONS, FIXED, FLEX, BalanceSync, Reader, Reading, ScreenSource
 import wealth
 
 
@@ -321,6 +321,86 @@ class CurrencyTabTests(unittest.TestCase):
             self.assertFalse(sync.observe(failed))
         self.assertEqual(sync.display_status("Watching"), "Check Extra 5 + Bag R2 C12")
         self.assertEqual(read_json(self.wallet), self.before)
+
+    def excluded_stack(self, pos, name):
+        import cv2
+        x, y = pos
+        tile = self.frame[y:y+68, x:x+68]
+        tile[:] = 28
+        one = self.reader.digits["1"]
+        tile[5:18,7:12][one] = 255
+        with np.load(BAG_EXCLUSIONS, allow_pickle=False) as samples:
+            tile[26:60,8:60] = cv2.resize(samples[name], (52,34))
+        self.assertEqual(self.reader.count(tile), 1)
+        return tile
+
+    def test_bag_essences_and_runes_allow_currency_saves_without_becoming_holdings(self):
+        name = "Greater Essence of Alacrity"
+        self.before[name] = 17  # Manually maintained outside automatic counts.
+        self.wallet.write_text(json.dumps(self.before))
+        self.excluded_stack(BAG[8], name)
+        self.excluded_stack(BAG[22], "Greater Essence of the Mind")
+        self.excluded_stack(BAG[42], "Greater Desert Rune")
+        self.excluded_stack(BAG[10], "Greater Glacial Rune")
+        self.stack(BAG[11], C, 1)
+        reading = self.reader.from_image(self.frame)
+        self.assertEqual(reading.warnings, ())
+        self.assertEqual(sum(reading.bag.values()), 1)
+        sync = BalanceSync(self.root)
+        for _ in range(3):
+            saved = sync.observe(self.reader.from_image(self.frame))
+        self.assertTrue(saved)
+        self.assertEqual(read_json(self.wallet), {**self.before, C:1, A:16})
+        # A replacement in the same slot must be matched from scratch.
+        x,y = BAG[8]
+        self.frame[y:y+68, x:x+68] = 28
+        self.stack(BAG[8], E, 12)
+        self.assertEqual(self.reader.from_image(self.frame).combined({})[E], 17)
+
+    def test_exclusions_never_override_stash_or_plausible_wallet_match(self):
+        name = "Greater Glacial Rune"
+        tile = self.excluded_stack(BAG[8], name)
+        self.excluded_stack(FLEX[0], name)
+        self.assertEqual(self.reader.from_image(self.frame).warnings, ("Extra 1 (unknown stack)",))
+        self.reader.icons["lookalike"] = tile[26:61,8:61].copy()
+        self.reader.icons["lookalike 2"] = self.reader.icons["lookalike"].copy()
+        self.reader._matches.clear()
+        self.assertIn("Bag R1 C9 (unknown stack)", self.reader.from_image(self.frame).warnings)
+
+    def test_unknown_bag_stack_holds_previous_wallet_and_reports_reason(self):
+        tile = self.excluded_stack(BAG[8], "Greater Essence of the Mind")
+        self.assertFalse(self.reader.from_image(self.frame).warnings)
+        tile[26:61,8:61] = 28
+        reading = self.reader.from_image(self.frame)
+        self.assertEqual(reading.warnings, ("Bag R1 C9 (unknown stack)",))
+        sync = BalanceSync(self.root)
+        log = self.root / "live" / "currency_holds.log"
+        for _ in range(2):
+            self.assertFalse(sync.observe(reading))
+        self.assertFalse(log.exists())
+        for _ in range(5):
+            self.assertFalse(sync.observe(reading))
+        self.assertEqual(sync.display_status("Reading"), "Check R1 C9 icon")
+        self.assertEqual(sync.display_status("Move cursor"), "Move cursor")
+        sync.observe(None)
+        self.assertEqual(sync.display_status("Watching"), "Held R1 C9 icon")
+        lines = log.read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("Bag R1 C9 (unknown stack)", lines[0])
+        self.assertIn("count=1", lines[0])
+        tile[:26] = 28
+        tile[26:61,8:61] = self.reader.icons[E]
+        for _ in range(3):
+            self.assertFalse(sync.observe(self.reader.from_image(self.frame)))
+        self.assertEqual(sync.display_status("Reading"), "Check R1 C9 count")
+        self.assertIsNone(sync.last_read)
+        self.assertEqual(read_json(self.wallet), self.before)
+        self.assertFalse(wealth.ledger(self.root).exists())
+        self.stack(BAG[8], E, 2)
+        for _ in range(3):
+            saved = sync.observe(self.reader.from_image(self.frame))
+        self.assertTrue(saved)
+        self.assertEqual(read_json(self.wallet)[E], 7)
 
     def test_forgemarks_and_omens_match_by_icon_and_recheck_counts(self):
         self.stack(FLEX[5], "Sanguar Oil", 2)
