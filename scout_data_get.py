@@ -97,7 +97,13 @@ if __name__ == "__main__":
     BASE_CURRENCIES = [
         {"name": "Exalted Orb", "id": 290},
         {"name": "Chaos Orb", "id": 287},
-        {"name": "Divine Orb", "id": 291}
+        {"name": "Divine Orb", "id": 291},
+        {"name": "Perfect Chaos Orb", "id": 4277},
+        {"name": "Perfect Exalted Orb", "id":  4285},
+        {"name": "Omen of Light", "id": 4351},
+        {"name": "Omen of Whittling", "id":420},
+        {"name": "Omen of Dextral Annulment", "id":433},
+        {"name": "Ancient Jawbone", "id":4373},
     ]
 
     target_items_list = get_target_items(ID_LOOKUP_FILE)

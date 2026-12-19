@@ -5,28 +5,46 @@
     {
       "base_currency": "Divine Orb",
       "target_currencies": [
+        "Chaos Orb",
+        "Exalted Orb",
         "Perfect Exalted Orb",
         "Perfect Chaos Orb",
-        "Orb of Annulment"
+        "Orb of Annulment",
+	"Omen of Light",
+	"Omen of Whittling"
       ]
-    },       
+    },
     {
       "base_currency": "Chaos Orb",
       "target_currencies": [
-        "Divine Orb",
-        "Orb of Annulment",
+        "Exalted Orb",
         "Perfect Exalted Orb",
-        "Perfect Chaos Orb"
+        "Perfect Chaos Orb",
+        "Orb of Annulment",
+	"Omen of Light",
+	"Omen of Whittling"
       ]
     },
     {
       "base_currency": "Exalted Orb",
       "target_currencies": [
-        "Divine Orb",
-        "Chaos Orb",
-        "Orb of Annulment",
         "Perfect Exalted Orb",
-        "Perfect Chaos Orb"
+        "Perfect Chaos Orb",
+        "Orb of Annulment",
+	"Omen of Light",
+	"Omen of Whittling"
+      ]
+    },
+    {
+      "base_currency": "Perfect Exalted Orb",
+      "target_currencies": [
+        "Orb of Annulment"
+      ]
+    },
+    {
+      "base_currency": "Perfect Chaos Orb",
+      "target_currencies": [
+        "Orb of Annulment"
       ]
     }
   ]

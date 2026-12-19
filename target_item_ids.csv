@@ -23,6 +23,39 @@ is_target,name,itemID,apiID,category
 1,Talisman of Sirrius,4077,talisman-of-sirrius,talismans
 1,Orb of Alchemy,286,alch,currency
 1,Orb of Chance,285,chance,currency
+1,Gnawed Collarbone,4381,gnawed-collarbone,abyss
+1,Gnawed Jawbone,4369,gnawed-jawbone,abyss
+1,Gnawed Rib,4375,gnawed-rib,abyss
+1,Omen of Abyssal Echoes,4341,omen-of-abyssal-favours,ritual
+1,Omen of Bartering,4317,omen-of-bartering,ritual
+1,Omen of Chance,4329,omen-of-chance,ritual
+1,Omen of Chaotic Monsters,4327,omen-of-chaotic-monsters,ritual
+1,Omen of Chaotic Quantity,4325,omen-of-chaotic-quantity,ritual
+1,Omen of Chaotic Rarity,4323,omen-of-chaotic-rarity,ritual
+1,Omen of Corruption,427,omen-of-corruption,ritual
+1,Omen of Dextral Alchemy,424,omen-of-dextral-alchemy,ritual
+1,Omen of Dextral Annulment,433,omen-of-dextral-annulment,ritual
+1,Omen of Dextral Coronation,426,omen-of-dextral-coronation,ritual
+1,Omen of Dextral Crystallisation,4335,omen-of-dextral-crystallisation,ritual
+1,Omen of Dextral Erasure,422,omen-of-dextral-erasure,ritual
+1,Omen of Dextral Exaltation,430,omen-of-dextral-exaltation,ritual
+1,Omen of Dextral Necromancy,4355,omen-of-dextral-necromancy,ritual
+1,Omen of Greater Annulment,431,omen-of-greater-annulment,ritual
+1,Omen of Greater Exaltation,428,omen-of-greater-exaltation,ritual
+1,Omen of Homogenising Coronation,4313,omen-of-homogenising-coronation,ritual
+1,Omen of Putrefaction,4349,omen-of-putrefaction,ritual
+1,Omen of Sanctification,4333,omen-of-sanctification,ritual
+1,Omen of Sinistral Alchemy,423,omen-of-sinistral-alchemy,ritual
+1,Omen of Sinistral Coronation,425,omen-of-sinistral-coronation,ritual
+1,Omen of Sinistral Crystallisation,4337,omen-of-sinistral-crystallisation,ritual
+1,Omen of Sinistral Erasure,421,omen-of-sinistral-erasure,ritual
+1,Omen of Sinistral Exaltation,429,omen-of-sinistral-exaltation,ritual
+1,Omen of Sinistral Necromancy,4353,omen-of-sinistral-necromancy,ritual
+1,Preserved Collarbone,4383,preserved-collarbone,abyss
+1,Preserved Cranium,4387,preserved-cranium,abyss
+1,Preserved Jawbone,4371,preserved-jawbone,abyss
+1,Preserved Rib,4377,preserved-rib,abyss
+1,Preserved Vertebrae,4389,preserved-vertebrae,abyss
 0,Adept Rune,4025,adept-rune,runes
 0,Ahn's Citadel,4659,ahns-citadel,lineagesupportgems
 0,Ailith's Chimes,4607,ailiths-chimes,lineagesupportgems
@@ -95,9 +128,6 @@ is_target,name,itemID,apiID,category
 0,Gemcutter's Prism,300,gcp,currency
 0,Glacial Rune,323,glacial-rune,runes
 0,Glassblower's Bauble,299,bauble,currency
-0,Gnawed Collarbone,4381,gnawed-collarbone,abyss
-0,Gnawed Jawbone,4369,gnawed-jawbone,abyss
-0,Gnawed Rib,4375,gnawed-rib,abyss
 0,Greater Adept Rune,4031,greater-adept-rune,runes
 0,Greater Body Rune,336,greater-body-rune,runes
 0,Greater Chaos Orb,4275,greater-chaos-orb,currency
@@ -189,40 +219,15 @@ is_target,name,itemID,apiID,category
 0,Lesser Vision Rune,321,lesser-vision-rune,runes
 0,Mind Rune,327,mind-rune,runes
 0,Mirror of Kalandra,295,mirror,currency
-0,Omen of Abyssal Echoes,4341,omen-of-abyssal-favours,ritual
 0,Omen of Amelioration,419,omen-of-amelioration,ritual
 0,Omen of Answered Prayers,434,omen-of-answered-prayers,ritual
-0,Omen of Bartering,4317,omen-of-bartering,ritual
 0,Omen of Catalysing Exaltation,4339,omen-of-catalysing-exaltation,ritual
-0,Omen of Chance,4329,omen-of-chance,ritual
-0,Omen of Chaotic Monsters,4327,omen-of-chaotic-monsters,ritual
-0,Omen of Chaotic Quantity,4325,omen-of-chaotic-quantity,ritual
-0,Omen of Chaotic Rarity,4323,omen-of-chaotic-rarity,ritual
-0,Omen of Corruption,427,omen-of-corruption,ritual
-0,Omen of Dextral Alchemy,424,omen-of-dextral-alchemy,ritual
-0,Omen of Dextral Annulment,433,omen-of-dextral-annulment,ritual
-0,Omen of Dextral Coronation,426,omen-of-dextral-coronation,ritual
-0,Omen of Dextral Crystallisation,4335,omen-of-dextral-crystallisation,ritual
-0,Omen of Dextral Erasure,422,omen-of-dextral-erasure,ritual
-0,Omen of Dextral Exaltation,430,omen-of-dextral-exaltation,ritual
-0,Omen of Dextral Necromancy,4355,omen-of-dextral-necromancy,ritual
 0,Omen of Gambling,4315,omen-of-gambling,ritual
-0,Omen of Greater Annulment,431,omen-of-greater-annulment,ritual
-0,Omen of Greater Exaltation,428,omen-of-greater-exaltation,ritual
-0,Omen of Homogenising Coronation,4313,omen-of-homogenising-coronation,ritual
-0,Omen of Putrefaction,4349,omen-of-putrefaction,ritual
 0,Omen of Recombination,4319,omen-of-recombination,ritual
 0,Omen of Refreshment,417,omen-of-refreshment,ritual
 0,Omen of Reinforcements,436,omen-of-reinforcements,ritual
 0,Omen of Resurgence,418,omen-of-resurgence,ritual
-0,Omen of Sanctification,4333,omen-of-sanctification,ritual
 0,Omen of Secret Compartments,437,omen-of-secret-compartments,ritual
-0,Omen of Sinistral Alchemy,423,omen-of-sinistral-alchemy,ritual
-0,Omen of Sinistral Coronation,425,omen-of-sinistral-coronation,ritual
-0,Omen of Sinistral Crystallisation,4337,omen-of-sinistral-crystallisation,ritual
-0,Omen of Sinistral Erasure,421,omen-of-sinistral-erasure,ritual
-0,Omen of Sinistral Exaltation,429,omen-of-sinistral-exaltation,ritual
-0,Omen of Sinistral Necromancy,4353,omen-of-sinistral-necromancy,ritual
 0,Omen of the Ancients,4331,omen-of-the-ancients,ritual
 0,Omen of the Blackblooded,4347,omen-of-the-blackblooded,ritual
 0,Omen of the Blessed,4321,omen-of-the-blessed,ritual
@@ -259,11 +264,6 @@ is_target,name,itemID,apiID,category
 0,Perfect Regal Orb,4281,perfect-regal-orb,currency
 0,Petition Splinter,4309,petition-splinter,ritual
 0,Piety's Mercy,4627,pietys-mercy,lineagesupportgems
-0,Preserved Collarbone,4383,preserved-collarbone,abyss
-0,Preserved Cranium,4387,preserved-cranium,abyss
-0,Preserved Jawbone,4371,preserved-jawbone,abyss
-0,Preserved Rib,4377,preserved-rib,abyss
-0,Preserved Vertebrae,4389,preserved-vertebrae,abyss
 0,Primary Calamity Fragment,4363,primary-calamity-fragment,fragments
 0,Primate Talisman,347,primate-talisman,talismans
 0,Rabbit Talisman,356,rabbit-talisman,talismans
