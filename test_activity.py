@@ -399,6 +399,26 @@ class ReviewTests(unittest.TestCase):
         self.assertIsNone(result["currency"][0]["fixed"])
         self.assertTrue(result["warnings"])
 
+    def test_recorder_can_finish_after_a_display_only_reload(self):
+        self.zone.scene, self.zone.code = "Crypt", "G5_2"
+        self.tick(10, 100, bag=dict(stash=False, counts={}))
+        self.tick(11, 100, bag=dict(stash=False, counts={wealth.DIV: 1}))
+        self.tick(13, 100, bag=dict(stash=True, counts={}))
+        self.tick(14, 100)
+        with wealth.ledger(self.root).open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=[*wealth.FIELDS, wealth.DIV])
+            writer.writeheader()
+            for t, kind, n in [(9, "Reference", 1), (12, "Refresh", 1), (13, "Inventory", 2)]:
+                writer.writerow(dict(
+                    Timestamp=iso(t), Event=kind, TotalDiv=n, **{wealth.DIV: n},
+                    BalanceRead=json.dumps(dict(stash={wealth.DIV: n}, bag={})) if t == 13 else "",
+                ))
+        with patch.object(wealth, "_Changes", side_effect=AssertionError("Older display module")):
+            result = self.result()
+        movement, = result["earnings"]
+        self.assertEqual((movement["t"], movement["confirmed"], movement["scene"], movement["div"]),
+                         (11, 13, "Crypt", 1))
+
     def test_item_sighting_matches_one_delta_only_and_refresh_does_not_reset_time(self):
         self.zone.scene = "Crypt"
         self.zone.code = "G5_2"

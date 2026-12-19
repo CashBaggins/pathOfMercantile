@@ -113,26 +113,17 @@ class _Changes:
         self.receipts = []
 
     def observe(self, row):
-        # Price events can carry stale balances, especially historical replays.
-        if row.get("Event") not in ("Reference", "Inventory", "Edit") and not (
-                self.current is None and row.get("Event") == "Refresh"):
+        entry = inventory_value.receipt(row, self.current, _counts)
+        if entry is None:
             return
-        stamp = datetime.fromisoformat(row["Timestamp"]).timestamp()
-        counts = _counts(row)
+        stamp, counts, _ = entry
         if self.session:
             _, start, end = self.session
             if end is not None and stamp > end:
                 return
             if stamp <= start or self.opening is None:
                 self.opening = counts
-        if counts != self.current or row.get("Event") in ("Edit", "Inventory"):
-            audit = None
-            if row.get("Event") == "Inventory" and row.get("BalanceRead"):
-                try:
-                    audit = json.loads(row["BalanceRead"])
-                except ValueError:
-                    pass  # A damaged audit still resets the bag baseline.
-            self.receipts.append((stamp, counts, audit))
+        self.receipts.append(entry)
         # An event exactly at the cutoff belongs to this period, like a gold read.
         # For windows older than the ledger, the first wallet is the baseline.
         for name, start in self.starts.items():

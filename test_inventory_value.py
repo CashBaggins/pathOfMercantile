@@ -143,7 +143,7 @@ class Projections(unittest.TestCase):
                 self.assertAlmostEqual(mark["PeriodEx"]["30 min"], 2 if synced else 1)
                 self.assertAlmostEqual(mark["PeriodEx"]["1 hour"], 4 if synced else 3)
                 rows = session_review.earning_times(
-                    db, c, states, 100, 4000, True, {E: 0.005}
+                    db, c.receipts, states, 100, 4000, True, {E: 0.005}
                 )
                 self.assertEqual(
                     [r["t"] for r in rows],

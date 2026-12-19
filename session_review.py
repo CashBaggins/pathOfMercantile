@@ -421,12 +421,15 @@ def locate(marker, audit, lower, states, evidence):
             marker["links"].append(hit)
 
 
-def currency(folder, start, end, warnings, states, evidence, *, balances=None, prices=None):
+def currency(folder, start, end, warnings, states, evidence, *, receipts=None, prices=None):
     history = list(csv_rows(wealth.ledger(folder)))
-    if balances is not None:
+    if receipts is not None:
+        # The recorder may still have a pre-reload display module in memory.
+        # Read the original evidence directly without constructing a live wallet.
         for r in history:
-            if epoch(r["Timestamp"]) <= end:
-                balances.observe(r)
+            entry = inventory_value.receipt(r, receipts[-1][1] if receipts else None, wealth._counts)
+            if entry is not None and entry[0] <= end:
+                receipts.append(entry)
     rows = sorted(
         (r for r in history if start <= epoch(r["Timestamp"]) <= end),
         key=lambda r: epoch(r["Timestamp"]),
@@ -537,14 +540,14 @@ def link_bag_changes(markers, movements):
                 m.setdefault("bag_seen", []).append(candidates[0])
 
 
-def earning_times(db, balances, states, start, end, live, prices):
+def earning_times(db, receipts, states, start, end, live, prices):
     """Partition each receipt into earlier observations and a residual at confirmation."""
-    moves = inventory_value.for_session(db, balances.receipts, states, start, end, live)
+    moves = inventory_value.for_session(db, receipts, states, start, end, live)
     matched = Counter()
     for m in moves:
         matched[m["confirmed"], m["item"]] += m["delta"]
     previous = None
-    for t, wallet, audit in balances.receipts:
+    for t, wallet, audit in receipts:
         if t >= start and previous is not None:
             for name in sorted(previous.keys() | wallet.keys()):
                 n = wallet.get(name, 0) - previous.get(name, 0) - matched[t, name]
@@ -589,10 +592,10 @@ def review(db, folder, session_id=None):
         evidence = []
         warnings.append("Invalid recording annotations. No sightings linked.")
     earnings = []
-    balances, prices = wealth._Changes((s["id"], start, end)), {}
+    receipts, prices = [], {}
     try:
         markers = currency(folder, start, end, warnings, states, evidence,
-                           balances=balances, prices=prices)
+                           receipts=receipts, prices=prices)
     except BAD_DATA:
         markers = []
         warnings.append(
@@ -600,7 +603,7 @@ def review(db, folder, session_id=None):
         )
     else:
         try:
-            earnings = earning_times(db, balances, states, start, end, s["ended"] is None, prices)
+            earnings = earning_times(db, receipts, states, start, end, s["ended"] is None, prices)
         except BAD_DATA:
             warnings.append("Inventory timing unavailable. Confirmed wallet entries are unchanged.")
     if len(evidence) != sum(len(m.get("links", [])) for m in markers):

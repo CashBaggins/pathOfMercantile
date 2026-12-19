@@ -8,6 +8,25 @@ import sqlite3
 from gold_activities import map_scene
 
 
+def receipt(row, current, unpack):
+    """Read a quantity event identically in the live display and the exit report."""
+    kind = row.get("Event")
+    if kind not in ("Reference", "Inventory", "Edit") and not (
+        current is None and kind == "Refresh"
+    ):
+        return None  # Scans and price refreshes can carry stale quantities.
+    wallet = unpack(row)
+    if kind == "Reference" and wallet == current:
+        return None
+    audit = None
+    if kind == "Inventory" and row.get("BalanceRead"):
+        try:
+            audit = json.loads(row["BalanceRead"])
+        except ValueError:
+            pass  # A damaged audit still resets the bag baseline.
+    return datetime.fromisoformat(row["Timestamp"]).timestamp(), wallet, audit
+
+
 def counts(data):
     if not isinstance(data, dict) or any(
         not k or not isinstance(v, int) or isinstance(v, bool) or v < 0
