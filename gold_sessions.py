@@ -34,6 +34,10 @@ def install(db):
     FROM wallet w LEFT JOIN gold_links l ON w.id=l.id;
     """
     )
+    columns = {row[1] for row in db.execute("PRAGMA table_info(gold_states)")}
+    for name, kind in (("panel", "TEXT"), ("map_gold", "INTEGER")):
+        if name not in columns:
+            db.execute(f"ALTER TABLE gold_states ADD COLUMN {name} {kind}")
 
 
 class Session:
@@ -61,7 +65,9 @@ class Session:
     def _write(self, end):
         if self.state and end >= self.start:
             self.db.execute(
-                "INSERT OR REPLACE INTO gold_states VALUES (?,?,?,?,?,?,?,?)",
+                """INSERT OR REPLACE INTO gold_states
+                   (session,start,stop,focus,wallet_state,area,scene,level,panel,map_gold)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (self.id, self.start, end, *self.state),
             )
         self.db.execute(
@@ -69,9 +75,12 @@ class Session:
         )
         self.flush = end
 
-    def update(self, now, focus, visibility, context, read=False):
+    def update(self, now, focus, visibility, context, read=False, *, panel=None, map_gold=None):
         now = max(now, self.last)
-        state = (focus, visibility, context.code, context.scene, context.level)
+        if focus != "foreground":
+            panel = None
+        state = (focus, visibility, context.code, context.scene, context.level,
+                 panel, map_gold if panel == "map" else None)
         if read:
             self.last_read = now
         if now - self.last > 3 or self.state != state:
@@ -79,7 +88,7 @@ class Session:
                 if now - self.last > 3 or self.state is None:
                     self._write(self.last)
                     self.start = self.last
-                    self.state = ("unobserved", "unknown", "", "", None)
+                    self.state = ("unobserved", "unknown", "", "", None, None, None)
                 self._write(now)
                 self.start, self.state = now, state
                 self._write(now)  # Publish new state immediately, even before elapsed time accrues.

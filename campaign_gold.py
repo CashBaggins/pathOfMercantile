@@ -178,6 +178,13 @@ def observe(db, session, stop=None):
     from ascan import league_clock
     from ascan_settings import read_json
     from session import desktop_stop, signaled
+    try:
+        from activity_reader import Probe, signatures
+        signatures()
+        probe = Probe()
+    except Exception as exc:
+        print(f"Activity probes unavailable. Gold tracking continues. {exc}", flush=True)
+        probe = None
 
     desktop = desktop_stop()
     expected_pid = int(os.environ.get("POM_DESKTOP_GAME", "0"))
@@ -192,6 +199,18 @@ def observe(db, session, stop=None):
     x, y, w, h = BOX
     print("Waiting for PoE 2 at 2560 x 1440. Alt-tab freely. End with Ctrl+C.", flush=True)
     with mss.mss() as grabber:
+        def capture(rx, ry, width, height):
+            # Same foreground and coverage checks as the wallet. Never retain a frame.
+            left, top = win32gui.ClientToScreen(hwnd, (rx, ry))
+            if win32gui.GetForegroundWindow() != hwnd or any(
+                win32gui.WindowFromPoint((left + dx, top + dy)) != hwnd
+                for dx in (0, width // 2, width - 1)
+                for dy in (0, height // 2, height - 1)
+            ):
+                return None
+            patch = grabber.grab((left, top, left + width, top + height))
+            return patch if win32gui.GetForegroundWindow() == hwnd else None
+
         while stop is None or win32event.WaitForSingleObject(stop, 0) != 0:
             if desktop is not None and signaled(desktop):
                 return
@@ -203,6 +222,7 @@ def observe(db, session, stop=None):
                 print("PoE closed. Ending session.")
                 return
             focus, visibility, confirmed = "unobserved", "unknown", False
+            panel = map_gold = None
             delay = 0.25
             try:
                 hwnd = win32gui.FindWindow(None, "Path of Exile 2")
@@ -262,12 +282,26 @@ def observe(db, session, stop=None):
                     if confirmed:
                         context.crossings.clear()
                     delay = 0.08
+                if probe:
+                    try:
+                        panel, map_gold = probe.poll(now, context, visibility == "visible", capture)
+                        if panel == "map" and visibility != "visible":
+                            delay = .15
+                    except (win32gui.error, mss.exception.ScreenShotError):
+                        probe.reset()
+                    except Exception as exc:
+                        # Optional enrichment cannot stop the primary ledger.
+                        print(f"Activity probes disabled for this run. {exc}", flush=True)
+                        probe = None
             except (win32gui.error, mss.exception.ScreenShotError):
                 visibility = "unknown"
             finally:
                 if visibility not in ("visible", "hidden", "unreadable"):
                     ledger.interrupt()
-                session.update(time.time(), focus, visibility, context, confirmed)
+                    if probe:
+                        probe.reset()
+                session.update(time.time(), focus, visibility, context, confirmed,
+                               panel=panel, map_gold=map_gold)
                 time.sleep(delay)
 
 
@@ -289,6 +323,12 @@ def launch_overlay():
         print("Could not launch overlay. Observation continues.", exc)
 
 
+def save_review(db, session_id=None):
+    from session_review import write_review
+    path = write_review(db, DB.parent, session_id)
+    print(f"Session review saved to {path}" if path else "No matching session found.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
@@ -301,6 +341,8 @@ def main():
     modes.add_argument(
         "--activities", action="store_true", help="Summarize net gold by location and map level"
     )
+    modes.add_argument("--review", nargs="?", const="", metavar="ID",
+                       help="Write an offline activity review for the latest or specified session")
     modes.add_argument(
         "--summary", action="store_true", help="Report net and time across sessions and windows"
     )
@@ -346,9 +388,15 @@ def main():
                 print("Stopped.")
             finally:
                 session.finish()
+                try:
+                    save_review(db, session.id)
+                except Exception as exc:
+                    print(f"Session saved. Could not write review. {exc}", flush=True)
     elif DB.exists():
         with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
             db.execute("BEGIN")
+            if args.review is not None:
+                return save_review(db, args.review or None)
             if args.summary:
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='gold_sessions'").fetchone():
                     return print("Run --watch once to initialize session tracking.")

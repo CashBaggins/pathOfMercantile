@@ -5,6 +5,11 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 
+def map_scene(scene):
+    """An Act screen can cover a town or a field area without changing the underlying zone."""
+    return bool(re.fullmatch(r"Act [1-9]\d*", scene or ""))
+
+
 def activity(code):
     # Match specific observed IDs before general families. No guesses from scene text.
     if not code:

@@ -30,8 +30,9 @@ def snapshot(path=DB, now=None):
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         rows = history_rows(db)
+        panel = "g.panel" if any(r[1] == "panel" for r in db.execute("PRAGMA table_info(gold_states)")) else "NULL"
         live = db.execute(
-            """SELECT s.*,g.focus,g.wallet_state,g.scene,g.area
+            f"""SELECT s.*,g.focus,g.wallet_state,g.scene,g.area,{panel} AS panel
             FROM gold_sessions s LEFT JOIN gold_states g ON g.session=s.id
             WHERE s.id=(SELECT id FROM gold_sessions ORDER BY start DESC LIMIT 1)
             ORDER BY g.start DESC LIMIT 1"""
@@ -360,6 +361,9 @@ def draw_activity(p, live, s):
     if live:
         p.text(154, 28, f"Started  {datetime.fromtimestamp(live['start']):%H:%M}", 16, SUB, font=MONO)
     place = (live["scene"] or live["area"]) if live else ""
+    if live and live["focus"] == "foreground" and "panel" in live.keys() and live["panel"]:
+        if live["panel"] != "map":
+            place = f"{place}   /   {live['panel'].title()}"
     p.text(p.w - 24, 27, place or "Waiting", 17, SUB, "e", limit=500)
     for i, (name, t, color) in enumerate(
         [
@@ -373,11 +377,11 @@ def draw_activity(p, live, s):
         p.text(x, 83, duration(t), 22, color, font=MONO, bold=True)
     p.line(502, 55, 502, 92)
     areas = s.areas
-    maps = sum(areas.get(k, 0) for k in ("map", "unique map", "tower"))
+    other = sum(t for k, t in areas.items() if k not in {"campaign area", "town", "hideout"})
     for i, (name, t) in enumerate(
         [
             ("Campaign", areas.get("campaign area", 0)),
-            ("Maps", maps),
+            ("Maps / other", other),
             ("Town / hideout", areas.get("town", 0) + areas.get("hideout", 0)),
             ("Unobserved", s.unobserved),
         ]

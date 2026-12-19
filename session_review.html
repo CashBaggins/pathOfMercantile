@@ -1,0 +1,1142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'"
+    />
+    <title>Session review · Path of Mercantile</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0d1216;
+        --card: #141c21;
+        --edge: #2b383e;
+        --ink: #f2efe5;
+        --sub: #a7b6bd;
+        --gold: #ecc37e;
+        --up: #71dbb7;
+        --down: #ff9a80;
+        --blue: #8daee4;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          15px/1.5 "Segoe UI",
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      main {
+        max-width: 1320px;
+        margin: auto;
+        padding: 32px 4% 60px;
+      }
+      header,
+      .bar,
+      nav,
+      .tools,
+      .key {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      header,
+      .bar {
+        justify-content: space-between;
+      }
+      .brand,
+      .label,
+      th {
+        font-size: 11px;
+        font-weight: 650;
+        text-transform: uppercase;
+        letter-spacing: 0.11em;
+        color: var(--sub);
+      }
+      .brand {
+        color: var(--gold);
+        letter-spacing: 0.18em;
+      }
+      h1,
+      h2 {
+        margin: 0;
+        font:
+          normal 36px/1.25 Georgia,
+          serif;
+      }
+      h1 {
+        margin-top: 6px;
+      }
+      h2 {
+        font-size: 24px;
+      }
+      p {
+        margin: 6px 0 0;
+      }
+      small,
+      .note,
+      #date,
+      footer {
+        color: var(--sub);
+        font-size: 13px;
+      }
+      #date {
+        text-align: right;
+      }
+      .box,
+      .stats {
+        border: 1px solid var(--edge);
+        background: var(--card);
+        border-radius: 10px;
+        margin-top: 20px;
+      }
+      .box {
+        padding: 20px 24px;
+        min-width: 0;
+      }
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        overflow: hidden;
+      }
+      .stats > div {
+        padding: 17px 22px;
+        border-right: 1px solid var(--edge);
+      }
+      .stats > div:last-child {
+        border: none;
+      }
+      .big {
+        font:
+          30px/1.45 Georgia,
+          serif;
+        font-variant-numeric: lining-nums tabular-nums;
+        color: var(--gold);
+      }
+      .pos {
+        color: var(--up);
+      }
+      .neg {
+        color: var(--down);
+      }
+      .gold {
+        color: var(--gold);
+      }
+      button,
+      select,
+      input {
+        font: inherit;
+        font-size: 14px;
+        color: var(--ink);
+        border: 1px solid #405059;
+        border-radius: 6px;
+        background: #0f161b;
+        min-height: 35px;
+        padding: 6px 12px;
+        max-width: 100%;
+      }
+      button,
+      select {
+        cursor: pointer;
+      }
+      button:hover,
+      button.on,
+      button[aria-pressed="true"] {
+        color: var(--gold);
+        border-color: #a18251;
+        background: #2a261f;
+      }
+      :focus-visible {
+        outline: 2px solid var(--gold);
+        outline-offset: 3px;
+      }
+      button:disabled {
+        cursor: default;
+        color: #718088;
+        background: none;
+        border-color: var(--edge);
+      }
+      canvas {
+        display: block;
+        cursor: crosshair;
+        width: 100%;
+        height: 265px;
+        margin: 14px 0 2px;
+      }
+      #readout {
+        font-size: 14px;
+        border-block: 1px solid var(--edge);
+        padding: 10px 0;
+        min-height: 42px;
+      }
+      .key {
+        gap: 6px 18px;
+        font-size: 12px;
+        color: var(--sub);
+        padding-top: 12px;
+      }
+      .key i {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        margin-right: 6px;
+        border-radius: 2px;
+      }
+      .pair {
+        display: grid;
+        grid-template-columns: 1.17fr 1fr;
+        gap: 20px;
+      }
+      .rail {
+        display: flex;
+        overflow: hidden;
+        height: 10px;
+        border-radius: 4px;
+        margin: 16px 0;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: left;
+        white-space: nowrap;
+        font-size: 14px;
+      }
+      th,
+      td {
+        padding: 9px 12px 9px 0;
+        border-bottom: 1px solid var(--edge);
+      }
+      th:last-child,
+      td:last-child {
+        padding-right: 0;
+      }
+      td.num,
+      th.num {
+        text-align: right;
+      }
+      .flow td {
+        padding-block: 6px;
+      }
+      .flow button,
+      .jump {
+        border: 0;
+        padding: 0;
+        background: transparent;
+        color: var(--ink);
+        min-height: 25px;
+        text-align: left;
+      }
+      .flow button:hover,
+      .jump:hover {
+        text-decoration: underline;
+        color: var(--gold);
+      }
+      .scroll {
+        overflow: auto;
+        margin: 10px 0;
+      }
+      nav {
+        margin-top: 18px;
+        gap: 7px;
+      }
+      .tools {
+        margin-top: 12px;
+        gap: 8px;
+      }
+      .tools input {
+        flex: 1;
+        min-width: 160px;
+      }
+      #rows {
+        max-height: 570px;
+      }
+      #rows th {
+        position: sticky;
+        top: 0;
+        background: var(--card);
+        z-index: 1;
+      }
+      #rows td {
+        vertical-align: top;
+      }
+      #rows tr:hover,
+      #rows tr.picked {
+        background: #1f2a2d;
+      }
+      #rows .detail {
+        white-space: normal;
+        min-width: 220px;
+        max-width: 420px;
+        color: var(--sub);
+        font-size: 13px;
+      }
+      #rows .jump {
+        font-weight: 600;
+        color: var(--gold);
+      }
+      .summary {
+        background: #10171b;
+        border-radius: 6px;
+        padding: 12px 14px;
+        margin-top: 14px;
+      }
+      .summary strong {
+        font-size: 18px;
+        font-weight: 500;
+      }
+      .summary button {
+        margin-top: 10px;
+      }
+      #warning {
+        color: var(--down);
+      }
+      footer,
+      details {
+        margin-top: 22px;
+      }
+      summary {
+        cursor: pointer;
+        color: var(--gold);
+      }
+      details p {
+        max-width: 84ch;
+        color: var(--sub);
+      }
+      footer {
+        word-break: break-word;
+      }
+      @media (max-width: 960px) {
+        .pair {
+          grid-template-columns: 1fr;
+          gap: 0;
+        }
+        .stats {
+          grid-template-columns: repeat(2, 1fr);
+        }
+        .stats > div:nth-child(2) {
+          border: none;
+        }
+        .stats > div {
+          padding: 12px 16px;
+        }
+        #date {
+          text-align: left;
+        }
+      }
+      @media (max-width: 580px) {
+        main {
+          padding: 16px 12px;
+        }
+        h1 {
+          font-size: 29px;
+        }
+        h2 {
+          font-size: 21px;
+        }
+        .box {
+          padding: 15px 13px;
+        }
+        .stats > div {
+          padding: 10px;
+        }
+        .big {
+          font-size: 23px;
+        }
+        .stats .label {
+          letter-spacing: 0.03em;
+        }
+        button {
+          padding: 5px 8px;
+        }
+        .stats small {
+          font-size: 12px;
+        }
+        nav {
+          gap: 4px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <div class="brand">Path of Mercantile &nbsp; / &nbsp; Session review</div>
+          <h1 id="title">Gold &amp; activity</h1>
+        </div>
+        <div id="date"></div>
+      </header>
+      <p id="warning"></p>
+      <section class="stats" id="stats" aria-label="Full session totals"></section>
+      <section class="box">
+        <div class="bar">
+          <h2>Session timeline</h2>
+          <div class="tools" style="margin: 0">
+            <button id="full">Full session</button><button id="zoom">Zoom to 10 min</button>
+          </div>
+        </div>
+        <p class="note">
+          The line steps at each confirmed balance. Move across the chart or use the arrow keys to inspect a
+          moment. Select a time to pin it.
+        </p>
+        <canvas
+          id="plot"
+          tabindex="0"
+          role="slider"
+          aria-label="Inspect session time"
+          aria-valuemin="0"
+          aria-describedby="readout"
+        ></canvas>
+        <div id="readout"></div>
+        <div id="legend" class="key"></div>
+        <p class="note" id="window"></p>
+      </section>
+      <div class="pair">
+        <section class="box">
+          <h2>Where gold changed</h2>
+          <p class="note">Each wallet difference appears once. Select a group to inspect the evidence.</p>
+          <div class="scroll">
+            <table class="flow">
+              <thead>
+                <tr>
+                  <th>Evidence</th>
+                  <th class="num">In</th>
+                  <th class="num">Out</th>
+                  <th class="num">Net</th>
+                </tr>
+              </thead>
+              <tbody id="flows"></tbody>
+            </table>
+          </div>
+          <p class="note">
+            A single difference can include several actions. Map overlap shows when the Act screen appeared. A
+            purchase still needs separate evidence.
+          </p>
+        </section>
+        <section class="box">
+          <h2>Where time went</h2>
+          <div class="rail" id="rail"></div>
+          <div id="presence"></div>
+          <div id="quiet"></div>
+        </section>
+      </div>
+      <section class="box" id="explore">
+        <div class="bar">
+          <h2>Inspect the session</h2>
+          <button id="reset">Clear filters</button>
+        </div>
+        <nav aria-label="Review type">
+          <button data-mode="Gold">Gold changes</button><button data-mode="Visits">Focus &amp; zones</button
+          ><button data-mode="Screens">Screen evidence</button><button data-mode="Currency">Currency</button>
+        </nav>
+        <p class="note" id="hint"></p>
+        <div class="tools">
+          <input id="search" type="search" placeholder="Find a zone, item or scan" aria-label="Search rows" />
+          <select id="filter" aria-label="Evidence group"></select
+          ><select id="sign" aria-label="Gold direction">
+            <option value="">In and out</option>
+            <option value="in">Gold in</option>
+            <option value="out">Gold out</option>
+          </select>
+          <button id="range" aria-pressed="false">Chart range only</button>
+        </div>
+        <p id="count" class="note" aria-live="polite"></p>
+        <div class="scroll" id="rows">
+          <table>
+            <thead id="thead"></thead>
+            <tbody id="tbody"></tbody>
+          </table>
+        </div>
+      </section>
+      <details>
+        <summary>How to read this session</summary>
+        <p>
+          <b>Presence.</b> Focus means the game was in front. Background means another window had focus. Missing
+          telemetry is unobserved. A stretch ends when focus or the area code changes. These records cannot
+          determine movement, attention or idleness.
+        </p>
+        <p>
+          <b>Evidence.</b> The place on a gold row is where the new balance was confirmed. A gap can include hidden
+          activity, an interruption can include time away, and a transition can include multiple areas or scene
+          changes. Only the inventory balance affects the reserve. Stable map counter changes are listed separately
+          inside the same interval. Remainders are arithmetic differences with unknown cause.
+        </p>
+        <p>
+          <b>Attribution.</b> A trade log match requires unique saved wallet timestamps, balances, differences and
+          matching charges and refunds. Review cases stay separate. Possible sales are runs of at least two
+          positive changes within six seconds of one another in the same hub with no known interruption or
+          conflicting panel. The rule can miss single sales or mistake other gains for sales. A visible panel
+          identifies a screen, not a completed action.
+        </p>
+        <p>
+          <b>Coverage.</b> Short, covered or unfamiliar panels can be missed. Legacy records lack some visibility
+          data. An empty screen label means there is no supporting evidence. Prices are taken from the currency
+          ledger. Values exclude worn equipment and can change when new items become tracked.
+        </p>
+      </details>
+      <footer id="foot"></footer>
+    </main>
+    <script id="data" type="application/json">
+      __REVIEW_DATA__
+    </script>
+    <script>
+      "use strict";
+      const D = JSON.parse(document.getElementById("data").textContent);
+      const $ = (id) => document.getElementById(id),
+        num = (n) => (n == null ? "—" : n.toLocaleString("en-US"));
+      const signed = (n) => (n > 0 ? "+" + num(n) : n < 0 ? "−" + num(-n) : "0"),
+        tone = (n) => (n < 0 ? "neg" : n > 0 ? "pos" : "");
+      const div = (n) => (n == null ? "—" : n.toFixed(4)),
+        pad = (n) => String(n).padStart(2, "0");
+      const time = (t) => new Date(t * 1000).toTimeString().slice(0, 8);
+      const day = (t) =>
+        new Date(t * 1000).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric" });
+      function dur(n) {
+        if (n > 0 && n < 0.5) return "<1s";
+        n = Math.round(n);
+        return (
+          (n >= 3600 ? Math.floor(n / 3600) + "h " : "") +
+          (n >= 60 ? (Math.floor(n / 60) % 60) + "m " : "") +
+          (n % 60) +
+          "s"
+        );
+      }
+      function el(tag, text, cls, parent) {
+        const e = document.createElement(tag);
+        if (text != null) e.textContent = text;
+        if (cls) e.className = cls;
+        if (parent) parent.append(e);
+        return e;
+      }
+      function action(parent, text, fn, cls) {
+        const b = el("button", text, cls, parent);
+        b.onclick = fn;
+        return b;
+      }
+      const sum = (arr, fn) => arr.reduce((s, x) => s + fn(x), 0),
+        length = (s) => s.b - s.a;
+      const span = Math.max(1, D.end - D.start);
+      const income = sum(D.changes, (c) => Math.max(0, c.net)),
+        out = sum(D.changes, (c) => Math.min(0, c.net));
+      const inv = D.currency.filter((m) => m.event === "Inventory"),
+        last = D.currency.at(-1);
+      const focus = D.states.filter((s) => s.focus === "foreground"),
+        fg = sum(focus, length);
+      const away = sum(
+        D.states.filter((s) => s.focus === "background"),
+        length,
+      );
+      const current = inv.length && last?.fixed != null ? last.fixed - inv[0].fixed : null;
+      $("date").textContent =
+        (D.ended ? "Closed" : "Snapshot") +
+        "  ·  " +
+        day(D.start) +
+        "  " +
+        time(D.start) +
+        " → " +
+        (day(D.start) === day(D.end) ? "" : day(D.end) + "  ") +
+        time(D.end);
+      $("warning").textContent = D.warnings.join(" ");
+      $("foot").textContent =
+        "Private local report  /  " + Intl.DateTimeFormat().resolvedOptions().timeZone + "  /  " + D.id;
+      function stat(label, value, detail, cls = "") {
+        const cell = el("div", null, null, $("stats"));
+        el("div", label, "label", cell);
+        el("div", value, "big " + cls, cell);
+        el("small", detail, null, cell);
+      }
+      stat("Gold reserve", num(D.closing), "Opened at " + num(D.opening));
+      stat(
+        "Net gold",
+        D.readings.length ? signed(income + out) : "—",
+        num(income) + " in  /  " + num(-out) + " out",
+        tone(income + out),
+      );
+      stat("Time in focus", dur(fg), dur(D.end - D.start) + " elapsed");
+      stat(
+        "Holdings change · Div",
+        current == null ? "—" : (current > 0 ? "+" : "") + div(current),
+        current == null ? "No comparable marks" : "From " + time(inv[0].t) + " at closing prices",
+        tone(current),
+      );
+      const colors = {
+        Campaign: "#77baa6",
+        Hideout: "#b89bdb",
+        Town: "#dbb46e",
+        Conquerors: "#72afe4",
+        "Maps & side areas": "#b5ced3",
+        Unknown: "#65717c",
+        Background: "#586978",
+        Unobserved: "#313e48",
+        Wallet: "#8adbbb",
+        Panel: "#ecb66a",
+        Scan: "#89bfea",
+      };
+      function area(s) {
+        if (s.kind === "campaign area") return "Campaign";
+        if (s.kind === "conquerors") return "Conquerors";
+        if (s.kind === "town") return "Town";
+        if (s.kind === "hideout") return "Hideout";
+        if (s.kind === "unknown" || s.kind === "other area") return "Unknown";
+        return "Maps & side areas";
+      }
+      const presence = (s) =>
+        s.focus === "foreground" ? "Focused" : s.focus === "background" ? "Background" : "Unobserved";
+      const name = (s) => s.scene || s.code || "Unknown";
+      const totals = {};
+      for (const s of focus) totals[area(s)] = (totals[area(s)] || 0) + length(s);
+      for (const [key, value] of Object.entries(totals).sort((a, b) => b[1] - a[1])) {
+        const part = el("span", null, null, $("rail"));
+        part.style.width = (value / fg) * 100 + "%";
+        part.style.background = colors[key];
+      }
+      for (const [key, color] of Object.entries(colors)) {
+        if (!totals[key] && !["Background", "Unobserved", "Panel", "Wallet", "Scan"].includes(key)) continue;
+        const item = el("span", null, null, $("legend"));
+        el("i", null, null, item).style.background = color;
+        item.append(key === "Panel" ? "Recognized screen" : key === "Wallet" ? "Wallet visible" : key);
+      }
+      function pair(key, value) {
+        const row = el("div", null, "bar", $("presence"));
+        el("span", key, null, row);
+        el("span", value, null, row);
+      }
+      for (const [k, v] of Object.entries(totals).sort((a, b) => b[1] - a[1])) pair(k, dur(v));
+      el("hr", null, null, $("presence")).style.cssText = "border:none;border-top:1px solid var(--edge)";
+      pair("Background", dur(away));
+      pair("Unobserved", dur(Math.max(0, D.end - D.start - fg - away)));
+      const quiet = D.visits
+        .filter((v) => v.kind === "hideout" && v.focus === "foreground" && !v.count)
+        .sort((a, b) => length(b) - length(a));
+      function example(title, text, v) {
+        const box = el("div", null, "summary", $("quiet"));
+        el("strong", title, null, box);
+        el("p", text, "note", box);
+        action(box, "Inspect " + time(v.a) + " →", () => {
+          pin = v.a;
+          view(v.a, v.b);
+          show("Screens", "", true);
+        });
+      }
+      const breaks = [];
+      for (const s of D.states) {
+        if (s.focus !== "background") continue;
+        const prior = breaks.at(-1);
+        if (prior?.b === s.a) prior.b = s.b;
+        else breaks.push({ a: s.a, b: s.b });
+      }
+      if (breaks.length) {
+        const v = breaks.reduce((best, s) => (length(s) > length(best) ? s : best));
+        const short = breaks.filter((s) => length(s) < 30);
+        example(
+          breaks.length + " background " + (breaks.length === 1 ? "stretch" : "stretches"),
+          short.length +
+            " lasted under 30 seconds, totaling " +
+            dur(sum(short, length)) +
+            ". The longest time away was " +
+            dur(length(v)) +
+            ".",
+          v,
+        );
+      }
+      if (quiet.length && length(quiet[0]) >= 120) {
+        const v = quiet[0];
+        example(
+          dur(sum(quiet, length)) + " in the hideout with no change confirmed",
+          "The longest such stretch lasted " +
+            dur(length(v)) +
+            ". " +
+            (v.partial
+              ? "Wallet visibility is incomplete."
+              : v.views + " wallet views lasted at least two seconds.") +
+            " A flat balance alone cannot show idle time.",
+          v,
+        );
+        action($("quiet").lastChild, "All quiet stretches", () =>
+          show("Visits", "Quiet hideout", false),
+        ).style.marginLeft = "6px";
+      }
+      const byLabel = new Map();
+      for (const c of D.changes) {
+        if (!byLabel.has(c.label)) byLabel.set(c.label, [0, 0]);
+        byLabel.get(c.label)[c.net > 0 ? 0 : 1] += c.net;
+      }
+      for (const [key, [up, down]] of [...byLabel].sort((a, b) => b[1][0] - b[1][1] - a[1][0] + a[1][1])) {
+        const row = el("tr", null, null, $("flows"));
+        action(el("td", null, null, row), key, () => show("Gold", key, false));
+        for (const n of [up, down, up + down]) el("td", n ? signed(n) : "·", "num " + tone(n), row);
+      }
+      if (!D.changes.length) el("td", "No gold changes recorded.", null, el("tr", null, null, $("flows")));
+
+      const linked = D.currency.find((m) => m.links?.length);
+      if (linked) {
+        const h = linked.links[0],
+          box = el("div", null, "summary", $("quiet"));
+        el("strong", h.item + "  ·  " + h.scene, null, box);
+        el(
+          "p",
+          "Seen at " +
+            time(h.drop) +
+            ", in bag at " +
+            time(h.seen) +
+            ", wallet updated about " +
+            dur(linked.observed - h.drop) +
+            " after the drop. The match explains " +
+            num(h.count) +
+            " unit" +
+            (h.count === 1 ? "" : "s") +
+            " only.",
+          "note",
+          box,
+        );
+        action(box, "Inspect currency →", () => {
+          view(linked.lower, linked.t);
+          show("Currency", "Video match", true);
+        });
+      }
+      const canvas = $("plot"),
+        ctx = canvas.getContext("2d");
+      let lo = D.start,
+        hi = D.start + span,
+        pin = D.changes.length
+          ? D.changes.reduce((a, b) => (Math.abs(a.net) > Math.abs(b.net) ? a : b)).b
+          : D.start;
+      let mode = "Gold",
+        limited = false,
+        coords;
+      const bound = (x, a, b) => Math.min(b, Math.max(a, x));
+      function at(t) {
+        let l = 0,
+          r = D.states.length;
+        while (l < r) {
+          const i = (l + r) >> 1;
+          if (D.states[i].a <= t) l = i + 1;
+          else r = i;
+        }
+        return D.states[l - 1];
+      }
+      function describe(t) {
+        const s = at(t),
+          last = D.readings.findLast((r) => r[0] <= t);
+        const info = [time(t), s ? presence(s) : "Unobserved"];
+        if (s && s.focus === "foreground") {
+          info.push(name(s), s.panel || "", s.number == null ? "" : "Map " + num(s.number), "Wallet " + s.wallet);
+        }
+        if (last) info.push(num(last[1]) + " gold last recorded " + time(last[0]));
+        return info.filter(Boolean).join("   ·   ");
+      }
+      function draw(t = pin) {
+        const w = canvas.clientWidth,
+          h = canvas.clientHeight,
+          r = devicePixelRatio || 1;
+        if (!w || !h) return;
+        canvas.width = w * r;
+        canvas.height = h * r;
+        ctx.scale(r, r);
+        const left = w < 540 ? 61 : 85,
+          right = w - 18,
+          width = right - left;
+        const x = (n) => left + ((n - lo) / (hi - lo)) * width;
+        coords = (e) =>
+          lo + bound((e.clientX - canvas.getBoundingClientRect().left - left) / width, 0, 1) * (hi - lo);
+        const marks = D.readings,
+          before = marks.findLast((v) => v[0] < lo);
+        const points = marks.filter((v) => v[0] >= lo && v[0] <= hi);
+        if (before) points.unshift([lo, before[1]]);
+        let min = Infinity,
+          max = -Infinity;
+        for (const [, n] of points) {
+          min = Math.min(min, n);
+          max = Math.max(max, n);
+        }
+        if (!points.length) {
+          min = 0;
+          max = 1;
+        }
+        const step = Math.max(1, Math.ceil((max - min) / 2));
+        if (max === min) min -= step;
+        max = min + 2 * step;
+        const y = (n) => 128 - (112 * (n - min)) / (max - min);
+        function line(a, b, c, d, color, size = 1) {
+          ctx.beginPath();
+          ctx.moveTo(a, b);
+          ctx.lineTo(c, d);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = size;
+          ctx.stroke();
+        }
+        function label(msg, a, b, align = "right", color = "#a7b6bd") {
+          ctx.font = "12px Segoe UI, sans-serif";
+          ctx.fillStyle = color;
+          ctx.textAlign = align;
+          ctx.fillText(msg, a, b);
+        }
+        for (let i = 0; i < 3; i++) {
+          let n = min + i * step;
+          line(left, y(n), right, y(n), "#324046");
+          if (points.length) label(num(n), left - 8, y(n) + 4);
+        }
+        if (!points.length) label("No balances in view", left + width / 2, 72, "center");
+        if (points.length) {
+          const trace = new Path2D();
+          let prev = points[0][1];
+          trace.moveTo(x(points[0][0]), y(prev));
+          for (const [t, n] of points) {
+            trace.lineTo(x(t), y(prev));
+            trace.lineTo(x(t), y(n));
+            prev = n;
+          }
+          const lastX = x(Math.min(hi, marks.at(-1)[0]));
+          trace.lineTo(Math.max(left, lastX), y(prev));
+          ctx.strokeStyle = "#ecc37e";
+          ctx.lineWidth = 2;
+          ctx.stroke(trace);
+          trace.lineTo(Math.max(left, lastX), 135);
+          trace.lineTo(x(points[0][0]), 135);
+          const wash = ctx.createLinearGradient(0, 0, 0, 138);
+          wash.addColorStop(0, "#ecc37e30");
+          wash.addColorStop(1, "#ecc37e03");
+          ctx.fillStyle = wash;
+          ctx.fill(trace);
+          for (const [t, n] of points) {
+            if (before && t === lo) continue;
+            ctx.fillStyle = "#ffe4ac";
+            ctx.fillRect(x(t) - 1, y(n) - 1, 2, 2);
+          }
+        }
+        const lanes = ["Focus", "Place", "Wallet", "Screens", "Scans"];
+        lanes.forEach((name, i) => {
+          label(name, left - 8, 157 + 18 * i);
+          ctx.fillStyle = "#202c33";
+          ctx.fillRect(left, 147 + i * 18, width, 10);
+        });
+        for (const s of D.states) {
+          if (s.b <= lo || s.a >= hi) continue;
+          const a = x(Math.max(s.a, lo)),
+            b = x(Math.min(s.b, hi));
+          function block(i, color) {
+            ctx.fillStyle = color;
+            ctx.fillRect(a, 147 + i * 18, Math.max(1, b - a), 10);
+          }
+          if (s.focus === "foreground") {
+            block(0, "#6aa99e");
+            block(1, colors[area(s)]);
+            if (s.wallet === "visible") block(2, colors.Wallet);
+            if (s.panel) block(3, colors.Panel);
+          } else block(0, colors[presence(s)]);
+        }
+        for (const c of D.currency) {
+          if (c.event === "Scan" && c.t >= lo && c.t <= hi) {
+            ctx.fillStyle = colors.Scan;
+            ctx.fillRect(x(c.t) - 1, 218, 3, 12);
+          }
+        }
+        const k = w < 520 ? 3 : 6;
+        for (let i = 0; i <= k; i++) {
+          const v = lo + ((hi - lo) * i) / k;
+          label(
+            time(v).slice(0, hi - lo < 3600 ? 8 : 5),
+            x(v),
+            251,
+            i === 0 ? "left" : i === k ? "right" : "center",
+          );
+        }
+        if (t >= lo && t <= hi) line(x(t), 6, x(t), 234, "#f9f2dfac", 1.2);
+        $("readout").textContent = describe(t);
+        canvas.setAttribute("aria-valuemax", Math.round(span));
+        canvas.setAttribute("aria-valuenow", Math.round(pin - D.start));
+        canvas.setAttribute("aria-valuetext", describe(pin));
+        $("full").disabled = hi - lo >= span - 0.01;
+        $("zoom").disabled = hi - lo <= 600;
+      }
+      function view(a, b) {
+        lo = Math.max(D.start, a);
+        hi = Math.min(D.start + span, b);
+        if (hi - lo < 1) {
+          hi = Math.min(D.start + span, lo + 1);
+          lo = hi - 1;
+        }
+        const sub = D.changes.filter((c) => lo <= c.b && c.b <= hi);
+        const focused = sum(focus, (s) => Math.max(0, Math.min(s.b, hi) - Math.max(s.a, lo)));
+        $("window").textContent =
+          hi - lo >= span - 0.01
+            ? ""
+            : "In view  ·  " +
+              dur(focused) +
+              " in focus  ·  " +
+              sub.length +
+              " gold changes  ·  " +
+              signed(sum(sub, (c) => c.net)) +
+              " net gold";
+        pin = bound(pin, lo, hi);
+        draw();
+        if (limited) render();
+      }
+      function center(t, n) {
+        n = Math.min(span, n);
+        const a = bound(t - n / 2, D.start, D.start + span - n);
+        view(a, a + n);
+      }
+      $("full").onclick = () => view(D.start, D.start + span);
+      $("zoom").onclick = () => center(pin, 600);
+      canvas.onpointermove = (e) => draw(coords(e));
+      canvas.onpointerleave = () => draw();
+      canvas.onclick = (e) => {
+        pin = coords(e);
+        draw();
+      };
+      canvas.onkeydown = (e) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+        e.preventDefault();
+        pin =
+          e.key === "Home"
+            ? lo
+            : e.key === "End"
+              ? hi
+              : bound(pin + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 60 : 1), lo, hi);
+        draw();
+      };
+      new ResizeObserver(() => draw()).observe(canvas);
+      const views = {
+        Gold: {
+          hint: "Select a time to zoom in. Gold is grouped by supporting evidence. Intervals can span multiple activities.",
+          headers: ["Confirmed", "Where seen", "Gold", "Balance", "Evidence", "Between readings"],
+          list: D.changes.map((c) => {
+            const changes = c.movement.map(([t, a, b]) => time(t) + " map " + num(a) + " → " + num(b));
+            if (changes.length) {
+              const moved = sum(c.movement, (row) => row[2] - row[1]);
+              changes.push("Map movement " + signed(moved) + " · unresolved remainder " + signed(c.net - moved));
+            }
+            const detail = [
+              dur(length(c)),
+              c.visibility,
+              c.mixed ? "transition" : "",
+              c.away ? "focus interrupted" : "",
+              c.path.length > 1 ? c.path.join(" → ") : "",
+              c.panels.join(", "),
+              ...changes,
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return {
+              t: c.b,
+              a: c.a,
+              group: c.label,
+              n: c.net,
+              columns: [c.place, signed(c.net), num(c.balance), c.trade || c.label, detail],
+            };
+          }),
+        },
+        Visits: {
+          hint: "One stretch per area and focus state. Counts show when changes were confirmed. A wallet view lasts at least two seconds.",
+          headers: ["Start", "Duration", "Focus", "Area", "Changes", "What was visible"],
+          list: D.visits.map((v) => {
+            const evidence = [
+              v.partial ? "Legacy coverage" : "",
+              v.focus === "foreground" ? v.views + " views · " + dur(v.visible) + " visible" : "",
+              ...Object.entries(v.panels).map(([k, t]) => k + " " + dur(t)),
+              v.marks ? v.marks + " currency records" : "",
+            ].filter(Boolean);
+            return {
+              t: v.a,
+              b: v.b,
+              quiet: v.focus === "foreground" && v.kind === "hideout" && !v.count,
+              group: v.focus === "foreground" ? v.kind : presence(v),
+              columns: [
+                dur(length(v)),
+                presence(v),
+                v.focus === "unobserved" ? "—" : v.place,
+                String(v.count),
+                evidence.join(" · ") || "No screen readings",
+              ],
+            };
+          }),
+        },
+        Screens: {
+          hint: "Detailed observation intervals. A missing panel label means no recognized heading. Legacy samples have limited visibility information.",
+          headers: ["Start", "Duration", "Area", "Wallet", "Panel", "Other evidence"],
+          list: D.states.map((s) => ({
+            t: s.a,
+            b: s.b,
+            group: s.focus === "foreground" ? s.panel || s.wallet : presence(s),
+            columns: [
+              dur(length(s)),
+              s.focus === "unobserved" ? "—" : name(s),
+              s.wallet,
+              s.panel || "—",
+              [presence(s), s.kind, s.number == null ? "" : "Map counter " + num(s.number)]
+                .filter(Boolean)
+                .join(" · "),
+            ],
+          })),
+        },
+        Currency: {
+          hint: "Recorded Div uses prices at the time. Closing Div uses a single set of rates. Quantity changes compare adjacent records. An item seen earlier is counted only at sync.",
+          headers: ["Logged", "Event", "Recorded Div", "Closing Div", "Quantities", "Observation window"],
+          list: D.currency
+            .map((m, i) => {
+              const items = Object.entries(m.items || {});
+              const links = m.links || [],
+                details = [];
+              const prev = D.currency[i - 1];
+              if (m.recorded != null && prev?.recorded != null && !m.partial && !prev.partial) {
+                const diff = m.recorded - prev.recorded;
+                details.push("Recorded change " + (diff > 0 ? "+" : "") + div(diff) + " Div");
+                if (links.length === 1 && links[0].item === "Divine Orb") {
+                  const rest = diff - links[0].count;
+                  details.push("Other changes and pricing " + (rest > 0 ? "+" : "") + div(rest) + " Div");
+                }
+              }
+              if (m.lower) {
+                details.push(time(m.lower) + " → " + time(m.observed) + " · " + dur(m.observed - m.lower));
+                for (const h of links)
+                  details.push(
+                    h.item +
+                      " × " +
+                      h.count +
+                      " · " +
+                      h.scene +
+                      " · drop ≈ " +
+                      time(h.drop) +
+                      " · in bag ≈ " +
+                      time(h.seen) +
+                      " · read " +
+                      time(m.observed) +
+                      " · ≈ " +
+                      dur(m.observed - h.drop) +
+                      " later. " +
+                      h.source,
+                  );
+                if (items.length > links.length)
+                  details.push("Possible contexts for unresolved changes · " + m.candidates.join(", "));
+              } else if (items.length) details.push("No comparable bounded inventory interval");
+              else details.push(m.items ? "Quantities unchanged" : "First record in session");
+              if (m.partial) details.push("Partial valuation");
+              const title = m.event + (m.event === "Scan" || m.event === "Replay" ? " " + m.scan : "");
+              return {
+                t: m.t,
+                a: m.lower,
+                group: m.event,
+                video: links.length > 0,
+                columns: [
+                  title,
+                  div(m.recorded),
+                  div(m.fixed),
+                  items.map(([k, n]) => k + " " + signed(n)).join(" · ") || "—",
+                  details.join(" / "),
+                ],
+              };
+            })
+            .concat(
+              D.checks.map((m) => ({
+                t: m.t,
+                group: "Currency check",
+                columns: ["Tab check", "—", "—", "—", "Last confirmation of a stable view"],
+              })),
+            )
+            .sort((a, b) => a.t - b.t),
+        },
+      };
+      function render() {
+        const v = views[mode],
+          head = $("thead"),
+          body = $("tbody");
+        head.replaceChildren();
+        body.replaceChildren();
+        $("hint").textContent = v.hint;
+        const row = el("tr", null, null, head);
+        const cls = (i) =>
+          i === 5 || (mode === "Currency" && i === 4)
+            ? "detail"
+            : (mode === "Gold" || mode === "Currency") && [2, 3].includes(i)
+              ? "num"
+              : "";
+        v.headers.forEach((h, i) => el("th", h, cls(i), row));
+        const term = $("search").value.trim().toLowerCase(),
+          filter = $("filter").value,
+          sign = $("sign").value;
+        const rows = v.list.filter((r) => {
+          if (limited && (r.b != null ? r.b <= lo || r.t >= hi : r.t < lo || r.t > hi)) return false;
+          if (
+            filter &&
+            (filter === "Video match" ? !r.video : filter === "Quiet hideout" ? !r.quiet : r.group !== filter)
+          )
+            return false;
+          if (mode === "Gold" && sign && (sign === "in" ? r.n < 0 : r.n > 0)) return false;
+          return !term || [r.group, time(r.t), ...r.columns].join(" ").toLowerCase().includes(term);
+        });
+        $("count").textContent =
+          rows.length +
+          " of " +
+          v.list.length +
+          " records" +
+          (mode === "Gold" ? "  ·  " + signed(sum(rows, (r) => r.n)) + " gold" : "");
+        for (const item of rows) {
+          const tr = el("tr", null, null, body);
+          action(
+            el("td", null, null, tr),
+            time(item.t),
+            () => {
+              pin = item.t;
+              const a = item.a ?? item.t,
+                b = item.b ?? item.t;
+              center((a + b) / 2, Math.max(120, (b - a) * 1.18));
+              $("plot").scrollIntoView({ block: "center" });
+            },
+            "jump",
+          );
+          item.columns.forEach((value, i) =>
+            el("td", value, cls(i + 1) + (mode === "Gold" && i === 1 ? " " + tone(item.n) : ""), tr),
+          );
+        }
+        $("rows").scrollTop = 0;
+        if (!rows.length)
+          el(
+            "p",
+            "No matching records.",
+            "note",
+            el("td", null, null, el("tr", null, null, body)),
+          ).parentElement.colSpan = 6;
+      }
+      function show(next, group = "", scope = false, scroll = true) {
+        mode = next;
+        limited = scope;
+        for (const b of document.querySelectorAll("[data-mode]"))
+          b.setAttribute("aria-pressed", b.dataset.mode === mode);
+        $("range").setAttribute("aria-pressed", limited);
+        $("search").value = "";
+        $("sign").hidden = mode !== "Gold";
+        $("sign").value = "";
+        const filter = $("filter");
+        filter.replaceChildren(new Option("All groups", ""));
+        const options = new Set(views[mode].list.map((r) => r.group));
+        if (mode === "Currency" && linked) options.add("Video match");
+        if (mode === "Visits" && quiet.length) options.add("Quiet hideout");
+        for (const k of [...options].sort()) filter.add(new Option(k, k));
+        filter.value = group;
+        render();
+        if (scroll) $("explore").scrollIntoView({ block: "start" });
+      }
+      for (const b of document.querySelectorAll("[data-mode]"))
+        b.onclick = () => show(b.dataset.mode, "", limited, false);
+      $("reset").onclick = () => show(mode, "", false, false);
+      $("range").onclick = () => {
+        limited = !limited;
+        $("range").setAttribute("aria-pressed", limited);
+        render();
+      };
+      $("search").oninput = render;
+      $("sign").onchange = render;
+      $("filter").onchange = render;
+      show("Gold", "", false, false);
+    </script>
+  </body>
+</html>

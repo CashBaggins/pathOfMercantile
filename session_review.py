@@ -1,0 +1,577 @@
+"""Rebuild one private, offline review from the existing observer and ascan ledgers."""
+from bisect import bisect_left, bisect_right
+from collections import Counter
+import csv
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import re
+import sqlite3
+
+from archive_wire import atomic
+from gold_activities import activity, map_scene
+from gold_sessions import iso
+import wealth
+
+
+HUBS = {"town", "hideout"}
+PANEL_NAMES = {
+    "vendor": "Vendor",
+    "market": "Item market",
+    "merchant": "Merchant",
+    "exchange": "Exchange",
+    "stash": "Stash",
+    "map": "Act map",
+}
+
+
+def epoch(stamp):
+    value = datetime.fromisoformat(stamp)
+    if value.tzinfo is None:
+        raise ValueError("Missing UTC offset")
+    return value.timestamp()
+
+
+def timeline(rows, start, end):
+    """Complete a half-open partition, including time before the first heartbeat."""
+    cursor = start
+    for row in rows:
+        a, b = max(start, row["start"]), min(end, row["stop"])
+        if b <= a:
+            continue
+        if a < cursor:
+            raise ValueError("Overlapping observation intervals")
+        if a > cursor:
+            yield gap(cursor, a)
+        cursor = b
+        code, scene = row["area"] or "", row["scene"] or ""
+        panel, number = None, None
+        if row["focus"] == "foreground":
+            panel = row.get("panel")
+            if map_scene(scene):
+                panel = "map"
+            if panel == "map":
+                number = row.get("map_gold")
+        yield dict(
+            a=a,
+            b=b,
+            focus=row["focus"],
+            wallet=row["wallet_state"],
+            code=code,
+            scene=scene,
+            kind=activity(code),
+            panel=panel,
+            number=number,
+        )
+    if end > cursor:
+        yield gap(cursor, end)
+
+
+def gap(a, b):
+    return dict(
+        a=a,
+        b=b,
+        focus="unobserved",
+        wallet="unknown",
+        code="",
+        scene="",
+        kind="unknown",
+        panel=None,
+        number=None,
+    )
+
+
+def map_segments(spans):
+    """Keep counter movements local to one continuously observable map visit."""
+    results = []
+    prev = None
+    for s in spans:
+        if s["number"] is None:
+            prev = None
+            continue
+        if (
+            prev
+            and prev["code"] == s["code"]
+            and prev["scene"] == s["scene"]
+            and prev["number"] != s["number"]
+        ):
+            results.append([s["a"], prev["number"], s["number"]])
+        prev = s
+    return results
+
+
+def annotate(row, a, b, spans):
+    """Classify a balance difference once. A place or screen alone cannot prove a transaction."""
+    net = row["net"]
+    active = [s for s in spans if s["focus"] == "foreground"]
+    panels = list(dict.fromkeys(s["panel"] for s in active if s["panel"]))
+    zones = list(
+        dict.fromkeys([s["code"] for s in spans if s["code"]] + [row["area"] or ""])
+    )
+    scenes = list(dict.fromkeys(s["scene"] for s in active if s["scene"]))
+    kind = activity(row["area"])
+    crossed = json.loads(row["crossed_areas"] or "[]")
+    mixed = row["context"] == "mixed" or len(zones) > 1 or bool(crossed)
+    away = row["visibility"] == "interrupted" or any(
+        s["focus"] != "foreground" for s in spans
+    )
+    movement = map_segments(spans)
+    if "map" in panels:
+        label = "Act map overlap"
+    elif mixed:
+        label = "Transition"
+    elif away or not active:
+        label = "Interrupted"
+    elif len(panels) == 1 and panels[0] in PANEL_NAMES:
+        label = PANEL_NAMES[panels[0]] + " visible"
+    elif len(panels) > 1:
+        label = "Multiple panels"
+    elif kind in HUBS:
+        label = kind.title() + " · unresolved"
+    elif kind in ("unknown", "other area"):
+        label = "Unresolved"
+    elif kind == "conquerors":
+        label = "Conquerors mission"
+    else:
+        label = "Field interval"
+    return dict(
+        seq=row["seq"],
+        a=a,
+        b=b,
+        net=net,
+        balance=row["balance"],
+        place=row["scene"] or row["area"] or "Unknown",
+        code=row["area"],
+        kind=kind,
+        path=scenes,
+        zones=zones,
+        mixed=mixed,
+        away=away,
+        visibility=row["visibility"],
+        panels=panels,
+        movement=movement,
+        label=label,
+        trade=None,
+    )
+
+
+def differences(rows, states):
+    stops = [s["b"] for s in states]
+    starts = [s["a"] for s in states]
+    for row in rows:
+        if not row["net"]:
+            continue
+        a, b = epoch(row["previous_utc"]), epoch(row["observed_utc"])
+        if b < a:
+            raise ValueError("Reversed wallet interval")
+        yield annotate(
+            row, a, b, states[bisect_right(stops, a) : bisect_left(starts, b)]
+        )
+
+
+def match_trades(changes, trades, session):
+    """Exact evidence only. Reject conflicting claims and check both sides of settled fees."""
+    index = {(c["b"], c["balance"], c["net"]): c for c in changes}
+    groups = []
+    claims = Counter()
+    for r in trades:
+        if not r.get("Evidence") or not r.get("ScanID"):
+            continue
+        evidence = json.loads(r["Evidence"])
+        if not isinstance(evidence, dict):
+            continue
+        gold = [v for v in evidence.get("gold", []) if v["net"]]
+        if not gold or any(v["segment"] != session for v in gold):
+            continue
+        keys = [(epoch(v["observed_utc"]), v["balance"], v["net"]) for v in gold]
+        claims.update(keys)
+        groups.append((r, keys))
+    for r, keys in groups:
+        if any(k not in index or claims[k] != 1 for k in keys):
+            continue
+        group = [index[k] for k in keys]
+        if any(
+            c["mixed"] or c["kind"] not in HUBS or set(c["panels"]) - {"exchange"}
+            for c in group
+        ):
+            continue
+        paid = -sum(min(c["net"], 0) for c in group)
+        returned = sum(max(c["net"], 0) for c in group)
+        if r["Status"] in ("Matched", "Verified") and [
+            r.get(k) for k in ("Charged", "Refunded", "ActualGold")
+        ] == [str(paid), str(returned), str(paid - returned)]:
+            label = "Trade log match"
+        elif r["Status"] == "Review":
+            label = "Trade under review"
+        else:
+            continue
+        for c in group:
+            c.update(label=label, trade=f"Scan {r['ScanID']} · {r['Status']}")
+
+
+def vendor_runs(changes):
+    """A hypothesis only. Never change the underlying observations or the trade log."""
+    previous = None
+    for c in changes:
+        if (
+            c["net"] <= 0
+            or c["kind"] not in HUBS
+            or c["mixed"]
+            or c["away"]
+            or c["trade"]
+            or set(c["panels"]) - {"vendor"}
+        ):
+            previous = None
+            continue
+        if previous and c["code"] == previous["code"] and c["b"] - previous["b"] <= 6:
+            for item in (previous, c):
+                if not item["panels"]:
+                    item["label"] = "Possible sales"
+        previous = c
+
+
+def stretches(states, changes, markers):
+    """Preserve every focus boundary. A quiet wallet does not measure input or movement."""
+    groups = []
+    for s in states:
+        if not groups or (s["focus"], s["code"]) != (
+            groups[-1][0]["focus"],
+            groups[-1][0]["code"],
+        ):
+            groups.append([])
+        groups[-1].append(s)
+    times = [c["b"] for c in changes]
+    mark_times = [m["t"] for m in markers]
+    for group in groups:
+        first = group[0]
+        a, b = first["a"], group[-1]["b"]
+        visible = views = run = 0
+        panels = Counter()
+        for s in group:
+            length = s["b"] - s["a"]
+            if s["wallet"] == "visible" and s["focus"] == "foreground":
+                visible += length
+                run += length
+            else:
+                views += run >= 2
+                run = 0
+            if s["panel"]:
+                panels[PANEL_NAMES[s["panel"]]] += length
+        views += run >= 2
+        right = bisect_right if group is groups[-1] else bisect_left
+        i, j = bisect_left(times, a), right(times, b)
+        m, n = bisect_left(mark_times, a), right(mark_times, b)
+        scene = next(
+            (s["scene"] for s in group if s["scene"] and s["panel"] != "map"), ""
+        )
+        yield dict(
+            a=a,
+            b=b,
+            focus=first["focus"],
+            kind=first["kind"],
+            place=scene or first["code"] or "Unknown",
+            code=first["code"],
+            panels=panels,
+            visible=visible,
+            views=views,
+            count=j - i,
+            marks=n - m,
+            partial=any(s["wallet"] == "legacy" for s in group),
+        )
+
+
+def csv_rows(path):
+    if path.is_file():
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            for item in csv.DictReader(stream, strict=True):
+                if None in item or None in item.values():
+                    raise ValueError("Incomplete row")
+                yield item
+
+
+def fixed_prices(folder, rows, history, wallets):
+    """Use only the precise closing reference and scan recorded in this session."""
+    last = rows[-1]
+    ref = {}
+    if stamp := last["ReferenceUTC"]:
+        ref, found = wealth.latest_reference(folder, datetime.fromisoformat(stamp))
+        if found != stamp:
+            return None
+    rates = {}
+    if scan := last["ScanID"]:
+        sources = [
+            r
+            for r in history
+            if r["ScanID"] == scan
+            and r["Event"] in ("Scan", "Replay")
+            and epoch(r["Timestamp"]) <= epoch(last["Timestamp"])
+        ]
+        if len(sources) != 1:
+            return None
+        path = (
+            folder / "live" / "robust_rates_log.csv"
+            if sources[0]["Event"] == "Scan"
+            else folder / "replays" / f"scan_{int(scan):06d}" / "rates.csv"
+        )
+        rates = wealth.read_rates(path, scan)
+    values = [wealth.value_wallet(w or {wealth.DIV: 0}, ref, rates) for w in wallets]
+    if (
+        any(v["missing"] for v in values)
+        or not last["TotalDiv"]
+        or not math.isclose(
+            values[-1]["TotalDiv"], float(last["TotalDiv"]), abs_tol=1e-9
+        )
+    ):
+        return None
+    return [v["TotalDiv"] for v in values]
+
+
+BAD_DATA = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    csv.Error,
+    OverflowError,
+)
+
+
+def sightings(path):
+    """Optional offline video observations. No footage, transcription or live manual tagging required."""
+    if not path.exists():
+        return []
+    rows = json.loads(path.read_text(encoding="utf-8-sig"))
+    result = []
+    for r in rows:
+        drop, seen = epoch(r["drop"]), epoch(r["in_bag"])
+        if (
+            seen < drop
+            or not isinstance(r["count"], int)
+            or isinstance(r["count"], bool)
+            or r["count"] <= 0
+            or not all(
+                isinstance(r[k], str) and r[k] for k in ("scene", "item", "source")
+            )
+        ):
+            raise ValueError("Invalid sighting")
+        result.append(
+            dict(
+                drop=drop,
+                seen=seen,
+                scene=r["scene"],
+                item=r["item"],
+                count=r["count"],
+                source=r["source"],
+            )
+        )
+    return result
+
+
+def locate(marker, audit, lower, states, evidence):
+    """Bound changes by holdings observations. Price refreshes never move the lower bound."""
+    observed = epoch(audit["at"]) if audit.get("at") else marker["t"]
+    if audit.get("beforeAt"):
+        lower = max(lower, epoch(audit["beforeAt"]))
+    if not lower < observed <= marker["t"]:
+        return
+    spans = [s for s in states if s["b"] > lower and s["a"] < observed]
+    names = {
+        s["code"]: s["scene"]
+        for s in spans
+        if s["focus"] == "foreground" and s["scene"] and s["panel"] != "map"
+    }
+    candidates = list(
+        dict.fromkeys(
+            s["scene"] or names.get(s["code"]) or s["code"] or "Unknown"
+            for s in spans
+            if s["focus"] == "foreground"
+        )
+    )
+    if any(s["focus"] != "foreground" for s in spans):
+        candidates.append("Away or unobserved")
+    marker.update(lower=lower, observed=observed, candidates=candidates, links=[])
+    if audit.get("warnings"):
+        return
+    for item, delta in marker["items"].items():
+        hits = [
+            r
+            for r in evidence
+            if r["item"] == item and lower < r["drop"] <= r["seen"] <= observed
+        ]
+        if len(hits) != 1 or hits[0]["count"] != delta:
+            continue
+        hit = hits[0]
+        if all(
+            any(
+                s["focus"] == "foreground"
+                and s["scene"] == hit["scene"]
+                and s["a"] <= t < s["b"]
+                for s in spans
+            )
+            for t in (hit["drop"], hit["seen"])
+        ):
+            marker["links"].append(hit)
+
+
+def currency(folder, start, end, warnings, states, evidence):
+    history = list(csv_rows(wealth.ledger(folder)))
+    rows = sorted(
+        (r for r in history if start <= epoch(r["Timestamp"]) <= end),
+        key=lambda r: epoch(r["Timestamp"]),
+    )
+    if not rows:
+        return []
+    wallets = [wealth._counts(r) for r in rows]
+    try:
+        fixed = fixed_prices(folder, rows, history, wallets)
+    except BAD_DATA:
+        fixed = None
+    if fixed is None:
+        warnings.append(
+            "Closing prices could not be fully reconstructed. Only recorded estimates are shown."
+        )
+    markers = []
+    previous_read = None
+    for i, r in enumerate(rows):
+        prev, curr = wallets[i - 1], wallets[i]
+        items = {
+            k: curr.get(k, 0) - prev.get(k, 0)
+            for k in sorted(curr.keys() | prev.keys())
+            if i and curr.get(k, 0) != prev.get(k, 0)
+        }
+        value = float(r["TotalDiv"]) if r["TotalDiv"] else None
+        if value is not None and not math.isfinite(value):
+            raise ValueError("Invalid wallet value")
+        markers.append(
+            dict(
+                t=epoch(r["Timestamp"]),
+                event=r["Event"],
+                scan=r["ScanID"],
+                recorded=value,
+                fixed=fixed[i] if fixed else None,
+                items=items if i else None,
+                partial=r["Held"] != r["Priced"],
+            )
+        )
+        if r["Event"] == "Inventory":
+            audit = json.loads(r.get("BalanceRead") or "{}")
+            before = {k: n for k, n in audit.get("before", {}).items() if n}
+            if (
+                previous_read is not None
+                and items
+                and before == prev
+                and wallets[previous_read] == before
+            ):
+                locate(
+                    markers[-1], audit, markers[previous_read]["t"], states, evidence
+                )
+            previous_read = i
+        elif r["Event"] == "Edit" or items:
+            previous_read = None
+    return markers
+
+
+def review(db, folder, session_id=None):
+    cur = db.cursor()
+    cur.row_factory = sqlite3.Row
+    if not cur.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='gold_sessions'"
+    ).fetchone():
+        return None
+    s = cur.execute(
+        "SELECT * FROM gold_sessions WHERE ? IS NULL OR id=? ORDER BY start DESC LIMIT 1",
+        (session_id, session_id),
+    ).fetchone()
+    if not s:
+        return None
+    if not re.fullmatch(r"[\w-]+", s["id"]):
+        raise ValueError("Invalid session ID")
+    start, end = s["start"], s["seen"]
+    state_rows = cur.execute(
+        "SELECT * FROM gold_states WHERE session=? ORDER BY start", (s["id"],)
+    )
+    states = list(timeline(map(dict, state_rows), start, end))
+    rows = cur.execute(
+        "SELECT * FROM gold_events WHERE session=? ORDER BY observed_utc, seq",
+        (s["id"],),
+    ).fetchall()
+    changes = list(differences(rows, states))
+    warnings = []
+    try:
+        evidence = sightings(folder / "live" / "reviews" / (s["id"] + ".evidence.json"))
+    except BAD_DATA:
+        evidence = []
+        warnings.append("Invalid recording annotations. No sightings linked.")
+    try:
+        markers = currency(folder, start, end, warnings, states, evidence)
+    except BAD_DATA:
+        markers = []
+        warnings.append(
+            "Currency history incomplete. Rebuild after the wallet writer finishes."
+        )
+    if len(evidence) != sum(len(m.get("links", [])) for m in markers):
+        warnings.append(
+            "Some recording sightings had no unique match. No quantities were added."
+        )
+    checks = []
+    if cur.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='currency_checks'"
+    ).fetchone():
+        checks = [
+            dict(t=t, event="Currency check")
+            for (v,) in cur.execute(
+                "SELECT confirmed_utc FROM currency_checks WHERE confirmed_utc BETWEEN ? AND ?",
+                (iso(start), iso(end)),
+            )
+            if start <= (t := epoch(v)) <= end
+        ]
+    try:
+        match_trades(
+            changes, csv_rows(folder / "live" / "executed_trades.csv"), s["id"]
+        )
+    except BAD_DATA:
+        warnings.append(
+            "Trade history incomplete. Check the trade log before attributing fees."
+        )
+    vendor_runs(changes)
+    marks = sorted(markers + checks, key=lambda m: m["t"])
+    visits = list(stretches(states, changes, marks))
+    opening = rows[0]["balance"] - (rows[0]["net"] or 0) if rows else None
+    closing = rows[-1]["balance"] if rows else None
+    if rows and (
+        opening + sum(c["net"] for c in changes) != closing
+        or any(r["net"] is None for r in rows[1:])
+    ):
+        warnings.append(
+            "Wallet readings have a break. Measured changes may exclude missing gold movements."
+        )
+    return dict(
+        id=s["id"],
+        start=start,
+        end=end,
+        ended=s["ended"] is not None,
+        states=states,
+        visits=visits,
+        changes=changes,
+        currency=markers,
+        checks=checks,
+        warnings=warnings,
+        opening=opening,
+        closing=closing,
+        readings=[[epoch(r["observed_utc"]), r["balance"]] for r in rows],
+    )
+
+
+def write_review(db, folder, session_id=None):
+    data = review(db, folder, session_id)
+    if not data:
+        return None
+    template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
+    content = json.dumps(data, allow_nan=False, separators=(",", ":")).replace(
+        "<", r"\u003c"
+    )
+    path = folder / "live" / "reviews" / (data["id"] + ".html")
+    atomic(path, template.replace("__REVIEW_DATA__", content).encode("utf-8"))
+    return path
