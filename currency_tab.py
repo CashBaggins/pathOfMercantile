@@ -191,7 +191,8 @@ class Reader:
 
     def matches(self, image, index):
         template = self.anchors[index]
-        return image.shape == template.shape and cv2.absdiff(image, template).mean() < 9
+        # The stash flag crosses the JSON feed. A NumPy comparison returns np.bool_.
+        return image.shape == template.shape and bool(cv2.absdiff(image, template).mean() < 9)
 
     def read_group(self, glyph):
         """Use only stack numerals. Joined digits must have one exact full-width split."""

@@ -113,6 +113,18 @@ sys.exit(17)
         gold.wait.assert_called_once()
         gold.terminate.assert_not_called()
 
+    def test_resume_requires_running_game_and_forwards_id_only_to_gold(self):
+        with patch.object(session.win32gui, "FindWindow", return_value=0):
+            with self.assertRaises(SystemExit):
+                session.start("existing")
+        game = Mock(pid=20, ended=Mock(side_effect=[False, False, True]))
+        with (patch.object(session, "Game", return_value=game),
+              patch.object(session.subprocess, "Popen") as launch):
+            session.start("existing")
+        gold, scanner = launch.call_args_list
+        self.assertEqual(gold.args[0][2:], ["campaign_gold.py", "--watch", "--resume-session", "existing"])
+        self.assertEqual(scanner.args[0][2:], ["ascan.py", "--live"])
+
     def test_gui_ends_on_game_exit_or_manual_stop(self):
         import gui
         close, root = Mock(), Mock()

@@ -565,9 +565,14 @@ class CurrencyTabTests(unittest.TestCase):
             self.stack(BAG[8], D, 1)
             pointer.return_value = (1300,670)
             sync = BalanceSync(self.root)
+            from currency_status import CurrencyFeed
+            feed = CurrencyFeed("test", buffer=bytearray(CurrencyFeed.SIZE))
+            tracker = BagTracker()
             for _ in range(4):
                 self.assertFalse(sync.observe(src.poll()))
                 self.assertEqual(src.bag, dict(counts={D:1}, stash=False))
+                feed.publish(None, src.status, sync.last_read, bag=tracker.observe(src.bag))
+            self.assertEqual(feed.fresh_bag(0), dict(counts={D:1}, stash=False))
             self.assertIsNone(sync.last_read)
             self.assertEqual(read_json(self.wallet), self.before)
             pointer.return_value = BAG[8]

@@ -17,6 +17,8 @@ Leave the terminal open. Start PoE 2 before or after the command. The launcher w
 
 Use Ctrl+C in the launcher or `python .\session.py stop` in another terminal to finish early. `python .\session.py status` checks the launcher, gold recorder and desktop ascan. Starting twice leaves existing trackers alone. Close standalone trackers before starting a combined session. Ctrl+Shift+F9 twice still closes just ascan. The teleprompter menu's **Close overlays** hides the displays and keeps the recorder running.
 
+For an in-game tracker upgrade, keep PoE running and wait for any exchange capture to finish. Note the current gold session ID from `gold_sessions` in the league's `observations.sqlite3`. Stop the combined launcher, wait for both trackers to exit, then use `python .\session.py start --resume-session <ID>` with that ID. Only the most recent stopped session is eligible. The recorder retains the opening time and balance and marks the brief interruption as unobserved. For a new play session use ordinary `start`.
+
 The laptop processing share must be connected for ascan. A combined launch retries an unavailable share every 30 seconds while gold tracking continues. For exchange scans, [start laptop OCR](#optional-in-game-scan) if needed and confirm **SERVICE RUNNING**. Scans still require Ctrl+Shift+F8. The desktop launcher leaves laptop services, recording, transcription and scheduled archive jobs alone.
 
 ## Operating boundaries

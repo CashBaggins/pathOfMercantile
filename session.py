@@ -98,7 +98,7 @@ def wait_or_stop(seconds):
     return win32event.WaitForSingleObject(event, int(seconds * 1000)) == win32event.WAIT_OBJECT_0
 
 
-def start_pair(game, stop):
+def start_pair(game, stop, resume_id=None):
     env = dict(os.environ, POM_DESKTOP_GAME=str(game.pid), PYTHONUNBUFFERED="1")
     children = {}
     try:
@@ -106,8 +106,11 @@ def start_pair(game, stop):
                                    ("ascan", "ascan.py", "--live")):
             if game.ended() or signaled(stop):
                 return
+            command = [sys.executable, "-B", script, flag]
+            if name == "Gold" and resume_id is not None:
+                command.extend(["--resume-session", resume_id])
             children[name] = subprocess.Popen(
-                [sys.executable, "-B", script, flag], cwd=ROOT, env=env,
+                command, cwd=ROOT, env=env,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
         print(f"Tracking PoE 2 process {game.pid}. Exit the game or press Ctrl+C here to finish.", flush=True)
         while children and not game.ended() and not signaled(stop):
@@ -131,11 +134,15 @@ def start_pair(game, stop):
         print("Desktop session ended.", flush=True)
 
 
-def start():
+def start(resume_id=None):
     with closing(win32event.CreateEvent(None, True, False, STOP)) as stop:
         if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS or running(GOLD) or running(ASCAN):
             raise SystemExit("A desktop tracker is already running. Check python session.py status.")
         game = Game()
+        if resume_id is not None:
+            if not game.attach():
+                raise SystemExit("Resuming a session requires the game to be running.")
+            return start_pair(game, stop, resume_id)
         print("Waiting for Path of Exile 2. Open the game when ready.", flush=True)
         while not signaled(stop):
             if game.attach():
@@ -172,13 +179,18 @@ def status():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("start", "stop", "status"), default="start", nargs="?")
-    action = parser.parse_args().action
+    parser.add_argument("--resume-session", metavar="ID",
+                        help="Continue the latest stopped session during a desktop tracker reload")
+    args = parser.parse_args()
+    action = args.action
+    if args.resume_session is not None and action != "start":
+        parser.error("--resume-session requires start")
     if action == "stop":
         request_stop()
     elif action == "status":
         status()
     else:
         try:
-            start()
+            start(args.resume_session)
         except KeyboardInterrupt:
             pass
