@@ -71,34 +71,37 @@ class PeriodWidgetTests(unittest.TestCase):
         for mapping in bindings:
             keys = {ast.literal_eval(k).upper() for k in mapping.keys}
             self.assertNotIn(monitor.RANGE_KEY, keys)
+            self.assertNotIn(monitor.DETAIL_KEY, keys)
 
     def test_net_label(self):
         self.assertEqual(monitor.net_label(Period()), "—")
         self.assertEqual(monitor.net_label(Period(readings=1)), "0")
-        self.assertEqual(monitor.net_label(Period(readings=3, up=6200, down=-101)), "+6,099")
-        self.assertEqual(monitor.net_label(Period(readings=3, up=25, down=-1025)), "-1,000")
+        self.assertEqual(monitor.net_label(Period(readings=3, up=6200, down=-101)), "6,099")
+        self.assertEqual(monitor.net_label(Period(readings=3, up=25, down=-1025)), "(1,000)")
 
     def test_toggles_redraw_cached_snapshot_without_changing_rate_basis(self):
         m = monitor.Monitor.__new__(monitor.Monitor)
         m.view, m.elapsed = monitor.SHORT, False
-        m.period_ex = {}
-        m.wallet, m.performance, m.shortcut = MagicMock(w=500, h=221), MagicMock(), SimpleNamespace(active=True)
-        report = dict.fromkeys(monitor.SHORT + monitor.LONG, Period(readings=1))
-        report["Today"] = Period(readings=3, up=15, down=-45)
-        m.data = ([], None, report)
+        m.intervals = False
+        m.wallet, m.performance, m.detail = MagicMock(), MagicMock(w=1008,h=145), MagicMock(w=761,h=211)
+        report = {name: monitor.Row(name) for name in monitor.SHORT + monitor.LONG}
+        report["Today"].gold = -30000
+        m.data = monitor.Board(periods=report)
         m.toggle_range()
         self.assertEqual(m.view, monitor.LONG)
         self.assertFalse(m.elapsed)
-        self.assertIn("-30", [a.args[2] for a in m.wallet.text.call_args_list])
-        self.assertIn("TODAY NET", [a.args[2] for a in m.wallet.text.call_args_list])
-        self.assertIn("Lifetime", [a.args[2] for a in m.performance.text.call_args_list])
+        labels = [a.args[2] for a in m.performance.text.call_args_list]
+        self.assertIn("3 days",labels)
+        self.assertIn("(30.0)",labels)
+        m.wallet.text.assert_not_called()
+        m.toggle_detail()
+        self.assertTrue(m.intervals)
+        self.assertIn("INTERVAL (MIN)", [a.args[2] for a in m.detail.text.call_args_list])
         m.toggle_time()
-        m.press_performance(SimpleNamespace(x=320, y=24))
+        m.toggle_range()
         self.assertEqual(m.view, monitor.SHORT)
         self.assertTrue(m.elapsed)
-        self.assertIn("Elapsed", [a.args[2] for a in m.wallet.text.call_args_list])
-        self.assertIn("SESSION NET", [a.args[2] for a in m.wallet.text.call_args_list])
-        self.assertIs(m.data[2], report)
+        self.assertIs(m.data.periods, report)
 
 
 class GoldMonitorTest(unittest.TestCase):
@@ -160,7 +163,7 @@ class GoldMonitorTest(unittest.TestCase):
 
     def test_both_views_cover_every_period(self):
         _, _, report = snapshot(self.path, self.now)
-        self.assertEqual(set(monitor.SHORT + monitor.LONG), set(report))
+        self.assertEqual(set(monitor.SHORT + monitor.LONG) | {'Lifetime'}, set(report))
         self.assertEqual((monitor.SHORT[0], monitor.LONG[0]), ("Session", "Today"))
         self.assertEqual((len(monitor.SHORT), len(monitor.LONG)), (5, 5))
 

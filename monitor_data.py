@@ -1,0 +1,401 @@
+"""Read-only teleprompter projections. All clocks are epoch seconds until display."""
+import csv
+import logging
+import math
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+
+import wealth
+from gold_activities import map_scene
+from gold_sessions import iso, period_starts, periods
+from monitor_xp import XP
+from session_review import differences, epoch, partition_receipts, timeline
+
+SHORT = ("Session", "15 min", "30 min", "1 hour", "2 hours")
+LONG = ("Today", "24 hours", "3 days", "7 days", "League")
+HUBS = {"town", "hideout", "temple hub", "abyss hub"}
+UNRESOLVED = {"unknown", "other area"}
+LIMIT = 7
+MIN_RATE = 60
+
+
+def hourly(value, seconds):
+    return value * 3600 / seconds if value is not None and seconds >= MIN_RATE else None
+
+
+def known(values):
+    """Sum only a complete set of observed values, including genuine zeroes."""
+    values = list(values)
+    return math.fsum(values) if values and None not in values else None
+
+
+@dataclass
+class Row:
+    label: str
+    focus: float = 0
+    bg: float = 0
+    gap: float = 0
+    town: float = 0
+    home: float = 0
+    unknown: float = 0
+    gold: float | None = None
+    timed: float | None = None
+    div: float | None = None
+    xp: int | None = None
+    xp_focus: float = 0
+    xp_span: float = 0
+    current: bool = False
+
+    @property
+    def span(self):
+        return self.focus + self.bg + self.gap
+
+    @property
+    def field(self):
+        return max(0, self.focus - self.town - self.home - self.unknown)
+
+    @property
+    def up(self):
+        return 100 * self.focus / self.span if self.span else None
+
+    @property
+    def provisional(self):
+        return self.current or self.focus < 120
+
+    def rates(self, elapsed=False):
+        t = self.span if elapsed else self.focus
+        return (
+            hourly(self.gold if elapsed else self.timed, t),
+            hourly(self.div, t),
+            hourly(self.xp, self.xp_span if elapsed else self.xp_focus) if self.xp else None,
+        )
+
+    def add_time(self, kind, focus, seconds):
+        if focus == "background":
+            self.bg += seconds
+        elif focus == "foreground":
+            self.focus += seconds
+            if kind == "town":
+                self.town += seconds
+            elif kind == "hideout":
+                self.home += seconds
+            elif kind in UNRESOLVED or kind in HUBS:
+                self.unknown += seconds
+        else:
+            self.gap += seconds
+
+
+@dataclass
+class Board:
+    latest: dict | None = None
+    live: dict | None = None
+    periods: dict = field(default_factory=dict)
+    areas: list = field(default_factory=list)
+    intervals: list = field(default_factory=list)
+    wallet: dict = field(default_factory=dict)
+    level: int | None = None
+    place: str = ""
+    warning: str = ""
+
+
+def total(rows, label):
+    """Recompute rates from pooled unrounded denominators. Never average row rates."""
+    result = Row(label)
+    for key in ("focus", "bg", "gap", "town", "home", "unknown", "xp_focus", "xp_span"):
+        setattr(result, key, math.fsum(getattr(row, key) for row in rows))
+    for key in ("gold", "timed", "div", "xp"):
+        setattr(result, key, known(getattr(row, key) for row in rows))
+    return result
+
+
+def minutes(row):
+    """Largest remainders on disjoint buckets keep every displayed subtotal additive."""
+    values = [v / 60 for v in (row.bg, row.gap, row.town, row.home, row.unknown, row.field)]
+    whole = [int(v) for v in values]
+    order = sorted(range(len(whole)), key=lambda i: values[i] - whole[i], reverse=True)
+    for i in order[: round(row.span / 60) - sum(whole)]:
+        whole[i] += 1
+    bg, gap, town, home, other, field_time = whole
+    return (sum(whole), bg, gap, sum(whole[2:]), town, home, other, field_time)
+
+
+def place(s):
+    return s["scene"] if s["scene"] and not map_scene(s["scene"]) else s["code"]
+
+
+def area_rows(states, changes, moves, blocks, active):
+    """Group revisits by log ID. Charge a brief town trip only on direct return."""
+    visits = []
+    for s in states:
+        code = s["code"] if s["focus"] != "unobserved" else ""
+        if not visits or visits[-1][0] != code:
+            visits.append((code, []))
+        visits[-1][1].append(s)
+    rows = {}
+    for i, (code, spans) in enumerate(visits):
+        kind = spans[0]["kind"]
+        if not code or kind in UNRESOLVED:
+            continue
+        if kind in HUBS:
+            if (
+                kind != "town"
+                or not 0 < i < len(visits) - 1
+                or spans[-1]["b"] - spans[0]["a"] > 60
+                or visits[i - 1][0] != visits[i + 1][0]
+                or visits[i - 1][0] not in rows
+            ):
+                continue
+            row = rows[visits[i - 1][0]]
+        else:
+            row = rows.pop(code, Row(code))
+            rows[code] = row
+            row.current = active and i == len(visits) - 1
+            for s in spans:
+                if place(s) != code:
+                    row.label = place(s)
+        for s in spans:
+            row.add_time(kind, s["focus"], s["b"] - s["a"])
+    recent = list(rows.items())[::-1][:LIMIT]
+    for code, row in recent:
+        gold = [
+            e["net"]
+            for e in changes
+            if e["code"] == code
+            and not (e["mixed"] or e["away"] or e["panels"] or e["label"] == "Interrupted")
+        ]
+        row.gold = row.timed = known(gold)
+        row.div = known(m["div"] for m in moves if m["area"] == code)
+        set_xp(row, [b for b in blocks if b[4] == code])
+    return [row for _, row in recent]
+
+
+def interval_rows(states, gold, moves, start, end, step, checks=()):
+    """Seven trailing windows. Boundaries belong to the newer row exactly once."""
+    if step not in (5, 10, 15):
+        raise ValueError("Invalid interval size")
+    gaps = [s for s in states if s["focus"] == "unobserved" and s["b"] - s["a"] >= 1]
+    reads = [(epoch(r["observed_utc"]), r) for r in gold]
+    rows = []
+    for i in range(LIMIT):
+        a, b = max(start, end - (i + 1) * step * 60), end - i * step * 60
+        if a >= b:
+            break
+
+        def inside(t):
+            return a <= t and (t < b or (i == 0 and t == b))
+
+        row = Row(f"{datetime.fromtimestamp(a):%H:%M}–{datetime.fromtimestamp(b):%H:%M}")
+        for s in states:
+            seconds = min(b, s["b"]) - max(a, s["a"])
+            if seconds > 0:
+                row.add_time(s["kind"], s["focus"], seconds)
+        measured, eligible = [], []
+        for t, r in reads:
+            if not inside(t) or r["net"] is None:
+                continue
+            measured.append(r["net"])
+            if r["previous_utc"] and not any(t >= g["a"] and epoch(r["previous_utc"]) < g["b"] for g in gaps):
+                eligible.append(r["net"])
+        row.gold = known(measured)
+        row.timed = known(eligible) if not any(measured) or any(eligible) else None
+        amounts = [m["div"] for m in moves if inside(m["t"])]
+        # An unchanged paired check is positive evidence. A silent reader is not.
+        row.div = known(amounts) if amounts else (0 if any(inside(t) for t in checks) else None)
+        rows.append(row)
+    return rows
+
+
+def xp_blocks(db, levels, end):
+    """Only completed consecutive thresholds in one uninterrupted recorded session."""
+    blocks = []
+    for (a, level), (b, next_level) in zip(levels, levels[1:]):
+        if next_level != level + 1 or not a < b <= end:
+            continue
+        sid = db.execute("SELECT id FROM gold_sessions WHERE start<=? AND seen>=?", (a, b)).fetchone()
+        if not sid:
+            continue
+        times = list(
+            db.execute(
+                """SELECT focus, area, min(stop,?)-max(start,?) FROM gold_states
+               WHERE session=? AND start<? AND stop>?""",
+                (b, a, sid[0], b, a),
+            )
+        )
+        if any(f == "unobserved" for f, _, _ in times) or not math.isclose(
+            sum(t for _, _, t in times), b - a, abs_tol=0.001
+        ):
+            continue
+        focused = sum(t for f, _, t in times if f == "foreground")
+        codes = {code for _, code, _ in times}
+        if focused:
+            blocks.append(
+                (a, b, XP[next_level] - XP[level], focused, codes.pop() if len(codes) == 1 else None)
+            )
+    return blocks
+
+
+def set_xp(row, blocks):
+    if blocks:
+        row.xp = sum(b[2] for b in blocks)
+        row.xp_focus = sum(b[3] for b in blocks)
+        row.xp_span = sum(b[1] - b[0] for b in blocks)
+
+
+def attach_wallet(board, view, feed, start, end):
+    """Reject a torn save or cross-session projection instead of inventing a flat period."""
+    live, m = board.live, view.mark
+    if (
+        not live
+        or m.get("SessionID") != live["id"]
+        or not view.receipts
+        or view.receipts[-1][0] > end
+        or any(a[0] > b[0] for a, b in zip(view.receipts, view.receipts[1:]))
+    ):
+        board.warning = "Waiting for wallet"
+        return []
+    factor = m["rates"].get(wealth.EX)
+    if not factor:
+        board.warning = "No exchange rate"
+        return []
+    stamp = m.get("ChangedAt")
+    read = feed.get("last_read") if feed.get("session") == live["id"] else None
+    through = max(stamp or 0, read if read and read <= end else 0)
+    for name, row in board.periods.items():
+        value = m["SessionEx"] if name == "Session" else m["PeriodEx"].get(name)
+        cutoff = start if name == "Session" else m["PeriodStarts"][name]
+        if value is not None and through and through >= cutoff:
+            row.div = value * factor
+    events = partition_receipts(view.receipts, view.movements, start, end, m["rates"])
+    net = board.periods["Session"].div
+    if net is not None and not math.isclose(
+        net, math.fsum(e["div"] for e in events if e["div"] is not None), abs_tol=1e-8
+    ):
+        board.warning = "Check attribution"
+        events = []  # Never distribute a discrepancy across areas.
+    board.wallet = dict(
+        total=m["TotalDiv"],
+        total_ex=m["TotalEx"],
+        priced=m["Priced"],
+        held=m["Held"],
+        estimated=m.get("BagEstimate"),
+        session=live["id"],
+        session_div=net,
+        changed_at=stamp,
+        change_div=m["ChangeEx"] * factor if m.get("ChangeEx") is not None else None,
+    )
+    return events
+
+
+@contextmanager
+def read_snapshot(path):
+    """Release the recorder's rollback-journal lock before calculations and CSV I/O."""
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.12)) as source:
+        with closing(sqlite3.connect(":memory:")) as db:
+            deadline = time.monotonic() + 0.25
+
+            def check(status, remaining, count):
+                if status != sqlite3.SQLITE_DONE and time.monotonic() > deadline:
+                    raise sqlite3.OperationalError("Busy recorder")
+
+            source.backup(db, pages=512, progress=check, sleep=0.01)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            yield db
+
+
+def read_board(path, now, feed, levels, step=10):
+    """One SQLite snapshot. No screenshots, remote fetches, writes or simulated rows."""
+    end = now.timestamp()
+    board = Board()
+    with read_snapshot(path) as db:
+        latest = db.execute(
+            "SELECT * FROM gold_events WHERE observed_utc<=? ORDER BY seq DESC LIMIT 1", (iso(end),)
+        ).fetchone()
+        board.latest = dict(latest) if latest else None
+        session = db.execute(
+            "SELECT * FROM gold_sessions WHERE start<=? ORDER BY start DESC LIMIT 1", (end,)
+        ).fetchone()
+        if not session:
+            return board
+        live = board.live = dict(session)
+        start, seen = live["start"], min(end, live["seen"])
+        live["seen"] = seen
+        if (live["last_read"] or 0) > end:
+            live["last_read"] = None
+        sid = live["id"]
+        source = [
+            dict(s)
+            for s in db.execute(
+                "SELECT * FROM gold_states WHERE session=? AND start<=? ORDER BY start", (sid, seen)
+            )
+        ]
+        live.update(focus=None, wallet_state=None)
+        if source:
+            live.update({k: source[-1][k] for k in ("focus", "wallet_state", "area", "scene")})
+        states = list(timeline(source, start, seen))
+        if states:
+            board.place = place(states[-1])
+        gold = list(
+            db.execute(
+                """SELECT * FROM gold_events WHERE session=? AND observed_utc>=? AND observed_utc<=?
+               ORDER BY observed_utc, seq""",
+                (sid, iso(start), iso(end)),
+            )
+        )
+        # Time windows align to local midnight or rolling seconds, never rounded UI clocks.
+        starts = {"Session": start, **period_starts(now)}
+        levels = [(t, n) for t, n in levels if t <= end]
+        if levels:
+            board.level = levels[-1][1]
+        blocks = xp_blocks(db, levels, end)
+        for name, p in periods(db, now, sid).items():
+            row = board.periods[name] = Row(name, p.foreground, p.background, p.unobserved)
+            if p.readings:
+                row.gold = p.net
+                if p.timed_changes or not p.untimed:
+                    row.timed = p.net - p.untimed
+            set_xp(row, [b for b in blocks if b[0] >= starts[name]])
+        current = board.periods["Session"]
+        partition = Row("Session")
+        for s in states:
+            partition.add_time(s["kind"], s["focus"], s["b"] - s["a"])
+        if not all(
+            math.isclose(getattr(current, k), getattr(partition, k), abs_tol=0.01)
+            for k in ("focus", "bg", "gap")
+        ):
+            raise ValueError("Session time does not balance")
+        current.town, current.home, current.unknown = partition.town, partition.home, partition.unknown
+        checks = []
+        try:
+            view = wealth.report(path.parent, db=db, now=now)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='currency_checks'").fetchone():
+                checks = [
+                    epoch(r[0])
+                    for r in db.execute(
+                        "SELECT confirmed_utc FROM currency_checks WHERE confirmed_utc BETWEEN ? AND ? ORDER BY confirmed_utc",
+                        (iso(start), iso(end)),
+                    )
+                ]
+                if checks and (feed.get("session") != sid or (feed.get("last_read") or 0) < checks[-1]):
+                    feed = dict(session=sid, last_read=checks[-1])
+            moves = attach_wallet(board, view, feed, start, end)
+            if not board.wallet or board.warning:
+                checks = []
+            else:
+                checks = [t for t in checks if t > view.receipts[0][0]]
+        except (csv.Error, ValueError, KeyError, OSError, TypeError, sqlite3.Error) as exc:
+            logging.warning("Wallet unavailable: %s", exc)
+            board.warning, moves, checks = "Check wallet", [], []
+    changes = list(differences(gold, states))
+    board.areas = area_rows(
+        states,
+        changes,
+        moves,
+        [b for b in blocks if b[0] >= start],
+        live["ended"] is None and end - seen <= 4,
+    )
+    board.intervals = interval_rows(states, gold, moves, start, end, step, checks)
+    return board

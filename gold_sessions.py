@@ -176,11 +176,13 @@ def period_starts(now):
     end = now.timestamp()
     today = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     return {
+        "15 min": end - 900,
         "30 min": end - 1800,
         "1 hour": end - 3600,
         "2 hours": end - 7200,
         "Today": today,
         "24 hours": end - 86400,
+        "3 days": end - 259200,
         "7 days": end - 604800,
         "League": 0,
     }

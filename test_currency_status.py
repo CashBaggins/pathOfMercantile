@@ -50,12 +50,12 @@ class DisplayTest(unittest.TestCase):
         self.assertEqual(feed.read()["periods_ex"], {"1 hour":2.5, "Today":None})
         feed.publish(report, "Checked", datetime.fromtimestamp(start+1).isoformat())
         self.assertEqual(feed.read()["periods_ex"]["30 min"], 0)
-        p = Mock(w=500, h=208)
-        from gold_sessions import Period
-        monitor.draw_periods(p, dict.fromkeys(monitor.SHORT, Period()), False, monitor.SHORT,
-                             True, feed.read()["periods_ex"])
-        self.assertEqual([c.args[2] for c in p.text.call_args_list if c.args[0]==276],
-                         ["NET EX","0.00","+2.50","—","—"])
+        p = Mock(w=1008, h=145)
+        rows = {k: monitor.Row(k, div=v) for k,v in feed.read()["periods_ex"].items()}
+        monitor.draw_periods(p,monitor.Board(periods=rows),False,monitor.SHORT)
+        calls = [c.args for c in p.text.call_args_list]
+        x = next(a[0] for a in calls if a[2] == "DIV")
+        self.assertEqual([a[2] for a in calls if a[0]==x], ["DIV","—","—","0.00","2.50","—"])
 
     def test_only_display_data_shared_and_stale_reader_is_visible(self):
         buf = bytearray(CurrencyFeed.SIZE)
@@ -89,15 +89,16 @@ class DisplayTest(unittest.TestCase):
             first.buffer.close()
             second.buffer.close()
 
-    def test_layout_and_reading_scroll(self):
+    def test_layout_and_interval_controls(self):
         def panel(owner, name, rect):
             return Mock(rect=rect, w=rect[2], h=rect[3])
         with (patch.object(monitor, "Panel", side_effect=panel),
               patch.object(monitor, "RangeShortcut"), patch.object(monitor, "CurrencyFeed"),
-              patch.object(monitor.Monitor, "tick")):
+              patch.object(monitor.tkfont, "families", return_value=[]), patch.object(monitor.Monitor, "tick")):
             m = monitor.Monitor(Mock(), (0,0,1024,560))
-        self.assertEqual(len(m.panels), 5)
-        self.assertEqual(m.wallet.rect[1:], m.currency.rect[1:])
+        self.assertEqual(len(m.panels), 7)
+        self.assertEqual(m.wallet.rect[1::2], m.currency.rect[1::2])
+        self.assertEqual(m.xp.w, 1008)
         self.assertEqual(m.activity.rect[2], 1008)
         for i, widget in enumerate(m.panels):
             x,y,w,h = widget.rect
@@ -105,13 +106,10 @@ class DisplayTest(unittest.TestCase):
             for prev in m.panels[:i]:
                 a,b,c,d = prev.rect
                 self.assertTrue(x+w<=a or y+h<=b or x>=a+c or y>=b+d)
-        m.data = ([None]*6, None, {"Today":None})
-        with patch.object(monitor,"draw_ledger"):
-            for _ in range(4):
-                m.scroll_readings(SimpleNamespace(delta=-120))
-            self.assertEqual(m.first,2)
-            m.scroll_readings(SimpleNamespace(delta=120))
-            self.assertEqual(m.first,1)
+        m.choose_step(15)
+        self.assertTrue(m.intervals)
+        self.assertEqual(m.step, 15)
+        self.assertEqual(m.next_read, 0)
 
     def test_status_dots_face_each_other_and_timestamps_are_outside(self):
         left, right = Mock(w=500,h=161), Mock(w=500,h=161)
@@ -145,16 +143,16 @@ class DisplayTest(unittest.TestCase):
     def test_distinguish_small_changes_from_unchanged_checks_and_old_sessions(self):
         stamp = datetime.fromisoformat(STAMP).timestamp()
         data = dict(total=2.371, total_ex=652.617, last_read=stamp+30, session="gold1",
-                    session_ex=52.0458, change_ex=-.001, changed_at=stamp, state="Checked")
+                    session_div=.1858, change_div=-.000001, changed_at=stamp, state="Checked")
         p = Mock(w=500, h=221)
         monitor.draw_currency(p, data, datetime.fromtimestamp(stamp+40), "gold1")
         labels = [c.args[2] for c in p.text.call_args_list]
-        for text in ("2.37 Div", "≈ 652.62 Ex", "+52.05 Ex", "−<0.01 Ex",
-                     datetime.fromtimestamp(stamp).strftime("%H:%M:%S")):
+        for text in ("2.37 Div", "≈ 652.62 Ex", "0.19", "(<0.0001)",
+                     datetime.fromtimestamp(stamp).strftime("CHANGE %H:%M")):
             self.assertIn(text, labels)
         self.assertTrue(any("10s ago" in text for text in labels))
         p.reset_mock()
         monitor.draw_currency(p, data, datetime.fromtimestamp(stamp+40), "gold2")
-        self.assertNotIn("+52.05 Ex", [c.args[2] for c in p.text.call_args_list])
-        self.assertEqual(monitor.ex_change(0), "0.00 Ex")
-        self.assertEqual(monitor.ex_change(None), "—")
+        self.assertNotIn("0.19", [c.args[2] for c in p.text.call_args_list])
+        self.assertEqual(monitor.number(0,2), "0.00")
+        self.assertEqual(monitor.number(None,2), "—")

@@ -121,7 +121,7 @@ class _Changes:
             _, start, end = self.session
             if end is not None and stamp > end:
                 return
-            if stamp <= start or self.opening is None:
+            if stamp < start or self.opening is None:
                 self.opening = counts
         self.receipts.append(entry)
         # An event exactly at the cutoff belongs to this period, like a gold read.
@@ -340,6 +340,8 @@ class WalletReport:
     gold: int | None
     observed: str | None
     history: tuple[HistoryEntry, ...]
+    receipts: tuple = ()
+    movements: tuple = ()
 
     def sources(self):
         """Partition the total exactly once. Divine is the unit before the first scan."""
@@ -355,22 +357,31 @@ class WalletReport:
             yield "poe.ninja", self.reference_stamp, len(remaining), math.fsum(items[k] for k in remaining)
 
 
-def report(folder):
-    """Read one consistent set of local inputs for either wallet view."""
+def report(folder, *, db=None, now=None):
+    """A display can share its read transaction with the gold and inventory replay."""
+    if db is None:
+        gold, observed, session = _gold_snapshot(folder)
+    else:
+        latest = db.execute("SELECT balance, observed_utc FROM wallet ORDER BY rowid DESC LIMIT 1").fetchone()
+        gold, observed = latest or (None, None)
+        session = db.execute("SELECT id,start,ended FROM gold_sessions ORDER BY start DESC LIMIT 1").fetchone()
+    now = now or datetime.now()
     wallet_path = folder / "my_currency.json"
     wallet = read_json(wallet_path)
     saved = datetime.fromtimestamp(wallet_path.stat().st_mtime, timezone.utc).isoformat()
-    gold, observed, session = _gold_snapshot(folder)
-    changes = _Changes(session)
+    changes = _Changes(session, now)
     history, market = recent(folder, changes=changes)
-    reference, stamp = latest_reference(folder, datetime.now(timezone.utc))
+    reference, stamp = latest_reference(folder, now.astimezone(timezone.utc))
     rates = market.rates if market else {}
     moves = []
     if changes.current == {k: n for k, n in wallet.items() if n}:
-        try:
-            moves = inventory_value.recent(folder, changes)
-        except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, OSError):
-            pass  # Never lose the confirmed display if the recorder is unavailable.
+        if db is not None:
+            moves = inventory_value.recent_in_snapshot(db, changes)
+        else:
+            try:
+                moves = inventory_value.recent(folder, changes)
+            except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, OSError):
+                pass  # Keep the confirmed wallet if the recorder is unavailable.
     projected = inventory_value.adjusted(wallet, moves)
     mark = value_wallet(projected or {DIV: 0}, reference, rates)
     if any(m["confirmed"] is None for m in moves):
@@ -385,13 +396,14 @@ def report(folder):
         if event in ("Scan", "Replay"):
             label += " " + row["ScanID"]
         amounts = _counts(row) or {DIV: 0}
-        now = value_wallet(amounts, reference, rates)
+        repriced = value_wallet(amounts, reference, rates)
         entries.append(HistoryEntry(
             row["Timestamp"], label,
             float(row["TotalDiv"]) if row.get("TotalDiv") else None,
             float(row["TotalEx"]) if row.get("TotalEx") else None,
-            now["TotalDiv"], now["TotalEx"], row.get("Priced") != row.get("Held"), bool(now["missing"])))
-    return WalletReport(wallet, saved, mark, market, stamp, gold, observed, tuple(entries))
+            repriced["TotalDiv"], repriced["TotalEx"], row.get("Priced") != row.get("Held"), bool(repriced["missing"])))
+    return WalletReport(wallet, saved, mark, market, stamp, gold, observed, tuple(entries),
+                        tuple(changes.receipts), tuple(moves))
 
 
 def display_lines(folder, *, details=False):

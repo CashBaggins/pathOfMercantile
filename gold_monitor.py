@@ -1,16 +1,22 @@
 """Independent, read-only gold widgets for campaign_gold.py --watch."""
 import argparse
 import ctypes
+import logging
 import sqlite3
+import time
 import tkinter as tk
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from tkinter import font as tkfont
+
 from PIL import Image, ImageTk
 
 from campaign_gold import DB
 from currency_status import CurrencyFeed
 from gold_sessions import add_lifetime, periods
+from monitor_data import LONG, SHORT, Board, Row, minutes, read_board, total
+from monitor_xp import XP, Gauge, Milestones, sample
 
 
 def history_rows(db):
@@ -30,7 +36,11 @@ def snapshot(path=DB, now=None):
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         rows = history_rows(db)
-        panel = "g.panel" if any(r[1] == "panel" for r in db.execute("PRAGMA table_info(gold_states)")) else "NULL"
+        panel = (
+            "g.panel"
+            if any(r[1] == "panel" for r in db.execute("PRAGMA table_info(gold_states)"))
+            else "NULL"
+        )
         live = db.execute(
             f"""SELECT s.*,g.focus,g.wallet_state,g.scene,g.area,{panel} AS panel
             FROM gold_sessions s LEFT JOIN gold_states g ON g.session=s.id
@@ -42,10 +52,6 @@ def snapshot(path=DB, now=None):
     return rows, live, report
 
 
-def clock(row):
-    return datetime.fromisoformat(row["observed_utc"]).astimezone().strftime("%H:%M:%S")
-
-
 def change_label(row):
     where = "Mixed areas" if row["context"] == "mixed" else row["scene"] or row["area"] or "Unknown"
     label = {"initial": "Opening", "gap": "After gap", "interrupted": "Resumed"}.get(
@@ -54,22 +60,12 @@ def change_label(row):
     return where, label
 
 
-def duration(t):
-    m, s = divmod(max(0, int(t)), 60)
-    h, m = divmod(m, 60)
-    return f"{h}:{m:02}:{s:02}"
-
-
 def age(t):
     if t < 60:
         return f"{max(0,int(t))}s ago"
     if t < 3600:
         return f"{int(t//60)}m {int(t%60)}s ago"
     return f"{int(t//3600)}h {int(t%3600//60)}m ago"
-
-
-def compact(n):
-    return f"{n/1000000:.2f}M" if abs(n) >= 1e6 else f"{n:,.0f}"
 
 
 def status(live, now):
@@ -84,32 +80,38 @@ def status(live, now):
         return "Unreadable", AMBER
     if state == "visible" and live["last_read"] and now.timestamp() - live["last_read"] < 2:
         return "Reading", MINT
-    if state in ("hidden", "legacy"):
-        return "Watching", GOLD
+    if state in ("hidden", "legacy", "visible"):
+        return "Watching", MINT
     return {"size": "Check size", "obscured": "Covered"}.get(state, "Waiting"), AMBER
 
 
-BG, RULE, BRONZE = "#0e1012", "#46392c", "#9c7950"
-LIGHT, SUB, GOLD = "#f3e8d1", "#c3b59e", "#ffd67e"
-MINT, AMBER, RED = "#80e0bd", "#f4bd70", "#ff9280"
-SERIF, MONO = "Georgia", "Consolas"
-RANGE_KEY = "F10"
-SHORTCUT = "Ctrl+Shift+" + RANGE_KEY
-# First period goes in Gold Reserve. The remaining four go in the table.
-SHORT = ("Session", "30 min", "1 hour", "2 hours", "Today")
-LONG = ("Today", "24 hours", "7 days", "League", "Lifetime")
+BG, RULE, FRAME = "#060b0e", "#29393f", "#1e3036"
+LIGHT, SUB, GOLD = "#e9eef1", "#a5b6bf", "#e0c38a"
+MINT, AMBER, RED = "#93d7b4", "#efc482", "#f2aeb9"
+DIV, MINS, HRS = "#87d6e5", "#c8dbe6", "#9dbbd4"
+FONT, DEMI = "DIN 2014", "DIN 2014 Demi"
+LABEL, STRONG = "Source Sans 3", "Source Sans 3 Semibold"
+RANGE_KEY, DETAIL_KEY = "F10", "F11"
+
+
+def number(n, precision=0, unit=1):
+    if n is None:
+        return "—"
+    v = abs(n) / unit
+    value = f"{v:,.{precision}f}"
+    if v > 1e-10 and float(value.replace(",", "")) == 0:
+        value = f"<{10**(-precision):.{precision}f}"
+    return f"({value})" if n < -1e-10 else value
 
 
 def net_label(period):
-    if not period.readings:
-        return "—"
-    return f"{period.net:+,}" if period.net else "0"
+    return number(period.net if period.readings else None)
 
 
 class RangeShortcut:
-    """Deliver only this chord to Tk's Windows message loop, without a keyboard hook."""
+    """Register both optional chords separately, with no keyboard hook."""
 
-    def __init__(self, root, toggle):
+    def __init__(self, root, toggle, detail):
         import win32api
         import win32con as wc
         import win32gui as gui
@@ -117,18 +119,19 @@ class RangeShortcut:
         cls = gui.WNDCLASS()
         self.instance = cls.hInstance = win32api.GetModuleHandle(None)
         cls.lpszClassName = "MercantileGoldPeriods"
-        self.pending = False
+        self.keys = {}
+        pending = []
+        callbacks = {1: toggle, 2: detail}
 
         def on_hotkey(hwnd, message, key, data):
-            # Do not re-enter Tcl from a native window procedure.
-            self.pending = not self.pending
+            if key in callbacks:
+                pending.append(key)
             return 0
 
         def dispatch():
-            if self.pending:
-                self.pending = False
-                toggle()
-            self.timer = root.after(80, dispatch)
+            while pending:
+                callbacks[pending.pop(0)]()
+            self.timer = root.after(90, dispatch)
 
         def on_destroy(event):
             if event.widget == root:
@@ -137,26 +140,24 @@ class RangeShortcut:
         cls.lpfnWndProc = {wc.WM_HOTKEY: on_hotkey}
         atom = gui.RegisterClass(cls)
         self.hwnd = gui.CreateWindow(atom, "", 0, 0, 0, 0, 0, wc.HWND_MESSAGE, 0, cls.hInstance, None)
-        try:
-            # MOD_NOREPEAT prevents holding the key from cycling repeatedly.
-            gui.RegisterHotKey(self.hwnd, 1, wc.MOD_CONTROL | wc.MOD_SHIFT | 0x4000, getattr(wc, "VK_" + RANGE_KEY))
-            self.active = True
-            self.timer = root.after(80, dispatch)
-            root.bind("<Destroy>", on_destroy, add="+")
-        except gui.error:
-            self.active = False
+        for key, name in enumerate((RANGE_KEY, DETAIL_KEY), 1):
+            try:
+                gui.RegisterHotKey(
+                    self.hwnd, key, wc.MOD_CONTROL | wc.MOD_SHIFT | 0x4000, getattr(wc, "VK_" + name)
+                )
+                self.keys[key] = "Ctrl+Shift+" + name
+            except gui.error:
+                logging.warning("Shortcut unavailable: Ctrl+Shift+%s", name)
+        self.timer = root.after(90, dispatch)
+        root.bind("<Destroy>", on_destroy, add="+")
 
     def close(self):
         import win32gui as gui
 
-        if self.active:
-            gui.UnregisterHotKey(self.hwnd, 1)
+        for key in self.keys:
+            gui.UnregisterHotKey(self.hwnd, key)
         gui.DestroyWindow(self.hwnd)
         gui.UnregisterClass("MercantileGoldPeriods", self.instance)
-
-
-def delta_color(n):
-    return MINT if n and n > 0 else RED if n and n < 0 else LIGHT
 
 
 def scale_for(balance):
@@ -176,12 +177,12 @@ class Panel(tk.Toplevel):
         self.left, self.top, self.w, self.h = rect
         self.title("Mercantile  ·  " + name)
         self.overrideredirect(True)
-        self.attributes("-alpha", 0.95)
+        self.attributes("-alpha", 1.0)
         self.attributes("-topmost", True)
-        self.configure(bg=BG)
-        self.geometry(f"{self.w}x{self.h}")
+        self.configure(bg=FRAME)
+        self.geometry(f"{self.w+4}x{self.h+4}")
         self.c = tk.Canvas(self, bg=BG, highlightthickness=0, width=self.w, height=self.h)
-        self.c.pack(fill="both", expand=True)
+        self.c.pack(padx=2, pady=2)
         self.c.bind("<ButtonPress-1>", self.start_drag)
         self.c.bind("<B1-Motion>", self.drag)
         self.c.bind("<Button-3>", owner.menu)
@@ -189,8 +190,8 @@ class Panel(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", owner.root.destroy)
         self.update_idletasks()
         self.hwnd = int(self.wm_frame(), 0)
-        import win32gui
         import win32con as wc
+        import win32gui
 
         style = win32gui.GetWindowLong(self.hwnd, wc.GWL_EXSTYLE)
         win32gui.SetWindowLong(self.hwnd, wc.GWL_EXSTYLE, style | 0x08000000 | wc.WS_EX_TOOLWINDOW)
@@ -199,11 +200,17 @@ class Panel(tk.Toplevel):
         self.move(self.left, self.top)
 
     def move(self, x, y):
-        import win32gui
         import win32con as wc
+        import win32gui
 
         win32gui.SetWindowPos(
-            self.hwnd, wc.HWND_TOPMOST, x, y, self.w, self.h, wc.SWP_NOACTIVATE | wc.SWP_SHOWWINDOW
+            self.hwnd,
+            wc.HWND_TOPMOST,
+            x - 2,
+            y - 2,
+            self.w + 4,
+            self.h + 4,
+            wc.SWP_NOACTIVATE | wc.SWP_SHOWWINDOW,
         )
 
     def start_drag(self, e):
@@ -221,95 +228,77 @@ class Panel(tk.Toplevel):
         if "balance_icon" not in vars(self):
             try:
                 with Image.open(Path(__file__).with_name("monitor_icons") / (name + ".png")) as image:
-                    image.thumbnail((36, 36), Image.Resampling.LANCZOS)
+                    image.thumbnail((31, 31), Image.Resampling.LANCZOS)
                     self.balance_icon = ImageTk.PhotoImage(image, master=self.c)
             except OSError:
                 self.balance_icon = None
         if self.balance_icon:
             self.c.create_image(x, y, image=self.balance_icon)
 
-    def gem(self, x, y, radius, color):
-        for r, shade in [(radius + 2, "#33291d"), (radius, color)]:
-            self.c.create_polygon(x - r, y, x, y - r, x + r, y, x, y + r, fill=shade)
-        self.c.create_polygon(x - radius, y, x, y - radius, x, y, fill="#fff1bd")
-
-    def text(self, x, y, value, size=19, color=LIGHT, anchor="w", font="Segoe UI", bold=False, limit=0, fit=0):
-        item = self.c.create_text(
-            x, y, text=value, fill=color, anchor=anchor, font=(font, -size, "bold" if bold else "normal")
-        )
+    def text(self, x, y, value, size=17, color=LIGHT, anchor="w", font=FONT, fit=0, limit=0):
+        size = int(size)
+        family = self.owner.fonts.get(font, font)
+        item = self.c.create_text(x, y, text=value, fill=color, anchor=anchor, font=(family, -size))
         if fit:
-            while size > 11 and self.c.bbox(item)[2] - self.c.bbox(item)[0] > fit:
+            while size > 10 and self.c.bbox(item)[2] - self.c.bbox(item)[0] > fit:
                 size -= 1
-                self.c.itemconfigure(item, font=(font, -size, "bold" if bold else "normal"))
+                self.c.itemconfigure(item, font=(family, -size))
         if limit:
             while len(value) > 1 and self.c.bbox(item)[2] - self.c.bbox(item)[0] > limit:
                 value = value[:-1]
                 self.c.itemconfigure(item, text=value + "…")
 
-    def frame(self, label):
-        c, w, h = self.c, self.w, self.h
-        c.delete("all")
-        c.create_rectangle(1, 1, w - 2, h - 2, outline="#604b32")
-        c.create_rectangle(5, 5, w - 6, h - 6, outline="#342b21")
-        c.create_rectangle(7, 7, w - 7, 47, fill="#211c17", width=0)
-        for x, i in [(2, 1), (w - 3, -1)]:
-            for y, j in [(2, 1), (h - 3, -1)]:
-                self.line(x + 34 * i, y, x + 12 * i, y, x, y + 12 * j, x, y + 34 * j, color=BRONZE)
-                self.line(x + 20 * i, y + 4 * j, x + 4 * i, y + 20 * j, color=BRONZE)
-                self.gem(x + 7 * i, y + 7 * j, 3, BRONZE)
-        self.line(15, 47, w - 15, 47, color="#6a4f30")
-        self.gem(29, 28, 5, BRONZE)
-        self.text(45, 28, label, 18, GOLD, font=SERIF)
+    def clear(self):
+        self.c.delete("all")
 
 
 def reading_footer(p, now, stamp, state, color, *, currency=False):
-    """Place status lights together at the seam and read times on the outside."""
-    y = p.h - 24
-    p.line(22, y-19, p.w-22, y-19)
-    dot = 24 if currency else p.w-24
-    p.c.create_oval(dot-6, y-6, dot+6, y+6, fill=BG, outline=color)
-    p.c.create_oval(dot-3, y-3, dot+3, y+3, fill=color, outline=color)
-    p.text(38 if currency else p.w-38, y, state, 16, color,
-           "w" if currency else "e", bold=True, fit=162)
+    y = p.h - 18
+    dot = 16 if currency else p.w - 16
+    p.c.create_oval(dot - 3, y - 3, dot + 3, y + 3, fill=color, outline=color)
+    p.text(26 if currency else p.w - 26, y, state, 15, color, "w" if currency else "e", LABEL, fit=166)
     text = "Waiting for currency tab" if currency else "Waiting for inventory"
     if stamp:
-        text = f"Last read  {datetime.fromtimestamp(stamp):%H:%M:%S}   {age(now.timestamp()-stamp)}"
-    p.text(p.w-22 if currency else 22, y, text, 16, SUB,
-           "e" if currency else "w", MONO, fit=p.w-231)
+        dt = datetime.fromtimestamp(stamp)
+        clock = dt.strftime("%H:%M" if dt.date() == now.date() else "%m/%d %H:%M")
+        text = f"Updated  {clock}       {age(now.timestamp()-stamp)}"
+        if currency:
+            text = f"{age(now.timestamp()-stamp)}       Updated  {clock}"
+    p.text(p.w - 13 if currency else 13, y, text, 15, SUB, "e" if currency else "w", LABEL, fit=p.w - 215)
 
 
-def metric_pair(p, left, right):
-    """Two aligned labels and amounts above the reader status."""
-    p.line(250, 124, 250, 168)
-    for x, (name, note, value, color) in zip((24, 269), (left, right)):
-        p.text(x, 131, name, 14, SUB, bold=True)
-        if note:
-            p.text(x+206, 131, note, 14, SUB, "e", MONO, fit=104)
-        p.text(x, 156, value, 26, color, font=MONO, bold=True, fit=208)
-
-
-def draw_wallet(p, last, live, now, error, net=None, period="Session", elapsed=False):
-    p.frame("GOLD RESERVE")
-    p.text(p.w - 22, 27, now.strftime("%H:%M:%S"), 20, LIGHT, "e", MONO)
-    amount = last["balance"] if last else 0
-    p.icon("gold", 43, 78)
-    p.text(76, 76, f"{amount:,}" if last else "—", 39, GOLD, font=SERIF, fit=p.w-153)
-    units = scale_for(amount)
-    step = (p.w - 48) / 50
+def segments(p, x, y, width, fraction, color):
     for i in range(50):
-        x = 24 + step * i
-        right = x + step - (4 if i % 10 == 9 else 2)
-        fraction = min(1, max(0, amount / (units * 20000) - i))
-        p.c.create_rectangle(x, 104, right, 111, fill="#241f1a", outline="#48392b")
-        if fraction:
-            p.c.create_rectangle(x, 104, x + (right - x) * fraction, 111, fill="#d7a14f", width=0)
-            p.line(x, 105, x + (right - x) * fraction, 105, color="#ffdf92")
-    p.text(p.w - 22, 89, f"{units}M", 15, SUB, "e", MONO, fit=61)
-    rate = net.per_hour(elapsed) if net else None
-    metric_pair(p, (period.upper() + " NET", "", net_label(net) if net else "—",
-                    delta_color(net.net if net else None)),
-                ("GOLD / H", "Elapsed" if elapsed else "Foreground",
-                 compact(rate) if rate is not None else "—", LIGHT))
+        left = x + round(width * i / 50)
+        right = x + round(width * (i + 1) / 50) - (3 if i % 5 == 4 else 1)
+        p.c.create_rectangle(left, y, right, y + 10, fill="#213035", width=0)
+        if fraction and fraction * 50 > i:
+            extent = round((right - left) * min(1, fraction * 50 - i))
+            p.c.create_rectangle(left, y, left + extent, y + 10, fill=color, width=0)
+
+
+def metrics(p, left, right, color):
+    for x, (name, value) in zip((p.w - 140, p.w - 13), (left, right)):
+        p.text(x, 14, name, 13, LIGHT, "e", STRONG, fit=120)
+        p.text(x, 36, value, 24, RED if value.startswith("(") else color, "e", DEMI, fit=118)
+
+
+def draw_wallet(p, board, now, error, elapsed):
+    p.clear()
+    last, live = board.latest, board.live
+    amount = last["balance"] if last else None
+    p.icon("gold", 27, 29)
+    p.text(53, 29, number(amount), 38, GOLD, font=FONT, fit=178)
+    units = scale_for(amount or 0)
+    segments(p, 13, 58, p.w - 50, (amount or 0) / (units * 1e6), GOLD)
+    p.text(p.w - 13, 63, f"{units}M", 14, GOLD, "e", DEMI, fit=31)
+    session = board.periods.get("Session", Row(""))
+    metrics(
+        p,
+        ("SESSION NET", number(session.gold)),
+        ("GPH (K)", number(session.rates(elapsed)[0], 0, 1000)),
+        GOLD,
+    )
     stamp = datetime.fromisoformat(last["observed_utc"]).timestamp() if last else None
     if live and live["last_read"]:
         stamp = max(stamp or 0, live["last_read"])
@@ -317,143 +306,260 @@ def draw_wallet(p, last, live, now, error, net=None, period="Session", elapsed=F
     reading_footer(p, now, stamp, name, color)
 
 
-def ex_change(n):
-    if n is None:
-        return "—"
-    if abs(n) < 1e-9:
-        return "0.00 Ex"
-    if abs(n) < .005:
-        return ("+" if n > 0 else "−") + "<0.01 Ex"
-    return f"{n:+,.2f} Ex"
-
-
 def draw_currency(p, reading, now, session=None):
-    p.frame("WALLET EST." if reading.get("estimated") else "CURRENCY TAB")
+    p.clear()
     state = reading.get("state", "ascan offline")
-    color = MINT if state.startswith(("Reading", "Saved", "Checked", "Bag +", "Bag -", "Bag checked", "Bag ·")) else {
-        "Away": SUB, "Watching": GOLD, "ascan offline": RED, "Reader offline": RED
-    }.get(state, AMBER)
+    color = (
+        MINT
+        if state.startswith(("Watching", "Reading", "Saved", "Checked", "Bag"))
+        else {"Away": SUB, "ascan offline": RED, "Reader offline": RED}.get(state, AMBER)
+    )
+    p.icon("divine", 27, 29)
+    total, ex = reading.get("total"), reading.get("total_ex")
+    p.text(52, 29, number(total, 2) + " Div" if total is not None else "—", 38, DIV, fit=172)
     if reading.get("held") is not None:
         held, priced = reading["held"], reading["priced"]
-        p.text(p.w-22, 27, f"{priced}/{held} priced", 17, SUB if priced == held else AMBER,
-               "e", MONO, fit=195)
-    total = reading.get("total")
-    value = f"{total:,.2f} Div" if total is not None else "—"
-    p.icon("divine", 43, 80)
-    p.text(76, 76, value, 39, GOLD, font=SERIF, fit=233)
-    if reading.get("total_ex") is not None:
-        p.text(p.w-23, 81, f"≈ {reading['total_ex']:,.2f} Ex", 20, LIGHT, "e", MONO, fit=159)
-    p.line(23, 108, p.w-23, 108)
-    net = reading.get("session_ex") if session and reading.get("session") == session else None
-    change = reading.get("change_ex")
+        p.text(13, 63, f"{priced}/{held} priced", 15, SUB if priced == held else AMBER, font=LABEL, fit=100)
+    if reading.get("estimated"):
+        p.text(117, 63, "·  Bag estimate", 15, SUB, font=LABEL)
+    if ex is not None:
+        p.text(p.w - 13, 63, f"≈ {ex:,.2f} Ex", 16, DIV, "e", DEMI, fit=170)
+    match = session and session == reading.get("session")
     stamp = reading.get("changed_at")
-    when = ""
+    label = "CHANGE"
     if stamp:
         dt = datetime.fromtimestamp(stamp)
-        when = dt.strftime("%H:%M:%S" if dt.date() == now.date() else "%m/%d %H:%M")
-    metric_pair(p, ("SESSION NET", "", ex_change(net), delta_color(net)),
-                ("LAST CHANGE", when, ex_change(change), delta_color(change)))
+        label += dt.strftime(" %H:%M" if now.date() == dt.date() else " %m/%d %H:%M")
+    metrics(
+        p,
+        ("SESSION NET", number(reading.get("session_div") if match else None, 2)),
+        (label, number(reading.get("change_div") if match else None, 4)),
+        DIV,
+    )
     reading_footer(p, now, reading.get("last_read"), state, color, currency=True)
 
 
-def draw_activity(p, live, s):
-    p.frame("SESSION")
+def draw_xp(p, board, pct):
+    p.clear()
+    level = board.level
+    p.text(13, 16, "LV", 13, HRS, font=STRONG)
+    p.text(32, 16, str(level or "—"), 17, LIGHT, font=DEMI)
+    segments(p, 62, 10, p.w - 222, pct / 100 if pct is not None else None, "#98c8b8")
+    if pct is None:
+        away = (board.live or {}).get("focus") == "background"
+        p.text(p.w - 13, 16, "XP  ·  Away" if away else "Waiting for XP bar", 15, SUB, "e", LABEL)
+        return
+    p.text(p.w - 98, 16, f"≈ {pct}%", 17, LIGHT, "e", DEMI)
+    p.text(p.w - 87, 16, "ETA", 13, SUB, font=STRONG)
+    # Estimate from the session's completed level brackets, in focused minutes.
+    rate = board.periods.get("Session", Row("")).rates()[2]
+    eta = "—"
+    if level and level < 100 and rate and pct < 100:
+        minutes_left = (XP[level + 1] - XP[level]) * (1 - pct / 100) * 60 / rate
+        eta = number(minutes_left) + " min"
+    p.text(p.w - 13, 16, eta, 16, LIGHT, "e", DEMI, fit=50)
+
+
+def draw_activity(p, board, elapsed):
+    p.clear()
+    s = board.periods.get("Session", Row(""))
+    t = minutes(s)
+    live = board.live
+    p.text(13, 19, "ZONE", 13, HRS, font=STRONG)
+    p.text(54, 19, board.place or "Waiting for area", 18, LIGHT, font=STRONG, limit=289)
     if live:
-        p.text(154, 28, f"Started  {datetime.fromtimestamp(live['start']):%H:%M}", 16, SUB, font=MONO)
-    place = (live["scene"] or live["area"]) if live else ""
-    if live and live["focus"] == "foreground" and "panel" in live.keys() and live["panel"]:
-        if live["panel"] != "map":
-            place = f"{place}   /   {live['panel'].title()}"
-    p.text(p.w - 24, 27, place or "Waiting", 17, SUB, "e", limit=500)
-    for i, (name, t, color) in enumerate(
-        [
-            ("Elapsed", s.elapsed, GOLD),
-            ("Foreground", s.foreground, MINT),
-            ("Background", s.background, LIGHT),
-        ]
-    ):
-        x = 25 + 160 * i
-        p.text(x, 62, name.upper(), 14, SUB, bold=True)
-        p.text(x, 83, duration(t), 22, color, font=MONO, bold=True)
-    p.line(502, 55, 502, 92)
-    areas = s.areas
-    other = sum(t for k, t in areas.items() if k not in {"campaign area", "town", "hideout"})
-    for i, (name, t) in enumerate(
-        [
-            ("Campaign", areas.get("campaign area", 0)),
-            ("Maps / other", other),
-            ("Town / hideout", areas.get("town", 0) + areas.get("hideout", 0)),
-            ("Unobserved", s.unobserved),
-        ]
-    ):
-        x = 532 + (i % 2) * 240
-        y = 62 + i // 2 * 22
-        p.text(x, y, name, 16, SUB)
-        p.text(x + 214, y, duration(t), 17, AMBER if i == 3 and t > 0 else LIGHT, "e", MONO)
+        a, b = (datetime.fromtimestamp(live[k]) for k in ("start", "seen"))
+        p.text(487, 19, f"{a:%H:%M}   →   {b:%H:%M}", 16, LIGHT, "e", DEMI)
+    p.line(504, 6, 504, 31)
+    p.text(525, 21, "FOCUS", 13, LIGHT, font=STRONG)
+    p.text(625, 18, number(t[3]), 25, LIGHT, "e", DEMI, fit=55)
+    p.text(632, 21, "MINS", 13, LIGHT, font=STRONG)
+    p.text(746, 20, "ELAPSED", 13, SUB, font=STRONG)
+    p.text(839, 19, number(t[0]), 19, SUB, "e", DEMI, fit=43)
+    p.text(963, 18, number(s.up) + "%" if s.up is not None else "—", 21, LIGHT, "e", DEMI)
+    p.text(994, 21, "UP", 13, LIGHT, "e", STRONG)
+    if elapsed:
+        p.text(879, 19, "WALL", 12, AMBER, "center", STRONG)
 
 
-def draw_periods(p, report, elapsed, view, shortcut_active, currency=None):
-    p.frame("PERFORMANCE")
-    p.text(285, 27, SHORTCUT if shortcut_active else "Click to switch", 14, SUB, "e")
-    for left, label, selected in [(300, "Short", view == SHORT), (382, "Long", view == LONG)]:
-        p.c.create_rectangle(left, 14, left + 79, 41, fill="#493720" if selected else BG,
-                             outline=BRONZE if selected else RULE)
-        p.text(left + 39, 27, label, 15, GOLD if selected else SUB, "center", bold=selected)
-    for x, label, anchor in [
-        (20, "PERIOD", "w"),
-        (187, "NET GOLD", "e"),
-        (276, "NET EX", "e"),
-        (372, "ELAPSED" if elapsed else "FOCUS", "e"),
-        (480, "GOLD / H", "e"),
-    ]:
-        p.text(x, 65, label, 14, SUB, anchor, bold=True)
-    p.line(23, 79, p.w - 23, 79)
-    for i, name in enumerate(view[1:]):
-        s = report[name]
-        y = 96 + i * 29
-        t = s.elapsed if elapsed else s.foreground
-        if i % 2 == 0:
-            p.c.create_rectangle(15, y - 13, p.w - 15, y + 13, width=0, fill="#1f211d")
-        ex = (currency or {}).get(name)
-        p.text(20, y, name, 17, LIGHT)
-        p.text(187, y, net_label(s), 17, delta_color(s.net), "e", MONO, True, fit=90)
-        p.text(276, y, ex_change(ex).removesuffix(" Ex"), 17, delta_color(ex), "e", MONO, True, fit=81)
-        p.text(372, y, duration(t) if t else "—", 17, SUB, "e", MONO, fit=88)
-        rate = s.per_hour(elapsed)
-        p.text(480, y, compact(rate) if rate is not None else "—", 17, LIGHT, "e", MONO, fit=100)
+def draw_statement(p, s):
+    p.clear()
+    values = minutes(s)
+    p.text(13, 13, "SESSION", 13, LIGHT, font=STRONG)
+    p.text(p.w - 13, 13, "MINS", 13, MINS, "e", STRONG)
+    p.line(13, 25, p.w - 13, 25)
+    entries = [
+        "Elapsed",
+        "Background",
+        "Unobserved",
+        "Focus",
+        "Town",
+        "Hideout",
+        "Other / unknown",
+        "Field time",
+    ]
+    order = [i for i in range(8) if i != 6 or s.unknown]
+    pitch = 155 / (len(order) - 1)
+    for j, i in enumerate(order):
+        y = 37 + round(j * pitch)
+        sub = i not in (0, 3, 7)
+        if i in (3, 7):
+            p.line(13, y - pitch / 2, p.w - 13, y - pitch / 2, color="#44575e")
+        label = str(values[i])
+        if sub and values[i]:
+            label = f"({label})"
+        if i == 2 and s.gap and not values[i]:
+            label = "(<1)"
+        p.text(
+            22 if sub else 13,
+            y,
+            entries[i],
+            17 if i != 7 else 18,
+            MINS if sub else LIGHT,
+            font=LABEL if sub else STRONG,
+        )
+        p.text(p.w - 13, y, label, 17 if i != 7 else 19, MINS if sub else LIGHT, "e", FONT if sub else DEMI)
 
 
-def draw_ledger(p, rows, today, first=0):
-    p.frame("GOLD READINGS")
-    p.text(p.w - 21, 27, f"Today   +{today.up:,}   /   {today.down:,}", 17, SUB, "e", MONO, fit=268)
-    for x, label, anchor in [
-        (22, "TIME", "w"),
-        (118, "AREA", "w"),
-        (362, "CHANGE", "e"),
-        (p.w - 24, "BALANCE", "e"),
-    ]:
-        p.text(x, 65, label, 14, SUB, anchor, bold=True)
-    p.line(22, 79, p.w - 22, 79)
-    for i, row in enumerate(rows[first:first+4]):
-        y = 96 + i * 29
-        where, kind = change_label(row)
-        when = clock(row)
-        stamp = datetime.fromisoformat(row["observed_utc"]).astimezone()
-        if stamp.date() != datetime.now().date():
-            when = stamp.strftime("%m/%d")
-        p.text(22, y, when, 17, SUB, font=MONO)
-        p.text(118, y, where, 16, LIGHT, limit=141)
-        diff = row["net"]
-        label = "Opening" if diff is None else ("0" if not diff else f"{diff:+,}")
-        if diff and kind in ("Resumed", "After gap"):
-            label = "·" + label
-        p.text(362, y, label, 17, delta_color(diff), "e", MONO, True)
-        p.text(p.w - 24, y, f"{row['balance']:,}", 18, GOLD if not (i+first) else LIGHT, "e", MONO, True, fit=103)
+# Heading, relative width, value, decimals, scale, ink. Shared right edges for headers and data.
+AREA = (
+    ("AREA", 163, "label", 0, 1, LIGHT),
+    ("ZONE", 53, "field", 1, 60, MINS),
+    ("TOWN", 51, "town", 1, 60, MINS),
+    ("FOCUS", 61, "focus", 1, 60, LIGHT),
+    ("MINS", 53, "span", 1, 60, MINS),
+    ("UP %", 47, "up", 0, 1, LIGHT),
+    ("GPH (K)", 103, "gph", 0, 1e3, GOLD),
+    ("DPH", 102, "dph", 2, 1, DIV),
+    ("XPH (M)", 102, "xph", 0, 1e6, LIGHT),
+)
+INTERVAL = (
+    ("INTERVAL (MIN)", 112, "label", 0, 1, LIGHT),
+    ("FIELD", 50, "field", 1, 60, MINS),
+    ("TOWN", 47, "town", 1, 60, MINS),
+    ("HIDEOUT", 64, "home", 1, 60, MINS),
+    ("BG", 44, "bg", 1, 60, SUB),
+    ("FOCUS", 61, "focus", 1, 60, LIGHT),
+    ("UP %", 49, "up", 0, 1, LIGHT),
+    ("GOLD (K)", 82, "gold", 1, 1e3, GOLD),
+    ("GPH (K)", 83, "gph", 0, 1e3, GOLD),
+    ("DIV", 72, "div", 2, 1, DIV),
+    ("DPH", 70, "dph", 2, 1, DIV),
+)
+PERIOD = (
+    ("PERIOD", 102, "label", 0, 1, LIGHT),
+    ("FOCUS", 75, "focus", 2, 3600, HRS),
+    ("BG", 62, "bg", 2, 3600, SUB),
+    ("HRS", 77, "span", 2, 3600, HRS),
+    ("UP %", 67, "up", 0, 1, LIGHT),
+    ("GOLD (K)", 110, "gold", 1, 1e3, GOLD),
+    ("GPH (K)", 100, "gph", 0, 1e3, GOLD),
+    ("DIV", 100, "div", 2, 1, DIV),
+    ("DPH", 96, "dph", 2, 1, DIV),
+    ("XP (M)", 96, "xp", 1, 1e6, LIGHT),
+    ("XPH (M)", 97, "xph", 0, 1e6, LIGHT),
+)
+
+
+def draw_table(p, columns, rows, elapsed, summary=None):
+    p.clear()
+    # Separate semantic groups by their last key so reordered columns stay aligned.
+    dividers = {"focus", "up"} if columns is AREA else {"up", "gph"}
+    if columns is PERIOD:
+        dividers.add("dph")
+    span = sum(c[1] for c in columns)
+    rates = {id(r): dict(zip(("gph", "dph", "xph"), r.rates(elapsed))) for r in rows + [summary] if r}
+    cursor = 0
+    p.line(13, 25, p.w - 13, 25)
+    if summary:
+        p.line(13, 182, p.w - 13, 182)
+    for i, (heading, width, key, precision, scale, color) in enumerate(columns):
+        left = 13 + round((p.w - 26) * cursor / span)
+        cursor += width
+        right = 13 + round((p.w - 26) * cursor / span)
+        if key in dividers:
+            p.line(right, 4, right, p.h - 5)
+            right -= 10
+        if i and columns[i - 1][2] in dividers:
+            left += 8
+        if i == 0:
+            p.text(left, 13, heading, 13, LIGHT, font=STRONG)
+        else:
+            p.text(right, 13, heading, 13, color, "e", STRONG, fit=right - left - 1)
+        bars = columns is AREA and key in ("gph", "dph", "xph")
+        peak = max([0] + [rates[id(r)][key] or 0 for r in rows if not r.provisional]) if bars else 0
+        for j, row in enumerate(rows + ([summary] if summary else [])):
+            subtotal = row is summary
+            y = 193 if subtotal else 36 + j * (23 if columns is PERIOD else 22)
+            if i == 0:
+                dot = columns is AREA and not subtotal and row.provisional
+                if dot:
+                    p.c.create_oval(
+                        left,
+                        y - 3,
+                        left + 6,
+                        y + 3,
+                        fill=DIV if row.current else BG,
+                        outline=DIV if row.current else SUB,
+                    )
+                p.text(
+                    left + (12 if dot else 0),
+                    y,
+                    row.label,
+                    16 if columns is INTERVAL or subtotal else 17,
+                    LIGHT,
+                    font=STRONG if subtotal or row.current or columns is PERIOD else LABEL,
+                    limit=right - left - (18 if dot else 6),
+                )
+                continue
+            value = rates[id(row)].get(key, getattr(row, key, None))
+            negative = value is not None and value < -1e-10
+            ink = SUB if value is None else RED if negative else color
+            label = number(value, precision, scale)
+            room = right - left - 4
+            if bars and not subtotal and peak > 0 and value and value > 0:
+                x = left + 9
+                p.line(x, y, x + 29, y, color=FRAME, width=3)
+                tint = {"gph": "#bba272", "dph": "#66acb8", "xph": "#82aa9f"}[key]
+                if row.provisional:
+                    tint = {"gph": "#897855", "dph": "#487d86", "xph": "#59766f"}[key]
+                p.line(x, y, x + max(1, round(29 * min(1, value / peak))), y, color=tint, width=3)
+                room -= 38
+            if key == "span" and row.gap >= 1:
+                label = "· " + label
+            p.text(
+                right,
+                y,
+                label,
+                16 if columns is INTERVAL else 17,
+                ink,
+                "e",
+                DEMI if subtotal or key in ("up", "focus") else FONT,
+                fit=room,
+            )
     if not rows:
-        p.text(p.w // 2, 135, "Open inventory for a second to begin.", 18, SUB, "center")
-    if len(rows) > 4:
-        top = 86 + 109 * first / len(rows)
-        p.line(p.w-14, top, p.w-14, top+109*4/len(rows), color=BRONZE, width=2)
+        p.text(
+            p.w // 2,
+            100,
+            "Waiting for field time" if columns is AREA else "Waiting for observations",
+            17,
+            SUB,
+            "center",
+            LABEL,
+        )
+
+
+def draw_detail(p, board, intervals, elapsed):
+    rows = board.intervals if intervals else board.areas
+    if intervals:
+        label = f"Total · {sum(r.span for r in rows)/60:.0f} min"
+    else:
+        label = f"Total · {len(rows)} area" + ("s" if len(rows) != 1 else "")
+    draw_table(p, INTERVAL if intervals else AREA, rows, elapsed, total(rows, label) if rows else None)
+
+
+def draw_periods(p, board, elapsed, view):
+    draw_table(p, PERIOD, [board.periods.get(name, Row(name)) for name in view], elapsed)
 
 
 class Monitor:
@@ -462,64 +568,54 @@ class Monitor:
         x, y, right, bottom = target
         x += (right - x - 1008) // 2
         y += (bottom - y - 548) // 2
-        self.wallet = Panel(self, "Gold reserve", (x, y, 500, 221))
-        self.currency = Panel(self, "Currency tab", (x + 508, y, 500, 221))
-        self.activity = Panel(self, "Session", (x, y + 229, 1008, 103))
-        self.performance = Panel(self, "Performance", (x, y + 340, 500, 208))
-        self.ledger = Panel(self, "Gold readings", (x + 508, y + 340, 500, 208))
-        self.panels = [self.wallet, self.currency, self.activity, self.performance, self.ledger]
+        available = set(tkfont.families(root=root))
+        self.fonts = {name: name if name in available else "Segoe UI" for name in (FONT, DEMI, LABEL, STRONG)}
+        self.wallet = Panel(self, "Gold reserve", (x, y, 502, 104))
+        self.currency = Panel(self, "Currency tab", (x + 507, y, 501, 104))
+        self.xp = Panel(self, "Experience", (x, y + 109, 1008, 31))
+        self.activity = Panel(self, "Session", (x, y + 145, 1008, 37))
+        self.statement = Panel(self, "Time", (x, y + 187, 242, 211))
+        self.detail = Panel(self, "Efficiency", (x + 247, y + 187, 761, 211))
+        self.performance = Panel(self, "Performance", (x, y + 403, 1008, 145))
+        self.panels = [
+            self.wallet,
+            self.currency,
+            self.xp,
+            self.activity,
+            self.statement,
+            self.detail,
+            self.performance,
+        ]
         try:
             self.currency_feed = CurrencyFeed(path.parent.name)
         except OSError:
             self.currency_feed = None
-        self.first = 0
-        self.ledger.c.bind("<MouseWheel>", self.scroll_readings)
-        self.elapsed = False
+        self.elapsed, self.intervals, self.step = False, False, 10
         self.view = SHORT
-        self.data = None
-        self.period_ex = {}
-        self.shortcut = RangeShortcut(root, self.toggle_range)
-        self.performance.c.bind("<ButtonPress-1>", self.press_performance)
-        self.performance.c.bind("<Double-Button-1>", lambda e: self.press_performance(e, double=True))
+        self.data = Board()
+        self.levels = Milestones()
+        self.gauge = Gauge()
+        self.shortcut = RangeShortcut(root, self.toggle_range, self.toggle_detail)
+        self.feed_key = None
+        self.next_read = self.next_xp = 0
+        self.error = False
         self.tick()
-
-    def scroll_readings(self, event):
-        if self.data and event.delta:
-            rows, _, report = self.data
-            self.first = max(0, min(len(rows)-4, self.first + (-1 if event.delta > 0 else 1)))
-            draw_ledger(self.ledger, rows, report["Today"], self.first)
-
-    def press_performance(self, event, double=False):
-        if 14 <= event.y <= 41 and 300 <= event.x <= 461:
-            self.performance.offset = None
-            self.view = SHORT if event.x < 382 else LONG
-            self.draw_metrics()
-        elif double:
-            self.reset()
-        else:
-            self.performance.start_drag(event)
 
     def toggle_range(self):
         self.view = LONG if self.view == SHORT else SHORT
-        self.draw_metrics()
+        draw_periods(self.performance, self.data, self.elapsed, self.view)
 
-    def draw_metrics(self, *, reserve=True):
-        if self.data:
-            report = self.data[2]
-            if reserve:
-                self.draw_reserve(datetime.now(), False)
-            draw_periods(self.performance, report, self.elapsed, self.view, self.shortcut.active,
-                         self.period_ex)
-
-    def draw_reserve(self, now, error):
-        rows, live, report = self.data or ([], None, {})
-        name = self.view[0]
-        draw_wallet(self.wallet, rows[0] if rows else None, live, now, error,
-                    report.get(name), name, self.elapsed)
+    def toggle_detail(self):
+        self.intervals = not self.intervals
+        draw_detail(self.detail, self.data, self.intervals, self.elapsed)
 
     def reset(self):
         for panel in self.panels:
             panel.move(panel.left, panel.top)
+
+    def choose_step(self, step):
+        self.intervals, self.step = True, step
+        self.refresh()
 
     def menu(self, event):
         menu = tk.Menu(
@@ -528,19 +624,29 @@ class Monitor:
             bg=BG,
             fg=LIGHT,
             activebackground=RULE,
-            activeforeground=GOLD,
+            activeforeground=DIV,
             font=("Segoe UI", 11),
         )
         menu.add_command(
-            label="Show long periods" if self.view == SHORT else "Show short periods",
-            accelerator=SHORTCUT if self.shortcut.active else "", command=self.toggle_range,
+            label="Short periods" if self.view == LONG else "Long periods",
+            accelerator=self.shortcut.keys.get(1, ""),
+            command=self.toggle_range,
         )
         menu.add_command(
-            label="Use foreground time" if self.elapsed else "Use elapsed time", command=self.toggle_time
+            label="Area efficiency" if self.intervals else f"{self.step} minute intervals",
+            accelerator=self.shortcut.keys.get(2, ""),
+            command=self.toggle_detail,
         )
+        sizes = tk.Menu(menu, tearoff=False, bg=BG, fg=LIGHT, activebackground=RULE, activeforeground=DIV)
+        for step in (5, 10, 15):
+            sizes.add_command(label=f"{step} minutes", command=lambda s=step: self.choose_step(s))
+        menu.add_cascade(label="Interval length", menu=sizes)
+        menu.add_command(
+            label="Use focused hours" if self.elapsed else "Use elapsed hours", command=self.toggle_time
+        )
+        menu.add_separator()
         menu.add_command(label="Reset positions", command=self.reset)
         menu.add_command(label="Refresh readings", command=self.refresh)
-        menu.add_separator()
         menu.add_command(label="Close overlays", command=self.root.destroy)
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -550,10 +656,10 @@ class Monitor:
 
     def toggle_time(self):
         self.elapsed = not self.elapsed
-        self.draw_metrics()
+        self.refresh()
 
     def refresh(self):
-        self.data = None
+        self.next_read = 0
 
     def tick(self):
         if self.owner:
@@ -562,27 +668,47 @@ class Monitor:
             if win32event.WaitForSingleObject(self.owner, 0) == 0:
                 self.root.destroy()
                 return
-        now = datetime.now()
-        error = False
-        reading = self.currency_feed.read() if self.currency_feed else {}
         try:
-            data = snapshot(self.path, now)
-            active = data[1] and reading.get("session") == data[1]["id"] and reading.get("state") != "ascan offline"
-            currency = reading.get("periods_ex", {}) if active else {}
-            if data != self.data or currency != self.period_ex:
-                self.period_ex = currency
-                if not self.data or data[0] != self.data[0]:
-                    self.first = 0
-                rows, live, report = self.data = data
-                draw_activity(self.activity, live, report["Session"])
-                self.draw_metrics(reserve=False)
-                draw_ledger(self.ledger, rows, report["Today"], self.first)
-        except (OSError, sqlite3.Error):
-            error = True
-        self.draw_reserve(now, error)
-        live = self.data[1] if self.data else None
-        draw_currency(self.currency, reading, now, live["id"] if live else None)
-        self.root.after(950, self.tick)
+            self.update()
+        except Exception:
+            logging.exception("Display retry")
+            self.error = True
+        self.root.after(970, self.tick)
+
+    def update(self):
+        now, t = datetime.now(), time.monotonic()
+        feed = self.currency_feed.read() if self.currency_feed else {}
+        feed_key = tuple(feed.get(k) for k in ("session", "last_read", "changed_at", "total"))
+        if t >= self.next_read or self.feed_key != feed_key:
+            self.feed_key = feed_key
+            try:
+                self.data = read_board(self.path, now, feed, self.levels.read(), self.step)
+                self.error = False
+            except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
+                if not self.error:
+                    logging.warning("Display retry: %s", exc)
+                self.error = True
+            self.next_read = t + 2.5
+            session = self.data.periods.get("Session", Row(""))
+            draw_statement(self.statement, session)
+            draw_activity(self.activity, self.data, self.elapsed)
+            draw_detail(self.detail, self.data, self.intervals, self.elapsed)
+            draw_periods(self.performance, self.data, self.elapsed, self.view)
+        live = self.data.live or {}
+        draw_wallet(self.wallet, self.data, now, self.error, self.elapsed)
+        reading = dict(feed, **self.data.wallet)
+        if self.data.warning or self.error:
+            reading["state"] = "Retrying" if self.error else self.data.warning
+        draw_currency(self.currency, reading, now, live.get("id"))
+        if t >= self.next_xp:
+            self.next_xp = t + 1.7
+            pct = None
+            if live.get("focus") == "foreground" and live.get("ended") is None:
+                try:
+                    pct = sample()
+                except Exception:
+                    logging.exception("XP strip unavailable")
+            draw_xp(self.xp, self.data, self.gauge.update(self.data.level, t, pct))
 
 
 def main():

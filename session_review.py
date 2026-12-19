@@ -543,12 +543,19 @@ def link_bag_changes(markers, movements):
 def earning_times(db, receipts, states, start, end, live, prices):
     """Partition each receipt into earlier observations and a residual at confirmation."""
     moves = inventory_value.for_session(db, receipts, states, start, end, live)
+    return partition_receipts(receipts, moves, start, end, prices)
+
+
+def partition_receipts(receipts, movements, start, end, prices):
+    """Use the same sightings in the live breakdown and the final review."""
+    moves = [dict(m) for m in movements if start <= m["t"] <= end
+             and (m["confirmed"] is None or m["confirmed"] <= end)]
     matched = Counter()
     for m in moves:
         matched[m["confirmed"], m["item"]] += m["delta"]
     previous = None
     for t, wallet, audit in receipts:
-        if t >= start and previous is not None:
+        if start <= t <= end and previous is not None:
             for name in sorted(previous.keys() | wallet.keys()):
                 n = wallet.get(name, 0) - previous.get(name, 0) - matched[t, name]
                 if n:

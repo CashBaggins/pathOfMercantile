@@ -203,34 +203,41 @@ def recent(folder, changes):
     path = (folder / "observations.sqlite3").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(path, uri=True, timeout=0.1)) as db:
         db.execute("BEGIN")
-        if "bag" not in {r[1] for r in db.execute("PRAGMA table_info(gold_states)")}:
-            return []
         db.row_factory = sqlite3.Row
-        moves = []
-        sessions = db.execute(
-            """SELECT * FROM gold_sessions WHERE seen>=? OR id=? ORDER BY start""",
-            (changes.starts["7 days"], changes.session[0]),
-        )
-        for row in sessions:
-            # Preserve boundaries and panel evidence without decoding screenshots.
-            states = list(
-                map(
-                    dict,
-                    db.execute(
-                        """
-                SELECT start AS a, stop AS b, focus, wallet_state AS wallet, area AS code,
-                       scene, panel, bag FROM gold_states WHERE session=? ORDER BY start""",
-                        (row["id"],),
-                    ),
-                )
+        return recent_in_snapshot(db, changes)
+
+
+def recent_in_snapshot(db, changes):
+    """Caller owns the read transaction shared with session time and gold."""
+    if not changes.session or not changes.receipts:
+        return []
+    if "bag" not in {r[1] for r in db.execute("PRAGMA table_info(gold_states)")}:
+        return []
+    moves = []
+    sessions = db.execute(
+        """SELECT * FROM gold_sessions WHERE seen>=? OR id=? ORDER BY start""",
+        (changes.starts["7 days"], changes.session[0]),
+    )
+    for row in sessions:
+        # Preserve boundaries and panel evidence without decoding screenshots.
+        states = list(
+            map(
+                dict,
+                db.execute(
+                    """
+            SELECT start AS a, stop AS b, focus, wallet_state AS wallet, area AS code,
+                   scene, panel, bag FROM gold_states WHERE session=? ORDER BY start""",
+                    (row["id"],),
+                ),
             )
-            if any(s["bag"] for s in states):
-                live = row["ended"] is None and row["id"] == changes.session[0]
-                end = max(row["seen"], changes.receipts[-1][0]) if live else row["seen"]
-                moves.extend(
-                    for_session(db, changes.receipts, states, row["start"], end, live)
-                )
-        return moves
+        )
+        if any(s["bag"] for s in states):
+            live = row["ended"] is None and row["id"] == changes.session[0]
+            end = max(row["seen"], changes.receipts[-1][0]) if live else row["seen"]
+            moves.extend(
+                for_session(db, changes.receipts, states, row["start"], end, live)
+            )
+    return moves
 
 
 def adjusted(wallet, moves, cutoff=None):
