@@ -9,6 +9,8 @@ Start with [the desktop and laptop runbook](ASCAN.md). For a read-only check of 
 
 [Passive wallet observation and private archive setup](GOLD.md) covers gold tracking and archive deployment from Windows PowerShell. After the initial database setup, run `python .\automation.py install` once from the desktop for [scheduled prices, backfill, sync and tested backups](GOLD.md#scheduled-archive).
 
+Before changing the overlay, read [Teleprompter design decisions](DESIGN.md) for the layout, the reasons behind the three tables, and links to the shared design guidance and visual examples.
+
 ## Path of Exile 2 crafting
 
 Open [crafting.html](crafting.html) in a browser for the offline crafting index. Press `/` to search by name, effect, equipment, or affix. Try `ring life prefix`, `remove suffix`, or `fire resistance armour`. Select a group to narrow the results. **Save JSON** exports every match across all pages.
