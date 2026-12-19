@@ -265,6 +265,7 @@ class ReviewTests(unittest.TestCase):
         moves = result["bag"]
         self.assertEqual([(b["delta"],b["after"]) for b in moves], [(None,2),(1,3),(-3,0)])
         self.assertEqual((moves[1]["scene"],moves[1]["t"]), ("Crypt",14))
+        self.assertEqual(moves[1]["interval"], "Interrupted")
         self.assertEqual(moves[2]["panel"], "Stash")
         self.assertEqual(result["currency"], [])
         self.assertEqual(result["opening"], result["closing"])
@@ -273,6 +274,27 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual([json.loads(r["bag"]) for r in rows if "bag" in r],
                          [pack(2,True),pack(3),pack(0,True)])
         self.assertIn("Bag changes",sr.write_review(self.db,self.root).read_text(encoding="utf-8"))
+
+    def test_bag_interval_keeps_the_observation_separate_from_a_mixed_route(self):
+        def read(t, n, stash=False):
+            self.tick(t, 100, bag=dict(counts={wealth.EX:n} if n else {}, stash=stash))
+        self.zone.code, self.zone.scene = "G4_1", "Beach"
+        read(10, 1)
+        self.tick(11)
+        read(12, 3)
+        self.zone.code, self.zone.scene = "G4_2", "Crypt"
+        self.tick(13)
+        self.zone.code, self.zone.scene = "G4_1", "Beach"
+        read(14, 4)
+        self.tick(14.5)
+        read(15, 4)
+        read(16, 0, True)
+        self.tick(17)
+        moves = self.result()["bag"]
+        self.assertEqual([m["interval"] for m in moves],
+                         ["First view", "Same area", "Mixed areas", "Panel open"])
+        self.assertEqual(moves[2]["scene"], "Beach")
+        self.assertEqual(moves[3]["lower"], 15)
 
     def test_bag_link_requires_one_matching_movement_and_no_stash_source(self):
         marker = dict(lower=11, observed=17, items={wealth.DIV:1})

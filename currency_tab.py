@@ -44,6 +44,7 @@ ANCHORS = ((376, 76, 513, 110), (380, 478, 513, 491), (164, 825, 727, 834),
            (2010, 77, 2210, 109), (1698, 777, 2530, 788))
 TAB = (20, 70, 867, 1010)
 PACK = (1690, 770, 2550, 1144)
+WALLET_FRAME = (TAB[0], TAB[1], PACK[2], PACK[3])
 
 
 def crop(array, box, origin=(0, 0)):
@@ -424,13 +425,27 @@ class ScreenSource:
                     if not stash:
                         self.status = "Bag"
             return None
-        tab, pack = grab(TAB), grab(PACK)
-        if clear(boxes):
-            reading = self.reader.read(tab, pack)
-            self.status = "Reading" if reading else "Check panels"
-            if reading is not None and not reading.warnings:
-                self.bag = dict(counts={k: n for k, n in reading.bag.items() if n}, stash=True)
-            return reading
+        # A deposit between two separate grabs could omit or duplicate a stack.
+        # One desktop copy, only while both panels are open. Convert just the two
+        # grids to RGB and discard the intervening pixels before recognition.
+        l, t, r, b = WALLET_FRAME
+        frame = np.asarray(self.screen.grab((l+left, t+top, r+left, b+top)))
+        if not clear(boxes):
+            return None
+
+        def panel(box):
+            return cv2.cvtColor(crop(frame, box, WALLET_FRAME), cv2.COLOR_BGRA2RGB)
+
+        if not self.reader.matches(panel(ANCHORS[3]), 3):
+            self.status = "Check panels"
+            return None
+        tab, pack = panel(TAB), panel(PACK)
+        del frame
+        reading = self.reader.read(tab, pack)
+        self.status = "Reading" if reading else "Check panels"
+        if reading is not None and not reading.warnings:
+            self.bag = dict(counts={k: n for k, n in reading.bag.items() if n}, stash=True)
+        return reading
 
 
 class BagTracker:

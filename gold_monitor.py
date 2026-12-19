@@ -392,7 +392,7 @@ def draw_activity(p, live, s):
         p.text(x + 214, y, duration(t), 17, AMBER if i == 3 and t > 0 else LIGHT, "e", MONO)
 
 
-def draw_periods(p, report, elapsed, view, shortcut_active):
+def draw_periods(p, report, elapsed, view, shortcut_active, currency=None):
     p.frame("PERFORMANCE")
     p.text(285, 27, SHORTCUT if shortcut_active else "Click to switch", 14, SUB, "e")
     for left, label, selected in [(300, "Short", view == SHORT), (382, "Long", view == LONG)]:
@@ -400,10 +400,11 @@ def draw_periods(p, report, elapsed, view, shortcut_active):
                              outline=BRONZE if selected else RULE)
         p.text(left + 39, 27, label, 15, GOLD if selected else SUB, "center", bold=selected)
     for x, label, anchor in [
-        (23, "PERIOD", "w"),
-        (241, "NET GOLD", "e"),
-        (348, "ELAPSED" if elapsed else "FOCUS", "e"),
-        (466, "GOLD / H", "e"),
+        (20, "PERIOD", "w"),
+        (187, "NET GOLD", "e"),
+        (276, "NET EX", "e"),
+        (372, "ELAPSED" if elapsed else "FOCUS", "e"),
+        (480, "GOLD / H", "e"),
     ]:
         p.text(x, 65, label, 14, SUB, anchor, bold=True)
     p.line(23, 79, p.w - 23, 79)
@@ -413,11 +414,13 @@ def draw_periods(p, report, elapsed, view, shortcut_active):
         t = s.elapsed if elapsed else s.foreground
         if i % 2 == 0:
             p.c.create_rectangle(15, y - 13, p.w - 15, y + 13, width=0, fill="#1f211d")
-        p.text(23, y, name, 17, LIGHT)
-        p.text(241, y, net_label(s), 18, delta_color(s.net), "e", MONO, True, fit=135)
-        p.text(348, y, duration(t) if t else "—", 17, SUB, "e", MONO, fit=98)
+        ex = (currency or {}).get(name)
+        p.text(20, y, name, 17, LIGHT)
+        p.text(187, y, net_label(s), 17, delta_color(s.net), "e", MONO, True, fit=90)
+        p.text(276, y, ex_change(ex).removesuffix(" Ex"), 17, delta_color(ex), "e", MONO, True, fit=81)
+        p.text(372, y, duration(t) if t else "—", 17, SUB, "e", MONO, fit=88)
         rate = s.per_hour(elapsed)
-        p.text(466, y, compact(rate) if rate is not None else "—", 17, LIGHT, "e", MONO, fit=108)
+        p.text(480, y, compact(rate) if rate is not None else "—", 17, LIGHT, "e", MONO, fit=100)
 
 
 def draw_ledger(p, rows, today, first=0):
@@ -474,6 +477,7 @@ class Monitor:
         self.elapsed = False
         self.view = SHORT
         self.data = None
+        self.period_ex = {}
         self.shortcut = RangeShortcut(root, self.toggle_range)
         self.performance.c.bind("<ButtonPress-1>", self.press_performance)
         self.performance.c.bind("<Double-Button-1>", lambda e: self.press_performance(e, double=True))
@@ -504,7 +508,8 @@ class Monitor:
             report = self.data[2]
             if reserve:
                 self.draw_reserve(datetime.now(), False)
-            draw_periods(self.performance, report, self.elapsed, self.view, self.shortcut.active)
+            draw_periods(self.performance, report, self.elapsed, self.view, self.shortcut.active,
+                         self.period_ex)
 
     def draw_reserve(self, now, error):
         rows, live, report = self.data or ([], None, {})
@@ -559,9 +564,13 @@ class Monitor:
                 return
         now = datetime.now()
         error = False
+        reading = self.currency_feed.read() if self.currency_feed else {}
         try:
             data = snapshot(self.path, now)
-            if data != self.data:
+            active = data[1] and reading.get("session") == data[1]["id"] and reading.get("state") != "ascan offline"
+            currency = reading.get("periods_ex", {}) if active else {}
+            if data != self.data or currency != self.period_ex:
+                self.period_ex = currency
                 if not self.data or data[0] != self.data[0]:
                     self.first = 0
                 rows, live, report = self.data = data
@@ -572,8 +581,7 @@ class Monitor:
             error = True
         self.draw_reserve(now, error)
         live = self.data[1] if self.data else None
-        draw_currency(self.currency, self.currency_feed.read() if self.currency_feed else {}, now,
-                      live["id"] if live else None)
+        draw_currency(self.currency, reading, now, live["id"] if live else None)
         self.root.after(950, self.tick)
 
 

@@ -981,9 +981,9 @@
         },
         Bag: {
           hint: D.bag.length
-            ? "Carried currency only. Opening counts set the baseline. Changes include transfers and spending. The area shows where the count was seen. Only a full wallet check updates wealth."
+            ? "Carried currency includes transfers and spending. The area shows where you opened the bag. The interval covers the time since the preceding clear view. Only a full wallet check updates wealth."
             : "No stable bag quantities recorded in this session.",
-          headers: ["Seen", "Where seen", "Item", "In bag", "Change", "Observation"],
+          headers: ["Seen", "Where seen", "Item", "In bag", "Change", "Interval", "Observation"],
           list: D.bag.map((r) => ({
             t: r.t,
             a: r.lower,
@@ -993,7 +993,8 @@
               r.item,
               num(r.after),
               r.delta == null ? "Opening" : signed(r.delta),
-              r.panel + (r.lower == null ? " · First view" : " · " + num(r.before) + " at " + time(r.lower)),
+              r.interval,
+              r.panel + (r.lower == null ? "" : " · " + num(r.before) + " at " + time(r.lower)),
             ],
           })),
         },
@@ -1017,7 +1018,7 @@
               if (m.lower) {
                 details.push(time(m.lower) + " → " + time(m.observed) + " · " + dur(m.observed - m.lower));
                 for (const b of m.bag_seen || [])
-                  details.push(b.item + " · earlier bag change at " + time(b.t) + " in " + b.scene);
+                  details.push(b.item + " · seen at " + time(b.t) + " in " + b.scene + " · " + b.interval);
                 for (const h of links)
                   details.push(
                     h.item +
@@ -1075,9 +1076,9 @@
         $("hint").textContent = v.hint;
         const row = el("tr", null, null, head);
         const cls = (i) =>
-          i === 5 || (mode === "Currency" && i === 4)
+          i === v.headers.length - 1 || (mode === "Currency" && i === 4)
             ? "detail"
-            : (mode === "Gold" || mode === "Currency") && [2, 3].includes(i)
+            : ((mode === "Gold" || mode === "Currency") && [2, 3].includes(i)) || (mode === "Bag" && [3, 4].includes(i))
               ? "num"
               : "";
         v.headers.forEach((h, i) => el("th", h, cls(i), row));
@@ -1125,7 +1126,7 @@
             "No matching records.",
             "note",
             el("td", null, null, el("tr", null, null, body)),
-          ).parentElement.colSpan = 6;
+          ).parentElement.colSpan = v.headers.length;
       }
       function show(next, group = "", scope = false, scroll = true) {
         mode = next;

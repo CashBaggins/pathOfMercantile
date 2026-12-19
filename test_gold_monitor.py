@@ -81,6 +81,7 @@ class PeriodWidgetTests(unittest.TestCase):
     def test_toggles_redraw_cached_snapshot_without_changing_rate_basis(self):
         m = monitor.Monitor.__new__(monitor.Monitor)
         m.view, m.elapsed = monitor.SHORT, False
+        m.period_ex = {}
         m.wallet, m.performance, m.shortcut = MagicMock(w=500, h=221), MagicMock(), SimpleNamespace(active=True)
         report = dict.fromkeys(monitor.SHORT + monitor.LONG, Period(readings=1))
         report["Today"] = Period(readings=3, up=15, down=-45)

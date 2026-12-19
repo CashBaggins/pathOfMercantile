@@ -171,12 +171,11 @@ class Period:
             self.areas[name] = self.areas.get(name, 0) + seconds
 
 
-def periods(db, now, session_id=None):
-    """Clip time to window boundaries. Count a wallet interval at its confirmation time."""
+def period_starts(now):
+    """Shared local day boundary and rolling windows for both wallet displays."""
     end = now.timestamp()
     today = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    starts = {
-        "Session": 0,
+    return {
         "30 min": end - 1800,
         "1 hour": end - 3600,
         "2 hours": end - 7200,
@@ -185,6 +184,12 @@ def periods(db, now, session_id=None):
         "7 days": end - 604800,
         "League": 0,
     }
+
+
+def periods(db, now, session_id=None):
+    """Clip time to window boundaries. Count a wallet interval at its confirmation time."""
+    end = now.timestamp()
+    starts = {"Session": 0, **period_starts(now)}
     result = {k: Period() for k in starts}
     if not session_id:
         row = db.execute("SELECT id FROM gold_sessions ORDER BY start DESC LIMIT 1").fetchone()

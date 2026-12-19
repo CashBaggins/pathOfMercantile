@@ -17,7 +17,7 @@ import ascan
 import arbitrage_opportunity as arb
 from ascan_settings import PROFILE, expected_pairs, read_json
 from balance_audit import audit_rows
-from currency_tab import (ANCHORS, BAG, BAG_EXCLUSIONS, FIXED, FLEX, PACK, BagTracker,
+from currency_tab import (ANCHORS, BAG, BAG_EXCLUSIONS, FIXED, FLEX, PACK, TAB, WALLET_FRAME, BagTracker,
                           BalanceSync, Reader, Reading, ScreenSource, crop)
 import wealth
 
@@ -491,6 +491,24 @@ class CurrencyTabTests(unittest.TestCase):
             self.assertFalse(new.observe(reading))
         self.assertEqual(len(wealth.report(self.root).history), 1)
 
+    def test_pickup_deposit_withdrawal_and_redeposit_change_wallet_once(self):
+        sync = BalanceSync(self.root)
+        def confirm(stash, bag):
+            reading = Reading({E:stash}, {E:bag}, ())
+            for _ in range(2):
+                self.assertFalse(sync.observe(reading))
+            return sync.observe(reading)
+
+        self.assertFalse(confirm(5, 0))
+        self.assertTrue(confirm(5, 2))
+        for stash, bag in ((7, 0), (4, 3), (6, 1), (7, 0)):
+            sync.observe(None)
+            self.assertFalse(confirm(stash, bag))
+            self.assertEqual(read_json(self.wallet)[E], 7)
+        self.assertEqual(len(wealth.report(self.root).history), 1)
+        self.assertEqual(sync.audit["stash"][E], 7)
+        self.assertEqual(sync.audit["bag"][E], 0)
+
     def test_repeat_checks_refresh_time_across_restart_without_inventing_balance_changes(self):
         path = self.root / "observations.sqlite3"
         import campaign_gold
@@ -539,6 +557,10 @@ class CurrencyTabTests(unittest.TestCase):
                 self.assertEqual(src.status, "Away")
                 screen.return_value.grab.assert_not_called()
             self.assertEqual(src.poll(), self.reader.from_image(self.frame))
+            grabs = [c.args[0] for c in screen.return_value.grab.call_args_list]
+            self.assertEqual(grabs.count(WALLET_FRAME), 1)
+            self.assertNotIn(TAB, grabs)
+            self.assertNotIn(PACK, grabs)
             self.assertEqual(src.status, "Reading")
             self.assertEqual(src.bag, dict(counts={}, stash=True))
             x,y,u,v = ANCHORS[1]
@@ -564,6 +586,7 @@ class CurrencyTabTests(unittest.TestCase):
             self.frame[y:v,x:u] = 0
             self.stack(BAG[8], D, 1)
             pointer.return_value = (1300,670)
+            screen.return_value.grab.reset_mock()
             sync = BalanceSync(self.root)
             from currency_status import CurrencyFeed
             feed = CurrencyFeed("test", buffer=bytearray(CurrencyFeed.SIZE))
@@ -573,6 +596,7 @@ class CurrencyTabTests(unittest.TestCase):
                 self.assertEqual(src.bag, dict(counts={D:1}, stash=False))
                 feed.publish(None, src.status, sync.last_read, bag=tracker.observe(src.bag))
             self.assertEqual(feed.fresh_bag(0), dict(counts={D:1}, stash=False))
+            self.assertNotIn(WALLET_FRAME, [c.args[0] for c in screen.return_value.grab.call_args_list])
             self.assertIsNone(sync.last_read)
             self.assertEqual(read_json(self.wallet), self.before)
             pointer.return_value = BAG[8]

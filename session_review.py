@@ -479,7 +479,12 @@ def currency(folder, start, end, warnings, states, evidence):
 def bag_movements(states):
     """Show what changed between two bag observations. Never infer income from a transfer."""
     previous = lower = None
+    zones = set()
+    interrupted = panel_open = False
     for s in states:
+        interrupted |= s["focus"] != "foreground"
+        zones.add((s["code"], s["scene"]))
+        panel_open |= bool(s["panel"])
         if not s.get("bag"):
             continue
         bag = json.loads(s["bag"])
@@ -487,14 +492,30 @@ def bag_movements(states):
         if not isinstance(counts, dict) or any(type(n) is not int or n <= 0 for n in counts.values()):
             raise ValueError("Invalid bag counts")
         panel = "Stash" if bag["stash"] else PANEL_NAMES.get(s["panel"], "Inventory")
+        # Keep where we SAW it separate from what occurred between the two views.
+        if previous is None:
+            interval = "First view"
+        elif interrupted:
+            interval = "Interrupted"
+        elif len(zones) > 1:
+            interval = "Mixed areas"
+        elif panel_open or bag["stash"]:
+            interval = "Panel open"
+        elif not s["code"] or not s["scene"]:
+            interval = "Unknown area"
+        else:
+            interval = "Same area"
         for item in sorted(counts.keys() | (previous or {}).keys()):
             before = previous.get(item, 0) if previous is not None else None
             after = counts.get(item, 0)
             if before != after:
                 yield dict(t=s["a"], lower=lower, panel=panel, scene=s["scene"] or s["code"] or "Unknown",
-                           item=item, before=before, after=after,
+                           interval=interval, item=item, before=before, after=after,
                            delta=None if before is None else after-before)
         previous, lower = counts, s["a"]
+        zones = {(s["code"], s["scene"])}
+        interrupted = False
+        panel_open = bool(s["panel"] or bag["stash"])
 
 
 def link_bag_changes(markers, movements):

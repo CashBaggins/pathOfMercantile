@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ascan_settings import read_json
+from gold_sessions import period_starts
 
 
 DIV, EX = "Divine Orb", "Exalted Orb"
@@ -102,10 +103,12 @@ def _counts(row):
 
 
 class _Changes:
-    """Keep only the opening wallet and the last two different holdings, even on long sessions."""
-    def __init__(self, session):
+    """Keep one quantity baseline per window and the last two different holdings."""
+    def __init__(self, session, now=None):
         self.session = session
         self.opening = self.previous = self.current = self.changed_at = None
+        self.starts = period_starts(now or datetime.now())
+        self.bases = {}
 
     def observe(self, row):
         # Price events can carry stale balances, especially historical replays.
@@ -120,6 +123,11 @@ class _Changes:
                 return
             if stamp <= start or self.opening is None:
                 self.opening = counts
+        # An event exactly at the cutoff belongs to this period, like a gold read.
+        # For windows older than the ledger, the first wallet is the baseline.
+        for name, start in self.starts.items():
+            if stamp < start or name not in self.bases:
+                self.bases[name] = counts
         if counts != self.current:
             self.previous, self.current = self.current, counts
             self.changed_at = stamp if self.previous is not None else None
@@ -139,7 +147,8 @@ class _Changes:
         return dict(SessionID=self.session[0] if self.session else None,
                     SessionStart=self.session[1] if self.session else None,
                     SessionEx=change(self.opening), ChangeEx=change(self.previous),
-                    ChangedAt=self.changed_at)
+                    ChangedAt=self.changed_at, PeriodStarts=self.starts,
+                    PeriodEx={name: change(base) for name, base in self.bases.items()})
 
 
 def recent(folder, *, changes=None):

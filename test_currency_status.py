@@ -41,6 +41,22 @@ class DisplayTest(unittest.TestCase):
         self.assertEqual(feed.read()["change_ex"], 1)
         self.assertEqual(feed.read()["changed_at"], start-50)
 
+    def test_performance_hides_periods_without_wallet_confirmation(self):
+        feed = CurrencyFeed("test", buffer=bytearray(CurrencyFeed.SIZE))
+        start = datetime.fromisoformat(STAMP).timestamp()
+        report = SimpleNamespace(mark=dict(PeriodEx={"30 min":0, "1 hour":2.5, "Today":None},
+            PeriodStarts={"30 min":start+1, "1 hour":start-1, "Today":start-60}))
+        feed.publish(report, "Watching", STAMP)
+        self.assertEqual(feed.read()["periods_ex"], {"1 hour":2.5, "Today":None})
+        feed.publish(report, "Checked", datetime.fromtimestamp(start+1).isoformat())
+        self.assertEqual(feed.read()["periods_ex"]["30 min"], 0)
+        p = Mock(w=500, h=208)
+        from gold_sessions import Period
+        monitor.draw_periods(p, dict.fromkeys(monitor.SHORT, Period()), False, monitor.SHORT,
+                             True, feed.read()["periods_ex"])
+        self.assertEqual([c.args[2] for c in p.text.call_args_list if c.args[0]==276],
+                         ["NET EX","0.00","+2.50","—","—"])
+
     def test_only_display_data_shared_and_stale_reader_is_visible(self):
         buf = bytearray(CurrencyFeed.SIZE)
         writer, reader = CurrencyFeed("x", buffer=buf), CurrencyFeed("x", buffer=buf)

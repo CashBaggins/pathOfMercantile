@@ -18,13 +18,17 @@ class CurrencyFeed:
         mark = report.mark if report else {}
         read_at = datetime.fromisoformat(last_read).timestamp() if last_read else None
         # Don't report a flat session while we're still waiting for its first confirmation.
-        confirmed = max(read_at or 0, mark.get("ChangedAt") or 0) >= (mark.get("SessionStart") or 0)
+        through = max(read_at or 0, mark.get("ChangedAt") or 0)
+        confirmed = through >= (mark.get("SessionStart") or 0)
+        # A market refresh alone cannot establish a flat wallet for a period.
+        periods = {name: value for name, value in mark.get("PeriodEx", {}).items()
+                   if through and through >= mark["PeriodStarts"][name]}
         data = dict(heartbeat=time.monotonic(), state=state, total=mark.get("TotalDiv"),
                     total_ex=mark.get("TotalEx"), session=mark.get("SessionID"),
                     session_ex=mark.get("SessionEx") if confirmed else None, change_ex=mark.get("ChangeEx"),
                     changed_at=mark.get("ChangedAt"),
                     priced=mark.get("Priced"), held=mark.get("Held"),
-                    last_read=read_at, bag=bag)
+                    last_read=read_at, bag=bag, periods_ex=periods)
         payload = json.dumps(data, allow_nan=False).encode("ascii")
         self.buffer[:] = payload.ljust(self.SIZE, b"\0")
 

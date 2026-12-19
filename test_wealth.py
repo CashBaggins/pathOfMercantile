@@ -162,6 +162,29 @@ class WealthTests(unittest.TestCase):
         self.assertAlmostEqual(view.mark["ChangeEx"], 5)
         self.assertEqual(view.mark["ChangedAt"], stamp.timestamp())
 
+    def test_net_ex_by_period_uses_confirmed_units_at_one_price(self):
+        now = datetime(2026, 12, 19, 1, 30)
+        changes = wealth._Changes(None, now)
+        def record(minutes_ago, n, kind="Inventory"):
+            t = datetime.fromtimestamp(now.timestamp()-60*minutes_ago, timezone.utc)
+            changes.observe(dict(Timestamp=t.isoformat(), Event=kind, **{C:str(n)}))
+        record(150, 4, "Reference")
+        record(100, 6)
+        record(75, 9)
+        record(45, 7)
+        record(30, 10)
+        for kind in ("Scan", "Replay", "Refresh"):
+            record(3, 999, kind)
+        periods = changes.totals({C:10}, self.prices)["PeriodEx"]
+        self.assertAlmostEqual(periods["30 min"], 30)
+        self.assertAlmostEqual(periods["1 hour"], 10)
+        self.assertAlmostEqual(periods["Today"], 40)
+        self.assertAlmostEqual(periods["2 hours"], 60)
+        self.assertAlmostEqual(periods["League"], 60)
+        self.assertNotIn("Lifetime", periods)
+        self.assertIsNone(changes.totals({C:10}, {E:.01})["PeriodEx"]["1 hour"])
+        self.assertAlmostEqual(changes.totals({C:10}, {E:.01,C:.02})["PeriodEx"]["1 hour"], 2)
+
     def test_change_ignores_replays_and_hides_unpriced_movements(self):
         diff = wealth._Changes(("s", 1, None))
         def record(kind, n, other):
