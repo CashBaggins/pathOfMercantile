@@ -5,6 +5,7 @@ The reader never sends input. Only a pair of visible panels can produce a balanc
 from collections import Counter
 from contextlib import closing
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import blake2b
@@ -299,6 +300,15 @@ class Reader:
     def read(self, tab, pack):
         if not all(self.matches(crop(tab, box, TAB), i) for i, box in enumerate(ANCHORS[:3])):
             return None
+        return self._scan(pack, tab)
+
+    def read_bag(self, pack):
+        """A clear bag may be empty. An uncertain bag is never a zero balance."""
+        result = self._scan(pack)
+        if result is not None and not result.warnings:
+            return {name: n for name, n in result.bag.items() if n}
+
+    def _scan(self, pack, tab=None):
         if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
             return None
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
@@ -331,10 +341,11 @@ class Reader:
                 warnings.append(f"{location} ({fixed or name or 'unknown stack'})")
                 diagnostics.append(f"{location} icon={digest.hex()[:12]} match={score:.3f} count={count}")
 
-        for name, pos in FIXED.items():
-            visit(tab, TAB, "Tab", pos, stash, name)
-        for i, pos in enumerate(FLEX):
-            visit(tab, TAB, f"Extra {i+1}", pos, stash)
+        if tab is not None:
+            for name, pos in FIXED.items():
+                visit(tab, TAB, "Tab", pos, stash, name)
+            for i, pos in enumerate(FLEX):
+                visit(tab, TAB, f"Extra {i+1}", pos, stash)
         for i, pos in enumerate(BAG):
             visit(pack, PACK, f"Bag R{i//12+1} C{i%12+1}", pos, bag)
         return Reading({k: stash[k] for k in self.icons}, {k: bag[k] for k in self.icons},
@@ -354,10 +365,12 @@ class ScreenSource:
         self.reader = Reader()
         self.screen = mss.mss()
         self.status = "Watching"
+        self.bag = None
 
     def poll(self):
         import win32api
         import win32gui as win
+        self.bag = None
         hwnd = win.GetForegroundWindow()
         if not hwnd or win.GetWindowText(hwnd) != "Path of Exile 2":
             self.status = "Away"
@@ -372,12 +385,12 @@ class ScreenSource:
             frame = self.screen.grab((l+left, t+top, r+left, b+top))
             return cv2.cvtColor(np.asarray(frame), cv2.COLOR_BGRA2RGB)
 
-        def clear():
+        def clear(boxes):
             if win.GetForegroundWindow() != hwnd:
                 self.status = "Away"
                 return False
             x, y = win32api.GetCursorPos()
-            for l, t, r, b in (TAB, PACK):
+            for l, t, r, b in boxes:
                 if l <= x-left <= r and t <= y-top <= b:
                     self.status = "Move cursor"
                     return False
@@ -389,19 +402,74 @@ class ScreenSource:
             return True
 
         self.status = "Watching"
-        if not self.reader.matches(grab(ANCHORS[0]), 0) or not clear():
-            return None
-        if not self.reader.matches(grab(ANCHORS[1]), 1):
-            self.status = "Check tab"
-            return None
+        # Do not capture the grid while the inventory is closed. An inventory
+        # alone may supply session evidence, never a Reading to BalanceSync.
         if not self.reader.matches(grab(ANCHORS[3]), 3):
-            self.status = "Open inventory"
+            if self.reader.matches(grab(ANCHORS[0]), 0):
+                self.status = "Open inventory"
+            return None
+        stash = self.reader.matches(grab(ANCHORS[0]), 0)
+        boxes = (TAB, PACK) if stash else (PACK,)
+        if not clear(boxes):
+            return None
+        if not stash or not self.reader.matches(grab(ANCHORS[1]), 1):
+            self.status = "Check tab" if stash else "Bag unclear"
+            pack = grab(PACK)
+            if (clear(boxes) and self.reader.matches(grab(ANCHORS[3]), 3)
+                    and self.reader.matches(grab(ANCHORS[0]), 0) == stash):
+                counts = self.reader.read_bag(pack)
+                if counts is not None:
+                    self.bag = dict(counts=counts, stash=stash)
+                    if not stash:
+                        self.status = "Bag"
             return None
         tab, pack = grab(TAB), grab(PACK)
-        if clear():
+        if clear(boxes):
             reading = self.reader.read(tab, pack)
             self.status = "Reading" if reading else "Check panels"
+            if reading is not None and not reading.warnings:
+                self.bag = dict(counts={k: n for k, n in reading.bag.items() if n}, stash=True)
             return reading
+
+
+class BagTracker:
+    """Confirm carried quantities independently from the stash and wallet clock."""
+
+    def __init__(self):
+        self.candidate = self.previous = None
+        self.last = self.matches = 0
+        self.status = "Bag checked"
+
+    def observe(self, view):
+        now = time.monotonic()
+        if view is None or view != self.candidate or now - self.last > 1.5:
+            self.matches = 0
+            self.candidate = view
+        self.last = now
+        if view is None:
+            return None
+        self.matches += 1
+        if self.matches < 3:
+            self.status = f"Bag {self.matches}/3"
+            return None
+        if self.matches == 3:
+            counts = view["counts"]
+            self.status = "Bag checked"
+            if self.previous is not None and not view["stash"]:
+                changes = {k: counts.get(k, 0) - self.previous.get(k, 0)
+                           for k in sorted(counts.keys() | self.previous.keys())
+                           if counts.get(k) != self.previous.get(k)}
+                if len(changes) == 1:
+                    name, delta = next(iter(changes.items()))
+                    short = name.removesuffix(" Orb").removeprefix("Orb of ")
+                    self.status = f"Bag {delta:+} {short}"
+                elif changes:
+                    self.status = f"Bag · {len(changes)} changes"
+                if changes:
+                    print("Bag change", datetime.now().strftime("%H:%M:%S"),
+                          ", ".join(f"{v:+} {k}" for k, v in changes.items()), flush=True)
+            self.previous = counts
+        return view
 
 
 class BalanceSync:

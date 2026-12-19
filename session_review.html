@@ -435,7 +435,8 @@
         </div>
         <nav aria-label="Review type">
           <button data-mode="Gold">Gold changes</button><button data-mode="Visits">Focus &amp; zones</button
-          ><button data-mode="Screens">Screen evidence</button><button data-mode="Currency">Currency</button>
+          ><button data-mode="Screens">Screen evidence</button><button data-mode="Bag">Bag changes</button>
+          <button data-mode="Currency">Currency</button>
         </nav>
         <p class="note" id="hint"></p>
         <div class="tools">
@@ -978,6 +979,24 @@
             ],
           })),
         },
+        Bag: {
+          hint: D.bag.length
+            ? "Carried currency only. Opening counts set the baseline. Changes include transfers and spending. The area shows where the count was seen. Only a full wallet check updates wealth."
+            : "No stable bag quantities recorded in this session.",
+          headers: ["Seen", "Where seen", "Item", "In bag", "Change", "Observation"],
+          list: D.bag.map((r) => ({
+            t: r.t,
+            a: r.lower,
+            group: r.delta == null ? "Opening" : r.delta > 0 ? "Added" : "Removed",
+            columns: [
+              r.scene,
+              r.item,
+              num(r.after),
+              r.delta == null ? "Opening" : signed(r.delta),
+              r.panel + (r.lower == null ? " · First view" : " · " + num(r.before) + " at " + time(r.lower)),
+            ],
+          })),
+        },
         Currency: {
           hint: "Recorded Div uses prices at the time. Closing Div uses a single set of rates. Quantity changes compare adjacent records. An item seen earlier is counted only at sync.",
           headers: ["Logged", "Event", "Recorded Div", "Closing Div", "Quantities", "Observation window"],
@@ -997,6 +1016,8 @@
               }
               if (m.lower) {
                 details.push(time(m.lower) + " → " + time(m.observed) + " · " + dur(m.observed - m.lower));
+                for (const b of m.bag_seen || [])
+                  details.push(b.item + " · earlier bag change at " + time(b.t) + " in " + b.scene);
                 for (const h of links)
                   details.push(
                     h.item +

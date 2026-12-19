@@ -13,6 +13,22 @@ STAMP = "2026-12-19T05:01:49+00:00"
 
 
 class DisplayTest(unittest.TestCase):
+    def test_bag_is_scoped_to_current_opening_and_does_not_advance_wallet_time(self):
+        buf = bytearray(CurrencyFeed.SIZE)
+        writer, reader = CurrencyFeed("x", buffer=buf), CurrencyFeed("x", buffer=buf)
+        bag = dict(counts={"Divine Orb":1}, stash=False)
+        with patch("currency_status.time.monotonic", return_value=100):
+            writer.publish(REPORT, "Bag +1 Divine", STAMP, bag=bag)
+            self.assertEqual(reader.fresh_bag(99), bag)
+            self.assertIsNone(reader.fresh_bag(101))
+            self.assertEqual(reader.read()["last_read"], datetime.fromisoformat(STAMP).timestamp())
+        with patch("currency_status.time.monotonic", return_value=102):
+            self.assertIsNone(reader.fresh_bag(99))
+            writer.publish(REPORT, "Bag checked", STAMP, bag=dict(counts={}, stash=False))
+            self.assertEqual(reader.fresh_bag(101)["counts"], {})
+            writer.publish(REPORT, "Away", STAMP)
+            self.assertIsNone(reader.fresh_bag(101))
+
     def test_new_session_waits_for_a_clear_read_without_erasing_last_change(self):
         feed = CurrencyFeed("test", buffer=bytearray(CurrencyFeed.SIZE))
         start = datetime.fromisoformat(STAMP).timestamp()

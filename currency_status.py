@@ -7,14 +7,14 @@ from datetime import datetime
 
 class CurrencyFeed:
     """ascan publishes its existing valuation. The teleprompter never runs OCR or prices items."""
-    SIZE = 1024
+    SIZE = 4096
 
     def __init__(self, league, *, buffer=None):
         self.buffer = buffer if buffer is not None else mmap.mmap(
-            -1, self.SIZE, tagname=rf"Local\ascan-currency-v1-{league}")
+            -1, self.SIZE, tagname=rf"Local\ascan-currency-v2-{league}")
         self.previous = {}
 
-    def publish(self, report, state, last_read):
+    def publish(self, report, state, last_read, *, bag=None):
         mark = report.mark if report else {}
         read_at = datetime.fromisoformat(last_read).timestamp() if last_read else None
         # Don't report a flat session while we're still waiting for its first confirmation.
@@ -24,7 +24,7 @@ class CurrencyFeed:
                     session_ex=mark.get("SessionEx") if confirmed else None, change_ex=mark.get("ChangeEx"),
                     changed_at=mark.get("ChangedAt"),
                     priced=mark.get("Priced"), held=mark.get("Held"),
-                    last_read=read_at)
+                    last_read=read_at, bag=bag)
         payload = json.dumps(data, allow_nan=False).encode("ascii")
         self.buffer[:] = payload.ljust(self.SIZE, b"\0")
 
@@ -41,3 +41,15 @@ class CurrencyFeed:
         if not self.previous or time.monotonic() - self.previous["heartbeat"] > 5:
             return dict(self.previous, state="ascan offline")
         return self.previous
+
+    def fresh_bag(self, visible_since):
+        """Use only a recent, confirmed observation from this inventory opening."""
+        sample = self.read()
+        heartbeat = sample.get("heartbeat", 0)
+        if heartbeat < visible_since or not 0 <= time.monotonic() - heartbeat <= 1.25:
+            return None
+        bag = sample.get("bag")
+        if (isinstance(bag, dict) and type(bag.get("stash")) is bool
+                and isinstance(bag.get("counts"), dict)
+                and all(k and type(v) is int and v > 0 for k,v in bag["counts"].items())):
+            return bag

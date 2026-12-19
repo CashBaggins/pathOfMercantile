@@ -330,7 +330,7 @@ def ex_change(n):
 def draw_currency(p, reading, now, session=None):
     p.frame("CURRENCY TAB")
     state = reading.get("state", "ascan offline")
-    color = MINT if state.startswith(("Reading", "Saved", "Checked")) else {
+    color = MINT if state.startswith(("Reading", "Saved", "Checked", "Bag +", "Bag -", "Bag checked", "Bag ·")) else {
         "Away": SUB, "Watching": GOLD, "ascan offline": RED, "Reader offline": RED
     }.get(state, AMBER)
     if reading.get("held") is not None:

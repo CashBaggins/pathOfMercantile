@@ -133,7 +133,7 @@ class ReviewTests(unittest.TestCase):
         )
         self.ledger = gold.Ledger(self.db, self.session.id)
 
-    def tick(self, t, balance=None, *, focus="foreground", panel=None, counter=None):
+    def tick(self, t, balance=None, *, focus="foreground", panel=None, counter=None, bag=None):
         zone = self.zone
         with redirect_stdout(io.StringIO()):
             if focus != "foreground":
@@ -153,6 +153,7 @@ class ReviewTests(unittest.TestCase):
             balance is not None,
             panel=panel,
             map_gold=counter,
+            bag=bag,
         )
 
     def result(self):
@@ -236,6 +237,7 @@ class ReviewTests(unittest.TestCase):
         self.session.finish()
         self.db.execute("ALTER TABLE gold_states DROP COLUMN panel")
         self.db.execute("ALTER TABLE gold_states DROP COLUMN map_gold")
+        self.db.execute("ALTER TABLE gold_states DROP COLUMN bag")
         self.db.commit()
         before = list(records(self.root, "demo"))
         self.db.execute("PRAGMA query_only=1")
@@ -245,6 +247,43 @@ class ReviewTests(unittest.TestCase):
         gold.initialize(self.db)
         gold.initialize(self.db)
         self.assertEqual(before, list(records(self.root, "demo")))
+
+    def test_bag_views_show_zone_and_transfers_without_creating_wealth_events(self):
+        def pack(n, stash=False):
+            return dict(counts={wealth.EX:n} if n else {}, stash=stash)
+        self.tick(10, 100, bag=pack(2, True))
+        self.tick(11, 100, bag=pack(2, True))
+        self.tick(12, 100, focus="background", bag=pack(40))
+        self.tick(13, bag=pack(12))
+        self.zone.scene = "Crypt"
+        self.tick(14, 100, bag=pack(3))
+        self.tick(15, 100, bag=pack(3))
+        self.zone.scene = "Home"
+        self.tick(16, 100, bag=pack(0, True))
+        self.tick(17, 100)
+        result = self.result()
+        moves = result["bag"]
+        self.assertEqual([(b["delta"],b["after"]) for b in moves], [(None,2),(1,3),(-3,0)])
+        self.assertEqual((moves[1]["scene"],moves[1]["t"]), ("Crypt",14))
+        self.assertEqual(moves[2]["panel"], "Stash")
+        self.assertEqual(result["currency"], [])
+        self.assertEqual(result["opening"], result["closing"])
+        self.assertFalse(wealth.ledger(self.root).exists())
+        rows = [json.loads(p[-1]) for p in records(self.root,"demo") if p[1]=="state"]
+        self.assertEqual([json.loads(r["bag"]) for r in rows if "bag" in r],
+                         [pack(2,True),pack(3),pack(0,True)])
+        self.assertIn("Bag changes",sr.write_review(self.db,self.root).read_text(encoding="utf-8"))
+
+    def test_bag_link_requires_one_matching_movement_and_no_stash_source(self):
+        marker = dict(lower=11, observed=17, items={wealth.DIV:1})
+        move = dict(t=13, panel="Inventory", item=wealth.DIV, delta=1)
+        for candidates in ([move,move], [dict(move, t=10)], [dict(move, delta=2)],
+                           [dict(move, panel="Stash")], [dict(move, delta=None)]):
+            sr.link_bag_changes([marker],candidates)
+            self.assertNotIn("bag_seen",marker)
+        sr.link_bag_changes([marker],[move])
+        self.assertEqual(marker["bag_seen"], [move])
+        self.assertEqual(marker["items"], {wealth.DIV:1})
 
     def test_exact_trade_evidence_conflicts_and_review(self):
         self.tick(10, 100)

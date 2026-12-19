@@ -177,7 +177,13 @@ def observe(db, session, stop=None):
     from PIL import Image
     from ascan import league_clock
     from ascan_settings import read_json
+    from currency_status import CurrencyFeed
     from session import desktop_stop, signaled
+    bag_feed = visible_since = visible_zone = None
+    try:
+        bag_feed = CurrencyFeed(PROFILE.name)
+    except OSError as exc:
+        print(f"Bag evidence unavailable. Gold tracking continues. {exc}", flush=True)
     try:
         from activity_reader import Probe, signatures
         signatures()
@@ -217,6 +223,7 @@ def observe(db, session, stop=None):
             now = time.time()
             if now - last_tick > 3:
                 ledger.interrupt()
+                visible_since = None
             last_tick = now
             if game and win32event.WaitForSingleObject(game, 0) == 0:
                 print("PoE closed. Ending session.")
@@ -300,8 +307,19 @@ def observe(db, session, stop=None):
                     ledger.interrupt()
                     if probe:
                         probe.reset()
+                bag = None
+                if visibility != "visible" or focus != "foreground":
+                    visible_since = None
+                elif bag_feed is not None:
+                    if visible_since is None or visible_zone != context.revision:
+                        visible_since, visible_zone = time.monotonic(), context.revision
+                    try:
+                        bag = bag_feed.fresh_bag(visible_since)
+                    except Exception as exc:
+                        print(f"Bag feed paused. Gold tracking continues. {exc}", flush=True)
+                        bag_feed = None
                 session.update(time.time(), focus, visibility, context, confirmed,
-                               panel=panel, map_gold=map_gold)
+                               panel=panel, map_gold=map_gold, bag=bag)
                 time.sleep(delay)
 
 

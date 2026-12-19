@@ -53,7 +53,7 @@ def timeline(rows, start, end):
                 panel = "map"
             if panel == "map":
                 number = row.get("map_gold")
-        yield dict(
+        span = dict(
             a=a,
             b=b,
             focus=row["focus"],
@@ -64,6 +64,9 @@ def timeline(rows, start, end):
             panel=panel,
             number=number,
         )
+        if row.get("bag") and span["focus"] == "foreground" and span["wallet"] == "visible":
+            span["bag"] = row["bag"]
+        yield span
     if end > cursor:
         yield gap(cursor, end)
 
@@ -473,6 +476,39 @@ def currency(folder, start, end, warnings, states, evidence):
     return markers
 
 
+def bag_movements(states):
+    """Show what changed between two bag observations. Never infer income from a transfer."""
+    previous = lower = None
+    for s in states:
+        if not s.get("bag"):
+            continue
+        bag = json.loads(s["bag"])
+        counts = bag["counts"]
+        if not isinstance(counts, dict) or any(type(n) is not int or n <= 0 for n in counts.values()):
+            raise ValueError("Invalid bag counts")
+        panel = "Stash" if bag["stash"] else PANEL_NAMES.get(s["panel"], "Inventory")
+        for item in sorted(counts.keys() | (previous or {}).keys()):
+            before = previous.get(item, 0) if previous is not None else None
+            after = counts.get(item, 0)
+            if before != after:
+                yield dict(t=s["a"], lower=lower, panel=panel, scene=s["scene"] or s["code"] or "Unknown",
+                           item=item, before=before, after=after,
+                           delta=None if before is None else after-before)
+        previous, lower = counts, s["a"]
+
+
+def link_bag_changes(markers, movements):
+    """Annotate only an exact, unique movement in the existing reconciliation interval."""
+    for m in markers:
+        if "lower" not in m:
+            continue
+        for item, delta in m["items"].items():
+            candidates = [b for b in movements if b["item"] == item and b["delta"] is not None
+                          and m["lower"] < b["t"] < m["observed"]]
+            if len(candidates) == 1 and candidates[0]["delta"] == delta and candidates[0]["panel"] == "Inventory":
+                m.setdefault("bag_seen", []).append(candidates[0])
+
+
 def review(db, folder, session_id=None):
     cur = db.cursor()
     cur.row_factory = sqlite3.Row
@@ -515,6 +551,12 @@ def review(db, folder, session_id=None):
         warnings.append(
             "Some recording sightings had no unique match. No quantities were added."
         )
+    try:
+        movements = list(bag_movements(states))
+        link_bag_changes(markers, movements)
+    except BAD_DATA:
+        movements = []
+        warnings.append("Bag observations incomplete. Wallet totals are unaffected.")
     checks = []
     if cur.execute(
         "SELECT 1 FROM sqlite_master WHERE name='currency_checks'"
@@ -556,6 +598,7 @@ def review(db, folder, session_id=None):
         visits=visits,
         changes=changes,
         currency=markers,
+        bag=movements,
         checks=checks,
         warnings=warnings,
         opening=opening,

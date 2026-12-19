@@ -17,7 +17,8 @@ import ascan
 import arbitrage_opportunity as arb
 from ascan_settings import PROFILE, expected_pairs, read_json
 from balance_audit import audit_rows
-from currency_tab import ANCHORS, BAG, BAG_EXCLUSIONS, FIXED, FLEX, BalanceSync, Reader, Reading, ScreenSource
+from currency_tab import (ANCHORS, BAG, BAG_EXCLUSIONS, FIXED, FLEX, PACK, BagTracker,
+                          BalanceSync, Reader, Reading, ScreenSource, crop)
 import wealth
 
 
@@ -185,6 +186,39 @@ class CurrencyTabTests(unittest.TestCase):
         self.stack(FIXED[E], E, 555, gap=0)
         reading = self.reader.from_image(self.frame)
         self.assertEqual((reading.bag[A], reading.stash[E], reading.warnings), (999, 555, ()))
+
+    def test_bag_alone_requires_clear_stacks_and_a_stable_visit(self):
+        tracker = BagTracker()
+        pack = crop(self.frame, PACK)
+        self.assertEqual(self.reader.read_bag(pack), {})
+        self.stack(BAG[8], E, 2)
+        self.stack(BAG[21], E, 3)
+        self.excluded_stack(BAG[22], "Greater Essence of the Mind")
+        view = dict(counts=self.reader.read_bag(pack), stash=False)
+        self.assertEqual(view["counts"], {E:5})
+        for sample in (view, view, None, view, view):
+            self.assertIsNone(tracker.observe(sample))
+        self.assertEqual(tracker.observe(view), view)
+        self.assertEqual(tracker.status, "Bag checked")
+        x, y = BAG[8]
+        self.frame[y:y+27,x:x+68] = 28
+        self.assertIsNone(self.reader.read_bag(pack))
+        self.stack(BAG[8], E, 4)
+        changed = dict(counts=self.reader.read_bag(pack), stash=False)
+        with patch("currency_tab.time.monotonic", side_effect=[10,10.12,14,14.12,14.24,14.36]):
+            for _ in range(4):
+                self.assertIsNone(tracker.observe(changed))
+            with patch("builtins.print") as log:
+                self.assertEqual(tracker.observe(changed), changed)
+                self.assertEqual(tracker.observe(changed), changed)
+                log.assert_called_once()
+        self.assertEqual(tracker.status, "Bag +2 Exalted")
+        self.assertEqual(read_json(self.wallet), self.before)
+        self.assertFalse(wealth.ledger(self.root).exists())
+        self.assertIsNone(tracker.observe(dict(changed, stash=True)))
+        x,y,u,v = ANCHORS[4]
+        self.frame[y:v,x:u] = 0
+        self.assertIsNone(self.reader.read_bag(pack))
 
     def test_partially_covered_zero_does_not_turn_twenty_into_two(self):
         x, y = BAG[0]
@@ -506,6 +540,13 @@ class CurrencyTabTests(unittest.TestCase):
                 screen.return_value.grab.assert_not_called()
             self.assertEqual(src.poll(), self.reader.from_image(self.frame))
             self.assertEqual(src.status, "Reading")
+            self.assertEqual(src.bag, dict(counts={}, stash=True))
+            x,y,u,v = ANCHORS[1]
+            self.frame[y:v,x:u] = 0
+            self.assertIsNone(src.poll())
+            self.assertEqual(src.status, "Check tab")
+            self.assertEqual(src.bag, dict(counts={}, stash=True))
+            self.frame[y:v,x:u] = self.reader.anchors[1]
             owner.return_value = 13
             self.assertIsNone(src.poll())
             self.assertEqual(src.status, "Covered")
@@ -517,7 +558,27 @@ class CurrencyTabTests(unittest.TestCase):
             self.assertIsNotNone(src.poll())
             pointer.return_value = BAG[4]
             self.assertIsNone(src.poll())
+            self.assertIsNone(src.bag)
             self.assertEqual(src.status, "Move cursor")
+            x,y,u,v = ANCHORS[0]
+            self.frame[y:v,x:u] = 0
+            self.stack(BAG[8], D, 1)
+            pointer.return_value = (1300,670)
+            sync = BalanceSync(self.root)
+            for _ in range(4):
+                self.assertFalse(sync.observe(src.poll()))
+                self.assertEqual(src.bag, dict(counts={D:1}, stash=False))
+            self.assertIsNone(sync.last_read)
+            self.assertEqual(read_json(self.wallet), self.before)
+            pointer.return_value = BAG[8]
+            self.assertIsNone(src.poll())
+            self.assertIsNone(src.bag)
+            self.assertEqual(src.status, "Move cursor")
+            pointer.return_value = (1300,670)
+            owner.return_value = 13
+            self.assertIsNone(src.poll())
+            self.assertIsNone(src.bag)
+            self.assertEqual(src.status, "Covered")
 
     def test_hold_ambiguous_blank_and_manual_mode(self):
         x,y = FIXED[A]

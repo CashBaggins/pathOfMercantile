@@ -557,7 +557,8 @@ class WealthTrackerWindow(tk.Toplevel):
         except OSError as exc:
             print(f"Currency status display unavailable. {exc}", flush=True)
         try:
-            from currency_tab import BalanceSync, ScreenSource
+            from currency_tab import BagTracker, BalanceSync, ScreenSource
+            self.bag_tracker = BagTracker()
             self.sync = BalanceSync(PROFILE)
             self.source = ScreenSource()
         except Exception as exc:
@@ -568,21 +569,31 @@ class WealthTrackerWindow(tk.Toplevel):
 
     def poll_reader(self):
         previous_stamp = self.sync.last_read
+        bag = None
+        delay = 750
         try:
             paused = self.audit_window is not None and self.audit_window.winfo_exists()
             reading = None if paused else self.source.poll()
             saved = self.sync.observe(reading)
+            bag = self.bag_tracker.observe(None if paused else self.source.bag)
             if saved:
                 print("Updated wallet from currency tab and inventory.", flush=True)
                 self.update_wealth_display()
                 if self.on_balance_change:
                     self.after(400, self.on_balance_change)
             status = "Audit open" if paused else self.sync.display_status(self.source.status)
+            if not paused and self.source.status == "Bag":
+                status = self.bag_tracker.status
+                delay = 350 if bag is not None else 110
+            elif not paused and self.source.status in ("Watching", "Bag unclear"):
+                delay = 250
             if self.sync.matches == 3 and (self.sync.pending or not saved):
                 print(f"Currency tab {status} {datetime.now():%H:%M:%S}."
                       f" {', '.join(self.sync.audit['warnings'][:4])}", flush=True)
         except Exception as exc:
             self.sync.observe(None)
+            self.bag_tracker.observe(None)
+            bag = None
             status = "Reader retrying"
             if self.reader_status != status:
                 print(f"Currency reader paused. {exc}", flush=True)
@@ -592,10 +603,10 @@ class WealthTrackerWindow(tk.Toplevel):
                 self.redraw()
         if self.currency_feed:
             try:
-                self.currency_feed.publish(self.report, status, self.sync.last_read)
+                self.currency_feed.publish(self.report, status, self.sync.last_read, bag=bag)
             except (OSError, ValueError, TypeError) as exc:
                 print(f"Currency status display paused. {exc}", flush=True)
-        self.after(750, self.poll_reader)
+        self.after(delay, self.poll_reader)
 
     def open_audit(self):
         if not self.sync:
