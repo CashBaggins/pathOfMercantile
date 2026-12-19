@@ -1,5 +1,9 @@
 import pandas as pd
+import wealth
+from ascan_settings import get_settings, read_json, verify_league, expected_pairs, matches_run
 import math
+from fractions import Fraction
+from itertools import permutations
 import collections
 import sys
 import json
@@ -9,18 +13,22 @@ from pathlib import Path
 from datetime import datetime, timezone # For timestamping alerts
 
 # --- Configuration Files ---
-DATA_FILE = Path('P:\\market_data.csv')
-OCR_COMPLETE_FILE = Path('P:\\ocr_complete.json')
-ARBITRAGE_ALERT_FILE = Path('P:\\arbitrage_alert.json')
-MY_CURRENCY_FILE = Path('my_currency.json')
-LAST_PROCESSED_FILE = Path('last_processed.json')
+SETTINGS = get_settings()
+SHARED = SETTINGS.active_share
+PROFILE = SETTINGS.profile or Path(".")
+LOG_DIR = SETTINGS.log_dir
+DATA_FILE = SHARED / "market_data.csv"
+OCR_COMPLETE_FILE = SHARED / "ocr_complete.json"
+ARBITRAGE_ALERT_FILE = SHARED / "arbitrage_alert.json"
+MY_CURRENCY_FILE = PROFILE / 'my_currency.json'
+LAST_PROCESSED_FILE = LOG_DIR / 'last_processed.json'
 CURRENCY_GOLD_LOOKUP_FILE = Path('currency_gold_lookup.json')
 
 # --- [ NEW LOGGING FILES ] ---
 # New log for the best opportunity found in each scan
-OPPORTUNITY_LOG_FILE = Path('opportunity_log.csv')
+OPPORTUNITY_LOG_FILE = LOG_DIR / 'opportunity_log.csv'
 # New log for the calculated VWAP benchmark rates for each scan
-ROBUST_RATES_LOG_FILE = Path('robust_rates_log.csv')
+ROBUST_RATES_LOG_FILE = LOG_DIR / 'robust_rates_log.csv'
 
 BENCHMARK_CURRENCY = "Divine Orb"
 POLL_INTERVAL_SECONDS = 3 # How often to check for the flag file
@@ -97,7 +105,7 @@ def load_gold_costs(filepath):
 def build_robust_benchmark_rates(market_books, currencies, benchmark_currency):
     """
     Builds a robust, depth-weighted numéraire rate table using the
-    full "known" market depth (VWAP of rows 1-5).
+    competing quotes in rows 1-5, weighted by offered benchmark units.
     """
     print(f" [INFO] Building robust benchmark rate table relative to: {benchmark_currency}")
     rates = {c: 0.0 for c in currencies}
@@ -245,6 +253,53 @@ def find_candidate_paths_with_bellman_ford(graph, currencies, start_node):
                     seen_cycles.add(cycle_key)
     return negative_cycles
 
+def candidate_paths(graph, currencies):
+    """Try every simple triangle and four-leg route for the small scan presets."""
+    if len(currencies) <= 5:
+        paths = []
+        for length in range(3, min(len(currencies), 4) + 1):
+            for route in permutations(sorted(currencies), length):
+                edges = [graph.get(a, {}).get(b) for a, b in zip(route, route[1:] + route[:1])]
+                if all(edges) and math.fsum(e["weight"] for e in edges) < -1e-12:
+                    paths.append(edges)
+        return paths
+
+    # Keep the bounded finder for larger custom lists.
+    source = "SUPER_SOURCE_NODE"
+    augmented = collections.defaultdict(dict, graph)
+    for node in currencies:
+        augmented[source][node] = dict(weight=0, type="start", have=source, want=node)
+    rotations = {}
+    for cycle in find_candidate_paths_with_bellman_ford(augmented, currencies + [source], source):
+        for i in range(len(cycle)):
+            path = cycle[i:] + cycle[:i]
+            rotations[tuple(edge["have"] for edge in path)] = path
+    return list(rotations.values())
+
+
+def sizes(stock, convert):
+    """For small wallets the usual percentage steps can miss the only fillable size."""
+    if not convert and 0 <= stock <= 100:
+        return [(amount / stock, amount) for amount in range(1, stock + 1)]
+    return [(scale, math.floor(stock * scale)) for scale in INVESTMENT_SCALES]
+
+
+def funding_sizes(path, stock, divine_budget):
+    """Try owned units independently. Never use a funding book twice on one route."""
+    for scale, amount in sizes(stock, 0):
+        if amount:
+            yield scale, amount, 0
+    start = path[0]['have']
+    if not divine_budget or start == BENCHMARK_CURRENCY:
+        return
+    if any({edge['have'], edge['want']} == {BENCHMARK_CURRENCY, start} for edge in path):
+        return
+    for scale, amount in sizes(stock, divine_budget):
+        funding = math.floor(divine_budget * scale)
+        if funding:
+            yield scale, amount, funding
+
+
 # --- Simulation Functions ---
 
 def simulate_buy_step(amount_to_spend_have, book):
@@ -256,6 +311,11 @@ def simulate_buy_step(amount_to_spend_have, book):
     total_cost_have = 0
     for ratio, stock_in_want in book:
         if ratio <= 0: continue
+        # Recover simple fractions such as 1 : 2.6 after a CSV float round trip.
+        ratio = Fraction(str(ratio)).limit_denominator(10**7)
+        if not ratio:
+            continue
+        stock_in_want = int(stock_in_want)
         remaining_to_spend_have = amount_to_spend_have - total_cost_have
         if remaining_to_spend_have <= 0: break
         amount_we_can_buy_want = math.floor(remaining_to_spend_have * ratio)
@@ -276,21 +336,49 @@ def simulate_sell_step(amount_to_sell_want, book):
     Simulates a 'sell' step (competing_trades).
     Returns: (total_proceeds_have, amount_sold_want)
     """
-    total_proceeds_have = 0
-    amount_sold_want = 0
-    for ratio, stock_in_want in book:
-        if ratio <= 0: continue
-        remaining_to_sell_want = amount_to_sell_want - amount_sold_want
-        if remaining_to_sell_want <= 0: break
-        sellable_at_this_level_want = min(remaining_to_sell_want, stock_in_want)
-        proceeds_for_this_level_have = math.floor(sellable_at_this_level_want / ratio)
-        total_proceeds_have += proceeds_for_this_level_have
-        amount_sold_want += sellable_at_this_level_want
-    return int(total_proceeds_have), int(amount_sold_want)
+    # Competing orders offer HAVE. E.g. 270 Ex per Divine, stock 5,
+    # means up to 5 Divines. Spend only what the whole units cost.
+    reverse = ((1 / Fraction(str(ratio)), stock) for ratio, stock in book if ratio > 0)
+    return simulate_buy_step(amount_to_sell_want, reverse)
+
+
+def recover_principal(portfolio, start, held, divine_cost, books, fees, log, orders=None):
+    """Return extra gold spent, or None when this loop leaves a funding deficit."""
+    if portfolio.get(start, 0) < held:
+        return None
+    if not divine_cost:
+        return 0
+    missing = divine_cost - portfolio.get(BENCHMARK_CURRENCY, 0)
+    if missing <= 0:
+        return 0
+    # Reserve all original holdings. Restore only the Divines actually spent,
+    # using executable reverse depth and paying the extra exchange fee.
+    spare = portfolio[start] - held
+    book = books.get(BENCHMARK_CURRENCY, {}).get(start, {}).get('competing_trades', [])
+    spent = 0
+    needed = missing
+    for price, stock in book:
+        received, cost = simulate_sell_step(spare - spent, [(price, min(stock, needed))])
+        if not received:
+            break
+        spent += cost
+        needed -= received
+        if not needed:
+            break
+    if needed or not fees.get(BENCHMARK_CURRENCY):
+        return None
+    fee = missing * fees[BENCHMARK_CURRENCY]
+    portfolio[start] -= spent
+    portfolio[BENCHMARK_CURRENCY] = divine_cost
+    if orders is not None:
+        orders.append(dict(give=start, take=BENCHMARK_CURRENCY, offered=spent,
+                           requested=missing, fee=fee))
+    log.append(f"  Restore funding: {spent:,} {start} → {missing:,} {BENCHMARK_CURRENCY} ({fee:,.0f}g)")
+    return fee
 
 # --- [ MAJOR REFACTOR: simulate_path ] ---
 def simulate_path(path, market_books, initial_investment, gold_cost_lookup, 
-                  pre_trade_gold_cost=0.0, pre_trade_log_line=None):
+                  pre_trade_gold_cost=0.0, pre_trade_log_line=None, orders=None):
     """
     Stage 2: The Portfolio Calculator.
     Simulates a path by tracking a full portfolio to account for
@@ -358,6 +446,11 @@ def simulate_path(path, market_books, initial_investment, gold_cost_lookup,
             step_gold_cost = gold_per_unit * amount_received
             log.append(f"  Step {i+1} (SELL): Sold {amount_cost:,} {currency_to_spend} → {amount_received:,} {currency_to_receive} ({step_gold_cost:,.0f}g)")
 
+        if amount_received <= 0:
+            break
+        if orders is not None:
+            orders.append(dict(give=currency_to_spend, take=currency_to_receive,
+                               offered=amount_cost, requested=amount_received, fee=step_gold_cost))
         # --- Update Portfolio (The Core "Dust" Fix) ---
         portfolio[currency_to_spend] -= amount_cost     # Subtract what was spent
         portfolio[currency_to_receive] += amount_received # Add what was received
@@ -365,21 +458,83 @@ def simulate_path(path, market_books, initial_investment, gold_cost_lookup,
         
         total_gold_cost += step_gold_cost
 
-    # Log the final state of the portfolio
-    log.append("  --- Final Portfolio ---")
-    for currency, amount in portfolio.items():
-        if amount > 0:
-            log.append(f"  {currency}: {amount:,}")
-    log.append("  -----------------------")
-        
-    # Return the entire portfolio, cost, and log
-    # Profit is now calculated in run_analysis
-    return portfolio, total_gold_cost, log
+    else:
+        # Only closed loops can be ranked. An unspent balance is not proof
+        # that the final currency was bought back.
+        log.append("  --- Final Portfolio ---")
+        for currency, amount in portfolio.items():
+            if amount > 0:
+                log.append(f"  {currency}: {amount:,}")
+        log.append("  -----------------------")
+        return portfolio, total_gold_cost, log
+    log.append("  Incomplete loop. No return to the starting currency.")
+    return None, total_gold_cost, log
 # --- [ END REFACTOR ] ---
 
 
-# --- [ MAJOR REFACTOR: run_analysis ] ---
-def run_analysis(scan_id):
+def validated_books(df, pairs):
+    """The OCR completion marker can also mean a timeout. Check the books themselves."""
+    if df is None or df.empty:
+        raise ValueError("No order book rows")
+    rows = df[df.row_num.between(1, 5)].copy()
+    keys = ["currency_have", "currency_want", "trade_type"]
+    wanted = {(a, b, side) for a, b in pairs for side in ("available_trades", "competing_trades")}
+    if set(rows[keys].itertuples(index=False, name=None)) != wanted:
+        raise ValueError("Missing or unexpected pair or book side")
+    if rows.duplicated(keys + ["row_num"]).any() or not (rows.groupby(keys).row_num.min() == 1).all():
+        raise ValueError("Duplicate depth or missing first row")
+    for col in ("ratio", "stock"):
+        rows[col] = pd.to_numeric(rows[col], errors="coerce")
+        if not (rows[col].gt(0) & rows[col].lt(math.inf)).all():
+            raise ValueError("Invalid price or stock")
+    if rows.groupby(keys[:2]).lot_id.nunique().ne(1).any():
+        raise ValueError("Conflicting captures for a pair")
+    dates = pd.to_datetime(rows.timestamp_utc, utc=True, errors="coerce")
+    if dates.isna().any() or dates.max() > datetime.now(timezone.utc):
+        raise ValueError("Invalid capture timestamp")
+    return rows, dates.min().isoformat()
+
+
+def check_captures(rows, scan_id, shared, league):
+    """Gate alerts on the actual pixels, even when laptop OCR used a model."""
+    from exchange_digits import DigitReader
+    reader = DigitReader()
+    for lot, group in rows.groupby("lot_id", dropna=False):
+        prefix = f"scan_{scan_id:06d}_"
+        if not isinstance(lot, str) or not lot.startswith(prefix) or not lot[len(prefix):].isdecimal():
+            raise ValueError(f"Invalid capture id {lot}")
+        location = shared / "completed"
+        meta = read_json(location / f"{lot}.json")
+        if (meta.get("scan_id") != scan_id or meta.get("league") != league or meta.get("lot_id") != lot
+                or any(not group[key].eq(meta.get(key)).all()
+                       for key in ("currency_have", "currency_want", "timestamp_utc"))):
+            raise ValueError(f"Capture metadata mismatch for {lot}")
+        try:
+            book = reader.read(location / f"{lot}.png")
+        except ValueError as error:
+            raise ValueError(f"Unconfirmed capture {lot}: {error}") from error
+        for side, levels in book.items():
+            shown = group[group.trade_type == side].sort_values("row_num")
+            if list(shown.row_num) != list(range(1, len(levels)+1)):
+                raise ValueError(f"Incomplete {side} for {lot}")
+            for row, (ratio, stock) in zip(shown.itertuples(), levels):
+                if row.stock != stock or not math.isclose(row.ratio, ratio, rel_tol=1e-12):
+                    raise ValueError(f"Capture mismatch for {lot} {side} row {row.row_num}")
+
+
+def publish_alert(record):
+    tmp = ARBITRAGE_ALERT_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, indent=4), encoding="utf-8")
+    tmp.replace(ARBITRAGE_ALERT_FILE)
+
+
+def reject_scan(scan_id, reason):
+    print(f" [STOP] Scan {scan_id}: {reason}")
+    publish_alert(dict(scan_id=scan_id, session=SETTINGS.session, timestamp=datetime.now(timezone.utc).isoformat(),
+                       profitable=False, best_loop=None, problem=str(reason)))
+
+
+def run_analysis(scan_id, *, replay_limits=None):
     """
     Loads data, runs finder and calculator, ranks all loops,
     and WRITES the BEST result to alert file.
@@ -391,7 +546,23 @@ def run_analysis(scan_id):
 
     # --- 1. Load Data ---
     print("\n[PHASE 1: LOAD & PREPARE DATA]")
+    oldest = None
+    limits = replay_limits
+    if SETTINGS.profile:
+        league = verify_league(PROFILE, SHARED)["league"]
+        state = read_json(SHARED / "run_state.json")
+        if not matches_run({"scan_id": scan_id, "session": SETTINGS.session}, state, SETTINGS.session):
+            print(" [SKIP] Completion belongs to a previous run or a superseded scan.")
+            return
     df = load_and_filter_data(DATA_FILE, scan_id)
+    if SETTINGS.profile:
+        try:
+            checklist = read_json(SHARED / "trade_config.json")
+            df, oldest = validated_books(df, expected_pairs(checklist))
+            limits = checklist.get("trade_limits")
+            check_captures(df, scan_id, SHARED, league)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, ImportError) as error:
+            return reject_scan(scan_id, error)
     if df is None:
         print(" [STOP] Failed to load data. Aborting analysis.")
         return
@@ -409,40 +580,64 @@ def run_analysis(scan_id):
 
     # --- 2. Build Rates & Log Them ---
     robust_rates = build_robust_benchmark_rates(market_books, currencies, BENCHMARK_CURRENCY)
+    if SETTINGS.profile and any(not math.isfinite(r) or r <= 0 for r in robust_rates.values()):
+        return reject_scan(scan_id, "Missing direct Divine benchmark")
     
     print(f" [INFO] Logging {len(robust_rates)} robust rates to {ROBUST_RATES_LOG_FILE}...")
     ts = datetime.now(timezone.utc).isoformat()
     rates_header = ["timestamp", "scan_id", "currency", "value_in_benchmark", "benchmark_currency"]
+    rates_logged = True
     for currency, rate in robust_rates.items():
         if rate > 0: # Only log currencies we could value
             row = [ts, scan_id, currency, rate, BENCHMARK_CURRENCY]
-            append_to_csv(ROBUST_RATES_LOG_FILE, rates_header, row)
+            if not append_to_csv(ROBUST_RATES_LOG_FILE, rates_header, row):
+                rates_logged = False
 
     # --- 3. Find Candidate Paths ---
-    print("\n[PHASE 2: FIND CANDIDATE LOOPS (Bellman-Ford)]")
-    super_source = "SUPER_SOURCE_NODE"
-    currencies_with_source = currencies + [super_source]
-    bf_graph = collections.defaultdict(dict, graph)
-    for node in currencies:
-        bf_graph[super_source][node] = {'weight': 0, 'type': 'start', 'have': super_source, 'want': node}
-    all_candidate_paths = find_candidate_paths_with_bellman_ford(bf_graph, currencies_with_source, super_source)
-    print(f" [INFO] Found {len(all_candidate_paths)} unique potential arbitrage cycles.")
+    print("\n[PHASE 2: FIND CANDIDATE LOOPS]")
+    all_candidate_paths = candidate_paths(graph, currencies)
+    print(f" [INFO] Testing {len(all_candidate_paths)} distinct starting paths.")
 
     # --- 4. Simulate All Paths ---
     print("\n[PHASE 3: SIMULATE & RANK ALL LOOPS]")
     try:
-        with open(MY_CURRENCY_FILE, 'r') as f:
-            starting_investments = json.load(f)
+        starting_investments = read_json(MY_CURRENCY_FILE)
         print(f" [INFO] Loaded starting investments from {MY_CURRENCY_FILE}")
     except (FileNotFoundError, json.JSONDecodeError) as e:
         print(f" [WARN] Could not load {MY_CURRENCY_FILE}. Using 0 for all balances. Error: {e}")
         starting_investments = {} # Fallback to empty
+
+    # A complete price scan is useful even when it produces no trade. Replays
+    # run with profile=None and cannot write the current league's wallet log.
+    if SETTINGS.profile and rates_logged and starting_investments:
+        try:
+            market = wealth.Market("Scan", scan_id, ts, robust_rates)
+            wealth.record(PROFILE, starting_investments, "Scan", market=market)
+        except (OSError, ValueError, KeyError, csv.Error) as error:
+            print(f" [WARN] Could not log wallet for scan {scan_id}: {error}")
     
+    # Apply limits only to the simulation, never to the recorded holdings.
+    gold_cap = math.inf
+    if limits:
+        if any(type(gold_cost_lookup.get(c)) is not int or gold_cost_lookup[c] <= 0 for c in currencies):
+            if SETTINGS.profile:
+                return reject_scan(scan_id, "Missing exchange fee for a scanned currency")
+            raise ValueError("Missing exchange fee for a scanned currency")
+        gold_cap = limits["max_gold"]
+        if SETTINGS.profile:
+            balance, observed = wealth.gold_balance(PROFILE)
+            if not observed or type(balance) is not int or balance < 0:
+                return reject_scan(scan_id, "No recorded gold available. Show inventory before scanning.")
+            gold_cap = min(gold_cap, balance)
+        print(f" [LIMIT] Up to {gold_cap:,} gold and {limits['max_divines']} Divine from holdings.")
     divine_stock = starting_investments.get(BENCHMARK_CURRENCY, 0)
     divines_to_convert = math.floor(divine_stock * 0.75) # Using 75% as in your script
+    if limits:
+        divines_to_convert = min(divines_to_convert, limits["max_divines"])
     print(f" [INFO] Using {divines_to_convert:,} {BENCHMARK_CURRENCY} (75% of {divine_stock:,}) as base for pre-trades.")
 
     ranked_loops = [] # Store all profitable loops for ranking
+    over_budget = False
 
     if not all_candidate_paths:
         print(" [INFO] No candidate paths to simulate.")
@@ -456,32 +651,32 @@ def run_analysis(scan_id):
             path_scale_results = []
             
             # --- NEW INNER LOOP: Iterate over each investment scale ---
-            for scale in INVESTMENT_SCALES:
+            stock = starting_investments.get(start_currency, 0)
+            if limits and start_currency == BENCHMARK_CURRENCY:
+                stock = min(stock, limits["max_divines"])
+            for scale, held_amount, scaled_divines_to_convert in funding_sizes(path, stock, divines_to_convert):
                 print(f"  --- Testing Scale: {scale*100:.0f}% ---")
-                
-                existing_start_currency_stock = starting_investments.get(start_currency, 0)
                 
                 # --- New variables for portfolio logic ---
                 test_investment = 0          # The amount of start_currency we begin the sim with
                 test_initial_benchmark_value = 0.0   # The benchmark value of our starting capital
                 test_pre_trade_gold_cost = 0.0
                 test_pre_trade_log_line = None
+                cost_of_conversion = 0
                 
                 # --- Calculate scaled investment values ---
                 if start_currency == BENCHMARK_CURRENCY:
                     # Scale our existing benchmark stock
-                    test_investment = math.floor(existing_start_currency_stock * scale)
+                    test_investment = held_amount
                     # Handle potential zero rate safely
                     test_initial_benchmark_value = test_investment * robust_rates.get(BENCHMARK_CURRENCY, 1.0) 
                     print(f"  [CALC] Loop starts with benchmark. Using {scale*100:.0f}% of existing stock: {test_investment:,} {start_currency}")
                 
                 else:
                     # Scale both conversion amount and existing stock
-                    scaled_divines_to_convert = math.floor(divines_to_convert * scale)
-                    scaled_existing_stock_to_use = math.floor(existing_start_currency_stock * scale)
+                    scaled_existing_stock_to_use = held_amount
                     
                     converted_amount = 0
-                    cost_of_conversion = 0
                     
                     if scaled_divines_to_convert > 0:
                         try:
@@ -520,20 +715,39 @@ def run_analysis(scan_id):
                     print("  [SKIP] Calculated investment for this scale is 0.")
                     continue # Skip this scale
 
-                # --- Call Refactored simulate_path ---
+                orders = []
+                if cost_of_conversion:
+                    orders.append(dict(give=BENCHMARK_CURRENCY, take=start_currency,
+                                       offered=cost_of_conversion, requested=converted_amount,
+                                       fee=test_pre_trade_gold_cost))
                 final_portfolio, total_gold_cost, log = simulate_path(
                     path, market_books, test_investment, gold_cost_lookup, 
-                    test_pre_trade_gold_cost, test_pre_trade_log_line
+                    test_pre_trade_gold_cost, test_pre_trade_log_line, orders
                 )
-                
-                # --- New Profit Calculation ---
-                final_benchmark_value = 0.0
-                for currency, amount in final_portfolio.items():
-                    if amount > 0:
-                        # Handle potential zero rate safely
-                        final_benchmark_value += amount * robust_rates.get(currency, 0.0) 
-                
-                profit_in_benchmark = final_benchmark_value - test_initial_benchmark_value
+                if not final_portfolio:
+                    continue
+
+                restoration_fee = recover_principal(final_portfolio, start_currency, held_amount,
+                                                    cost_of_conversion, market_books, gold_cost_lookup, log, orders)
+                if restoration_fee is None:
+                    print("  [SKIP] The loop does not recover the original currency amounts.")
+                    continue
+                total_gold_cost += restoration_fee
+                # Prices only value the surplus. A high reference price for a
+                # leftover cannot compensate for lost units of the principal.
+                surplus = dict(final_portfolio)
+                surplus[start_currency] -= held_amount
+                if cost_of_conversion:
+                    surplus[BENCHMARK_CURRENCY] -= cost_of_conversion
+                gains = {currency: units for currency, units in surplus.items() if units > 0}
+                profit_in_benchmark = math.fsum(n * robust_rates.get(c, 0.0) for c, n in gains.items())
+                if total_gold_cost > gold_cap:
+                    over_budget |= profit_in_benchmark > 0
+                    print(f"  [SKIP] {total_gold_cost:,} gold exceeds the {gold_cap:,} limit.")
+                    continue
+                final_benchmark_value = test_initial_benchmark_value + profit_in_benchmark
+                if gains:
+                    log.append("  Surplus: " + ", ".join(f"{n:,} {c}" for c, n in gains.items()))
                 
                 # --- Store results for this scale ---
                 efficiency_per_mil = 0.0
@@ -547,7 +761,7 @@ def run_analysis(scan_id):
 
                 # Add the final result line to the log
                 efficiency_str = f"{efficiency_per_mil:,.2f}" if efficiency_per_mil != float('inf') else "inf"
-                result_line = f"  Result ({scale*100:.0f}%): {profit_in_benchmark:,.2f} {BENCHMARK_CURRENCY} profit (Gold: {total_gold_cost/1000:.0f}K, {efficiency_str} DIV/1M gold)"
+                result_line = f"  Result ({scale*100:.0f}%): {profit_in_benchmark:,.4f} {BENCHMARK_CURRENCY} profit (Gold: {total_gold_cost:,.0f}, {efficiency_str} DIV/1M gold)"
                 log.append(result_line)
                 
                 # Print log for this scale
@@ -567,6 +781,8 @@ def run_analysis(scan_id):
                     'investment': test_investment, # This is the raw amount of start_currency
                     'investment_benchmark': test_initial_benchmark_value, # This is the DIV value
                     'profit': None, # Raw profit is no longer a simple number
+                    'surplus': gains,
+                    'orders': orders,
                     'profit_benchmark': profit_in_benchmark,
                     'gold_cost': total_gold_cost,
                     'efficiency': efficiency_per_mil, # Storing the Div/M value
@@ -605,7 +821,7 @@ def run_analysis(scan_id):
     # --- 5. Report & Save Results ---
     print("\n" + "="*80)
     print("[PHASE 4: FINAL RESULTS & REPORTING]")
-    print(f" [INFO] Arbitrage Scan Complete. Found {len(ranked_loops)} verified profitable loops.")
+    print(f" [INFO] Arbitrage Scan Complete. Found {len(ranked_loops)} modeled profitable starts.")
     
     best_loop_data = None
     if ranked_loops:
@@ -648,14 +864,13 @@ def run_analysis(scan_id):
         "best_loop": best_loop_data
     }
 
-    try:
-        with open(ARBITRAGE_ALERT_FILE, 'w') as f:
-            json.dump(alert_data, f, indent=4)
-        print(f" [INFO] Successfully wrote alert data to {ARBITRAGE_ALERT_FILE}")
-    except IOError as e:
-        print(f" [CRITICAL] Failed to write alert data to {ARBITRAGE_ALERT_FILE}: {e}")
-    except Exception as e:
-         print(f" [CRITICAL] Unexpected error writing alert data: {e}")
+    if SETTINGS.profile:
+        alert_data.update(session=SETTINGS.session, oldest_utc=oldest)
+        if limits:
+            alert_data.update(trade_limits=limits, gold_cap=gold_cap, over_budget=over_budget)
+        if best_loop_data:
+            alert_data["rates"] = robust_rates
+    publish_alert(alert_data)
     
     print("\n" + "="*80)
     print(f"--- ANALYSIS COMPLETE FOR SCAN ID: {scan_id} ---")

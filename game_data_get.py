@@ -1,14 +1,18 @@
 import sys
+import os
 import json
 import time
 import game_gui_navigator as nav
 from game_helper_functions import ActionFailedException
 import pyautogui
+from ascan_settings import get_settings
 from game_gui_navigator import (human_like_delay)
 
 # --- Config and State Management ---
-STATE_FILE = 'P:\\run_state.json'
-CONFIG_FILE = 'P:\\trade_config.json'
+SETTINGS = get_settings()
+SHARED = SETTINGS.active_share
+STATE_FILE = os.path.join(SHARED, "run_state.json")
+CONFIG_FILE = os.path.join(SHARED, "trade_config.json")
 
 def load_or_initialize_scan_id():
     """Reads the last scan_id from the state file, or creates it if it doesn't exist."""
@@ -23,11 +27,16 @@ def load_or_initialize_scan_id():
 def save_scan_id(new_id):
     """Saves the new last_scan_id to the state file."""
     state_data = {'last_scan_id': new_id}
+    if SETTINGS.profile:
+        state_data['session'] = SETTINGS.session
     with open(STATE_FILE, 'w') as f:
         json.dump(state_data, f, indent=4)
 
 
 if __name__ == '__main__':
+    if SETTINGS.profile:
+        from ascan import check_live
+        check_live(SETTINGS.profile, SHARED)
     # --- Load all configuration from the JSON file ---
     try:
         with open(CONFIG_FILE, 'r') as f:
@@ -42,8 +51,18 @@ if __name__ == '__main__':
         print(f"[FATAL] The configuration file is missing a required key: {e}. Aborting.")
         sys.exit(1)
 
-    pyautogui.hotkey('alt', 'tab')  # Alt-Tab to ensure game focus
-    human_like_delay(0.5, 0.7)
+    if SETTINGS.profile:
+        print("Focus Path of Exile 2 within 15 seconds. Waiting for the game...")
+        deadline = time.monotonic() + 15
+        while not nav.game_is_focused():
+            if time.monotonic() > deadline:
+                sys.exit("Scan cancelled. Path of Exile 2 is not in front.")
+            time.sleep(0.2)
+        time.sleep(1)
+        nav.require_game_focus()
+    else:
+        pyautogui.hotkey('alt', 'tab')
+        human_like_delay(0.5, 0.7)
     
     # --- Main Loop ---
     for cycle_num in range(NUMBER_OF_CYCLES):
@@ -61,12 +80,7 @@ if __name__ == '__main__':
             nav.open_trade_window()
             print("\n[SUCCESS] Trade window is open for this cycle.")
         except ActionFailedException as e:
-            print(f"\n[FATAL] A critical error occurred during setup: {e}")
-            print(f"[FATAL] Aborting this cycle. Retrying in {CYCLE_WAIT_SECONDS} seconds.")
-            nav.close_trade_window()
-            if cycle_num < NUMBER_OF_CYCLES - 1:
-                time.sleep(CYCLE_WAIT_SECONDS)
-            continue
+            sys.exit(f"Exchange setup failed. Stopping without further input: {e}")
 
         # --- Phase 2: Loop Through Trade Sessions ---
         print("\n[PHASE 2/2] Starting data collection sessions...")
@@ -81,9 +95,7 @@ if __name__ == '__main__':
                 nav.select_currency(base_currency, "currency_have_window")
                 print(f"[SUCCESS] Base currency '{base_currency}' selected.")
             except ActionFailedException as e:
-                print(f"\n[ERROR] Failed to set base currency to '{base_currency}': {e}")
-                print("[ERROR] Aborting this session.")
-                continue # Skip to the next session
+                sys.exit(f"Could not select I Have '{base_currency}'. Capture stopped: {e}")
 
             # --- Data Collection for the current session ---
             for target_currency in target_currencies:
@@ -100,9 +112,7 @@ if __name__ == '__main__':
                     screenshot_counter += 1
                     print(f"[SUCCESS] Successfully captured data for {target_currency}.")
                 except ActionFailedException as e:
-                    print(f"\n[ERROR] Failed to process '{target_currency}'. Reason: {e}")
-                    print("[ERROR] Skipping to the next currency in this session.")
-                    continue
+                    sys.exit(f"Capture stopped at '{target_currency}' vs '{base_currency}': {e}")
 
         # --- Close the trade window at the very end of the cycle ---
         print("\n--- All sessions for this cycle are complete. Closing trade window. ---")

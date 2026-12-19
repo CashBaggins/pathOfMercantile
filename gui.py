@@ -1,6 +1,10 @@
 import tkinter as tk
+import ctypes
+from ctypes import wintypes
+import os
 from tkinter import font as tkFont, messagebox, simpledialog
 import json
+import sqlite3
 import time
 import csv
 import subprocess
@@ -9,46 +13,109 @@ import pandas as pd # Added pandas
 from dateutil import parser as dateParser # Added dateutil.parser
 from pathlib import Path
 from datetime import datetime
+import pytz
 import win32api
+import win32con
+import win32gui
+import win32process
+from queue import SimpleQueue
 import keyboard
+from PIL import Image, ImageTk
+import wealth
+import trade_log
+import alert_panel
+import wallet_panel
+from currency_status import CurrencyFeed
+from ascan_settings import get_settings, read_json, matches_run
 
 # --- Configuration & Style Constants ---
 # Shared files (ensure paths match arbitrage_opportunity.py)
-BASE_SHARED_DIR = Path('P:\\') # Assuming P: drive is the base
+SETTINGS = get_settings()
+BASE_SHARED_DIR = SETTINGS.active_share
+PROFILE = SETTINGS.profile or Path(".")
+LOG_DIR = SETTINGS.log_dir
 ARBITRAGE_ALERT_FILE = BASE_SHARED_DIR / 'arbitrage_alert.json'
 TRADE_CONFIG_FILE = BASE_SHARED_DIR / 'trade_config.json'
 
 # Local files (in the same directory as this script)
-MY_CURRENCY_FILE = Path('my_currency.json')
-EXECUTED_TRADES_FILE = Path('executed_trades.csv')
+MY_CURRENCY_FILE = PROFILE / 'my_currency.json'
+EXECUTED_TRADES_FILE = LOG_DIR / 'executed_trades.csv'
 GAME_SCANNER_SCRIPT = Path('game_data_get.py') # Adjust if it's elsewhere
 
 # --- [ NEW ] ---
 # Log files to read
-WEALTH_LOG_FILE = Path('wealth_log.csv')
-ROBUST_RATES_LOG_FILE = Path('robust_rates_log.csv')
+WEALTH_LOG_FILE = LOG_DIR / 'wealth_log.csv'
+ROBUST_RATES_LOG_FILE = LOG_DIR / 'robust_rates_log.csv'
 # --- [ END NEW ] ---
 
 
 POLL_INTERVAL_MS = 1000      # Check for updates every 1 second
 WEALTH_POLL_INTERVAL_MS = 10000 # Check for wealth updates every 10 seconds
 
-TEXT_COLOR = "#ffff00"        # Yellow text
-BACKGROUND_COLOR = "black"    # Black background
-WINDOW_OPACITY = 0.90         # Window opacity
+TEXT_COLOR = wallet_panel.TEXT
+BACKGROUND_COLOR = wallet_panel.BG
+WINDOW_OPACITY = 0.97
 FONT_FAMILY = "Consolas"
 FONT_SIZE = 11
 LINE_SPACING = 18
 
 # Main overlay window dimensions
-WINDOW_WIDTH = 650
-WINDOW_HEIGHT = 250
+WINDOW_WIDTH = wallet_panel.WIDTH
+WINDOW_HEIGHT = 300
 
-# --- [ NEW ] ---
-# Wealth tracker window dimensions
-WEALTH_WINDOW_WIDTH = 250
-WEALTH_WINDOW_HEIGHT = 220
-# --- [ END NEW ] ---
+
+def overlay_work_area(screens):
+    """Use the display immediately right of the primary, before the gold monitor."""
+    main = next((s for s in screens if s["Flags"] & 1), screens[0])
+    _, top, right, bottom = main["Monitor"]
+    candidates = [s for s in screens if s["Monitor"][0] >= right
+                  and s["Monitor"][1] < bottom and s["Monitor"][3] > top]
+    target = min(candidates, key=lambda s: (s["Monitor"][0], abs(s["Monitor"][1]-top)),
+                 default=main)
+    return target["Work"]
+
+
+def visible_frame(hwnd, outer):
+    """DWM excludes the invisible resize margins in GetWindowRect."""
+    rect = wintypes.RECT()
+    try:
+        result = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect))  # EXTENDED_FRAME_BOUNDS
+        if (result == 0 and outer[0] <= rect.left < rect.right <= outer[2]
+                and outer[1] <= rect.top < rect.bottom <= outer[3]):
+            return rect.left, rect.top, rect.right, rect.bottom
+    except OSError:
+        pass
+    return outer
+
+
+def stack_windows(overlay, wallet, work):
+    """Place only our two mapped windows, once. Include native captions, skip shadows."""
+    x, y, right, bottom = work
+    for window in (overlay, wallet):
+        hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
+        outer = win32gui.GetWindowRect(hwnd)
+        left, top, r, b = visible_frame(hwnd, outer)
+        width = min(r - left, right - x)
+        height = min(b - top, bottom - y)
+        win32gui.SetWindowPos(
+            hwnd, 0, x - (left - outer[0]), y - (top - outer[1]),
+            width + (outer[2] - outer[0]) - (r - left),
+            height + (outer[3] - outer[1]) - (b - top),
+            win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER)
+        y += height
+
+
+def open_stack(root, overlay, wallet):
+    screens = [win32api.GetMonitorInfo(m) for m, _, _ in win32api.EnumDisplayMonitors()]
+    work = overlay_work_area(screens)
+    # Start mapping on the destination display so the frame sizes reflect its DPI.
+    x, y = work[:2]
+    if x >= 0 and y >= 0:
+        overlay.geometry(f"+{x}+{y}")
+        wallet.geometry(f"+{x}+{y + WINDOW_HEIGHT}")
+    root.update_idletasks()
+    stack_windows(overlay, wallet, work)
 
 
 # --- Helper Function for CSV Logging (Unchanged) ---
@@ -66,7 +133,15 @@ def append_to_csv(filepath, header, data_row):
         print(f"Error writing to {filepath}: {e}")
         return False
 
-# --- The Main Overlay Class (Unchanged) ---
+def alert_key(alert):
+    return str(alert.get("scan_id")), alert.get("session"), alert.get("timestamp")
+
+
+def saved_for_alert(alert):
+    return next((r for r in reversed(trade_log.history(PROFILE))
+                 if trade_log.key(r) == alert_key(alert)), None)
+
+
 class ArbitrageOverlay(tk.Toplevel):
     def __init__(self, master):
         super().__init__(master)
@@ -74,114 +149,191 @@ class ArbitrageOverlay(tk.Toplevel):
 
         self.last_alert_timestamp = None
         self.dismissed_timestamp = None
+        self.saved_trade = None
         self.current_alert_data = None
+        self.alert_record = {}
 
         # --- Window Configuration ---
         self.overrideredirect(False)
         self.attributes("-topmost", True)
         self.attributes("-alpha", WINDOW_OPACITY)
         self.configure(bg=BACKGROUND_COLOR)
-        self.title("Arbitrage Alert")
+        self.title(f"Arbitrage Alert | {PROFILE.name}" if PROFILE.name else "Arbitrage Alert")
 
-        screen_width = win32api.GetSystemMetrics(0)
-        screen_height = win32api.GetSystemMetrics(1)
-        x_position = int(round(screen_width * 0.005, 0))
-        y_position = int(round(screen_height * 0.075, 0))
-        self.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}+{x_position}+{y_position}")
+        self.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
 
         # --- Widgets ---
         main_frame = tk.Frame(self, bg=BACKGROUND_COLOR)
-        main_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        main_frame.pack(fill=tk.BOTH, expand=True)
 
         self.canvas = tk.Canvas(
             main_frame, bg=BACKGROUND_COLOR, highlightthickness=0,
-            width=WINDOW_WIDTH - 10, height=WINDOW_HEIGHT - 45
+            width=WINDOW_WIDTH, height=alert_panel.HEIGHT
         )
-        self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.display_font = tkFont.Font(family=FONT_FAMILY, size=FONT_SIZE)
+        self.canvas.bind("<Configure>", lambda event: self.update_display())
 
-        button_frame = tk.Frame(main_frame, bg=BACKGROUND_COLOR)
-        button_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(5, 0))
+        button_frame = tk.Frame(main_frame, bg=BACKGROUND_COLOR, height=WINDOW_HEIGHT-alert_panel.HEIGHT)
+        button_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=24)
+        button_frame.pack_propagate(False)
+        self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        self.log_trade_button = tk.Button(
-            button_frame, text="Log Trade", state=tk.DISABLED, width=15,
-            command=self.on_log_trade # Assign command
-        )
-        self.log_trade_button.pack(side=tk.LEFT, padx=10)
+        def action(label, command):
+            return tk.Button(button_frame, text=label, command=command, relief="flat", borderwidth=0,
+                             padx=15, pady=6, font=("Segoe UI", -15, "bold"), cursor="hand2",
+                             bg=wallet_panel.RULE, fg=TEXT_COLOR,
+                             activebackground=wallet_panel.GOLD, activeforeground=BACKGROUND_COLOR)
 
-        self.dismiss_button = tk.Button(
-            button_frame, text="Dismiss", state=tk.DISABLED, width=15,
-            command=self.on_dismiss
-        )
-        self.dismiss_button.pack(side=tk.RIGHT, padx=10)
+        self.log_trade_button = action("Log Trade", self.on_log_trade)
+        self.trade_window = None
+        if SETTINGS.profile:
+            self.history_button = action("Trade history", lambda: self.open_trades(self.saved_trade))
+            self.history_button.pack(side=tk.LEFT)
+        self.dismiss_button = action("Skip trade", self.on_dismiss)
+
+        self.scan_process = None
+        self.quit_until = 0
+        self.scan_status = tk.Label(button_frame, text="Ctrl+Shift+F8 to scan", fg=wallet_panel.MUTED,
+                                    bg=BACKGROUND_COLOR, font=("Segoe UI", -14))
+        self.scan_status.pack(side=tk.LEFT, expand=True)
+        self.update_actions()
 
         # --- Start Polling ---
         self.update_loop()
 
-    # --- Polling and Display Logic (Unchanged)---
+    def request_quit(self, close):
+        """Guard the shortcut adjacent to Scan without opening a focus-stealing dialog."""
+        if self.scan_process is not None:
+            print("Ignoring quit shortcut during capture.", flush=True)
+            return
+        now = time.monotonic()
+        if now < self.quit_until:
+            close()
+            return
+        self.quit_until = now + 3
+        self.scan_status.config(text="Ctrl+Shift+F9 again to quit")
+        def clear():
+            if self.quit_until and time.monotonic() >= self.quit_until:
+                self.quit_until = 0
+                self.scan_status.config(text="Ctrl+Shift+F8 to scan")
+        self.after(3100, clear)
+
+    def trigger_scan(self):
+        self.quit_until = 0
+        if self.scan_process is not None:
+            print("Capture already running. Ignoring repeat request.", flush=True)
+            return
+        # Keep the old prompt for the standalone launcher, which sends Alt+Tab.
+        if not SETTINGS.profile and not messagebox.askyesno(
+                "Confirm Scan", "Start a new market scan?", parent=self):
+            return
+        try:
+            self.scan_process = subprocess.Popen([sys.executable, str(GAME_SCANNER_SCRIPT)])
+        except OSError as error:
+            self.scan_status.config(text="Launch failed. Check the log.")
+            print(f"Failed to launch scan: {error}", flush=True)
+            return
+        print("Capture requested. Keep Path of Exile 2 focused.", flush=True)
+        self.poll_capture()
+
+    def poll_capture(self):
+        code = self.scan_process.poll()
+        if code is None:
+            self.scan_status.config(text="Scan active. Keep PoE 2 focused.")
+            self.after(250, self.poll_capture)
+            return
+        self.scan_process = None
+        self.scan_status.config(text="Capture ended. Check results." if code == 0
+                                else "Capture stopped. Check the log.")
+        print(f"Capture exited with code {code}.", flush=True)
+
+    def update_actions(self):
+        """Only unsaved opportunities have manual logging and opt-out controls."""
+        self.log_trade_button.pack_forget()
+        self.dismiss_button.pack_forget()
+        saved = self.saved_trade
+        if SETTINGS.profile:
+            label = "Trade history"
+            if saved and not self.dismissed_timestamp:
+                label = "Review trade" if saved["Status"] == "Review" else "View trade"
+            self.history_button.config(text=label)
+        if self.dismissed_timestamp:
+            return
+        if saved:
+            self.dismiss_button.config(text="Done", bg=wallet_panel.GOLD, fg=BACKGROUND_COLOR)
+        elif self.current_alert_data:
+            self.log_trade_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
+            self.dismiss_button.config(text="Skip trade" if SETTINGS.profile else "Dismiss",
+                                       bg=wallet_panel.RULE, fg=TEXT_COLOR)
+        else:
+            return
+        self.dismiss_button.pack(side=tk.RIGHT, before=self.scan_status)
+
     def update_loop(self):
         self.read_alert_file_and_update()
         self.after(POLL_INTERVAL_MS, self.update_loop)
 
     def read_alert_file_and_update(self):
         try:
-            if not ARBITRAGE_ALERT_FILE.exists() or ARBITRAGE_ALERT_FILE.stat().st_size == 0:
-                 if self.current_alert_data is not None or self.last_alert_timestamp is not None:
-                     self.current_alert_data = None
-                     self.last_alert_timestamp = None
-                     self.update_display()
-                 return
-
-            with open(ARBITRAGE_ALERT_FILE, 'r') as f:
-                alert_data = json.load(f)
-
-            alert_ts = alert_data.get("timestamp")
-            is_profitable = alert_data.get("profitable", False)
-            loop_data = alert_data.get("best_loop")
-
-            if alert_ts == self.dismissed_timestamp: return
-            if alert_ts == self.last_alert_timestamp: return
-
-            print(f"New alert data detected (Timestamp: {alert_ts})")
-            self.last_alert_timestamp = alert_ts
+            record = read_json(ARBITRAGE_ALERT_FILE)
+            if SETTINGS.profile:
+                state = read_json(BASE_SHARED_DIR / "run_state.json")
+                if not matches_run(record, state, SETTINGS.session):
+                    record = {}
+                if (not record and not self.alert_record and self.saved_trade and
+                        (self.saved_trade["ScanID"], self.saved_trade["Session"]) !=
+                        (str(state.get("last_scan_id")), state.get("session"))):
+                    self.saved_trade = None
+                    self.dismissed_timestamp = None
+                    self.update_actions()
+                    self.update_display()
+        except (OSError, ValueError, TypeError, AttributeError):
+            # Never redisplay a closed alert or lose a saved receipt on a share hiccup.
+            if self.saved_trade or self.dismissed_timestamp:
+                return
+            record = {}
+        if not isinstance(record, dict):
+            record = {}
+        if record != self.alert_record:
+            self.alert_record = record
+            self.last_alert_timestamp = record.get("timestamp")
             self.dismissed_timestamp = None
-
-            if is_profitable and loop_data:
-                self.current_alert_data = loop_data
-                self.dismiss_button.config(state=tk.NORMAL)
-                self.log_trade_button.config(state=tk.NORMAL)
-            else:
-                self.current_alert_data = None
-                self.dismiss_button.config(state=tk.DISABLED)
-                self.log_trade_button.config(state=tk.DISABLED)
-
+            self.saved_trade = None
+            self.current_alert_data = record.get("best_loop") if record.get("profitable") else None
+            if self.current_alert_data and SETTINGS.profile:
+                try:
+                    self.saved_trade = saved_for_alert(record)
+                except (OSError, ValueError, KeyError, csv.Error) as exc:
+                    print(f"Trade history unavailable. {exc}", flush=True)
+                if self.saved_trade:
+                    self.current_alert_data = None
+            if record and self.scan_process is None and not self.quit_until:
+                self.scan_status.config(text="Ctrl+Shift+F8 to scan")
+            self.log_trade_button.config(state=tk.NORMAL if self.current_alert_data else tk.DISABLED)
+            self.update_actions()
             self.update_display()
-
-        except FileNotFoundError:
-             if self.current_alert_data is not None or self.last_alert_timestamp is not None:
-                self.current_alert_data = None
-                self.last_alert_timestamp = None
-                self.update_display()
-        except json.JSONDecodeError:
-            print(f"Error decoding JSON from {ARBITRAGE_ALERT_FILE}.")
-        except Exception as e:
-            print(f"Error reading alert file: {e}")
+        elif self.current_alert_data and record.get("oldest_utc"):
+            self.update_display()
 
     def update_display(self):
         self.canvas.delete("all")
-        display_text = "Monitoring..."
-        scan_id_text = "" # To show current scan status
+        scan_id_text = f" (Scan {self.alert_record['scan_id']})" if "scan_id" in self.alert_record else ""
 
-        # Try to read scan_id even if not profitable
-        try:
-             if ARBITRAGE_ALERT_FILE.exists() and ARBITRAGE_ALERT_FILE.stat().st_size > 0:
-                  with open(ARBITRAGE_ALERT_FILE, 'r') as f:
-                       alert_data = json.load(f)
-                       scan_id_text = f" (Scan {alert_data.get('scan_id', 'N/A')})"
-        except Exception:
-             pass # Ignore errors here, just for display
-
-        if self.current_alert_data:
+        if self.dismissed_timestamp and self.saved_trade:
+            row = self.saved_trade
+            display_text = f"Scan {row['ScanID']}  ·  {row['Status']}  ·  Saved in Trade history\n\nReady for another scan."
+        elif self.saved_trade or (SETTINGS.profile and self.current_alert_data
+                                  and self.current_alert_data.get("orders")):
+            panel = alert_panel.render(self.alert_record, self.saved_trade)
+            w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+            scale = min(1, w / panel.width, h / panel.height)
+            if scale < 1:
+                panel = panel.resize((max(1, int(panel.width*scale)), max(1, int(panel.height*scale))),
+                                     Image.Resampling.LANCZOS)
+            self.alert_photo = ImageTk.PhotoImage(panel, master=self.canvas)
+            self.canvas.create_image(w//2, 0, image=self.alert_photo, anchor="n")
+            return
+        elif self.current_alert_data:
             # --- [ MODIFIED ] ---
             # Profit is now calculated in benchmark, need to show differently
             profit_div = self.current_alert_data.get('profit_benchmark', 0)
@@ -190,63 +342,77 @@ class ArbitrageOverlay(tk.Toplevel):
             steps = self.current_alert_data.get('steps', [])
             efficiency = self.current_alert_data.get('efficiency', 0)
 
-            summary = f"PROFIT FOUND!{scan_id_text}: +{profit_div:,.2f} DIV (Eff: {efficiency:,.2f})\n"
+            summary = f"Estimated{scan_id_text} +{profit_div:,.4f} DIV ({efficiency:,.2f} Div/1M gold)\n"
+            surplus = self.current_alert_data.get("surplus")
+            if surplus:
+                units = ", ".join(f"+{n:,} {currency}" for currency, n in surplus.items())
+                gold = self.current_alert_data["gold_cost"]
+                summary += f"After recovering principal   {units}   ·   {gold:,.0f} gold\n"
+            if self.alert_record.get("oldest_utc"):
+                oldest = datetime.fromisoformat(self.alert_record["oldest_utc"])
+                age = int((datetime.now(oldest.tzinfo) - oldest).total_seconds())
+                summary += f"Oldest quote {age}s ago. Recheck all legs and fees before trading.\n"
             summary += f"Path: {path}\n"
-            summary += "-" * (WINDOW_WIDTH // 8) # Dynamic separator width
+            summary += "-" * 70
             # --- [ END MODIFIED ] ---
             
             display_text = summary + "\n" + "\n".join(steps)
 
-        elif self.last_alert_timestamp: # If we've seen a file, but it wasn't profitable
-             display_text = f"No Profit Found{scan_id_text}."
+        elif self.alert_record.get("problem"):
+            display_text = f"Scan skipped{scan_id_text}  {self.alert_record['problem']}"
+        elif self.dismissed_timestamp:
+            display_text = f"Skipped{scan_id_text}." if SETTINGS.profile else f"Dismissed{scan_id_text}."
+        elif self.alert_record.get("over_budget"):
+            display_text = (f"No profitable route within {self.alert_record['gold_cap']:,} gold"
+                            f"{scan_id_text}.")
+        elif self.last_alert_timestamp:
+            dt_utc = datetime.fromisoformat(self.last_alert_timestamp)
+            central_tz = pytz.timezone("America/Chicago")
+            dt_central = dt_utc.astimezone(central_tz)
+            formatted__dt = dt_central.strftime("%m/%d %H:%M")
+            display_text = f"[{formatted__dt}] No Profit Found{scan_id_text}."
 
         else: # Default before any file is read
-             display_text = f"Monitoring...{scan_id_text}"
+            display_text = f"Monitoring...{scan_id_text}"
 
 
         self.draw_text(display_text)
 
     def draw_text(self, text):
-        """Draws multi-line text onto the canvas."""
-        lines = text.strip().split("\n")
-        y_offset = 5
-        for line in lines:
-            # Shorten long lines if they exceed canvas width (simple truncate)
-            max_chars = int((self.canvas.winfo_width() - 10) / (self.display_font.measure("W") * 0.8)) # Estimate char width
-            display_line = (line[:max_chars-3] + '...') if len(line) > max_chars else line
-
-            self.canvas.create_text(
-                5, y_offset, text=display_line, fill=TEXT_COLOR,
-                anchor="nw", font=self.display_font
-            )
-            y_offset += LINE_SPACING
+        """Wrap at the actual client width once Windows has mapped the alert."""
+        self.canvas.create_text(10, 8, text=text.strip(), fill=TEXT_COLOR, anchor="nw",
+                                font=self.display_font, width=max(1, self.canvas.winfo_width() - 20))
 
     # --- Button Commands (MODIFIED for new data structure) ---
     def on_dismiss(self):
-        """Handles the Dismiss button click."""
-        print("Alert dismissed.")
-        self.dismissed_timestamp = self.last_alert_timestamp
+        """Done only closes the receipt. Skip opts out of an unsaved opportunity."""
+        if self.saved_trade:
+            print(f"Closed trade summary for Scan {self.saved_trade['ScanID']}.", flush=True)
+            self.dismissed_timestamp = self.saved_trade["AlertUTC"]
+        else:
+            print("Alert dismissed.", flush=True)
+            self.dismissed_timestamp = self.last_alert_timestamp
         self.current_alert_data = None
-        self.dismiss_button.config(state=tk.DISABLED)
-        self.log_trade_button.config(state=tk.DISABLED)
+        self.update_actions()
         self.update_display()
 
     def on_log_trade(self):
-        """Logs the currently displayed trade and dismisses it."""
+        """Freeze the displayed model. A click alone is never a fill."""
         if not self.current_alert_data:
             messagebox.showwarning("Log Error", "No active profitable loop data to log.")
             return
 
-        print("Logging executed trade...")
-        scan_id = "N/A"
-        # Try to get scan_id from the source file for logging context
-        try:
-             if ARBITRAGE_ALERT_FILE.exists() and ARBITRAGE_ALERT_FILE.stat().st_size > 0:
-                  with open(ARBITRAGE_ALERT_FILE, 'r') as f:
-                       alert_data = json.load(f)
-                       scan_id = alert_data.get('scan_id', 'N/A')
-        except Exception:
-             pass
+        displayed = self.alert_record
+        self.read_alert_file_and_update()
+        if self.alert_record != displayed or not self.current_alert_data:
+            messagebox.showwarning("Scan changed", "The displayed scan is no longer current.")
+            return
+        if SETTINGS.profile:
+            saved = self.check_trade(requested=True)
+            if saved:
+                self.open_trades(saved)
+            return
+        scan_id = displayed.get("scan_id", "N/A")
 
         # --- [ MODIFIED ] ---
         # Log the benchmark profit and investment
@@ -271,42 +437,224 @@ class ArbitrageOverlay(tk.Toplevel):
         else:
             messagebox.showerror("Log Error", f"Failed to write to {EXECUTED_TRADES_FILE}.")
 
+    def restore_trade(self):
+        """On launch show the most recent scan's receipt, never its expired quote."""
+        if self.alert_record:
+            return
+        try:
+            alert = read_json(ARBITRAGE_ALERT_FILE)
+            state = read_json(BASE_SHARED_DIR / "run_state.json")
+            if not matches_run(alert, state, state.get("session")):
+                return
+            row = saved_for_alert(alert)
+            if row:
+                self.saved_trade = row
+                self.update_actions()
+                self.update_display()
+                if row["Status"] == "Pending":
+                    self.check_trade()
+        except (OSError, ValueError, KeyError, TypeError, csv.Error) as exc:
+            print(f"Previous trade unavailable. {exc}", flush=True)
+
+    def show_trade(self, row):
+        """A review of another scan must never replace the current alert."""
+        expected = (trade_log.key(self.saved_trade) if self.saved_trade
+                    else alert_key(self.alert_record))
+        if trade_log.key(row) != expected:
+            return
+        if (self.saved_trade and self.saved_trade["Status"] == "Pending"
+                and row["Status"] != "Pending"):
+            self.dismissed_timestamp = None
+        self.saved_trade = row
+        self.current_alert_data = None
+        self.update_actions()
+        self.update_display()
+
+    def check_trade(self, requested=False):
+        # A dismissed alert cannot create an unsolicited entry. An explicitly
+        # logged attempt can still receive its first inventory observation.
+        alert = self.alert_record
+        if not SETTINGS.profile or (self.saved_trade and self.saved_trade["Status"] != "Pending"):
+            return
+        try:
+            if not requested and not alert:
+                if not self.saved_trade:
+                    return
+                row = trade_log.resume_pending(PROFILE, self.saved_trade)
+            elif not alert.get("profitable"):
+                return
+            else:
+                if not requested and not self.current_alert_data and not self.saved_trade:
+                    return
+                row = trade_log.reconcile(PROFILE, alert, requested=requested)
+            if row:
+                print(f"Trade for Scan {row['ScanID']} · {row['Status']}", flush=True)
+                self.show_trade(row)
+                if self.trade_window and self.trade_window.winfo_exists():
+                    self.trade_window.refresh(row)
+                return row
+        except (OSError, ValueError, KeyError, TypeError, csv.Error, sqlite3.Error) as exc:
+            print(f"Trade reconciliation unavailable. {exc}", flush=True)
+            if requested:
+                messagebox.showerror("Check trade history", str(exc), parent=self)
+
+    def open_trades(self, row=None):
+        from trade_review import TradeWindow
+        try:
+            if not self.trade_window or not self.trade_window.winfo_exists():
+                screens = [win32api.GetMonitorInfo(m) for m, _, _ in win32api.EnumDisplayMonitors()]
+                self.trade_window = TradeWindow(self.master, PROFILE, overlay_work_area(screens),
+                                                on_saved=self.show_trade)
+            self.trade_window.refresh(row)
+            self.trade_window.lift()
+        except (OSError, ValueError, KeyError, csv.Error) as exc:
+            messagebox.showerror("Trade history unavailable", str(exc), parent=self)
+
 
 # --- [ NEW ] ---
 # --- Wealth Tracker Window Class ---
 class WealthTrackerWindow(tk.Toplevel):
-    def __init__(self, master):
+    def __init__(self, master, on_balance_change=None):
         super().__init__(master)
         self.master = master
         self.visible = True
+        self.on_balance_change = on_balance_change
         
-        self.title("Wealth Tracker")
+        self.title("Wallet estimate" if SETTINGS.profile else "Wealth Tracker")
         self.overrideredirect(False)
         self.attributes("-topmost", True)
         self.attributes("-alpha", WINDOW_OPACITY)
         self.configure(bg=BACKGROUND_COLOR)
         
-        # Position it relative to the main window
-        screen_width = win32api.GetSystemMetrics(0)
-        screen_height = win32api.GetSystemMetrics(1)
-        main_x = int(round(screen_width * 0.005, 0))
-        main_y = int(round(screen_height * 0.075, 0))
-        
-        # Place it to the right of the main window
-        x_position = main_x + WINDOW_WIDTH + 10 
-        y_position = main_y
-        self.geometry(f"{WEALTH_WINDOW_WIDTH}x{WEALTH_WINDOW_HEIGHT}+{x_position}+{y_position}")
-
-        self.canvas = tk.Canvas(
-            self, bg=BACKGROUND_COLOR, highlightthickness=0,
-            width=WEALTH_WINDOW_WIDTH - 10, height=WEALTH_WINDOW_HEIGHT - 10
-        )
-        self.canvas.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        self.geometry(f"{WINDOW_WIDTH}x{wallet_panel.HEIGHT if SETTINGS.profile else 662}")
+        self.canvas = tk.Canvas(self, bg=BACKGROUND_COLOR, highlightthickness=0)
+        self.canvas.pack(fill=tk.BOTH, expand=True)
         self.display_font = tkFont.Font(family=FONT_FAMILY, size=FONT_SIZE)
-        
+        self.report = None
+        self.unit = "Div"
+        self.first = 0
+        self.scale = 1
+        self.source = self.sync = self.audit_window = None
+        self.currency_feed = None
+        self.reader_status = "Reader offline"
+        if SETTINGS.profile:
+            self.resizable(False, True)
+            self.canvas.bind("<Configure>", self.resize_panel)
+            self.canvas.bind("<MouseWheel>", self.scroll_history)
+            self.canvas.bind("<Button-1>", self.pick_unit)
+            self.canvas.bind("<Motion>", self.hover_unit)
+            self.after(300, self.start_reader)
         self.protocol("WM_DELETE_WINDOW", self.toggle_visibility) # Hide on 'X'
-        
         self.update_loop()
+
+    def resize_panel(self, event):
+        if self.report:
+            self.redraw()
+
+    def start_reader(self):
+        try:
+            self.currency_feed = CurrencyFeed(PROFILE.name)
+        except OSError as exc:
+            print(f"Currency status display unavailable. {exc}", flush=True)
+        try:
+            from currency_tab import BalanceSync, ScreenSource
+            self.sync = BalanceSync(PROFILE)
+            self.source = ScreenSource()
+        except Exception as exc:
+            print(f"Currency reader unavailable. F5 manual entry remains available. {exc}", flush=True)
+            return
+        print("Currency reader ready. Auto-save on after three matching views.", flush=True)
+        self.poll_reader()
+
+    def poll_reader(self):
+        previous_stamp = self.sync.last_read
+        try:
+            paused = self.audit_window is not None and self.audit_window.winfo_exists()
+            reading = None if paused else self.source.poll()
+            saved = self.sync.observe(reading)
+            if saved:
+                print("Updated wallet from currency tab and inventory.", flush=True)
+                self.update_wealth_display()
+                if self.on_balance_change:
+                    self.after(400, self.on_balance_change)
+            status = "Audit open" if paused else self.sync.display_status(self.source.status)
+            if self.sync.matches == 3 and (self.sync.pending or not saved):
+                print(f"Currency tab {status} {datetime.now():%H:%M:%S}."
+                      f" {', '.join(self.sync.audit['warnings'][:4])}", flush=True)
+        except Exception as exc:
+            self.sync.observe(None)
+            status = "Reader retrying"
+            if self.reader_status != status:
+                print(f"Currency reader paused. {exc}", flush=True)
+        if self.reader_status != status or previous_stamp != self.sync.last_read:
+            self.reader_status = status
+            if self.report:
+                self.redraw()
+        if self.currency_feed:
+            try:
+                self.currency_feed.publish(self.report, status, self.sync.last_read)
+            except (OSError, ValueError, TypeError) as exc:
+                print(f"Currency status display paused. {exc}", flush=True)
+        self.after(750, self.poll_reader)
+
+    def open_audit(self):
+        if not self.sync:
+            return open_edit_investments_window(self.master)
+        if self.audit_window is not None and self.audit_window.winfo_exists():
+            self.audit_window.lift()
+            return
+        from balance_audit import AuditWindow
+        try:
+            screens = [win32api.GetMonitorInfo(m) for m, _, _ in win32api.EnumDisplayMonitors()]
+            self.audit_window = AuditWindow(self.master, self.sync, self.update_wealth_display,
+                                            overlay_work_area(screens))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Wallet unavailable", str(exc))
+
+    def over_audit(self, event):
+        return (18 <= event.x / self.scale <= 159 and
+                4 <= (self.canvas.winfo_height() - event.y) / self.scale <= 34)
+
+    def hover_unit(self, event):
+        cursor = "hand2" if self.over_audit(event) or wallet_panel.unit_at(
+            event.x / self.scale, event.y / self.scale) else ""
+        if self.canvas["cursor"] != cursor:
+            self.canvas.config(cursor=cursor)
+
+    def pick_unit(self, event):
+        if self.over_audit(event):
+            return self.open_audit()
+        selected = wallet_panel.unit_at(event.x / self.scale, event.y / self.scale)
+        if self.report and selected and self.unit != selected:
+            self.unit = selected
+            self.redraw()
+
+    def scroll_history(self, event):
+        if self.report and event.delta:
+            self.first += -1 if event.delta > 0 else 1
+            self.redraw()
+
+    def draw_wallet(self, report):
+        if report != self.report:
+            self.report = report
+            self.redraw()
+
+    def redraw(self):
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if min(width, height) <= 1:
+            return  # The initial Configure event will provide the mapped size.
+        # Leave room for a complete history row even on a small work area.
+        self.scale = min(1, width / WINDOW_WIDTH, height / wallet_panel.MIN_HEIGHT)
+        height = max(wallet_panel.MIN_HEIGHT, round(height / self.scale))
+        self.first, _ = wallet_panel.history_range(len(self.report.history), self.first, height)
+        image = wallet_panel.render(self.report, unit=self.unit, first=self.first, height=height,
+                                    status=self.reader_status, last_read=self.sync.last_read if self.sync else None)
+        if self.scale < 1:
+            image = image.resize((round(WINDOW_WIDTH * self.scale), round(height * self.scale)),
+                                 Image.Resampling.LANCZOS)
+        self.photo = ImageTk.PhotoImage(image, master=self.canvas)
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
 
     def toggle_visibility(self):
         """Toggles the window's visibility."""
@@ -323,11 +671,12 @@ class WealthTrackerWindow(tk.Toplevel):
         self.after(WEALTH_POLL_INTERVAL_MS, self.update_loop)
 
     def draw_text_list(self, lines):
-        """Draws a list of strings to the canvas."""
+        """Fallback for legacy logs and read errors."""
+        self.report = None
         self.canvas.delete("all")
         y_offset = 5
         self.canvas.create_text(
-            5, y_offset, text="Recent Wealth (in DIV)", fill=TEXT_COLOR,
+            5, y_offset, text="Wallet estimate" if SETTINGS.profile else "Scanned holdings (DIV)", fill=TEXT_COLOR,
             anchor="nw", font=tkFont.Font(family=FONT_FAMILY, size=FONT_SIZE, weight="bold")
         )
         y_offset += LINE_SPACING + 2
@@ -344,6 +693,10 @@ class WealthTrackerWindow(tk.Toplevel):
         display_lines = ["Loading..."]
         
         try:
+            if SETTINGS.profile:
+                self.draw_wallet(wealth.report(PROFILE))
+                return
+            # Older, unscoped 2025 logs have only quantities and scan rates.
             # 1. Read most recent robust rates
             if not ROBUST_RATES_LOG_FILE.exists():
                 self.draw_text_list(["Rates log not found."])
@@ -364,39 +717,22 @@ class WealthTrackerWindow(tk.Toplevel):
                 index=latest_rates_df.currency
             ).to_dict()
 
-            # 2. Read last 10 wealth log entries
-            if not WEALTH_LOG_FILE.exists():
-                self.draw_text_list(["Wealth log not found."])
-                return
-                
-            wealth_df = pd.read_csv(WEALTH_LOG_FILE)
-            if wealth_df.empty:
-                self.draw_text_list(["Wealth log is empty."])
-                return
-            
-            last_10_rows = wealth_df.tail(35)
-            
-            # Get currency columns (all columns except 'Timestamp')
-            currency_columns = [col for col in last_10_rows.columns if col != 'Timestamp']
-            
-            display_lines = []
-            
-            # 3. Calculate and format
-            for _, row in last_10_rows.iterrows():
-                total_wealth_in_div = 0.0
-                for currency in currency_columns:
-                    amount = row.get(currency, 0)
-                    rate = rates_map.get(currency, 0.0)
-                    total_wealth_in_div += amount * rate
-                
-                # Format timestamp
-                try:
-                    ts = dateParser.parse(row['Timestamp'])
-                    formatted_ts = ts.strftime('%m/%d %H:%M')
-                except Exception:
-                    formatted_ts = "??/?? ??:??"
-                
-                display_lines.append(f"{formatted_ts} | {total_wealth_in_div:,.2f}")
+            wallet = read_json(MY_CURRENCY_FILE)
+            held = {name: n for name, n in wallet.items() if n > 0}
+            valued = held.keys() & rates_map.keys()
+            total = sum(held[name] * rates_map[name] for name in valued)
+            scan = latest_rates_df.iloc[0]["scan_id"]
+            stamp = dateParser.parse(most_recent_timestamp).astimezone().strftime("%m/%d %H:%M")
+            display_lines = [f"Scan {scan} | {stamp}",
+                             f"{len(valued)}/{len(held)} priced | {total:.3f} Div",
+                             f"{len(held) - len(valued)} holdings excluded"]
+            if WEALTH_LOG_FILE.exists():
+                wealth_df = pd.read_csv(WEALTH_LOG_FILE)
+                display_lines.append("Past balances at scan rates")
+                for _, row in wealth_df.tail(30).iterrows():
+                    value = sum(row.get(name, 0) * rate for name, rate in rates_map.items())
+                    ts = dateParser.parse(row["Timestamp"]).strftime("%m/%d %H:%M")
+                    display_lines.append(f"{ts} | {value:.3f}")
 
         except pd.errors.EmptyDataError:
             display_lines = ["Logs are empty."]
@@ -415,50 +751,62 @@ class WealthTrackerWindow(tk.Toplevel):
 def open_edit_investments_window(root):
     """Opens a window to edit my_currency.json."""
     try:
-        with open(MY_CURRENCY_FILE, 'r') as f:
-            current_investments = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+        current_investments = read_json(MY_CURRENCY_FILE)
+    except (OSError, ValueError) as error:
+        if SETTINGS.profile:
+            messagebox.showerror("Wallet unavailable", f"Could not read the league wallet. {error}")
+            return
         current_investments = {"Divine Orb": 0, "Chaos Orb": 0, "Exalted Orb": 0} # Default structure
         messagebox.showwarning("File Error", f"{MY_CURRENCY_FILE} not found or invalid. Using defaults.")
 
     edit_win = tk.Toplevel(root)
     edit_win.title("Edit Currency Amounts")
-    edit_win.geometry("300x250") # Adjust size as needed
     edit_win.attributes("-topmost", True)
 
     entries = {}
-    row_num = 0
-    for currency, amount in current_investments.items():
+    for index, (currency, amount) in enumerate(current_investments.items()):
+        col, row_num = divmod(index, 12)
         label = tk.Label(edit_win, text=f"{currency}:")
-        label.grid(row=row_num, column=0, padx=5, pady=5, sticky="w")
+        label.grid(row=row_num, column=2*col, padx=5, pady=5, sticky="w")
         entry = tk.Entry(edit_win, width=15)
         entry.insert(0, str(amount))
-        entry.grid(row=row_num, column=1, padx=5, pady=5)
+        entry.grid(row=row_num, column=2*col+1, padx=5, pady=5)
         entries[currency] = entry
-        row_num += 1
 
     def save_investments():
         new_investments = {}
         try:
             for currency, entry in entries.items():
-                new_investments[currency] = int(entry.get()) # Basic validation
-
-            with open(MY_CURRENCY_FILE, 'w') as f:
-                json.dump(new_investments, f, indent=4)
-            print(f"Saved new amounts to {MY_CURRENCY_FILE}")
-
-            # Log wealth after saving
-            log_wealth(new_investments)
-
-            edit_win.destroy()
-            messagebox.showinfo("Save Success", "Currency amounts updated.")
+                new_investments[currency] = int(entry.get())
+                if new_investments[currency] < 0:
+                    raise ValueError("Negative balance")
         except ValueError:
-            messagebox.showerror("Input Error", "Please enter valid integer amounts.")
-        except Exception as e:
-            messagebox.showerror("Save Error", f"Could not save file: {e}")
+            messagebox.showerror("Input Error", "Please enter nonnegative integer amounts.")
+            return
+        try:
+            if SETTINGS.profile:
+                wealth.save_balances(PROFILE, current_investments, new_investments)
+            else:
+                temp = MY_CURRENCY_FILE.with_suffix(".json.tmp")
+                with open(temp, 'w') as f:
+                    json.dump(new_investments, f, indent=4)
+                temp.replace(MY_CURRENCY_FILE)
+            print(f"Saved new amounts to {MY_CURRENCY_FILE}")
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Save Error", f"Could not save wallet. {error}")
+            return
+
+        edit_win.destroy()
+        try:
+            if not SETTINGS.profile:
+                log_wealth(new_investments)
+        except (OSError, ValueError, KeyError, csv.Error) as error:
+            messagebox.showwarning("Wallet saved", f"The history entry failed. {error}")
+            return
+        messagebox.showinfo("Save Success", "Currency amounts updated.")
 
     save_button = tk.Button(edit_win, text="Save", command=save_investments)
-    save_button.grid(row=row_num, column=0, columnspan=2, pady=10)
+    save_button.grid(row=12, column=0, columnspan=max(2, 2*((len(entries)+11)//12)), pady=10)
 
 def log_wealth(currency_data):
     """Appends current currency amounts to the wealth log CSV."""
@@ -501,18 +849,6 @@ def open_config_in_notepad():
     except Exception as e:
         messagebox.showerror("Error", f"Could not open config file: {e}")
 
-def trigger_scan():
-    """Triggers the game_data_get.py script after confirmation."""
-    if messagebox.askyesno("Confirm Scan", "Make sure the game is focused and ready.\n\nStart a new market scan?"):
-        try:
-            print("Triggering game data scan...")
-            subprocess.Popen([sys.executable, str(GAME_SCANNER_SCRIPT)]) # Use sys.executable
-            print("Scan script launched.")
-        except FileNotFoundError:
-             messagebox.showerror("Error", f"Scan script not found at {GAME_SCANNER_SCRIPT}. Please check the path.")
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to launch scan script: {e}")
-
 # --- [ MODIFIED ] ---
 def on_closing(overlay, wealth_window, root):
     """Handles closing of the application."""
@@ -526,11 +862,72 @@ def on_closing(overlay, wealth_window, root):
     if overlay:
         overlay.destroy()
     if wealth_window:
+        if wealth_window.sync:
+            wealth_window.sync.observe(None)
+        if wealth_window.source is not None:
+            wealth_window.source.screen.close()
         wealth_window.destroy()
     if root:
         root.quit()
 
 # --- [ END MODIFIED ] ---
+
+
+def overlay_shortcut_active():
+    """Limit shortcuts to the game and this overlay, leaving editors alone."""
+    def down(key):
+        return bool(win32api.GetAsyncKeyState(key) & 0x8000)
+
+    if not down(win32con.VK_CONTROL) or not down(win32con.VK_SHIFT):
+        return False
+    if any(down(key) for key in (win32con.VK_MENU, win32con.VK_LWIN, win32con.VK_RWIN)):
+        return False
+    hwnd = win32gui.GetForegroundWindow()
+    if not hwnd:
+        return False
+    try:
+        return (win32gui.GetWindowText(hwnd) == "Path of Exile 2"
+                or win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid())
+    except win32gui.error:
+        return False
+
+
+def shortcut_handler(action, pending):
+    # Decide once per press. Suppress only the matched F-key, including repeats
+    # and release, even when the modifiers or foreground change mid-press.
+    captured = None
+
+    def handle(event):
+        nonlocal captured
+        if event.event_type == keyboard.KEY_UP:
+            allow = not captured
+            captured = None
+            return allow
+        if captured is None:
+            captured = overlay_shortcut_active()
+            if captured:
+                pending.put(action)
+        return not captured
+
+    return handle
+
+
+def install_shortcuts(root, actions):
+    pending = SimpleQueue()
+    for key, (label, action) in actions.items():
+        keyboard.hook_key(key, shortcut_handler(key, pending), suppress=True)
+        print(f"  Ctrl+Shift+{key.upper()}: {label}")
+
+    # Run Tk dialogs on the UI thread, never inside the Windows keyboard hook.
+    def dispatch():
+        root.after(60, dispatch)
+        if not pending.empty():
+            key = pending.get()
+            label, action = actions[key]
+            print(f"Ctrl+Shift+{key.upper()} received: {label}", flush=True)
+            action()
+
+    root.after(60, dispatch)
 
 
 # --- Main Execution & Hotkey Setup ---
@@ -544,34 +941,34 @@ if __name__ == "__main__":
         print("Please run: pip install pandas python-dateutil")
         sys.exit(1)
         
+    # Match the native frame and work-area coordinates, including on mixed-DPI displays.
+    if hasattr(ctypes.windll.user32, "SetThreadDpiAwarenessContext"):
+        ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     root = tk.Tk()
     root.withdraw()
 
     overlay = ArbitrageOverlay(root)
     # --- [ NEW ] ---
-    wealth_window = WealthTrackerWindow(root)
+    wealth_window = WealthTrackerWindow(root, overlay.check_trade)
+    open_stack(root, overlay, wealth_window)
+    if SETTINGS.profile and not overlay.alert_record:
+        root.after(600, overlay.restore_trade)
     
     def toggle_wealth_window():
         wealth_window.toggle_visibility()
     # --- [ END NEW ] ---
 
 
-    # --- Setup Hotkeys ---
-    keyboard.add_hotkey("ctrl+e", lambda: open_edit_investments_window(root))
-    keyboard.add_hotkey("ctrl+t", open_config_in_notepad)
-    keyboard.add_hotkey("ctrl+1", trigger_scan)
-    # --- [ NEW ] ---
-    keyboard.add_hotkey("ctrl+w", toggle_wealth_window)
-    keyboard.add_hotkey("ctrl+q", lambda: on_closing(overlay, wealth_window, root))
-    # --- [ END NEW ] ---
-
     print("--- Arbitrage Overlay GUI Started ---")
-    print("Hotkeys:")
-    print("  Ctrl+E: Edit Currency Amounts")
-    print("  Ctrl+T: Edit Trade Config (Notepad)")
-    print("  Ctrl+1: Start Game Scan (Confirm First!)")
-    print("  Ctrl+W: Toggle Wealth Tracker")
-    print("  Ctrl+Q: Quit Overlay")
+    print("Hotkeys while PoE 2 or the overlay is focused")
+    install_shortcuts(root, {
+        "f5": ("Audit and edit currency balances", wealth_window.open_audit),
+        "f6": ("Edit Trade Config (Notepad)", open_config_in_notepad),
+        "f7": ("Toggle Wealth Tracker", toggle_wealth_window),
+        "f8": ("Start Game Scan" if SETTINGS.profile else "Confirm Game Scan", overlay.trigger_scan),
+        "f9": ("Press twice within 3 seconds to quit", lambda: overlay.request_quit(
+            lambda: on_closing(overlay, wealth_window, root))),
+    })
     print("------------------------------------")
 
     # --- [ MODIFIED ] ---

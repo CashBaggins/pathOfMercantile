@@ -24,7 +24,8 @@
     "Omen of Sinistral Erasure": "templates/currency_omen_of_sinistral_erasure.png",
     "Omen of Whittling": "templates/currency_omen_of_whittling.png",
     "Omen of Dextral Erasure": "templates/currency_omen_of_dextral_erasure.png",
-    "Omen of Sanctification": "templates/currency_omen_of_sanctification.png"
+    "Omen of Sanctification": "templates/currency_omen_of_sanctification.png",
+    "Preserved Vertebrae": "templates/currency_preserved_vertebrae.png"
   },
   "navigation": {
     "trader_npc": {
@@ -41,11 +42,14 @@
     },
     "currency_have_window": {
       "template": "templates/have_banner.png",
-      "click_zone": [-35,55,275,50]
+      "click_zone": [-35,55,275,50],
+      "with_inventory": [1070,245],
+      "centered": [1514,245]
     },
     "search_box": {
       "template": "templates/search_box_anchor.png",
-      "click_zone": [8,8,240,30]
+      "click_zone": [8,8,240,30],
+      "clear_icon_region": [1520,1220,80,68]
     },
     "currency_search_results_region": [980,230,900,950],
     "pre_screenshot_hover_target": {

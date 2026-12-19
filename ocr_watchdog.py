@@ -1,4 +1,9 @@
+import argparse
 import os
+import re
+import math
+from html import unescape
+from html.parser import HTMLParser
 import shutil
 import time
 import json
@@ -8,12 +13,13 @@ from pathlib import Path
 import threading
 from collections import defaultdict
 
-from docstrange import DocumentExtractor
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
 # --- 1. Define the directory structure ---
 BASE_SCREENSHOT_DIR = Path("D:\\mercantile_processing") # Your laptop's path
+if Path(__file__).with_name("league.json").is_file():
+    BASE_SCREENSHOT_DIR = Path(__file__).resolve().parent
 PENDING_DIR = BASE_SCREENSHOT_DIR / "pending"
 COMPLETED_DIR = BASE_SCREENSHOT_DIR / "completed"
 FAILED_DIR = BASE_SCREENSHOT_DIR / "failed"
@@ -68,6 +74,7 @@ def robust_move(src_path, dst_path, retries=5, delay=0.5):
 
 def setup_local_extractor():
     """Initializes the DocumentExtractor."""
+    from docstrange import DocumentExtractor
     print("Initializing the document extractor in local GPU mode...")
     try:
         extractor = DocumentExtractor(
@@ -82,68 +89,209 @@ def setup_local_extractor():
         print(f"   Reason: {e}")
         return None
 
-def parse_ratio(ratio_str):
-    """Parses a ratio string."""
-    if not ratio_str: return 0.0
-    try:
-        clean_text = ratio_str.strip().replace('<', '').replace('>', '').replace(' ', '').replace(',', '')
-        parts = clean_text.split(':')
-        want_val = float(parts[0])
-        have_val = float(parts[1]) if len(parts) > 1 else 1.0
-        if have_val == 0:
-            return 0.0
-        return want_val / have_val
-    except (ValueError, IndexError, AttributeError) as e:
-        print(f"   Warning: Could not parse ratio '{ratio_str}'. Error: {e}. Defaulting to 0.0")
-        return 0.0
-
-def transform_and_save_data(ocr_data, screenshot_filename, scan_metadata, output_csv_path):
-    """Transforms and saves data to CSV."""
-    scan_id = scan_metadata.get("scan_id", 0)
-    lot_id = scan_metadata.get("lot_id", os.path.splitext(screenshot_filename)[0])
-    timestamp_utc = scan_metadata.get("timestamp_utc")
-    currency_want = scan_metadata.get("currency_want", "Unknown")
-    currency_have = scan_metadata.get("currency_have", "Unknown")
-
-    rows_to_write = []
-    trade_types = {
-        "available_trades": "available_trades",
-        "competing_trades": "competing_trades"
-    }
-
-    for trade_key, trade_type_name in trade_types.items():
-        if trade_key in ocr_data:
-            for i, trade in enumerate(ocr_data[trade_key]):
-                if isinstance(trade, dict) and "ratio" in trade and "stock" in trade:
-                    ratio_val = parse_ratio(trade['ratio'])
-                    stock_val = trade['stock']
-                    row = [
-                        scan_id, lot_id, timestamp_utc,
-                        currency_want, currency_have, trade_type_name,
-                        i + 1, ratio_val, stock_val
-                    ]
-                    rows_to_write.append(row)
-                else:
-                    print(f"   Warning: Skipping malformed trade data in '{screenshot_filename}': {trade}")
-    if not rows_to_write:
-        print(f"   Info: No valid trade data was transformed for '{screenshot_filename}'.")
-        return
-    try:
-        file_exists = os.path.isfile(output_csv_path)
-        file_is_empty = os.path.getsize(output_csv_path) == 0 if file_exists else True
-        with open(output_csv_path, 'a', newline='', encoding='utf-8') as csvfile:
-            writer = csv.writer(csvfile)
-            if not file_exists or file_is_empty:
-                writer.writerow([
-                    "scan_id", "lot_id", "timestamp_utc", "currency_want",
-                    "currency_have", "trade_type", "row_num", "ratio", "stock"
-                ])
-            writer.writerows(rows_to_write)
-    except IOError as e:
-        print(f"   Error: Could not write to '{output_csv_path}': {e}")
+SIDES = ("available_trades", "competing_trades")
+HEADER = ("scan_id", "lot_id", "timestamp_utc", "currency_want", "currency_have",
+          "trade_type", "row_num", "ratio", "stock")
+INTEGER = r"(?:\d+|\d{1,3}(?:,\d{3})+)"
+NUMBER = INTEGER + r"(?:\.\d+)?"
 
 
-# --- MODIFIED: process_screenshot_job ---
+class TradeTables(HTMLParser):
+    """Read either th or td headings, allowing inline formatting and thead/tbody."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.books = {}
+        self.table = self.row = self.cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            if self.table is not None:
+                raise ValueError("Nested OCR table")
+            self.table = []
+        elif tag == "tr":
+            if self.table is None or self.row is not None:
+                raise ValueError("Malformed OCR row")
+            self.row = []
+        elif tag in ("td", "th"):
+            if self.row is None or self.cell is not None:
+                raise ValueError("Malformed OCR cell")
+            self.cell = []
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell.append(data)
+        elif self.table is not None and data.strip():
+            raise ValueError("Unexpected text inside trade table")
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th"):
+            if self.cell is None:
+                raise ValueError("Unexpected cell end")
+            self.row.append(" ".join("".join(self.cell).split()))
+            self.cell = None
+        elif tag == "tr":
+            if self.row is None or self.cell is not None:
+                raise ValueError("Incomplete OCR row")
+            self.table.append(self.row)
+            self.row = None
+        elif tag == "table":
+            if self.row is not None or not self.table or len(self.table[0]) != 1:
+                raise ValueError("Incomplete trade table")
+            side = self.table[0][0].lower().replace(" ", "_")
+            if side not in SIDES or side in self.books:
+                raise ValueError("Unknown or repeated trade side")
+            if len(self.table) < 3 or [s.lower() for s in self.table[1]] != ["ratio", "stock"]:
+                raise ValueError("Missing Ratio / Stock header or data")
+            self.books[side] = [{"ratio": ratio, "stock": stock} for ratio, stock in self.table[2:]]
+            self.table = None
+
+
+def parse_ratio(value):
+    parts = [part.strip() for part in str(value).split(":")]
+    if len(parts) > 2 or not all(re.fullmatch(NUMBER, part) for part in parts):
+        raise ValueError(f"Invalid ratio: {value!r}")
+    values = [float(part.replace(",", "")) for part in parts]
+    if not all(math.isfinite(n) and n > 0 for n in values):
+        raise ValueError(f"Nonpositive or nonfinite ratio: {value!r}")
+    ratio = values[0] / values[1] if len(values) == 2 else values[0]
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise ValueError("Ratio out of range")
+    return ratio
+
+
+def markdown_tables(text):
+    """Read DocStrange's two named pipe tables without guessing missing cells."""
+    books = {}
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    index = 0
+
+    def cells(line):
+        parts = line.removeprefix("|").removesuffix("|").split("|")
+        if len(parts) != 2:
+            raise ValueError("Expected two Markdown columns")
+        return [unescape(part.strip()) for part in parts]
+
+    while index < len(lines):
+        heading = re.fullmatch(r"(?:#{1,6}\s+)?(\*\*)?(available|competing)\s+trades(?(1)\*\*)",
+                               lines[index], re.I)
+        if not heading or index + 2 >= len(lines):
+            raise ValueError("Missing Markdown trade table heading or columns")
+        side = heading[2].lower() + "_trades"
+        if side in books:
+            raise ValueError("Repeated Markdown trade side")
+        if ([s.lower() for s in cells(lines[index+1])] != ["ratio", "stock"]
+                or not all(re.fullmatch(r":?-{3,}:?", s) for s in cells(lines[index+2]))):
+            raise ValueError("Invalid Markdown trade table header")
+        rows = books[side] = []
+        index += 3
+        while index < len(lines) and "|" in lines[index]:
+            ratio, stock = cells(lines[index])
+            rows.append({"ratio": ratio, "stock": stock})
+            index += 1
+    return books
+
+
+def parse_book(text):
+    text = text.strip().removeprefix("\ufeff").strip()
+    fence = re.fullmatch(r"\x60{3}(?:html|json|markdown|md)?\s*(.*?)\s*\x60{3}", text, re.I | re.S)
+    if fence:
+        text = fence.group(1)
+    if text.startswith("<"):
+        parser = TradeTables()
+        parser.feed(text)
+        parser.close()
+        if parser.table is not None:
+            raise ValueError("Truncated OCR table")
+        data = parser.books
+    elif text.startswith("{"):
+        return validate_book(json.loads(text))
+    else:
+        data = markdown_tables(text)
+    return validate_book(data, require_separator=True)
+
+
+def validate_book(data, require_separator=False):
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in SIDES):
+        raise ValueError("Expected available_trades and competing_trades")
+    result = {}
+    for side, sign in zip(SIDES, "<>"):
+        rows = result[side] = []
+        for i, entry in enumerate(data[side]):
+            if not isinstance(entry, dict) or not {"ratio", "stock"} <= entry.keys():
+                raise ValueError(f"Malformed {side} row {i+1}")
+            raw = str(entry["ratio"]).strip()
+            if raw.startswith(("<", ">")):
+                if raw[0] != sign or i != len(data[side])-1 or not rows:
+                    raise ValueError("Misplaced aggregate")
+                continue  # deeper stock is not available at the last quoted price
+            if require_separator and raw.count(":") != 1:
+                raise ValueError("Missing ratio separator")
+            ratio = parse_ratio(raw)
+            stock = str(entry["stock"]).strip()
+            if not re.fullmatch(INTEGER, stock) or int(stock.replace(",", "")) <= 0:
+                raise ValueError(f"Invalid stock: {stock!r}")
+            if len(rows) >= 5:
+                raise ValueError("Unexpected sixth price level")
+            if rows and (ratio > rows[-1][0] if sign == "<" else ratio < rows[-1][0]):
+                raise ValueError(f"Out-of-order {side} prices")
+            rows.append((ratio, int(stock.replace(",", ""))))
+        if not rows:
+            raise ValueError(f"Missing {side} depth")
+    return result
+
+
+class BookReader:
+    """Use the fixed-layout reader when requested. Fall back on whole frames only."""
+    def __init__(self, digits_first=False):
+        self.digits = self.model = None
+        if digits_first:
+            try:
+                from exchange_digits import DigitReader
+                self.digits = DigitReader()
+                print("[OCR] Digits first. DocStrange loads only on fallback.")
+            except (ImportError, OSError, ValueError) as error:
+                print(f"[OCR] Digit reader unavailable: {error}. Using DocStrange.")
+        if self.digits is None:
+            self.load_model()
+
+    def load_model(self):
+        if self.model is None:
+            self.model = setup_local_extractor()
+        if self.model is None:
+            raise RuntimeError("Could not initialize DocumentExtractor")
+
+    def read(self, path):
+        if self.digits is not None:
+            try:
+                book = self.digits.read(path)
+                print("[OCR] Digit reader accepted both sides.")
+                return book
+            except (ValueError, OSError) as error:
+                print(f"[OCR] Falling back to DocStrange: {error}")
+        self.load_model()
+        text = self.model.extract(str(path)).extract_text().strip()
+        try:
+            return parse_book(text)
+        except ValueError:
+            (FAILED_DIR / f"{Path(path).stem}.ocr.txt").write_text(text, encoding="utf-8")
+            print(f"   --- OCR Raw Output ---\n{text}\n   --------------------")
+            raise
+
+
+def transform_and_save_data(books, screenshot_filename, scan_metadata, output_csv_path):
+    """Write both validated sides as one batch."""
+    fields = [scan_metadata[key] for key in HEADER[:5]]
+    if fields[1] != Path(screenshot_filename).stem:
+        raise ValueError("Screenshot and metadata lot IDs differ")
+    with open(output_csv_path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if f.tell() == 0:
+            writer.writerow(HEADER)
+        for side in SIDES:
+            for i, (ratio, stock) in enumerate(books[side], 1):
+                writer.writerow([*fields, side, i, ratio, stock])
+
+
 def process_screenshot_job(png_path, extractor):
     """
     Core job. Returns scan_metadata on success, None on failure.
@@ -169,17 +317,9 @@ def process_screenshot_job(png_path, extractor):
             scan_metadata = json.load(f)
 
         print(f"   Processing image: {base_filename}...")
-        result_text = extractor.extract(str(png_path)).extract_text().strip() # Need str() for extractor
-
-        if not result_text:
-            raise ValueError("OCR extraction returned no text.")
-
-        try:
-            ocr_data = json.loads(result_text)
-        except json.JSONDecodeError:
-            print(f"   Error: OCR output for '{base_filename}' was not valid JSON.")
-            print(f"   --- OCR Raw Output ---\n{result_text}\n   --------------------")
-            raise
+        started = time.perf_counter()
+        ocr_data = extractor.read(png_path)
+        print(f"   [OCR] Extraction took {time.perf_counter() - started:.2f}s.")
 
         transform_and_save_data(ocr_data, base_filename, scan_metadata, MASTER_CSV_FILE)
         print(f"   Success! Data for '{base_filename}' appended to CSV.")
@@ -339,44 +479,31 @@ class ScreenshotEventHandler(FileSystemEventHandler):
 
     # --- NEW: Timeout Check Method ---
     def check_timeout(self, timeout_seconds=25):
-        """
-        Checks for timeout and signals completion for the latest *partially*
-        processed scan if necessary.
-        """
-        time_since_last_file = time.time() - self.last_file_time
-        current_max_scan = self.latest_scan_id_processed
-
-        # Trigger if timeout exceeded AND we have processed *some* scan
-        # AND we haven't already signaled completion for this specific scan or a newer one.
-        if time_since_last_file > timeout_seconds and \
-           current_max_scan > -1 and \
-           current_max_scan > self.last_signaled_scan_id:
-
-            print(f"[TIMEOUT] No new files for {timeout_seconds:.1f}s. Signaling completion for latest processed scan: {current_max_scan}.")
-
-            # Write the signal file (this updates self.last_signaled_scan_id)
-            self.write_complete_signal(current_max_scan)
-
-            # Clean up scan progress for the signaled scan and older ones
-            # Needs lock to modify scan_progress safely if watchdog thread might access it
-            with self.lock:
-                scans_to_delete = [s for s in self.scan_progress if s <= current_max_scan]
-                cleaned_count = 0
-                for s in scans_to_delete:
-                    if s in self.scan_progress: # Check again inside lock
-                        del self.scan_progress[s]
-                        cleaned_count +=1
-                if cleaned_count > 0:
-                     print(f"   [STATE] Cleaned up progress (due to timeout) for scan {current_max_scan} and {cleaned_count -1} older scans.")
-
-            # Reset timer *after* signaling to prevent spamming signals until a new file arrives.
-            self.last_file_time = time.time()
+        """Do not expire a partial scan while the GPU is busy or frames are queued."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            scan = self.latest_scan_id_processed
+            if scan <= self.last_signaled_scan_id or time.time() - self.last_file_time <= timeout_seconds:
+                return
+            if any(PENDING_DIR.glob(f"scan_{scan:06d}_*.png")):
+                return
+            print(f"[TIMEOUT] Incomplete scan {scan}. Signaling desktop for validation.")
+            self.write_complete_signal(scan)
+            for key in list(self.scan_progress):
+                if key <= scan:
+                    del self.scan_progress[key]
+        finally:
+            self.lock.release()
 
 
 # --- Main execution ---
 if __name__ == "__main__":
     """Main execution with timeout check."""
-    print(f"--- Starting OCR Watchdog Service (Stateful Mode w/ Timeout, v5) ---")
+    cli = argparse.ArgumentParser()
+    cli.add_argument("--digits-first", action="store_true", help="Try fixed-layout digits before DocStrange")
+    args = cli.parse_args()
+    print("--- Starting OCR Watchdog Service (HTML/JSON/Markdown, v7) ---")
 
     for dir_path in [PENDING_DIR, COMPLETED_DIR, FAILED_DIR]:
         os.makedirs(dir_path, exist_ok=True)
@@ -390,10 +517,7 @@ if __name__ == "__main__":
     print(f"Config File:   {TRADE_CONFIG_FILE}")
     print(f"Signal File:   {OCR_COMPLETE_FILE}")
 
-    local_extractor = setup_local_extractor()
-    if not local_extractor:
-        print("[FATAL] Could not initialize DocumentExtractor. Aborting.")
-        exit(1)
+    local_extractor = BookReader(args.digits_first)
 
     event_handler = ScreenshotEventHandler(local_extractor)
 

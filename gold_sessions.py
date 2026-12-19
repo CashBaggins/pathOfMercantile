@@ -1,0 +1,278 @@
+"""Gold accounting. All absolute times are UTC, durations are in seconds."""
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from gold_activities import activity
+
+
+def iso(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+
+
+def install(db):
+    db.executescript(
+        """
+    CREATE TABLE IF NOT EXISTS gold_sessions(
+        id TEXT PRIMARY KEY, start REAL, seen REAL, ended REAL, last_read REAL);
+    CREATE TABLE IF NOT EXISTS gold_states(
+        session TEXT, start REAL, stop REAL, focus TEXT, wallet_state TEXT,
+        area TEXT, scene TEXT, level INTEGER, PRIMARY KEY(session, start));
+    CREATE INDEX IF NOT EXISTS state_stop ON gold_states(stop);
+    CREATE INDEX IF NOT EXISTS wallet_time ON wallet(observed_utc);
+    CREATE TABLE IF NOT EXISTS gold_links(
+        id TEXT PRIMARY KEY, session TEXT, recovered INTEGER,
+        previous_utc TEXT, mixed INTEGER);
+    CREATE VIEW IF NOT EXISTS gold_events AS
+    SELECT w.rowid AS seq, w.id, coalesce(l.session,w.segment) AS session,
+        w.observed_utc, w.balance, coalesce(l.previous_utc,w.previous_utc) AS previous_utc,
+        coalesce(l.recovered,w.net) AS net, w.area,w.scene,w.area_level,w.crossed_areas,
+        CASE WHEN l.mixed THEN 'mixed' ELSE w.context END AS context,
+        CASE WHEN l.recovered IS NOT NULL THEN 'interrupted' ELSE w.visibility END AS visibility
+    FROM wallet w LEFT JOIN gold_links l ON w.id=l.id;
+    """
+    )
+
+
+class Session:
+    """Transitions close intervals. A periodic checkpoint bounds time after a crash."""
+
+    def __init__(self, db, start, resume_id=None):
+        self.db, self.id = db, uuid4().hex
+        self.last = self.flush = self.start = start
+        self.state = self.last_read = None
+        with db:
+            if resume_id is not None:
+                row = db.execute(
+                    "SELECT id,seen,last_read,ended FROM gold_sessions ORDER BY start DESC LIMIT 1"
+                ).fetchone()
+                if not row or row[0] != resume_id or row[3] is None or row[1] > start:
+                    raise ValueError("Only the latest stopped session can be resumed")
+                self.id = row[0]
+                # First update marks the downtime unobserved, even for a short reload.
+                self.last = self.flush = self.start = row[1]
+                self.last_read = row[2]
+                db.execute("UPDATE gold_sessions SET ended=NULL WHERE id=?", (self.id,))
+                return
+            db.execute("INSERT INTO gold_sessions VALUES (?,?,?,NULL,NULL)", (self.id, start, start))
+
+    def _write(self, end):
+        if self.state and end >= self.start:
+            self.db.execute(
+                "INSERT OR REPLACE INTO gold_states VALUES (?,?,?,?,?,?,?,?)",
+                (self.id, self.start, end, *self.state),
+            )
+        self.db.execute(
+            "UPDATE gold_sessions SET seen=?, last_read=? WHERE id=?", (end, self.last_read, self.id)
+        )
+        self.flush = end
+
+    def update(self, now, focus, visibility, context, read=False):
+        now = max(now, self.last)
+        state = (focus, visibility, context.code, context.scene, context.level)
+        if read:
+            self.last_read = now
+        if now - self.last > 3 or self.state != state:
+            with self.db:
+                if now - self.last > 3 or self.state is None:
+                    self._write(self.last)
+                    self.start = self.last
+                    self.state = ("unobserved", "unknown", "", "", None)
+                self._write(now)
+                self.start, self.state = now, state
+                self._write(now)  # Publish new state immediately, even before elapsed time accrues.
+        elif now - self.flush >= 1:
+            with self.db:
+                self._write(now)
+        self.last = now
+
+    def finish(self):
+        with self.db:
+            self._write(self.last)
+            self.db.execute("UPDATE gold_sessions SET ended=? WHERE id=?", (self.last, self.id))
+
+
+def link_legacy(db, session, first, last):
+    """Only for a verified contiguous range from one pre-session watcher and wallet."""
+    with db:
+        previous = None
+        for row in db.execute(
+            """SELECT id,observed_utc,balance,area,scene,net FROM wallet
+                                 WHERE rowid BETWEEN ? AND ? ORDER BY rowid""",
+            (first, last),
+        ):
+            key, stamp, balance, area, scene, net = row
+            recovered = prior = mixed = None
+            if previous and net is None:
+                recovered = balance - previous[2]
+                prior = previous[1]
+                mixed = int((area, scene) != previous[3:5])
+            db.execute(
+                "INSERT OR IGNORE INTO gold_links VALUES (?,?,?,?,?)",
+                (key, session, recovered, prior, mixed),
+            )
+            previous = row
+
+
+@dataclass
+class Period:
+    opening: int | None = None
+    closing: int | None = None
+    up: int = 0
+    down: int = 0
+    gaps: int = 0
+    changes: int = 0
+    readings: int = 0
+    mixed: int = 0
+    interrupted: int = 0
+    untimed: int = 0
+    timed_changes: int = 0
+    elapsed: float = 0
+    foreground: float = 0
+    background: float = 0
+    unobserved: float = 0
+    areas: dict = field(default_factory=dict)
+
+    @property
+    def net(self):
+        return self.up + self.down
+
+    def per_hour(self, elapsed=False):
+        seconds = self.elapsed if elapsed else self.foreground
+        if seconds <= 0 or not self.readings:
+            return None
+        if not elapsed and self.untimed and not self.timed_changes:
+            return None
+        return (self.net if elapsed else self.net - self.untimed) * 3600 / seconds
+
+    def combine(self, other):
+        if self.opening is None:
+            self.opening = other.opening
+        if other.closing is not None:
+            self.closing = other.closing
+        for key in vars(self).keys() - {"opening", "closing", "areas"}:
+            setattr(self, key, getattr(self, key) + getattr(other, key))
+        for name, seconds in other.areas.items():
+            self.areas[name] = self.areas.get(name, 0) + seconds
+
+
+def periods(db, now, session_id=None):
+    """Clip time to window boundaries. Count a wallet interval at its confirmation time."""
+    end = now.timestamp()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    starts = {
+        "Session": 0,
+        "30 min": end - 1800,
+        "1 hour": end - 3600,
+        "2 hours": end - 7200,
+        "Today": today,
+        "24 hours": end - 86400,
+        "7 days": end - 604800,
+        "League": 0,
+    }
+    result = {k: Period() for k in starts}
+    if not session_id:
+        row = db.execute("SELECT id FROM gold_sessions ORDER BY start DESC LIMIT 1").fetchone()
+        session_id = row[0] if row else None
+    for key, start in starts.items():
+        p = result[key]
+        where = "observed_utc >= ? AND observed_utc <= ?"
+        args = (iso(start), iso(end))
+        if key == "Session":
+            where += " AND session=?"
+            args += (session_id,)
+        (p.readings, p.changes, p.up, p.down, p.gaps, p.mixed, p.interrupted) = db.execute(
+            f"""
+            SELECT count(*), count(nullif(net,0)),coalesce(sum(max(net,0)),0),
+                   coalesce(sum(min(net,0)),0),count(CASE WHEN visibility IN ('gap','interrupted') THEN 1 END),
+                   coalesce(sum(CASE WHEN context='mixed' THEN net END),0),
+                   coalesce(sum(CASE WHEN visibility='interrupted' THEN net END),0)
+            FROM gold_events WHERE {where}""",
+            args,
+        ).fetchone()
+        if p.readings:
+            for attr, order, value in [
+                ("opening", "ASC", "balance-coalesce(net,0)"),
+                ("closing", "DESC", "balance"),
+            ]:
+                row = db.execute(
+                    f"SELECT {value} FROM gold_events WHERE {where} ORDER BY observed_utc {order},seq {order} LIMIT 1",
+                    args,
+                ).fetchone()
+                setattr(p, attr, row[0])
+    # One wallet interval can span several missing stretches. Deduplicate by record.
+    untimed = {}
+    for sid, a, b, focus, area in db.execute("SELECT session,start,stop,focus,area FROM gold_states"):
+        if focus == "unobserved" and b - a >= 1:
+            for seq, stamp, net in db.execute(
+                """
+                SELECT seq,observed_utc,net FROM gold_events
+                WHERE session=? AND observed_utc>=? AND previous_utc<? AND net<>0
+            """,
+                (sid, iso(a), iso(b)),
+            ):
+                untimed[seq] = (sid, datetime.fromisoformat(stamp).timestamp(), net)
+        for name, start in starts.items():
+            if name == "Session" and sid != session_id:
+                continue
+            duration = min(end, b) - max(a, start)
+            if duration <= 0:
+                continue
+            p = result[name]
+            p.elapsed += duration
+            if focus == "foreground":
+                p.foreground += duration
+                kind = activity(area)
+                p.areas[kind] = p.areas.get(kind, 0) + duration
+            elif focus == "background":
+                p.background += duration
+            else:
+                p.unobserved += duration
+    for key, start in starts.items():
+        p = result[key]
+        excluded = [
+            n
+            for sid, t, n in untimed.values()
+            if start <= t <= end and (key != "Session" or session_id == sid)
+        ]
+        p.untimed = sum(excluded)
+        p.timed_changes = p.changes - len(excluded)
+    return result
+
+
+def add_lifetime(result, path):
+    """Combine per-league totals without differencing two separate wallets."""
+    total = Period()
+    for file in sorted(path.parent.parent.glob("*/observations.sqlite3")):
+        if file == path:
+            continue
+        with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='gold_events'").fetchone():
+                total.combine(periods(db, datetime.now(timezone.utc))["League"])
+    total.combine(result["League"])
+    result["Lifetime"] = total
+
+
+def show_summary(result):
+    print(
+        "Period       Opening    Latest     Up   Down     Net   Reads  Gaps   Focus   Away  Unknown  Gold/focus h  Gold/elapsed h"
+    )
+    for name, p in result.items():
+
+        def rate(elapsed):
+            n = p.per_hour(elapsed)
+            return f"{n:,.0f}" if n is not None else "-"
+
+        print(
+            f"{name:10} {str(p.opening):>9} {str(p.closing):>9} {p.up:6} {p.down:6} {p.net:+7} "
+            f"{p.readings:6} {p.gaps:5} {p.foreground:6.0f}s {p.background:5.0f}s "
+            f"{p.unobserved:6.0f}s {rate(False):>13} {rate(True):>15}"
+        )
+    session = result["Session"]
+    print("Foreground seconds by location", {k: round(v) for k, v in session.areas.items()})
+    print(
+        f"Session net includes {session.mixed:+,} across areas and {session.interrupted:+,} across interruptions. These can overlap."
+    )
+    print(f"Session foreground rate excludes {session.untimed:+,} spanning unobserved time.")

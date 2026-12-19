@@ -17,7 +17,7 @@ EXCHANGE_API_URL = os.getenv("EXCHANGE_API_URL")
 # This identifies our script to the API administrators, which is good practice.
 # You can change the contact email to your own.
 HEADERS = {
-    'User-Agent': 'Path_of_Mercantile_Bot (contact: sdrawkcabdet@gmail.com)',
+    'User-Agent': 'Path_of_Mercantile_ascan (contact: sdrawkcabdet@gmail.com)',
     'Content-Type': 'application/json'
 }
 

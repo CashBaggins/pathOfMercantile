@@ -1,0 +1,115 @@
+"""Render the F7 wallet from the same report as ascan --wealth. No desktop access."""
+from datetime import datetime
+from functools import lru_cache
+
+from PIL import Image, ImageDraw, ImageFont
+
+from wealth import WalletReport
+
+
+WIDTH, HEIGHT = 800, 330
+BG, HEADER, RULE = "#101417", "#181d20", "#30393d"
+TEXT, MUTED, GOLD = "#f6f1e5", "#aebcc3", "#f2cf89"
+TEAL, BLUE, AMBER = "#79dbbd", "#99bbef", "#ffb477"
+SANS, BOLD, SERIF = "segoeui.ttf", "seguisb.ttf", "georgia.ttf"
+FIRST, STEP = 124, 34
+MIN_HEIGHT = FIRST + STEP + 36
+SWITCH_X, SWITCH_Y = 664, 27
+
+
+@lru_cache(maxsize=64)
+def font(face, size):
+    return ImageFont.truetype(face, size)
+
+
+def clock(stamp):
+    return datetime.fromisoformat(stamp).astimezone().strftime("%b %d   %H:%M")
+
+
+def history_range(count, first, height):
+    capacity = max(1, (height - FIRST - 36) // STEP)
+    first = min(max(0, first), max(0, count - capacity))
+    return first, min(count, first + capacity)
+
+
+def unit_at(x, y):
+    if SWITCH_Y <= y < SWITCH_Y + 30 and SWITCH_X <= x < SWITCH_X + 108:
+        return "Div" if x < SWITCH_X + 54 else "Ex"
+
+
+def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Auto-save on", last_read=None):
+    """Use explicit pixel columns so changing numbers never shuffle the table."""
+    im = Image.new("RGB", (WIDTH, height), BG)
+    draw = ImageDraw.Draw(im)
+
+    def text(x, y, value, size=16, color=TEXT, face=SANS, anchor="lm", limit=0):
+        value = str(value)
+        while limit and size > 11 and draw.textlength(value, font=font(face, size)) > limit:
+            size -= 1
+        draw.text((x, y), value, fill=color, font=font(face, size), anchor=anchor)
+        if anchor == "lm":
+            return x + draw.textlength(value, font=font(face, size))
+
+    def rule(y, color=RULE):
+        draw.line((28, y, 772, y), fill=color)
+
+    def diamond(x, y, r, color):
+        draw.polygon([(x-r, y), (x, y-r), (x+r, y), (x, y+r)], fill=color)
+
+    def columns(y, labels):
+        for x, label in zip((28, 259, 548, 772), labels):
+            text(x, y, label, 13, MUTED, BOLD, "lm" if x < 500 else "rm")
+
+    mark = view.mark
+    draw.rectangle((0, 0, WIDTH, 83), fill=HEADER)
+    draw.line((0, 0, WIDTH, 0), fill="#997c4e")
+    diamond(37, 28, 9, GOLD)
+    diamond(37, 28, 6, HEADER)
+    diamond(37, 28, 3, GOLD)
+    text(57, 28, "Net worth", 21, GOLD, SERIF)
+    total = mark["TotalDiv" if unit == "Div" else "TotalEx"]
+    amount = "Awaiting prices" if total is None else (
+        f"{total:,.4f} Div" if unit == "Div" else f"{total:,.2f} Ex")
+    text(190, 26, amount, 30, TEXT, BOLD, limit=342)
+    checked = datetime.fromisoformat(last_read).astimezone().strftime("%b %d   %H:%M:%S") if last_read else "—"
+    text(28, 60, "Last read   " + checked, 15, TEAL if last_read else MUTED)
+    text(260, 60, "Balances saved   " + clock(view.saved), 15, MUTED)
+    if mark["missing"]:
+        text(633, 60, f"{len(mark['missing'])} unpriced", 15, AMBER, BOLD, "rm", 121)
+    for i, name in enumerate(("Div", "Ex")):
+        x = SWITCH_X + i * 54
+        active = unit == name
+        draw.rounded_rectangle((x, SWITCH_Y, x+53, SWITCH_Y+29), 5,
+                               fill="#3e3526" if active else "#1c2428",
+                               outline="#9d8051" if active else RULE)
+        text(x+27, SWITCH_Y+14, name, 15, GOLD if active else MUTED, BOLD, "mm")
+    columns(104, ("EVENT", "LOCAL TIME", "RECORDED", "AT LATEST PRICES"))
+    start, end = history_range(len(view.history), first, height)
+    partial = False
+    for i, entry in enumerate(view.history[start:end]):
+        y = FIRST + i * STEP
+        if i % 2 == 0:
+            draw.rectangle((16, y, 783, y + STEP - 1), fill="#192024")
+        recorded, latest = entry.amounts(unit)
+        partial |= entry.recorded_partial or entry.latest_partial
+        text(28, y+16, entry.label, 16, TEXT, BOLD, limit=213)
+        text(259, y+16, clock(entry.stamp), 16, MUTED)
+        text(548, y+16, recorded, 17, AMBER if entry.recorded_partial else TEXT, SANS, "rm", 149)
+        text(772, y+16, latest, 17, AMBER if entry.latest_partial else TEXT, BOLD, "rm", 196)
+    if not view.history:
+        text(28, FIRST+16, "Your first scan or saved balance will appear here.", 16, MUTED)
+    rule(height-36)
+    text(28, height-19, "Audit balances", 15, GOLD, BOLD)
+    draw.line((141, height-15, 149, height-23), fill=GOLD, width=2)
+    draw.line((142, height-23, 149, height-23, 149, height-16), fill=GOLD, width=2)
+    color = (TEAL if status in ("Checked", "Saved") else AMBER if status.startswith(
+        ("Check", "Review", "Reader", "Covered", "Move", "Open")) else MUTED)
+    text(175, height-19, status, 14, color, limit=200)
+    if partial:
+        text(390, height-19, "* Partial", 14, AMBER)
+    if end - start < len(view.history):
+        text(772, height-19, f"{start+1}–{end} of {len(view.history)}   ·   Scroll for more",
+             14, MUTED, SANS, "rm")
+    elif not view.market:
+        text(772, height-19, "Waiting for a complete exchange scan", 14, MUTED, SANS, "rm")
+    return im

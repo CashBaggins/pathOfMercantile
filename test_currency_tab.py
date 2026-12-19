@@ -1,0 +1,471 @@
+"""Offline tests using synthetic arrangements of the calibrated game glyphs."""
+import csv
+import contextlib
+import io
+import json
+import sqlite3
+from datetime import datetime, timezone
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+import ascan
+import arbitrage_opportunity as arb
+from ascan_settings import PROFILE, expected_pairs, read_json
+from balance_audit import audit_rows
+from currency_tab import ANCHORS, BAG, FIXED, FLEX, BalanceSync, Reader, Reading, ScreenSource
+import wealth
+
+
+D, E, C, A = "Divine Orb", "Exalted Orb", "Chaos Orb", "Orb of Alchemy"
+
+
+class PresetTests(unittest.TestCase):
+    def test_scan_five_excludes_a_profitable_mark_with_missing_alchemy(self):
+        books = {C: {A: {"available_trades": [(9.33,3892)]},
+                     E: {"competing_trades": [(14.2,85)]}},
+                 E: {A: {"competing_trades": [(1/1.64,72), (1/1.5,480)]}}}
+        fees = {A:200, E:120, C:160}
+        route = [dict(have=A, want=E, type="sell"), dict(have=E, want=C, type="sell"),
+                 dict(have=C, want=A, type="buy")]
+        result, cost, log = arb.simulate_path(route, books, 16, fees)
+        self.assertEqual((dict(result), cost), ({A:9, E:11, C:0}, 5080))
+        self.assertIsNone(arb.recover_principal(result, A, 16, 0, books, fees, log))
+        result, cost, log = arb.simulate_path(route[2:] + route[:2], books, 5, fees)
+        self.assertEqual((dict(result), cost), ({C:5, A:0, E:4}, 19000))
+        self.assertEqual(arb.recover_principal(result, C, 5, 0, books, fees, log), 0)
+
+    def test_funding_requires_buyback_depth_and_charges_only_restored_divines(self):
+        path = [dict(have=A, want=E), dict(have=E, want=C), dict(have=C, want=A)]
+        self.assertIn((1, 16, 0), list(arb.funding_sizes(path, 16, 2)))
+        self.assertIn((1, 16, 2), list(arb.funding_sizes(path, 16, 2)))
+        direct = path + [dict(have=D, want=A)]
+        self.assertTrue(all(funding == 0 for _,_,funding in arb.funding_sizes(direct, 16, 2)))
+        result = {A:520, E:3, D:1}
+        prices = [(250,1)]
+        books = {D:{A:{"competing_trades":prices}}}
+        self.assertIsNone(arb.recover_principal(result, A, 16, 3, books, {D:800}, []))
+        self.assertEqual(result, {A:520, E:3, D:1})
+        prices.append((254,10))
+        self.assertEqual(arb.recover_principal(result, A, 16, 3, books, {D:800}, []), 1600)
+        self.assertEqual(result, {A:16, E:3, D:3})
+
+    def test_alchemy_config_and_revert_preserve_timing(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(ascan, "check_live"):
+            path = Path(root)
+            live = path / "live"
+            live.mkdir()
+            shared = path / "shared"
+            shared.mkdir()
+            (shared / "pending").mkdir()
+            for suffix in (".json", ".alchemy.json", ".alchemy-capped.json", ".vaal.json"):
+                name = "trade_config" + suffix
+                (path / name).write_bytes((PROFILE / name).read_bytes())
+            original = read_json(path / "trade_config.json")
+            original["cycle_wait_seconds"] = 97
+            active = shared / "trade_config.json"
+            active.write_text(json.dumps(original))
+            ascan.set_preset("alchemy", path, shared)
+            self.assertEqual(expected_pairs(read_json(active)),
+                             {(D, C), (D, E), (C, E), (D, A), (C, A), (E, A)})
+            self.assertEqual(read_json(active)["cycle_wait_seconds"], 97)
+            old = expected_pairs(read_json(active))
+            ascan.set_preset("vaal", path, shared)
+            expanded = read_json(active)
+            self.assertEqual(expected_pairs(expanded), old | {(k, "Vaal Orb") for k in (D,C,E)})
+            self.assertEqual(expanded["trade_limits"], {"max_gold": 50000, "max_divines": 1})
+            self.assertEqual(expanded["cycle_wait_seconds"], 97)
+            ascan.set_preset("alchemy-capped", path, shared)
+            limited = read_json(active)
+            self.assertEqual(expected_pairs(limited), old)
+            self.assertEqual(limited["trade_limits"], expanded["trade_limits"])
+            self.assertEqual(limited["cycle_wait_seconds"], 97)
+            self.assertEqual(limited["number_of_cycles"], original["number_of_cycles"])
+            with self.assertRaises(ValueError):
+                expected_pairs(dict(expanded, trade_limits={"max_gold": -1, "max_divines": 1}))
+            (shared / "run_state.json").write_text('{"last_scan_id": 4}')
+            with self.assertRaises(ValueError):
+                ascan.set_preset("starter", path, shared)
+            (live / "last_processed.json").write_text('{"last_processed_id": 4}')
+            ascan.set_preset("starter", path, shared)
+            self.assertEqual(read_json(active), original)
+
+    def test_vaal_search_retains_every_start_and_stops_at_four_legs(self):
+        pairs = expected_pairs(read_json(PROFILE/"trade_config.vaal.json"))
+        currencies = {c for pair in pairs for c in pair}
+        graph = {c:{} for c in currencies}
+        for a,b in pairs:
+            for have, want in ((a,b), (b,a)):
+                graph[have][want] = dict(have=have, want=want, weight=-.01)
+        paths = arb.candidate_paths(graph, currencies)
+        # Without Vaal/Alchemy, seven triangles and nine distinct four-leg
+        # cycles remain, each in two directions and from every starting point.
+        self.assertEqual(sum(len(p)==3 for p in paths), 7*2*3)
+        self.assertEqual(sum(len(p)==4 for p in paths), 9*2*4)
+        self.assertEqual(len(paths), 114)
+        self.assertEqual([n for _,n in arb.sizes(75,0)],list(range(1,76)))
+
+    def test_budget_checks_full_route_and_limits_divines_without_changing_the_wallet(self):
+        # Scan 6 sizing. Only a Divine start is funded.
+        frame = arb.pd.DataFrame([
+            dict(currency_have=h, currency_want=w, trade_type=side,row_num=1,ratio=r,stock=1000)
+            for h,w,buy,sell in [(D,C,18,19),(C,A,12,13),(D,A,150,155)]
+            for side,r in [("available_trades",buy),("competing_trades",sell)]])
+        with (tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()),
+              patch.object(arb,"SETTINGS",ascan.get_settings().model_copy(update={"profile":None})),
+              patch.object(arb,"load_and_filter_data",return_value=frame),
+              patch.object(arb,"MY_CURRENCY_FILE",Path(tmp)/"wallet.json"),
+              patch.object(arb,"append_to_csv"), patch.object(arb,"publish_alert") as publish):
+            arb.MY_CURRENCY_FILE.write_text(json.dumps({D:2}))
+            for gold, divines, eligible in [(50000,1,True),(46880,1,True),(46879,1,False),(50000,0,False)]:
+                arb.run_analysis(6,replay_limits=dict(max_gold=gold,max_divines=divines))
+                alert = publish.call_args.args[0]
+                self.assertEqual(alert["profitable"],eligible)
+                if eligible:
+                    self.assertEqual(alert["best_loop"]["investment"],1)
+                    self.assertEqual(alert["best_loop"]["gold_cost"],46880)
+            self.assertEqual(read_json(arb.MY_CURRENCY_FILE), {D:2})
+
+    def test_four_currency_graph_includes_overlapping_funded_triangles(self):
+        frame = arb.pd.DataFrame([
+            dict(currency_have=have, currency_want=want, trade_type=side, row_num=1, ratio=rate, stock=500)
+            for have, want, buy, sell in [(D,E,268,269), (D,C,19.6,19.65), (C,E,14,14.4),
+                                           (D,A,240,242), (C,A,11,11.2), (E,A,.64,.65)]
+            for side, rate in [("available_trades", buy), ("competing_trades", sell)]])
+        graph, books, currencies = arb.build_market_and_graph(frame)
+        paths = {tuple(step["have"] for step in p): p for p in arb.candidate_paths(graph, currencies)}
+        for key in [(D,A,E), (D,A,C), (A,E,C), (E,C,A), (C,A,E), (D,A,C,E)]:
+            self.assertIn(key, paths)
+        self.assertEqual([n for _, n in arb.sizes(16, 0)], list(range(1, 17)))
+        result, cost, _ = arb.simulate_path(paths[A,E,C], books, 10, {C:160, E:120, A:200})
+        self.assertEqual(result[A], 11)
+        self.assertEqual(result[E], 0)
+        self.assertEqual(cost, 15*120 + 160 + 11*200)
+
+
+class CurrencyTabTests(unittest.TestCase):
+    def setUp(self):
+        self.reader = Reader()
+        self.frame = np.full((1440, 2560, 3), 28, dtype=np.uint8)
+        for box, ref in zip(ANCHORS, self.reader.anchors):
+            x,y,r,b = box
+            self.frame[y:b, x:r] = ref
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "league.json").write_text('{"league":"Test","start_utc":"2025-01-01T00:00:00Z"}')
+        self.wallet = self.root / "my_currency.json"
+        self.before = {D: 1, E: 5, A: 15, "Manual": 99}
+        self.wallet.write_text(json.dumps(self.before))
+        self.stack(FIXED[D], D, 1)
+        self.stack(FIXED[A], A, 16)
+        self.stack(FIXED[E], E, 5)
+
+    def stack(self, pos, name, count, gap=2):
+        x, y = pos
+        self.frame[y+26:y+61, x+8:x+61] = self.reader.icons[name]
+        x += 7
+        for digit in str(count):
+            mask = self.reader.digits[digit]
+            h,w = mask.shape
+            self.frame[y+7:y+7+h, x:x+w][mask] = 255
+            x += w+gap
+
+    def test_touching_stack_digits_and_repeats(self):
+        x, y = BAG[0]
+        tile = self.frame[y:y+68, x:x+68]
+        for number in range(10, 1000):
+            tile[:] = 28
+            self.stack((x, y), A, number, gap=0)
+            self.assertEqual(self.reader.count(tile), number, str(number))
+        self.stack(FIXED[E], E, 555, gap=0)
+        reading = self.reader.from_image(self.frame)
+        self.assertEqual((reading.bag[A], reading.stash[E], reading.warnings), (999, 555, ()))
+
+    def test_partially_covered_zero_does_not_turn_twenty_into_two(self):
+        x, y = BAG[0]
+        tile = self.frame[y:y+68, x:x+68]
+        self.stack((x, y), A, 20)
+        self.assertEqual(self.reader.count(tile, A), 20)
+        tile[15:26, 17:28] = 28
+        self.assertIsNone(self.reader.count(tile, A))
+        self.assertIn("Bag R1 C1", str(self.reader.from_image(self.frame).warnings))
+
+    def test_uncertain_joined_suffix_holds_entire_wallet(self):
+        x, y = BAG[0]
+        self.stack((x, y), A, 271, gap=0)
+        self.frame[y+7:y+20, x+18:x+21] = 255
+        reading = self.reader.from_image(self.frame)
+        self.assertIn("Bag R1 C1", str(reading.warnings))
+        sync = BalanceSync(self.root)
+        for _ in range(3):
+            self.assertFalse(sync.observe(reading))
+        self.assertTrue(sync.pending)
+        self.assertEqual(read_json(self.wallet), self.before)
+
+    def test_two_digit_exalted_highlight_requires_exact_art(self):
+        x, y = FIXED[E]
+        tile = self.frame[y:y+68, x:x+68]
+        tile[:26] = 28
+        self.stack((x,y), E, 12, gap=3)
+        tile[:28,24:65] = self.reader.backgrounds[E][:, -41:]
+        self.assertIsNone(self.reader.count(tile))
+        self.assertIsNone(self.reader.count(tile, A))
+        reading = self.reader.from_image(self.frame)
+        self.assertEqual((reading.stash[E], reading.warnings), (12, ()))
+        tile[22,24] ^= 1
+        uncertain = self.reader.from_image(self.frame)
+        self.assertIn("Tab (Exalted Orb)", uncertain.warnings)
+        sync = BalanceSync(self.root)
+        for _ in range(3):
+            self.assertFalse(sync.observe(uncertain))
+        self.assertEqual(sync.display_status("Reading"), "Check Exalted Orb")
+        self.assertEqual(read_json(self.wallet), self.before)
+        for _ in range(3):
+            saved = sync.observe(reading)
+        self.assertTrue(saved)
+        self.assertEqual(read_json(self.wallet)[E], 12)
+
+    def test_resin_highlight_needs_intact_art_after_a_real_one(self):
+        name = "Sanguar Resin"
+        x, y = FLEX[4]
+        tile = self.frame[y:y+68, x:x+68]
+        self.stack(FLEX[4], name, 1)
+        tile[:26, :] = 28
+        one = self.reader.digits["1"]
+        tile[7:7+one.shape[0], 6:11][one] = 255
+        tile[:28, 11:65] = self.reader.backgrounds[name]
+        self.assertIsNone(self.reader.count(tile))
+        self.assertIsNone(self.reader.count(tile, "Sanguar Oil"))
+        self.assertEqual(self.reader.count(tile, name), 1)
+        self.assertEqual(self.reader.from_image(self.frame).stash[name], 1)
+        tile[5, 18, 0] ^= 1
+        self.assertIsNone(self.reader.count(tile, name))
+        self.assertIn("Extra 5 (Sanguar Resin)", self.reader.from_image(self.frame).warnings)
+        for quantity in range(10, 20):
+            tile[:26, :] = 28
+            self.stack(FLEX[4], name, quantity)
+            self.assertEqual(self.reader.count(tile, name), quantity)
+
+    def test_exalted_third_digit_is_never_assumed_to_be_artwork(self):
+        x, y = FIXED[E]
+        tile = self.frame[y:y+68, x:x+68]
+        for n in range(120, 130):
+            tile[:26] = 28
+            self.stack((x,y), E, n, gap=3)
+            self.assertEqual(self.reader.count(tile, E), n)
+        tile[7:20, 26:33] = 255
+        self.assertIsNone(self.reader.count(tile, E))
+
+    def test_outlined_font_over_calibrated_icon_highlights(self):
+        import cv2
+        # Include both clipped and intact artwork. The real 20 Ex capture
+        # had white pixels of the reflection to the left of the 0's edge.
+        for name, tail in self.reader.backgrounds.items():
+            cases = range(1, 1000) if name == E else (1, 2, 8, 12, 20, 33, 47, 90, 111, 261, 999)
+            for n in cases:
+                for gap, stroke in ((0, 1), (2, 1), (3, 2)):
+                    tile = np.full((68,68,3), 28, np.uint8)
+                    tile[:28,65-tail.shape[1]:65] = tail
+                    ink = np.zeros(tile.shape[:2], np.uint8)
+                    left = 8
+                    for digit in str(n):
+                        glyph = self.reader.digits[digit]
+                        h, w = glyph.shape
+                        top = 8 if h == 16 else 9
+                        ink[top:top+h, left:left+w] = glyph
+                        left += w + gap
+                    tile[cv2.dilate(ink, np.ones((2*stroke+1,)*2, np.uint8)) != 0] = 0
+                    tile[ink != 0] = 255
+                    self.assertEqual(self.reader.count(tile, name), n, (name, n, gap, stroke))
+
+    def test_both_panels_split_stacks_flex_and_empty_slots(self):
+        self.stack(BAG[0], E, 2)
+        self.stack(BAG[19], E, 11)
+        self.stack(BAG[59], "Regal Shard", 1)
+        self.stack(FIXED["Regal Shard"], "Regal Shard", 2)
+        self.stack(FLEX[12], "Gnawed Rib", 1)
+        self.stack(FIXED["Orb of Augmentation"], "Orb of Augmentation", 100)
+        read = self.reader.from_image(self.frame)
+        self.assertFalse(read.warnings)
+        self.assertEqual(read.combined(self.before), {
+            D: 1, E: 18, A: 16, "Regal Shard": 3, "Manual": 99,
+            "Gnawed Rib": 1, "Orb of Augmentation": 100})
+        for x,y,r,b in ANCHORS:
+            broken = self.frame.copy()
+            broken[y:b, x:r] = 0
+            self.assertIsNone(self.reader.from_image(broken))
+
+    def test_verisium_moves_between_bag_and_extra_slots_without_double_counting(self):
+        positions = [BAG[24], BAG[34], BAG[23], FLEX[6]]
+        self.stack(FLEX[7], "Exceptional Verisium", 2)
+        self.stack(BAG[18], "Liquid Verisium", 1)
+        for pos in positions:
+            self.stack(pos, "Verisium", 141)
+            read = self.reader.from_image(self.frame)
+            self.assertFalse(read.warnings)
+            self.assertEqual(read.combined({})["Verisium"], 141)
+            self.assertEqual(read.stash["Exceptional Verisium"], 2)
+            self.assertEqual(read.bag["Liquid Verisium"], 1)
+            x, y = pos
+            self.frame[y:y+68, x:x+68] = 28
+
+    def test_two_unreadable_positions_show_both_locations(self):
+        sync = BalanceSync(self.root)
+        failed = Reading({D:1}, {D:0}, ("Extra 5 (Sanguar Resin)", "Bag R2 C12 (unknown stack)"))
+        for _ in range(3):
+            self.assertFalse(sync.observe(failed))
+        self.assertEqual(sync.display_status("Watching"), "Check Extra 5 + Bag R2 C12")
+        self.assertEqual(read_json(self.wallet), self.before)
+
+    def test_forgemarks_and_omens_match_by_icon_and_recheck_counts(self):
+        self.stack(FLEX[5], "Sanguar Oil", 2)
+        self.stack(FLEX[13], "Omen of Bartering", 3)
+        self.stack(BAG[23], "Sanguar Oil", 1)
+        self.stack(BAG[36], "Bloodvial of Eldra", 1)
+        result = self.reader.from_image(self.frame)
+        self.assertFalse(result.warnings)
+        self.assertEqual(result.combined({})["Sanguar Oil"], 3)
+        self.assertEqual(result.stash["Omen of Bartering"], 3)
+        self.assertEqual(result.bag["Bloodvial of Eldra"], 1)
+        x, y = FLEX[5]
+        self.frame[y:y+26, x:x+68] = 28
+        self.stack(FLEX[5], "Sanguar Oil", 7)
+        self.assertEqual(self.reader.from_image(self.frame).stash["Sanguar Oil"], 7)
+        self.frame[y:y+68, x:x+68] = 28
+        self.stack(FLEX[5], "Crimson Iron", 4)
+        read = self.reader.from_image(self.frame)
+        self.assertEqual(read.stash["Crimson Iron"], 4)
+        self.assertEqual(read.stash["Sanguar Oil"], 0)
+
+    def test_catalog_covers_priced_and_unquoted_icons_and_rejects_lookalikes(self):
+        root = Path(__file__).parent
+        catalog = read_json(root / "currency_extras.json")
+        fees = read_json(root / "currency_gold_lookup.json")
+        for group in catalog.values():
+            for name in group:
+                self.assertIn(name, fees)
+                tile = np.full((68, 68, 3), 14, dtype=np.uint8)
+                tile[26:61,8:61] = self.reader.icons[name]
+                self.assertEqual(self.reader.identify(tile, None)[0], name)
+        self.reader.icons["near-duplicate"] = self.reader.icons["Omen of Bartering"].copy()
+        self.stack(FLEX[4], "Omen of Bartering", 2)
+        result = self.reader.from_image(self.frame)
+        self.assertIn("Extra 5 (unknown stack)", result.warnings)
+        self.assertEqual(result.stash["Omen of Bartering"], 0)
+
+    def test_auto_save_once_after_three_identical_reads_and_recover_audit(self):
+        sync = BalanceSync(self.root)
+        reading = self.reader.from_image(self.frame)
+        for frame in (reading, reading, None, reading, reading):
+            self.assertFalse(sync.observe(frame))
+        self.assertEqual(read_json(self.wallet), self.before)
+        self.assertTrue(sync.observe(reading))
+        self.assertFalse(sync.observe(reading))
+        self.assertEqual(read_json(self.wallet), {**self.before, A:16})
+        self.assertEqual(len(wealth.report(self.root).history), 1)
+        self.assertEqual(wealth.report(self.root).history[0].label, "Balance scan")
+        new = BalanceSync(self.root)
+        rows = list(audit_rows(read_json(self.wallet), new.audit))
+        self.assertIn((A, 16, 0, 16, 15, 16), rows)
+        self.assertIn(("Manual", None, None, None, None, 99), rows)
+        for _ in range(3):
+            self.assertFalse(new.observe(reading))
+        self.assertEqual(len(wealth.report(self.root).history), 1)
+
+    def test_repeat_checks_refresh_time_across_restart_without_inventing_balance_changes(self):
+        path = self.root / "observations.sqlite3"
+        import campaign_gold
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        campaign_gold.initialize(db)
+        sync = BalanceSync(self.root)
+        reading = self.reader.from_image(self.frame)
+        for _ in range(3):
+            sync.observe(reading)
+        saved = wealth.ledger(self.root).read_bytes()
+        sync.observe(None)
+        with patch("currency_tab.datetime") as clock:
+            for t in range(4):
+                moment = datetime(2027, 1, 1, 1, 1, t, tzinfo=timezone.utc)
+                clock.now.return_value = moment
+                self.assertFalse(sync.observe(reading))
+                if t >= 2:
+                    self.assertEqual(sync.last_read, moment.isoformat())
+        sync.observe(None)
+        for _ in range(3):
+            sync.observe(Reading(reading.stash,reading.bag,("Tab (Exalted Orb)",)))
+        self.assertEqual(sync.last_read, moment.isoformat())
+        self.assertEqual(BalanceSync(self.root).last_read, moment.isoformat())
+        self.assertEqual(db.execute("SELECT count(*) FROM currency_checks").fetchone()[0], 2)
+        self.assertEqual(wealth.ledger(self.root).read_bytes(), saved)
+        from archive_export import records
+        self.assertEqual(len([r for r in records(self.root,"Test") if r[1]=="check"]),2)
+
+    @unittest.skipUnless(sys.platform == "win32", "Desktop capture")
+    def test_only_foreground_game_and_unobscured_panels(self):
+        import cv2
+        with (patch("mss.mss") as screen, patch("win32gui.GetForegroundWindow", return_value=12),
+              patch("win32gui.GetWindowText", return_value="Path of Exile 2"),
+              patch("win32gui.GetClientRect", return_value=(0, 0, 2560, 1440)),
+              patch("win32gui.ClientToScreen", return_value=(0, 0)),
+              patch("win32gui.WindowFromPoint", return_value=12) as owner,
+              patch("win32api.GetCursorPos", return_value=(1300, 670)) as pointer):
+            def grab(box):
+                x, y, r, b = box
+                return cv2.cvtColor(self.frame[y:b, x:r], cv2.COLOR_RGB2BGRA)
+            screen.return_value.grab.side_effect = grab
+            src = ScreenSource()
+            with patch("win32gui.GetForegroundWindow", return_value=0):
+                self.assertIsNone(src.poll())
+                self.assertEqual(src.status, "Away")
+                screen.return_value.grab.assert_not_called()
+            self.assertEqual(src.poll(), self.reader.from_image(self.frame))
+            self.assertEqual(src.status, "Reading")
+            owner.return_value = 13
+            self.assertIsNone(src.poll())
+            self.assertEqual(src.status, "Covered")
+            owner.return_value = 12
+            pointer.return_value = FIXED[D]
+            self.assertIsNone(src.poll())
+            self.assertEqual(src.status, "Move cursor")
+            pointer.return_value = (1100, 1250)
+            self.assertIsNotNone(src.poll())
+            pointer.return_value = BAG[4]
+            self.assertIsNone(src.poll())
+            self.assertEqual(src.status, "Move cursor")
+
+    def test_hold_ambiguous_blank_and_manual_mode(self):
+        x,y = FIXED[A]
+        clear = self.reader.from_image(self.frame)
+        self.frame[y+2:y+25,x:x+65] = 0
+        ambiguous = self.reader.from_image(self.frame)
+        self.assertTrue(ambiguous.warnings)
+        for reading, auto in [(ambiguous, True), (clear, False),
+                              (Reading({D:0,E:0,A:0}, {D:0,E:0,A:0}, ()), True)]:
+            sync = BalanceSync(self.root)
+            sync.automatic = auto
+            for _ in range(4):
+                self.assertFalse(sync.observe(reading))
+            self.assertTrue(sync.pending)
+            self.assertEqual(read_json(self.wallet), self.before)
+            self.assertFalse(wealth.ledger(self.root).exists())
+
+    def test_preserve_legacy_rows_and_guard_simultaneous_edits(self):
+        path = wealth.ledger(self.root)
+        path.parent.mkdir()
+        path.write_text("Timestamp,Event,TotalDiv,Divine Orb\n2025-01-01T00:00:00Z,Reference,1,1\n")
+        changed = {**self.before, E:7}
+        wealth.save_balances(self.root, self.before, changed)
+        with self.assertRaises(ValueError):
+            wealth.save_balances(self.root, self.before, self.before)
+        with patch.object(wealth, "record", side_effect=OSError("write failed")), self.assertRaises(OSError):
+            wealth.save_balances(self.root, changed, self.before)
+        self.assertEqual(read_json(self.wallet), changed)
+        with path.open() as stream:
+            self.assertEqual([r["Event"] for r in csv.DictReader(stream)], ["Reference", "Edit"])
+        self.assertEqual(len(wealth.report(self.root).history), 2)

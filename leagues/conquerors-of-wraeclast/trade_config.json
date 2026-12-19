@@ -1,0 +1,8 @@
+{
+  "cycle_wait_seconds": 60,
+  "number_of_cycles": 1,
+  "trade_sessions": [
+    {"base_currency": "Divine Orb", "target_currencies": ["Exalted Orb", "Chaos Orb"]},
+    {"base_currency": "Chaos Orb", "target_currencies": ["Exalted Orb"]}
+  ]
+}

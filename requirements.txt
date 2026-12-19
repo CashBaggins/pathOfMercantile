@@ -1,3 +1,12 @@
 aiohttp
 psycopg2-binary
 SQLAlchemy
+pydantic-settings>=2,<3
+requests>=2,<3
+mss>=7
+Pillow>=9.1
+pywin32; sys_platform == 'win32'
+watchdog>=4
+opencv-python>=4.8
+numpy>=1.26
+pandas>=2

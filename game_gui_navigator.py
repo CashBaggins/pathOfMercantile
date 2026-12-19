@@ -1,7 +1,9 @@
 import pyautogui
+from PIL import Image
 import json
 import os
 import uuid
+from ascan_settings import get_settings
 from datetime import datetime, timezone
 from game_helper_functions import (
     human_like_delay,
@@ -24,8 +26,18 @@ except FileNotFoundError:
 
 # --- PRIVATE HELPER FUNCTIONS (Internal Logic) ---
 
+def game_is_focused():
+    import win32gui
+    return win32gui.GetWindowText(win32gui.GetForegroundWindow()) == "Path of Exile 2"
+
+
+def require_game_focus():
+    if get_settings().profile and not game_is_focused():
+        raise SystemExit("Scan cancelled. Path of Exile 2 lost focus.")
+
 def _find_and_click(config_key, action='click', search_region=None, confidence=0.8):
     """Internal function to find a template and perform a mouse action."""
+    require_game_focus()
     print(f"[INFO] Searching for template '{config_key}'...")
     item_config = config['navigation'].get(config_key)
     if not item_config:
@@ -40,6 +52,7 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
 
     print(f"  [SUCCESS] Found '{config_key}' at {location}.")
 
+    require_game_focus()
     if action == 'click':
         click_zone = item_config.get('click_zone')
         if not isinstance(click_zone, list) or len(click_zone) != 4:
@@ -51,7 +64,7 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
 
         print(f"  [ACTION] Clicking '{config_key}' at ({target_x}, {target_y})")
         pyautogui.moveTo(target_x, target_y, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
-        human_like_delay(0.55, 0.70)
+        human_like_delay(0.25, 0.35)
 
         # --- Preserving the special case for the NPC ---
         if config_key == "trader_npc":            
@@ -61,9 +74,11 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
             random_y_movement_return = random_y_movement - random_int(-1,1)
             pyautogui.moveRel(random_x_movement, random_y_movement, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
             pyautogui.moveRel(-random_x_movement_return, -random_y_movement_return, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
+            require_game_focus()
             pyautogui.click()  # Second click for the actual interaction
             print("  [INFO] Performed special double-click for trader NPC.")
         else:
+            require_game_focus()
             pyautogui.mouseDown()
             human_like_delay(0.027, 0.035)
             pyautogui.mouseUp()
@@ -80,27 +95,81 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
 
     return location
 
-def _find_and_click_currency(currency_name):
+def _match(template, frame, region, confidence=0.9):
+    try:
+        return pyautogui.locate(template, frame, region=tuple(region), confidence=confidence)
+    except pyautogui.ImageNotFoundException:
+        return None
+
+
+def _exchange_layout():
+    """Distinguish the two calibrated 2560x1440 layouts before sending keys."""
+    require_game_focus()
+    frame = pyautogui.screenshot()
+    if frame.size != (2560, 1440):
+        raise ActionFailedException(f"Unexpected primary screen size: {frame.size}")
+    have = config["navigation"]["currency_have_window"]
+    for layout in ("centered", "with_inventory"):
+        x, y = have[layout]
+        if _match(have["template"], frame, (x-12, y-12, 222, 64), 0.8):
+            return layout
+    return None
+
+
+def _center_exchange():
+    layout = retry_action(_exchange_layout, delay=0.2)
+    if layout == "with_inventory":
+        print("[ACTION] Closing inventory to center the exchange.")
+        require_game_focus()
+        pyautogui.press("i")
+        human_like_delay(0.25, 0.4)
+        retry_action(_is_centered, delay=0.2)
+
+
+def _is_centered():
+    return _exchange_layout() == "centered"
+
+
+def _picker_frame():
+    """The focused search field has no placeholder. Its clear icon stays visible."""
+    require_game_focus()
+    search = config["navigation"]["search_box"]
+    with Image.open(search["template"]) as template:
+        icon = template.crop((template.width-37, 7, template.width-3, 36))
+    frame = pyautogui.screenshot()
+    clear = _match(icon, frame, search["clear_icon_region"])
+    if clear:
+        return frame, clear
+    return None
+
+
+def _find_and_click_currency(currency_name, picker=None):
     """Internal function to find and click a specific currency template."""
+    require_game_focus()
     print(f"[INFO] Searching for currency template '{currency_name}'...")
     template_path = config['currency_name_templates'].get(currency_name)
     if not template_path:
         raise ActionFailedException(f"No template for currency '{currency_name}' in config.")
 
     search_region = config['navigation']['currency_search_results_region']
-    location = pyautogui.locateOnScreen(template_path, region=search_region, confidence=0.9)
+    picker = picker or _picker_frame()
+    if not picker:
+        return False
+    location = _match(template_path, picker[0], search_region)
 
     if location:
         center = pyautogui.center(location)
+        require_game_focus()
         print(f"  [SUCCESS] Found currency '{currency_name}' at {location}.")
         pyautogui.moveTo(center, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
+        require_game_focus()
         pyautogui.mouseDown()
         human_like_delay(0.05, 0.12)
         pyautogui.mouseUp()
         human_like_delay(0.086, 0.122)
         return True
 
-    print(f"  [ERROR] Could not find template for currency '{currency_name}'.")
+    print(f"  [INFO] '{currency_name}' not visible in the picker.")
     return False
 
 # --- PUBLIC API FUNCTIONS (Called from the main script) ---
@@ -112,21 +181,28 @@ def open_trade_window():
     human_like_delay(1.75, 2.75)
     retry_action(_find_and_click, config_key="dialogue_option", action='click')
     human_like_delay(0.75, 1.75)
+    _center_exchange()
     print("[SUCCESS] Trade window is open.")
 
 def select_currency(currency_name, window_config_key):
     """Selects a currency in either the 'want' or 'have' window."""
     print(f"\n--- Selecting '{currency_name}' in '{window_config_key}' ---")
     retry_action(_find_and_click, config_key=window_config_key, action='click')
-    human_like_delay(0.75, 1.2225)
-    retry_action(_find_and_click, config_key="search_box", action='click')
-    human_like_delay(0.25, 0.55)
-
-    print(f"[ACTION] Typing: '{currency_name}'")
-    pyautogui.typewrite(currency_name, interval=secs_between_keys())
-
-    retry_action(_find_and_click_currency, currency_name=currency_name)
-    human_like_delay(0.25, 0.555)
+    human_like_delay(0.375, 0.625)
+    picker = retry_action(_picker_frame, delay=0.2)
+    if not _find_and_click_currency(currency_name, picker):
+        # Filter only when the requested currency isn't already in the grid.
+        clear = picker[1]
+        require_game_focus()
+        pyautogui.click(int(clear.left)-150, int(clear.top)+clear.height//2)
+        human_like_delay(0.125, 0.25)
+        print(f"[ACTION] Typing: '{currency_name}'")
+        require_game_focus()
+        pyautogui.typewrite(currency_name, interval=secs_between_keys())
+        human_like_delay(0.125, 0.25)
+        retry_action(_find_and_click_currency, currency_name=currency_name)
+    human_like_delay(0.125, 0.25)
+    retry_action(_is_centered, delay=0.2)
     print(f"[SUCCESS] Selected '{currency_name}'.")
 
 def capture_market_data(scan_id, screenshot_index, currency_want, currency_have):
@@ -141,6 +217,7 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
         pyautogui.moveRel(random_x_movement, random_y_movement, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
         pyautogui.moveRel(-random_x_movement_return, -random_y_movement_return, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
         
+        require_game_focus()
         pyautogui.keyDown('alt')
         print("  [INFO] ALT key down.")
         human_like_delay(0.095, 0.13)
@@ -162,7 +239,7 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
             int(ss_conf[2]),
             int(ss_conf[3])
         )
-        screenshots_dir = 'P:\\pending\\'
+        screenshots_dir = str(get_settings().active_share / "pending")
         os.makedirs(screenshots_dir, exist_ok=True)
         
         # --- Generate the sequential filename ---
@@ -178,14 +255,20 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
             "currency_have": currency_have,
             "status": "unprocessed"
         }
+        if get_settings().profile:
+            from ascan import league_clock
+            with (get_settings().profile / "league.json").open(encoding="utf-8") as src:
+                league = json.load(src)
+            metadata.update(league=league["league"], **league_clock(league, datetime.now(timezone.utc)))
         metadata_path = os.path.join(screenshots_dir, f'{file_basename}.json')
         with open(metadata_path, 'w') as f:
             json.dump(metadata, f, indent=4)
         print(f"  [SUCCESS] Metadata saved for Lot ID: {file_basename}")
+        require_game_focus()
         pyautogui.screenshot(screenshot_path, region=capture_region)
         print(f"  [SUCCESS] Screenshot saved to {screenshot_path}")
 
-        human_like_delay(1.2, 2.333)
+        human_like_delay(0.6, 1.05)
 
         
 
@@ -196,6 +279,7 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
 def close_trade_window():
     """Presses the Escape key to close the main trade window."""
     print("\n--- Closing Trade Window ---")
+    require_game_focus()
     pyautogui.press('esc')
     human_like_delay(1.0, 1.5) # Wait for the window to close
     print("[SUCCESS] Trade window closed. Returning to main game world.")

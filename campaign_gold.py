@@ -1,0 +1,367 @@
+"""Opt-in, foreground-only wallet observer. No game input or market dependencies."""
+import argparse
+import json
+from collections import deque
+import os
+import re
+import sqlite3
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from ascan_settings import PROFILE, get_settings
+from gold_sessions import Session, install, periods, add_lifetime, show_summary
+from gold_activities import activity, show
+from wallet_reader import BOX, has_wallet_icon, read_balance
+
+DB = PROFILE / "observations.sqlite3"
+STOP_EVENT = r"Local\PathOfMercantileWalletStop"
+AREA = re.compile(rb'\[DEBUG Client \d+\] Generating level (\d+) area "([\w-]+)" with seed ')
+SCENE = re.compile(rb"\[INFO Client \d+\] \[SCENE\] Set Source \[([^\]]+)\]")
+
+
+class Context:
+    """Tail only zone messages. Discard unrelated lines, including chat."""
+
+    def __init__(self, path):
+        self.path = path
+        self.offset = self.identity = None
+        self.code = self.scene = ""
+        self.level = None
+        self.crossings = deque(maxlen=64)
+        self.revision = 0
+        self.partial = b""
+
+    def consume(self, line):
+        if match := AREA.search(line):
+            self.level = int(match[1])
+            self.code = match[2].decode("ascii")
+            self.crossings.append((self.code, self.level))
+            self.scene = ""
+            self.revision += 1
+        elif match := SCENE.search(line):
+            scene = match[1].decode("utf-8", errors="replace")
+            if scene != self.scene:
+                self.revision += 1
+                if scene == "(null)":
+                    self.scene = ""
+                else:
+                    self.scene = scene
+
+    def poll(self):
+        try:
+            with self.path.open("rb") as src:
+                stat = os.fstat(src.fileno())
+                if self.identity != stat.st_ino or self.offset is None or stat.st_size < self.offset:
+                    self.offset = max(0, stat.st_size - 65536)
+                    self.identity = stat.st_ino
+                    self.partial = b""
+                    self.code = self.scene = ""
+                    self.level = None
+                    self.crossings.clear()
+                    self.revision += 1
+                src.seek(self.offset)
+                block = src.read(65536)
+                self.offset = src.tell()
+                lines = (self.partial + block).split(b"\n")
+                self.partial = lines.pop()[-2048:]
+                for line in lines:
+                    self.consume(line)
+        except OSError:
+            if self.offset is not None:
+                revision = self.revision
+                self.__init__(self.path)
+                self.revision = revision + 1
+        return self.code, self.scene, self.revision
+
+
+def initialize(db):
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS wallet (
+        id TEXT PRIMARY KEY, segment TEXT NOT NULL, observed_utc TEXT NOT NULL,
+        balance INTEGER NOT NULL, previous_utc TEXT, net INTEGER,
+        area TEXT, scene TEXT, context TEXT NOT NULL, visibility TEXT NOT NULL)"""
+    )
+    columns = {row[1] for row in db.execute("PRAGMA table_info(wallet)")}
+    with db:
+        if "area_level" not in columns:
+            db.execute("ALTER TABLE wallet ADD COLUMN area_level INTEGER")
+        if "crossed_areas" not in columns:
+            db.execute("ALTER TABLE wallet ADD COLUMN crossed_areas TEXT")
+
+    install(db)
+
+
+class Ledger:
+    """Three matching samples establish a reading. Interruptions discard partial samples only."""
+
+    def __init__(self, db, session_id=None):
+        self.db = db
+        self.reset()
+        if session_id is not None:
+            self.segment = session_id
+            last = db.execute(
+                """SELECT balance,area,scene,observed_utc FROM gold_events
+                   WHERE session=? ORDER BY seq DESC LIMIT 1""", (session_id,)
+            ).fetchone()
+            if last:
+                self.previous = last[0], (last[1], last[2], None), last[3]
+                self.interrupt()
+
+    def reset(self):
+        self.segment = uuid4().hex
+        self.previous = self.candidate = None
+        self.hidden = self.interrupted = False
+        self.count = 0
+
+    def interrupt(self):
+        self.sample(None, None, None)
+        self.interrupted = True
+
+    def sample(self, value, zone, stamp, *, level=None, crossings=()):
+        if value is None:
+            self.hidden = True
+            self.candidate = None
+            self.count = 0
+            return
+        if (value, zone) != self.candidate:
+            self.candidate = value, zone
+            self.count = 0
+        self.count += 1
+        if self.count < 3:
+            return
+        code, scene, _ = zone
+        old = self.previous
+        if old is None or value != old[0] or zone != old[1] or self.hidden:
+            net = value - old[0] if old else None
+            visibility = "initial" if not old else ("gap" if self.hidden else "visible")
+            if old and self.interrupted:
+                visibility = "interrupted"
+            category = activity(code) if not old or zone == old[1] else "mixed"
+            with self.db:
+                self.db.execute(
+                    """INSERT INTO wallet
+                                (id,segment,observed_utc,balance,previous_utc,net,area,scene,
+                                 context,visibility,area_level,crossed_areas)
+                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        uuid4().hex,
+                        self.segment,
+                        stamp,
+                        value,
+                        old[2] if old else None,
+                        net,
+                        code,
+                        scene,
+                        category,
+                        visibility,
+                        level,
+                        json.dumps(list(crossings)) if old else "[]",
+                    ),
+                )
+            print(stamp, value, net, category, scene, visibility, flush=True)
+        self.previous = value, zone, stamp
+        self.hidden = self.interrupted = False
+        return True
+
+
+def observe(db, session, stop=None):
+    import ctypes
+    import mss
+    import win32api
+    import win32event
+    import win32gui
+    import win32process
+    from PIL import Image
+    from ascan import league_clock
+    from ascan_settings import read_json
+
+    config = read_json(PROFILE / "league.json")
+    league_clock(config, datetime.now(timezone.utc))
+    ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    context = Context(get_settings().client_log)
+    ledger = Ledger(db, session.id)
+    last_crop = last_value = game = game_pid = None
+    rejected = "hidden"
+    last_tick = next_zone_check = time.time()
+    x, y, w, h = BOX
+    print("Waiting for PoE 2 at 2560 x 1440. Alt-tab freely. End with Ctrl+C.", flush=True)
+    with mss.mss() as grabber:
+        while stop is None or win32event.WaitForSingleObject(stop, 0) != 0:
+            now = time.time()
+            if now - last_tick > 3:
+                ledger.interrupt()
+            last_tick = now
+            if game and win32event.WaitForSingleObject(game, 0) == 0:
+                print("PoE closed. Ending session.")
+                return
+            focus, visibility, confirmed = "unobserved", "unknown", False
+            delay = 0.25
+            try:
+                hwnd = win32gui.FindWindow(None, "Path of Exile 2")
+                if not hwnd:
+                    visibility = "waiting"
+                    continue
+                pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+                if game_pid is None:
+                    game = win32api.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+                    game_pid = pid
+                if pid != game_pid:
+                    continue
+                if now >= next_zone_check:
+                    context.poll()
+                    next_zone_check = now + 0.5
+                if win32gui.GetForegroundWindow() != hwnd:
+                    focus = "background"
+                    continue
+                focus = "foreground"
+                if win32gui.GetClientRect(hwnd) != (0, 0, 2560, 1440):
+                    visibility = "size"
+                    continue
+                left, top = win32gui.ClientToScreen(hwnd, (x, y))
+                if win32gui.GetForegroundWindow() != hwnd or any(
+                    win32gui.WindowFromPoint(point) != hwnd
+                    for point in ((left, top), (left + w - 1, top + h - 1), (left + w // 2, top + h // 2))
+                ):
+                    visibility = "obscured"
+                    continue
+                shot = grabber.grab((left, top, left + w, top + h))
+                if win32gui.GetForegroundWindow() != hwnd:
+                    focus = "background"
+                    continue
+                stamp = datetime.now(timezone.utc)
+                league_clock(config, stamp)
+                raw = shot.rgb
+                if raw != last_crop:
+                    crop = Image.frombytes("RGB", (w, h), raw)
+                    last_value = read_balance(crop)
+                    if last_value is None:
+                        rejected = "unreadable" if has_wallet_icon(crop) else "hidden"
+                    last_crop = raw
+                if last_value is None:
+                    visibility = rejected
+                    ledger.sample(None, None, None)
+                else:
+                    visibility = "visible"
+                    confirmed = ledger.sample(
+                        last_value,
+                        context.poll(),
+                        stamp.isoformat(),
+                        level=context.level,
+                        crossings=context.crossings,
+                    )
+                    if confirmed:
+                        context.crossings.clear()
+                    delay = 0.08
+            except (win32gui.error, mss.exception.ScreenShotError):
+                visibility = "unknown"
+            finally:
+                if visibility not in ("visible", "hidden", "unreadable"):
+                    ledger.interrupt()
+                session.update(time.time(), focus, visibility, context, confirmed)
+                time.sleep(delay)
+
+
+def launch_overlay():
+    import subprocess
+    import sys
+
+    try:
+        return subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).with_name("gold_monitor.py")),
+                "--owner",
+                str(os.getpid()),
+            ],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except OSError as exc:
+        print("Could not launch overlay. Observation continues.", exc)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--watch", action="store_true", help="Observe while PoE 2 is foreground until Ctrl+C"
+    )
+    modes.add_argument("--stop", action="store_true", help="Stop the running gold watcher and its widgets")
+    parser.add_argument("--resume-session", metavar="ID",
+                        help="With --watch, restore the latest stopped session after a reader reload")
+    modes.add_argument(
+        "--activities", action="store_true", help="Summarize net gold by location and map level"
+    )
+    modes.add_argument(
+        "--summary", action="store_true", help="Report net and time across sessions and windows"
+    )
+    parser.add_argument("--no-overlay", action="store_true", help="Run the observer alone")
+    args = parser.parse_args()
+    if args.resume_session is not None and not args.watch:
+        parser.error("--resume-session requires --watch")
+    if args.stop:
+        if os.name != "nt":
+            parser.error("Stopping the wallet observer requires Windows")
+        import win32event
+        import win32api
+        import winerror
+
+        try:
+            stop = win32event.OpenEvent(0x0002, False, STOP_EVENT)  # EVENT_MODIFY_STATE
+        except win32api.error as exc:
+            if exc.winerror != winerror.ERROR_FILE_NOT_FOUND:
+                raise
+            return print("No gold watcher with a stop event found.")
+        with closing(stop):
+            win32event.SetEvent(stop)
+        return print("Gold watcher stop requested.")
+    if args.watch:
+        if os.name != "nt":
+            parser.error("Watching requires Windows")
+        import win32event
+        import win32api
+        import winerror
+
+        _mutex = win32event.CreateMutex(None, False, r"Local\PathOfMercantileWallet")
+        if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+            parser.error("The wallet observer is already running")
+        with closing(win32event.CreateEvent(None, True, False, STOP_EVENT)) as stop, closing(sqlite3.connect(DB)) as db:
+            initialize(db)
+            session = Session(db, time.time(), args.resume_session)
+            try:
+                if not args.no_overlay:
+                    launch_overlay()
+                observe(db, session, stop)
+            except KeyboardInterrupt:
+                print("Stopped.")
+            finally:
+                session.finish()
+    elif DB.exists():
+        with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
+            if args.summary:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='gold_sessions'").fetchone():
+                    return print("Run --watch once to initialize session tracking.")
+                result = periods(db, datetime.now())
+                add_lifetime(result, DB)
+                return show_summary(result)
+            if args.activities:
+                return show(db)
+            table = (
+                "gold_events"
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='gold_events'").fetchone()
+                else "wallet"
+            )
+            for row in db.execute(
+                f"""SELECT observed_utc,balance,net,context,scene,visibility FROM {table}
+                                   ORDER BY observed_utc DESC LIMIT 20"""
+            ):
+                print(*row)
+    else:
+        print("No readings yet. Run python campaign_gold.py --watch to start.")
+
+
+if __name__ == "__main__":
+    main()

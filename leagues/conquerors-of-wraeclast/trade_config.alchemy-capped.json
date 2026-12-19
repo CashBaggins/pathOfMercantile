@@ -1,0 +1,8 @@
+{
+  "trade_sessions": [
+    {"base_currency": "Divine Orb", "target_currencies": ["Exalted Orb", "Orb of Alchemy", "Chaos Orb"]},
+    {"base_currency": "Exalted Orb", "target_currencies": ["Orb of Alchemy"]},
+    {"base_currency": "Chaos Orb", "target_currencies": ["Exalted Orb", "Orb of Alchemy"]}
+  ],
+  "trade_limits": {"max_gold": 50000, "max_divines": 1}
+}

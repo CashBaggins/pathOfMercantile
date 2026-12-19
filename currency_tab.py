@@ -1,0 +1,480 @@
+"""Passive, desktop-only currency counts from the English 2560 × 1440 layout.
+
+The reader never sends input. Only a pair of visible panels can produce a balance.
+"""
+from collections import Counter
+from contextlib import closing
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from hashlib import blake2b
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+import wealth
+from ascan_settings import read_json
+
+
+SAMPLES = Path(__file__).with_name("currency_stack_samples.npz")
+EXTRAS = SAMPLES.with_name("currency_extra_samples.npz")
+# Upper left of a 68 px square, in game client coordinates. Never identify a
+# flexible slot or a bag item by its position.
+FIXED = {
+    "Orb of Transmutation": (50, 204), "Orb of Augmentation": (50, 294),
+    "Regal Orb": (50, 384), "Exalted Orb": (50, 473), "Chaos Orb": (50, 564),
+    "Orb of Alchemy": (320, 204), "Vaal Orb": (408, 204), "Divine Orb": (498, 294),
+    "Lesser Jeweller's Orb": (608, 204), "Greater Jeweller's Orb": (689, 204),
+    "Artificer's Orb": (770, 294), "Arcanist's Etcher": (589, 410),
+    "Armourer's Scrap": (679, 410), "Blacksmith's Whetstone": (769, 410),
+    "Glassblower's Bauble": (679, 500), "Gemcutter's Prism": (769, 500),
+    "Scroll of Wisdom": (769, 620), "Transmutation Shard": (274, 735),
+    "Regal Shard": (364, 735), "Chance Shard": (455, 735), "Artificer's Shard": (545, 735),
+}
+FLEX = [(168 + 81*i, 835 + 81*j) for j in range(2) for i in range(7)]
+BAG = [(1696 + round(70.15*i), 789 + round(70.15*j)) for j in range(5) for i in range(12)]
+SAMPLE_ICONS = {**FIXED, "Scroll of Wisdom": BAG[-1], "Gnawed Jawbone": FLEX[0],
+                "Gnawed Collarbone": FLEX[1], "Gnawed Rib": FLEX[2]}
+# Stash heading, workbench border, flexible-slot rail, inventory heading and grid rail.
+ANCHORS = ((376, 76, 513, 110), (380, 478, 513, 491), (164, 825, 727, 834),
+           (2010, 77, 2210, 109), (1698, 777, 2530, 788))
+TAB = (20, 70, 867, 1010)
+PACK = (1690, 770, 2550, 1144)
+
+
+def crop(array, box, origin=(0, 0)):
+    l, t, r, b = box
+    x, y = origin[:2]
+    return array[t-y:b-y, l-x:r-x]
+
+
+def ink_regions(tile):
+    # Counts are pure white with a dark outline, unlike almost all icon highlights.
+    top = tile[:28, :65]
+    mask = cv2.inRange(top, (240, 240, 240), (255, 255, 255))
+    mask[cv2.subtract(top.max(axis=2), top.min(axis=2)) > 4] = 0
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        # Keep wide components. Dropping a joined suffix can turn 271 into 2.
+        if 4 <= y <= 11 and 12 <= h <= 19 and w >= 4 and area >= 26:
+            yield int(x), int(y), (labels[y:y+h, x:x+w] == i)
+        elif 4 <= y <= 16 and y+h <= 26 and h >= 6 and area >= 10 and w >= 2:
+            # A partly covered digit is evidence of an incomplete count. Keep
+            # outlined fragments for count() to reject or prove as artwork.
+            piece = labels[y:y+h, x:x+w] == i
+            if outline(tile, x, y, piece) > .60:
+                yield int(x), int(y), piece
+
+
+def components(tile):
+    for x, _, glyph in ink_regions(tile):
+        yield x, glyph
+
+
+def outline(tile, x, y, glyph):
+    """Fraction of the white stroke boundary surrounded by the dark font outline."""
+    h, w = glyph.shape
+    mask = np.zeros((28, 65), np.uint8)
+    mask[y:y+h, x:x+w] = glyph
+    ring = cv2.dilate(mask, np.ones((3, 3), np.uint8)) != mask
+    return float(np.mean(tile[:28, :65][ring].max(axis=1) < 100)) if ring.any() else 1.0
+
+
+def game_image(path):
+    with Image.open(path) as image:
+        if image.size == (7424, 1440):
+            image = image.crop((1920, 0, 4480, 1440))
+        if image.size != (2560, 1440):
+            raise ValueError("Expected the 2560 × 1440 game client")
+        return np.asarray(image.convert("RGB"))
+
+
+def calibrate(path, second, dest=SAMPLES, *, resin_slot=None):
+    """Extract glyphs, icon centers and layout samples from the two Dec 18 examples."""
+    image = game_image(path)
+    later = game_image(second)
+    samples = {f"anchor{i}": crop(image, box) for i, box in enumerate(ANCHORS)}
+    for name, (x, y) in SAMPLE_ICONS.items():
+        frame = later if name == "Regal Shard" else image
+        samples[name] = frame[y+26:y+61, x+8:x+61]
+    # The bare artwork begins at a different column for each reference stack.
+    # Leave space for the black stroke around the measured digits.
+    for name, (x, y) in SAMPLE_ICONS.items():
+        frame = later if name == "Regal Shard" else image
+        tile = frame[y:y+68, x:x+68]
+        ends = [left+mask.shape[1] for left,top,mask in ink_regions(tile)
+                if outline(tile, left, top, mask) > .55]
+        if ends and max(ends) < 60:
+            samples["background:"+name] = tile[:28, max(ends)+2:65]
+    # Use only the bare artwork to the right of a verified one-unit stack.
+    if resin_slot is not None:
+        samples["resin_tail"] = resin_slot[:28, 11:65]
+    elif SAMPLES.exists():
+        with np.load(SAMPLES, allow_pickle=False) as saved:
+            if "resin_tail" in saved:
+                samples["resin_tail"] = saved["resin_tail"]
+    # Expected x of each glyph, not the stack count. All ten occur in the sample.
+    for digit, (x, y, dx) in enumerate([
+            (50,294,20), (320,204,7), (274,735,9), (608,204,8), (50,204,8),
+            (320,204,15), (2468,928,8), (50,204,18), (679,500,9), (50,294,8)]):
+        samples[str(digit)] = dict(components(image[y:y+68, x:x+68]))[dx]
+    np.savez_compressed(dest, **samples)
+
+
+def calibrate_extras(art, dest=EXTRAS):
+    """Build local templates from 108 px RGBA icons, away from the live read loop."""
+    templates = {}
+    for group in read_json(SAMPLES.with_name("currency_extras.json")).values():
+        for name in group:
+            icon = art[name]
+            if icon.shape != (108, 108, 4):
+                raise ValueError(f"Unexpected icon size for {name}")
+            # The 1440p client draws 70 px sprites on a blue slot. Match the
+            # lower strip only, allowing the same offsets as the original icons.
+            alpha = icon[:, :, 3:4] / 255
+            rgb = 255 * (icon[:, :, :3] / 255) ** .75
+            tile = (rgb * alpha + (1-alpha) * [5, 5, 37]).astype(np.uint8)
+            templates[name] = cv2.resize(tile, (70, 70), interpolation=cv2.INTER_AREA)[26:61, 9:62]
+    np.savez_compressed(dest, **templates)
+
+
+@dataclass(frozen=True)
+class Reading:
+    stash: dict
+    bag: dict
+    warnings: tuple
+
+    def combined(self, saved):
+        # Entries outside the calibrated set belong to the manual editor.
+        return {**saved, **{key: self.stash[key] + self.bag[key] for key in self.stash
+                            if key in saved or self.stash[key] or self.bag[key]}}
+
+
+class Reader:
+    def __init__(self, path=SAMPLES, extras=EXTRAS):
+        with np.load(path, allow_pickle=False) as inputs:
+            self.icons = {name: inputs[name] for name in SAMPLE_ICONS}
+            self.digits = {str(i): inputs[str(i)] for i in range(10)}
+            self.anchors = [inputs[f"anchor{i}"] for i in range(len(ANCHORS))]
+            self.backgrounds = {key.split(":", 1)[1]: inputs[key] for key in inputs
+                                if key.startswith("background:")}
+            for name, key in (("Exalted Orb", "exalted_tail"), ("Sanguar Resin", "resin_tail")):
+                if key in inputs:
+                    self.backgrounds.setdefault(name, inputs[key])
+        with np.load(extras, allow_pickle=False) as inputs:
+            self.icons.update(inputs)
+        self._matches = {}
+        self.widths = sorted({mask.shape[1] for mask in self.digits.values()})
+
+    def matches(self, image, index):
+        template = self.anchors[index]
+        return image.shape == template.shape and cv2.absdiff(image, template).mean() < 9
+
+    def read_group(self, glyph):
+        """Use only stack numerals. Joined digits must have one exact full-width split."""
+        width = glyph.shape[1]
+        if width <= self.widths[-1]:
+            matches = [digit for digit, ref in self.digits.items()
+                       if ref.shape == glyph.shape and np.count_nonzero(glyph != ref) <= 5]
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+        if width < 2 * self.widths[0]:
+            return None
+        paths = {0: ""}
+        for start in range(width):
+            if start not in paths:
+                continue
+            for size in self.widths:
+                end = start + size
+                if end > width:
+                    break
+                # Trim vertically only. A split must account for every column.
+                part = glyph[:, start:end]
+                ink = np.flatnonzero(part.any(axis=1))
+                if not ink.size:
+                    continue
+                part = part[ink[0]:ink[-1]+1]
+                for digit, ref in self.digits.items():
+                    if ref.shape == part.shape and np.array_equal(part, ref):
+                        prefix = paths[start]
+                        paths[end] = None if end in paths or prefix is None else prefix + digit
+        return paths.get(width)
+
+    def artwork(self, tile, name, x, y, glyph, strokes):
+        """A clipped highlight can begin *inside* the last digit's bounding box."""
+        if not name or not strokes:
+            return False
+        tail = self.backgrounds.get(name)
+        if tail is None:
+            # Only exclude obvious non-font glints outside the number baseline.
+            return (y < 6 or y + glyph.shape[0] > 25) and outline(tile, x, y, glyph) < .22
+        start = 65 - tail.shape[1]
+        if x < start:
+            return False
+        h, w = glyph.shape
+        art = tail[y:y+h, x-start:x-start+w]
+        if not np.array_equal(tile[y:y+h, x:x+w][glyph], art[glyph]):
+            return False
+        # White reflections can also appear *between* numbers. Mask only
+        # proven strokes and their two-pixel shadow, never a whole column.
+        ink = np.zeros((28, 65), np.uint8)
+        for col, line, digit in strokes:
+            height, width = digit.shape
+            ink[line:line+height, col:col+width] |= digit.astype(np.uint8)
+        delta = cv2.absdiff(tile[:28, x:65], tail[:, x-start:]).max(axis=2)
+        core = cv2.dilate(ink, np.ones((3,3), np.uint8))[:, x:65]
+        edge = cv2.dilate(ink, np.ones((5,5), np.uint8))[:, x:65]
+        shadow = (edge != 0) & (tile[:28, x:65].max(axis=2) < 224)
+        return bool(np.all((delta == 0) | (core != 0) | shadow))
+
+    def count(self, tile, name=None):
+        """Reject gaps, unknown glyphs and leading zeroes instead of guessing digits."""
+        text = ""
+        end = 0
+        strokes, uncertain = [], []
+        for x, y, glyph in sorted(ink_regions(tile), key=lambda group: group[0]):
+            if x < 4:
+                continue
+            digits = self.read_group(glyph)
+            if digits is None:
+                if x <= 11 or (text and x <= end+4):
+                    uncertain.append((x,y,glyph))
+                continue
+            if (not text and x > 11) or (text and not 0 <= x-end <= 4):
+                return None
+            text += digits
+            end = x + glyph.shape[1]
+            strokes.append((x,y,glyph))
+        if any(not self.artwork(tile, name, x, y, glyph, strokes) for x,y,glyph in uncertain):
+            return None
+        return int(text) if text and text[0] != "0" else None
+
+    def identify(self, tile, fixed):
+        candidates = (fixed,) if fixed else self.icons
+        region = tile[20:67, 2:67]
+        best, second, name = 0, 0, None
+        for key in candidates:
+            score = cv2.minMaxLoc(cv2.matchTemplate(
+                region, self.icons[key], cv2.TM_CCOEFF_NORMED))[1]
+            if score > best:
+                second, best, name = best, score, key
+            elif score > second:
+                second = score
+        # Some Omens use the same shape in several colours. Never choose one
+        # by iteration order when the margin is too close to trust.
+        return (name if best >= .89 and best-second >= .018 else None), best
+
+    def read(self, tab, pack):
+        if not all(self.matches(crop(tab, box, TAB), i) for i, box in enumerate(ANCHORS[:3])):
+            return None
+        if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
+            return None
+        stash, bag, warnings = Counter(), Counter(), []
+
+        def visit(surface, origin, location, position, totals, fixed=None):
+            x, y = position
+            tile = crop(surface, (x, y, x+68, y+68), origin)
+            peak = tile[4:64, 4:64].max()
+            if peak < 16:
+                warnings.append(f"{location} obscured")
+                return
+            if peak < 136:
+                return  # Empty square or dim, unowned currency silhouette.
+            # Match artwork again only when it changes. Retain at most one
+            # digest per slot, never its pixels. Read the number on every poll.
+            digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).digest()
+            cached = self._matches.get(position)
+            if not cached or digest != cached[0]:
+                cached = self._matches[position] = (digest, self.identify(tile, fixed))
+            name, score = cached[1]
+            count = self.count(tile, name)
+            if name and count:
+                totals[name] += count
+            elif fixed or name or count or score > .72:
+                warnings.append(f"{location} ({fixed or name or 'unknown stack'})")
+
+        for name, pos in FIXED.items():
+            visit(tab, TAB, "Tab", pos, stash, name)
+        for i, pos in enumerate(FLEX):
+            visit(tab, TAB, f"Extra {i+1}", pos, stash)
+        for i, pos in enumerate(BAG):
+            visit(pack, PACK, f"Bag R{i//12+1} C{i%12+1}", pos, bag)
+        return Reading({k: stash[k] for k in self.icons}, {k: bag[k] for k in self.icons}, tuple(warnings))
+
+    def from_image(self, image):
+        if not self.matches(crop(image, ANCHORS[3]), 3):
+            return None
+        return self.read(crop(image, TAB), crop(image, PACK))
+
+
+class ScreenSource:
+    """Check a small title crop first. Never open panels, move the cursor or retain frames."""
+
+    def __init__(self):
+        import mss
+        self.reader = Reader()
+        self.screen = mss.mss()
+        self.status = "Watching"
+
+    def poll(self):
+        import win32api
+        import win32gui as win
+        hwnd = win.GetForegroundWindow()
+        if not hwnd or win.GetWindowText(hwnd) != "Path of Exile 2":
+            self.status = "Away"
+            return None
+        if win.GetClientRect(hwnd) != (0, 0, 2560, 1440):
+            self.status = "Check size"
+            return None
+        left, top = win.ClientToScreen(hwnd, (0, 0))
+
+        def grab(box):
+            l, t, r, b = box
+            frame = self.screen.grab((l+left, t+top, r+left, b+top))
+            return cv2.cvtColor(np.asarray(frame), cv2.COLOR_BGRA2RGB)
+
+        def clear():
+            if win.GetForegroundWindow() != hwnd:
+                self.status = "Away"
+                return False
+            x, y = win32api.GetCursorPos()
+            for l, t, r, b in (TAB, PACK):
+                if l <= x-left <= r and t <= y-top <= b:
+                    self.status = "Move cursor"
+                    return False
+                for px in (l, (l+r)//2, r-1):
+                    for py in (t, (t+b)//2, b-1):
+                        if win.WindowFromPoint((left+px, top+py)) != hwnd:
+                            self.status = "Covered"
+                            return False
+            return True
+
+        self.status = "Watching"
+        if not self.reader.matches(grab(ANCHORS[0]), 0) or not clear():
+            return None
+        if not self.reader.matches(grab(ANCHORS[1]), 1):
+            self.status = "Check tab"
+            return None
+        if not self.reader.matches(grab(ANCHORS[3]), 3):
+            self.status = "Open inventory"
+            return None
+        tab, pack = grab(TAB), grab(PACK)
+        if clear():
+            reading = self.reader.read(tab, pack)
+            self.status = "Reading" if reading else "Check panels"
+            return reading
+
+
+class BalanceSync:
+    """Three matching reads, once per change. No dialogs and no market capture."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.automatic = True
+        self.audit = wealth.last_read(folder)
+        self.pending = False
+        self.status = "Auto-save on"
+        self.previous = self.handled = None
+        self.checked = None
+        self.last_read = self.audit["at"] if self.audit and not self.audit["warnings"] else None
+        self.visit = None
+        self.db_path = folder / "observations.sqlite3"
+        if self.db_path.exists():
+            try:
+                with closing(sqlite3.connect(self.db_path.resolve().as_uri()+"?mode=ro", uri=True,
+                                             timeout=.1)) as db:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='currency_checks'").fetchone():
+                        last = db.execute("SELECT max(confirmed_utc) FROM currency_checks").fetchone()[0]
+                        if last and (not self.last_read or datetime.fromisoformat(last) >
+                                     datetime.fromisoformat(self.last_read)):
+                            self.last_read = last
+            except (sqlite3.Error, ValueError) as error:
+                print(f"Could not load last currency check: {error}", flush=True)
+        self.matches = 0
+
+    def _checkpoint(self):
+        """Only times, once at confirmation and once on leaving the view."""
+        if not self.visit or not self.db_path.is_file():
+            return
+        try:
+            with closing(sqlite3.connect(self.db_path.resolve().as_uri()+"?mode=rw", uri=True, timeout=.1)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS currency_checks(
+                    first_utc TEXT PRIMARY KEY, confirmed_utc TEXT NOT NULL)""")
+                db.execute("""INSERT INTO currency_checks VALUES (?,?)
+                              ON CONFLICT(first_utc) DO UPDATE SET confirmed_utc=excluded.confirmed_utc""",
+                           (self.visit, self.last_read))
+        except sqlite3.Error as error:
+            print(f"Could not record currency check: {error}", flush=True)
+
+    def _confirm(self, now, balances):
+        self.last_read = now.isoformat()
+        self.checked = (self.last_read, balances)
+        if self.visit is None:
+            self.visit = self.last_read
+            self._checkpoint()
+
+    def display_status(self, source_status):
+        if source_status == "Reading" and self.matches < 3:
+            return f"Reading {self.matches}/3"
+        if self.pending:
+            warnings = self.audit["warnings"]
+            if not warnings:
+                return "Review changes"
+            if len(warnings) == 2:
+                locations = [w.partition(" (")[0] for w in warnings]
+                if all(loc.startswith(("Extra ", "Bag R")) for loc in locations):
+                    return "Check " + " + ".join(locations)
+            if len(warnings) > 1:
+                return f"Check {len(warnings)} slots"
+            place, _, item = warnings[0].partition(" (")
+            if place == "Tab" and item:
+                return "Check " + item.rstrip(")")
+            if place.startswith(("Bag ", "Extra ")):
+                return "Check " + place
+            return "Check reading"
+        if source_status == "Reading":
+            return self.status.split(" ", 1)[0] if self.status.startswith(("Saved", "Checked")) else "Checked"
+        return source_status
+
+    def observe(self, reading):
+        if reading is None or reading != self.previous:
+            if self.visit and self.last_read != self.visit:
+                self._checkpoint()
+            self.visit = None
+            self.previous, self.matches = reading, 0
+        if reading is None:
+            return False
+        self.matches += 1
+        if self.matches < 3:
+            return False
+        now = datetime.now(timezone.utc)
+        if reading == self.handled:
+            # Recheck the timestamp without reapplying a view the user already corrected.
+            if not self.pending and self.checked and reading.combined(self.checked[1]) == self.checked[1]:
+                self._confirm(now, self.checked[1])
+                if self.matches == 3:
+                    self.status = "Checked " + now.astimezone().strftime("%H:%M")
+            return False
+        saved = read_json(self.folder / "my_currency.json")
+        updated = reading.combined(saved)
+        warnings = list(reading.warnings)
+        removed = [k for k, n in saved.items() if n and not updated[k]]
+        if len(removed) >= 3 or not any(updated.values()):
+            warnings.append("Several stacks disappeared or the wallet is empty")
+        self.audit = dict(at=now.isoformat(), before=saved, stash=reading.stash,
+                          bag=reading.bag, warnings=warnings)
+        if self.checked and self.checked[1] == saved:
+            self.audit["beforeAt"] = self.checked[0]
+        self.pending = bool(warnings) or (not self.automatic and updated != saved)
+        changed = False
+        if self.pending:
+            self.status = "Check reading" if warnings else "Review changes"
+        else:
+            changed = wealth.save_balances(self.folder, saved, updated, audit=self.audit)
+            self._confirm(now, updated)
+            self.status = "Saved" if changed else "Checked"
+        self.status += now.astimezone().strftime(" %H:%M")
+        self.handled = reading
+        return changed
