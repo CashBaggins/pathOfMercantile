@@ -31,6 +31,23 @@ def timestamp(utc):
     return value.timestamp()
 
 
+def visible_steps(note, balance, net):
+    """Optional video anchors document visible movements within one ledger change."""
+    if "balance_path" not in note:
+        return None
+    path = note["balance_path"]
+    if (
+        not isinstance(path, list)
+        or len(path) < 2
+        or any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in path)
+        or path[0] != balance - net
+        or path[-1] != balance
+        or any(a == b for a, b in zip(path, path[1:]))
+    ):
+        raise ValueError("Invalid observed balance sequence")
+    return len(path) - 1
+
+
 def checked_annotations(review, rows):
     """All or nothing. A stale split or orphaned reversal invalidates the interpretation."""
     actual = {r["seq"]: r for r in rows}
@@ -53,6 +70,7 @@ def checked_annotations(review, rows):
             or sum(parts.values()) != row["net"]
         ):
             raise ValueError("Stale or duplicate evidence")
+        visible_steps(p, row["balance"], row["net"])
         for label, amount in parts.items():
             if (
                 isinstance(amount, bool)

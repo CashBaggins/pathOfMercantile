@@ -12,6 +12,8 @@ from datetime import datetime
 
 import archive_export
 import price_history
+import review_archive
+import review_audit
 import wealth
 from archive_wire import atomic, digest, encode, now, pack, read, save
 from ascan_settings import PROFILE, WALLET_CATEGORIES, get_settings, read_json, verify_league
@@ -21,6 +23,7 @@ LOCAL = archive_export.BUNDLE / "inbox" / "automation"
 
 
 def initialize(db):
+    review_archive.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS seen (hash BLOB PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS pending (
@@ -65,6 +68,17 @@ def deliver(db, remote):
             damaged.append("local " + key)
             continue
         path = remote / "desktop" / (key + ".csv.gz")
+        if db.execute("SELECT 1 FROM review_revisions WHERE packet=?", (key,)).fetchone():
+            # Older workers accept *.csv.gz. Stage reviews without feeding a type
+            # PostgreSQL cannot accept until the migration publishes its marker.
+            waiting = path.with_suffix(".gz.review")
+            if read(remote / "results" / "review-schema.json").get("version") != 1:
+                path = waiting
+            elif waiting.exists() and not path.exists():
+                if digest(waiting.read_bytes()) != key:
+                    damaged.append("staged review " + key)
+                    continue
+                waiting.rename(path)
         if not path.exists():
             atomic(path, data)
         try:
@@ -235,11 +249,25 @@ def sync(profile=PROFILE, local=LOCAL, remote=None, shared=None, reconcile=False
                 attempt("daily", lambda: history(cache, results, config))
         rows = archive_export.combined(profile, shared, local.parent / "observations.csv")
         status["new"] = attempt("capture", lambda: enqueue(db, rows, reconcile))
+        revisions = status["reviews"] = {}
+        revisions["new"] = attempt("reviews", lambda: review_archive.capture(
+            db, profile, config["league"], status, reconcile))
         if connected:
             status["acknowledged"] = attempt("delivery", lambda: deliver(db, remote))
             status["recovery"] = attempt("recovery", lambda: recovery_copy(remote, local))
+            if status["recovery"]:
+                revisions["backup"] = attempt("review_backup", lambda: review_archive.verify_backup(
+                    db, local / "recovery", config["league"]))
+        attempt("review_audit", lambda: review_audit.refresh(db, local / "audit.md"))
+        revisions["total"], revisions["pending"] = db.execute(
+            """SELECT count(*), count(p.digest) FROM review_revisions r
+               LEFT JOIN pending p ON p.digest=r.packet WHERE r.league=?""", (config["league"],)).fetchone()
+        revisions["staged"] = bool(connected and revisions["pending"] and "delivery" not in errors and
+            attempt("review_schema", lambda: read(results / "review-schema.json").get("version") != 1))
         status["pending"], status["oldest"] = db.execute(
-            "SELECT coalesce(sum(rows),0), min(created) FROM pending").fetchone()
+            """SELECT coalesce(sum(rows),0), min(CASE WHEN NOT ? OR r.packet IS NULL THEN p.created END)
+               FROM pending p LEFT JOIN review_revisions r ON r.packet=p.digest""",
+            (revisions["staged"],)).fetchone()
         status["finished"] = now().isoformat()
         save(local / "status.json", status)
     return status

@@ -18,12 +18,25 @@ if [[ "$1" == disable ]]; then
   dc stop
   exit
 fi
-[[ "$1" == install ]]
+[[ "$1" == install || "$1" == reviews ]]
 container=$(db ps -q db)
 [[ -n "$container" ]] || { echo "Start the existing archive database first" >&2; exit 1; }
 ARCHIVE_DB=$(docker inspect --format '{{.Name}}' "$container" | cut -c2-)
 db exec -T db psql -X -v ON_ERROR_STOP=1 -U mercantile -d mercantile \
     -c 'SELECT count(*) FROM archive_packets' -c 'SELECT * FROM wealth_positions LIMIT 0'
+enable_reviews() {
+  [[ -d "$jobs/results" && ! -L "$jobs/results" ]]
+  db exec -T db psql -X -v ON_ERROR_STOP=1 -U mercantile -d mercantile < 004_reviews.sql
+  printf '%s\n' '{"version":1}' > "$jobs/results/review-schema.partial"
+  chown "$JOB_UID:$JOB_GID" "$jobs/results/review-schema.partial"
+  chmod 600 "$jobs/results/review-schema.partial"
+  mv -f "$jobs/results/review-schema.partial" "$jobs/results/review-schema.json"
+}
+if [[ "$1" == reviews ]]; then
+  enable_reviews
+  echo "Review schema ready. Desktop sync will submit staged revisions."
+  exit
+fi
 for dir in prices desktop results backups; do
   [[ ! -L "$jobs/$dir" ]]
   mkdir -p "$jobs/$dir"
@@ -33,6 +46,7 @@ done
 dc config --quiet
 dc build
 db exec -T db psql -X -v ON_ERROR_STOP=1 -U mercantile -d mercantile < 003_reference.sql
+enable_reviews
 dc up -d --wait --force-recreate
 dc ps
 cp config.json "$jobs/active.partial"

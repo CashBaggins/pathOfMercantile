@@ -697,14 +697,18 @@ def review(db, folder, session_id=None):
     )
 
 
+def render(data, template):
+    content = json.dumps(data, allow_nan=False, separators=(",", ":")).replace(
+        "<", r"\u003c"
+    )
+    return template.replace("__REVIEW_DATA__", content).encode("utf-8")
+
+
 def write_review(db, folder, session_id=None):
     data = review(db, folder, session_id)
     if not data:
         return None
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
-    content = json.dumps(data, allow_nan=False, separators=(",", ":")).replace(
-        "<", r"\u003c"
-    )
     path = folder / "live" / "reviews" / (data["id"] + ".html")
-    atomic(path, template.replace("__REVIEW_DATA__", content).encode("utf-8"))
+    atomic(path, render(data, template))
     return path

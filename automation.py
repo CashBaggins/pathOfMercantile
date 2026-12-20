@@ -29,7 +29,8 @@ def configuration():
 
 def release(config):
     paths = [WORKERS / name for name in
-             ("compose.yaml", "install.sh", "Dockerfile", "collector.py", "maintenance.py", "003_reference.sql")]
+             ("compose.yaml", "install.sh", "Dockerfile", "collector.py", "maintenance.py", "003_reference.sql",
+              "004_reviews.sql")]
     paths += [archive.BUNDLE / "import.sql", ROOT / "archive_wire.py", ROOT / "market_reference.py"]
     files = {p.name: p.read_bytes().replace(b"\r\n", b"\n") for p in paths}
     files["config.json"] = encode(config)
@@ -97,6 +98,12 @@ def report(local, jobs):
                       "| Local backup", state.get("recovery") or "waiting")
                 if state.get("book", "").startswith("Laptop"):
                     print(" ", state["book"])
+                if info := state.get("reviews"):
+                    print("  Review revisions", info["total"], "| Awaiting receipt", info["pending"])
+                    if backup := info.get("backup"):
+                        print("  Rebuilt from backup", backup["verified"], "| Awaiting next dump", backup["waiting"])
+                    if info.get("staged"):
+                        print("  Reviews staged. Run python .\\automation.py reviews once to enable imports.")
             elif title == "Prices":
                 items = state.get("catalog", {})
                 done = sum(state.get("done", {}).get(name) == now().date().isoformat() for name in items)
@@ -118,19 +125,21 @@ def report(local, jobs):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "status", "sync", "reconcile", "disable"])
+    parser.add_argument("action", choices=["install", "status", "sync", "reconcile", "disable", "reviews"])
     action = parser.parse_args(argv).action
     target = get_settings().archive_share
     if action == "status":
         scheduler("status")
         return report(archive_sync.LOCAL, target / "automation")
-    if action in ("install", "disable"):
-        scheduler("check")
+    if action in ("install", "disable", "reviews"):
+        if action != "reviews":
+            scheduler("check")
         files = release(configuration())
         key = stage(target, files)
         print(f"Verified release {key[:12]}. Connecting to the NAS.", flush=True)
         subprocess.run(remote_command(key, action), check=True)
-        scheduler(action)
+        if action != "reviews":
+            scheduler(action)
         if action == "disable":
             return 0
     result = archive_sync.sync(reconcile=action == "reconcile")
