@@ -3,11 +3,15 @@ market data, pricing models, and other utilities
 
 ## ascan
 
-For a normal play session, run `python .\session.py start` in desktop PowerShell from this directory. Open PoE 2 before or after the command. Leave the terminal open. The gold recorder, teleprompter and ascan overlays close together when the game exits or crashes. See [desktop sessions](ASCAN.md#desktop-sessions) for the laptop OCR step and manual controls.
+From desktop PowerShell in this checkout, run `python .\session.py start` once for ordinary play. Leave the terminal open. Start PoE 2 before or after the command. Exiting or crashing the attached game ends the desktop session. See [Desktop sessions and reloads](ASCAN.md#desktop-sessions) for shutdown, resuming and standalone exceptions.
 
-Start with [the desktop and laptop runbook](ASCAN.md). For a read-only check of the current league and staged laptop files, run `python ascan.py --check`. Use `python ascan.py --wealth` for the [same wallet estimate and history](ASCAN.md#wallet-estimate) as the desktop panel, offline.
-
-[Passive wallet observation and private archive setup](GOLD.md) covers gold tracking and archive deployment from Windows PowerShell. After the initial database setup, run `python .\automation.py install` once from the desktop for [scheduled prices, backfill, sync and tested backups](GOLD.md#scheduled-archive).
+| Task | Where to start |
+| --- | --- |
+| Check the next scan | Desktop `python .\ascan.py --check` reads the [shared checklist](ASCAN.md#active-checklist-and-available-presets). It does not start capture or check whether laptop OCR is running. |
+| Capture exchange books | Confirm the [laptop watchdog and desktop controls](ASCAN.md#run-a-scan) first. Ctrl+Shift+F8 starts capture without a confirmation prompt. Orders are manual. |
+| Check holdings or reconcile trades | Desktop `python .\ascan.py --wealth` and `python .\ascan.py --trades` read the [wallet](ASCAN.md#wallet-estimate) and [trade history](ASCAN.md#trade-history) offline. |
+| Interpret a session | [Measurement guide](GOLD.md#reading-the-numbers) and [session reports](GOLD.md#reports) explain rates, coverage and missing measurements. |
+| Check prices and backups | Desktop `python .\automation.py status` reports [scheduled jobs](GOLD.md#scheduled-archive). The [database setup](GOLD.md#nas-setup) and worker install are separate from daily startup. |
 
 Before changing the overlay, read [Teleprompter design decisions](DESIGN.md) for the layout, the reasons behind the three tables, and links to the shared design guidance and visual examples.
 
