@@ -112,21 +112,25 @@ class DisplayTest(unittest.TestCase):
         self.assertEqual(m.next_read, 0)
 
     def test_status_dots_face_each_other_and_timestamps_are_outside(self):
-        left, right = Mock(w=500,h=161), Mock(w=500,h=161)
+        left, right = Mock(w=502, h=104), Mock(w=501, h=104)
+        left.c.bbox.return_value = (441, 76, 477, 96)
+        right.c.bbox.return_value = (25, 76, 150, 96)
         now = datetime.now()
         monitor.reading_footer(left, now, now.timestamp(), "Away", monitor.SUB)
         monitor.reading_footer(right, now, now.timestamp(), "Check Exalted Orb", monitor.AMBER, currency=True)
-        for a,b in zip(left.c.create_oval.call_args_list, right.c.create_oval.call_args_list):
-            self.assertEqual(a.args[0]+b.args[2], 500)
-            self.assertEqual(a.args[1], b.args[1])
-        for a,b in zip(left.text.call_args_list, right.text.call_args_list):
-            self.assertEqual(a.args[0]+b.args[0],500)
-            self.assertEqual(a.args[1],b.args[1])
-        self.assertGreater(left.text.call_args_list[0].args[0], 250)
-        self.assertLess(left.text.call_args_list[1].args[0], 250)
+        self.assertEqual(left.c.create_oval.call_args.args, (483, 83, 489, 89))
+        self.assertEqual(right.c.create_oval.call_args.args, (13, 83, 19, 89))
+        for p, xs in [(left, (476, 433, 13)), (right, (26, 158, 488))]:
+            state, age, updated = p.text.call_args_list
+            self.assertEqual(tuple(c.args[0] for c in (state, age, updated)), xs)
+            self.assertEqual(state.args[1], age.args[1])
+            self.assertEqual(state.args[5], age.args[5])
+            self.assertEqual(age.args[2], "0s ago")
+            self.assertEqual(updated.args[2], now.strftime("Updated  %H:%M"))
 
     def test_no_read_and_uncertain_price(self):
-        p = Mock(w=510, h=161)
+        p = Mock(w=501, h=104)
+        p.c.bbox.return_value = (25, 76, 112, 96)
         monitor.draw_currency(p, {}, datetime.now())
         labels = [c.args[2] for c in p.text.call_args_list]
         self.assertIn("ascan offline", labels)
@@ -143,16 +147,40 @@ class DisplayTest(unittest.TestCase):
     def test_distinguish_small_changes_from_unchanged_checks_and_old_sessions(self):
         stamp = datetime.fromisoformat(STAMP).timestamp()
         data = dict(total=2.371, total_ex=652.617, last_read=stamp+30, session="gold1",
-                    session_div=.1858, change_div=-.000001, changed_at=stamp, state="Checked")
-        p = Mock(w=500, h=221)
+                    session_div=.1858, change_div=-.000001, changed_at=stamp, state="Checked",
+                    session_ex=51.142, change_ex=-.000275)
+        p = Mock(w=501, h=104)
+        p.c.bbox.return_value = (25, 76, 82, 96)
         monitor.draw_currency(p, data, datetime.fromtimestamp(stamp+40), "gold1")
         labels = [c.args[2] for c in p.text.call_args_list]
-        for text in ("2.37 Div", "≈ 652.62 Ex", "0.19", "(<0.0001)",
+        for text in ("2.37 Div", "652.62 Ex", "0.19", "(<0.0001)", "51.1 Ex", "(<0.001) Ex",
                      datetime.fromtimestamp(stamp).strftime("CHANGE %H:%M")):
             self.assertIn(text, labels)
+        self.assertFalse(any(t.startswith(("+", "≈", "=")) for t in labels))
         self.assertTrue(any("10s ago" in text for text in labels))
         p.reset_mock()
         monitor.draw_currency(p, data, datetime.fromtimestamp(stamp+40), "gold2")
-        self.assertNotIn("0.19", [c.args[2] for c in p.text.call_args_list])
+        self.assertEqual([c.args[2] for c in p.text.call_args_list
+                          if c.args[0] in (361, 488) and c.args[1] in (36, 62)], ["—"] * 4)
         self.assertEqual(monitor.number(0,2), "0.00")
         self.assertEqual(monitor.number(None,2), "—")
+
+    def test_equivalents_follow_the_confirmed_divine_columns(self):
+        p = Mock(w=501, h=104)
+        data = dict(session="s", session_ex=126.87, change_ex=-9.41)
+        monitor.draw_currency(p, data, datetime.now(), "s")
+        self.assertEqual([c.args[2] for c in p.text.call_args_list
+                          if c.args[0] in (361, 488) and c.args[1] == 62], ["—", "—"])
+        p.reset_mock()
+        monitor.draw_currency(p, dict(data, session_div=.4212, change_div=-.0312), datetime.now(), "s")
+        for x, div, ex, ink in ((361, "0.42", "127 Ex", monitor.SUB),
+                                (488, "(0.0312)", "(9.4) Ex", monitor.RED)):
+            values = [c.args for c in p.text.call_args_list if c.args[0] == x and c.args[1] < 75]
+            _, primary, secondary = values
+            self.assertEqual((primary[2], secondary[2]), (div, ex))
+            self.assertEqual(secondary[4:6], (ink, "e"))
+            self.assertLess(secondary[3], primary[3])
+            self.assertGreater(secondary[1], primary[1])
+        self.assertEqual(monitor.exalted(0), "0 Ex")
+        self.assertEqual(monitor.exalted(.385), "0.39 Ex")
+        self.assertEqual(monitor.exalted(.0026), "0.003 Ex")

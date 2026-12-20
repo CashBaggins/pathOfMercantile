@@ -283,7 +283,9 @@ def attach_wallet(board, view, feed, start, end):
         estimated=m.get("BagEstimate"),
         session=live["id"],
         session_div=net,
+        session_ex=m["SessionEx"] if net is not None else None,
         changed_at=stamp,
+        change_ex=m.get("ChangeEx"),
         change_div=m["ChangeEx"] * factor if m.get("ChangeEx") is not None else None,
     )
     return events

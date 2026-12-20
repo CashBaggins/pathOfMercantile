@@ -104,6 +104,21 @@ def number(n, precision=0, unit=1):
     return f"({value})" if n < -1e-10 else value
 
 
+def exalted(n):
+    if n is None:
+        return "—"
+    magnitude = abs(n)
+    if magnitude == 0 or magnitude >= 100:
+        precision = 0
+    elif magnitude >= 1:
+        precision = 1
+    elif magnitude >= 0.1:
+        precision = 2
+    else:
+        precision = 3
+    return f"{number(n, precision)} Ex"
+
+
 def net_label(period):
     return number(period.net if period.readings else None)
 
@@ -247,6 +262,7 @@ class Panel(tk.Toplevel):
             while len(value) > 1 and self.c.bbox(item)[2] - self.c.bbox(item)[0] > limit:
                 value = value[:-1]
                 self.c.itemconfigure(item, text=value + "…")
+        return item
 
     def clear(self):
         self.c.delete("all")
@@ -256,15 +272,18 @@ def reading_footer(p, now, stamp, state, color, *, currency=False):
     y = p.h - 18
     dot = 16 if currency else p.w - 16
     p.c.create_oval(dot - 3, y - 3, dot + 3, y + 3, fill=color, outline=color)
-    p.text(26 if currency else p.w - 26, y, state, 15, color, "w" if currency else "e", LABEL, fit=166)
+    anchor = "w" if currency else "e"
+    item = p.text(26 if currency else p.w - 26, y, state, 15, color, anchor, LABEL, fit=190, limit=190)
     text = "Waiting for currency tab" if currency else "Waiting for inventory"
     if stamp:
         dt = datetime.fromtimestamp(stamp)
         clock = dt.strftime("%H:%M" if dt.date() == now.date() else "%m/%d %H:%M")
-        text = f"Updated  {clock}       {age(now.timestamp()-stamp)}"
-        if currency:
-            text = f"{age(now.timestamp()-stamp)}       Updated  {clock}"
-    p.text(p.w - 13 if currency else 13, y, text, 15, SUB, "e" if currency else "w", LABEL, fit=p.w - 215)
+        text = f"Updated  {clock}"
+        # Attach the age to the actual fitted status, mirrored around the two lights.
+        left, _, right, _ = p.c.bbox(item)
+        x = right + 8 if currency else left - 8
+        p.text(x, y, age(now.timestamp() - stamp), 15, SUB, anchor, LABEL, fit=105)
+    p.text(p.w - 13 if currency else 13, y, text, 15, SUB, "e" if currency else "w", LABEL, fit=145)
 
 
 def segments(p, x, y, width, fraction, color):
@@ -277,10 +296,14 @@ def segments(p, x, y, width, fraction, color):
             p.c.create_rectangle(left, y, left + extent, y + 10, fill=color, width=0)
 
 
-def metrics(p, left, right, color):
-    for x, (name, value) in zip((p.w - 140, p.w - 13), (left, right)):
+def metrics(p, left, right, color, *, equivalents=None):
+    for i, (x, (name, value)) in enumerate(zip((p.w - 140, p.w - 13), (left, right))):
         p.text(x, 14, name, 13, LIGHT, "e", STRONG, fit=120)
         p.text(x, 36, value, 24, RED if value.startswith("(") else color, "e", DEMI, fit=118)
+        if equivalents is not None:
+            amount = equivalents[i]
+            ink = RED if amount is not None and amount < 0 else SUB
+            p.text(x, 62, exalted(amount), 16, ink, "e", FONT, fit=118)
 
 
 def draw_wallet(p, board, now, error, elapsed):
@@ -317,24 +340,31 @@ def draw_currency(p, reading, now, session=None):
     p.icon("divine", 27, 29)
     total, ex = reading.get("total"), reading.get("total_ex")
     p.text(52, 29, number(total, 2) + " Div" if total is not None else "—", 38, DIV, fit=172)
+    p.text(13, 62, f"{ex:,.2f} Ex" if ex is not None else "—", 16, SUB, fit=120)
+    estimated = reading.get("estimated")
     if reading.get("held") is not None:
         held, priced = reading["held"], reading["priced"]
-        p.text(13, 63, f"{priced}/{held} priced", 15, SUB if priced == held else AMBER, font=LABEL, fit=100)
-    if reading.get("estimated"):
-        p.text(117, 63, "·  Bag estimate", 15, SUB, font=LABEL)
-    if ex is not None:
-        p.text(p.w - 13, 63, f"≈ {ex:,.2f} Ex", 16, DIV, "e", DEMI, fit=170)
+        p.text(234, 54 if estimated else 62, f"{priced}/{held} priced", 14,
+               SUB if priced == held else AMBER, "e", LABEL, fit=96)
+    if estimated:
+        p.text(234, 70, "Bag estimate", 14, SUB, "e", LABEL, fit=96)
     match = session and session == reading.get("session")
-    stamp = reading.get("changed_at")
+    net = reading.get("session_div") if match else None
+    change = reading.get("change_div") if match else None
+    stamp = reading.get("changed_at") if match else None
     label = "CHANGE"
     if stamp:
         dt = datetime.fromtimestamp(stamp)
         label += dt.strftime(" %H:%M" if now.date() == dt.date() else " %m/%d %H:%M")
     metrics(
         p,
-        ("SESSION NET", number(reading.get("session_div") if match else None, 2)),
-        (label, number(reading.get("change_div") if match else None, 4)),
+        ("SESSION NET", number(net, 2)),
+        (label, number(change, 4)),
         DIV,
+        equivalents=(
+            reading.get("session_ex") if net is not None else None,
+            reading.get("change_ex") if change is not None else None,
+        ),
     )
     reading_footer(p, now, reading.get("last_read"), state, color, currency=True)
 

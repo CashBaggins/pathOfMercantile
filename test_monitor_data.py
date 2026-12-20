@@ -145,6 +145,7 @@ class AccountingTest(unittest.TestCase):
             Held=1,
             Priced=1,
             ChangedAt=310,
+            ChangeEx=1,
         )
         view = SimpleNamespace(mark=mark, receipts=receipts, movements=moves)
 
@@ -157,6 +158,9 @@ class AccountingTest(unittest.TestCase):
             [(m["t"], m["div"], m["area"]) for m in changes], [(190, 0.02, "MapA"), (310, 0.01, None)]
         )
         self.assertAlmostEqual(b.wallet["session_div"], 0.03)
+        self.assertEqual(b.wallet["session_ex"], 3)
+        self.assertEqual(b.wallet["change_ex"], 1)
+        self.assertAlmostEqual(b.wallet["change_div"], 0.01)
         self.assertIsNone(b.periods["15 min"].div)
         attach_wallet(b, view, dict(session="s", last_read=390), 100, 400)
         self.assertEqual(b.periods["15 min"].div, 0)
@@ -167,6 +171,29 @@ class AccountingTest(unittest.TestCase):
         self.assertEqual(b.warning, "Check attribution")
         mark["SessionID"] = "previous"
         self.assertFalse(attach_wallet(blank(), view, {}, 100, 400))
+
+    def test_unconfirmed_session_and_missing_prices_do_not_create_ex_equivalents(self):
+        def project(feed):
+            board = Board(live=dict(id="s"), periods={"Session": Row("Session")})
+            attach_wallet(board, view, feed, 100, 400)
+            return board.wallet
+
+        mark = dict(SessionID="s", SessionEx=0, ChangeEx=5, ChangedAt=75, rates={wealth.EX: .01},
+                    TotalDiv=.09, TotalEx=9, Held=1, Priced=1)
+        view = SimpleNamespace(mark=mark, receipts=[(75, {wealth.EX: 9}, None)], movements=[])
+        old = project({})
+        self.assertIsNone(old["session_ex"])
+        self.assertIsNone(old["session_div"])
+        self.assertEqual(old["change_ex"], 5)  # Last change has its own clock.
+        feed = dict(session="s", last_read=125)
+        checked = project(feed)
+        self.assertEqual((checked["session_ex"], checked["session_div"]), (0, 0))
+        mark.update(SessionEx=None, ChangeEx=None)
+        missing = project(feed)
+        for key in ("session_div", "session_ex", "change_div", "change_ex"):
+            self.assertIsNone(missing[key])
+        mark["rates"] = {}
+        self.assertFalse(project(feed))
 
     def test_exact_session_start_and_no_future_receipt(self):
         c = wealth._Changes(("s", 100, None), datetime.fromtimestamp(450, timezone.utc))
