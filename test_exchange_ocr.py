@@ -48,6 +48,129 @@ MARKDOWN = """**AVAILABLE TRADES**
 | > 276 : 1 | 723 |"""
 
 
+class SparseBookTests(unittest.TestCase):
+    """Exercise all depths without checking anyone's market screenshots into Git."""
+
+    def setUp(self):
+        from exchange_digits import DigitReader, EMPTY_PROFILES
+
+        self.reader = DigitReader()
+        self.profiles = EMPTY_PROFILES
+        self.assertEqual(set(EMPTY_PROFILES), {
+            start + round(30.7 * i) for start in (94, 355) for i in range(1, 6)
+        })
+        # Independently known luminance and contrast for the synthetic paper.
+        self.enterContext(patch.dict(EMPTY_PROFILES, {
+            y: ([100 + i * 10] * 12, [100] * 12)
+            for i, y in enumerate(sorted(EMPTY_PROFILES))
+        }))
+
+    @staticmethod
+    def stripe(image, start, index):
+        y = start + round(30.7 * index)
+        return image[y-14:y+14, 4:246]
+
+    def frame(self, available, competing):
+        import numpy as np
+        image = np.full((520, 270), 100, dtype=np.uint8)
+        for start, depth in ((94, available), (355, competing)):
+            for i in range(6):
+                row = self.stripe(image, start, i)
+                if i:
+                    level = self.profiles[start + round(30.7 * i)][0][0]
+                    row[:, ::2] = level - 5
+                    row[:, 1::2] = level + 5
+                if i < depth:
+                    for x, column in ((40, "ratio"), (70, "ratio"), (177, "stock")):
+                        glyph = self.reader.templates[column][1]
+                        row[5:5+glyph.shape[0], x:x+glyph.shape[1]] = glyph
+                    for y in (11, 18):
+                        row[y:y+3, 58:61] = 255
+        return image
+
+    def test_all_depth_pairs_and_no_unnecessary_model_load(self):
+        from contextlib import redirect_stdout
+        import io
+        with redirect_stdout(io.StringIO()), patch.object(
+                ocr.BookReader, "load_model", side_effect=AssertionError("unnecessary fallback")):
+            engine = ocr.BookReader(digits_first=True)
+            for left in range(1, 6):
+                for right in range(1, 6):
+                    with self.subTest(left=left, right=right), patch(
+                            "cv2.imread", return_value=self.frame(left, right)):
+                        self.assertEqual(engine.read("book.png"), {
+                            ocr.SIDES[0]: [(1.0, 1)] * left,
+                            ocr.SIDES[1]: [(1.0, 1)] * right,
+                        })
+
+    def test_desktop_verifies_sparse_depth_against_png_on_each_side(self):
+        import cv2
+        with tempfile.TemporaryDirectory() as temp:
+            shared = Path(temp)
+            folder = shared / "completed"
+            folder.mkdir()
+            lot = "scan_000001_000"
+            meta = dict(scan_id=1, lot_id=lot, currency_have="Vaal Orb",
+                        currency_want="Orb of Alchemy", league="Test",
+                        session="test", timestamp_utc="2026-01-01 00:00:00")
+            (folder / f"{lot}.json").write_text(json.dumps(meta))
+            for depths in ((4, 5), (5, 4), (2, 3)):
+                self.assertTrue(cv2.imwrite(str(folder / f"{lot}.png"), self.frame(*depths)))
+                rows = arb.pd.DataFrame([
+                    dict(meta, trade_type=side, row_num=i+1, ratio=1.0, stock=1)
+                    for side, count in zip(ocr.SIDES, depths) for i in range(count)
+                ])
+                arb.check_captures(rows, 1, shared, "Test", session="test")
+                for side, count in zip(ocr.SIDES, depths):
+                    last = rows[(rows.trade_type == side) & (rows.row_num == count)]
+                    altered = [rows.drop(last.index)]
+                    if count < 5:
+                        altered.append(arb.pd.concat([rows, last.assign(row_num=count+1)]))
+                    for bad in altered:
+                        with self.subTest(depths=depths, side=side, length=len(bad)):
+                            with self.assertRaisesRegex(ValueError, f"Incomplete {side}"):
+                                arb.check_captures(bad, 1, shared, "Test", session="test")
+
+    def test_no_skipping_empty_side_interior_holes_or_deeper_stock(self):
+        for start in (94, 355):
+            for depth in (0, 1, 2, 3, 4):
+                image = self.frame(depth, depth)
+                if depth:
+                    # An apparent blank followed by ink, including the sixth
+                    # aggregate line, cannot establish a short book.
+                    self.stripe(image, start, depth+1)[9, 181] = 255
+                with self.subTest(start=start, depth=depth), patch("cv2.imread", return_value=image):
+                    with self.assertRaises(ValueError):
+                        self.reader.read("book.png")
+
+    def test_incomplete_or_damaged_last_row_is_never_blank(self):
+        import cv2
+        for start in (94, 355):
+            for i in range(1, 5):
+                for damage in ("ratio", "stock", "black", "flat", "dim", "dot", "outline"):
+                    image = self.frame(i, i)
+                    row = self.stripe(image, start, i)
+                    full = self.stripe(self.frame(5, 5), start, i)
+                    if damage == "ratio":
+                        row[:, 132:] = full[:, 132:]
+                    elif damage == "stock":
+                        row[:, :130] = full[:, :130]
+                    elif damage == "black":
+                        row[:] = 0
+                    elif damage == "flat":
+                        row[:, 151:198] = int(row.mean())
+                    elif damage == "dim":
+                        row[:] = cv2.addWeighted(row, .8, full, .2, 0)
+                    elif damage == "dot":
+                        row[10:13, 58:61] = 255
+                    else:
+                        row[6:22, 43] = 12
+                    with self.subTest(start=start, row=i, damage=damage), patch(
+                            "cv2.imread", return_value=image):
+                        with self.assertRaises(ValueError):
+                            self.reader.read("book.png")
+
+
 class OcrTests(unittest.TestCase):
     def test_visually_checked_decimal_ratios(self):
         """Expected strings transcribed from images, independent of the old CSV."""

@@ -25,6 +25,57 @@ COMPACT_RATIO = {
 }
 
 
+# Empty exchange background at 270 x 520, keyed by row centre. Each
+# 20 x 20 tile stores mean luminance and horizontal RMS contrast (tenths).
+# The last stripe on each side is the deeper-stock summary, never a quote.
+EMPTY_PROFILES = {
+    125: ((145, 150, 144, 134, 130, 131, 131, 112, 116, 112, 108, 94),
+          (81, 87, 136, 76, 81, 65, 124, 77, 87, 81, 82, 47)),
+    155: ((143, 141, 130, 118, 116, 122, 117, 108, 107, 108, 98, 92),
+          (81, 99, 93, 66, 80, 104, 86, 82, 55, 66, 51, 75)),
+    186: ((135, 131, 122, 111, 108, 112, 112, 99, 101, 105, 101, 94),
+          (97, 106, 70, 84, 94, 53, 101, 74, 61, 38, 54, 51)),
+    217: ((114, 110, 95, 93, 92, 93, 88, 86, 88, 83, 82, 82),
+          (105, 82, 74, 48, 60, 64, 88, 65, 60, 56, 53, 40)),
+    248: ((125, 105, 90, 79, 78, 78, 74, 73, 73, 67, 70, 65),
+          (60, 65, 60, 68, 51, 53, 67, 40, 61, 39, 55, 43)),
+    386: ((134, 134, 135, 121, 115, 114, 117, 102, 103, 103, 97, 89),
+          (78, 62, 96, 72, 55, 92, 121, 68, 102, 86, 82, 68)),
+    416: ((135, 122, 115, 111, 106, 108, 103, 94, 98, 95, 90, 85),
+          (91, 107, 91, 68, 57, 85, 84, 86, 92, 64, 60, 55)),
+    447: ((125, 109, 106, 93, 93, 101, 103, 92, 94, 96, 94, 91),
+          (94, 77, 72, 57, 62, 65, 105, 68, 69, 49, 88, 56)),
+    478: ((111, 100, 89, 83, 83, 82, 81, 78, 77, 75, 74, 78),
+          (88, 70, 64, 62, 45, 52, 92, 47, 41, 43, 44, 52)),
+    509: ((104, 94, 84, 73, 72, 71, 69, 68, 67, 63, 62, 64),
+          (71, 46, 41, 36, 22, 23, 37, 32, 27, 28, 25, 32)),
+}
+
+
+def empty_level(stripe, y):
+    """Require positive evidence across both fields before shortening a book."""
+    cells = stripe[:, 4:246]
+    if y not in EMPTY_PROFILES or cells.max() > 200 or cells.min() < 38:
+        return False  # printed digits, outlines, blackouts or an unknown layout
+    levels, contrast = EMPTY_PROFILES[y]
+    pixels = cells.astype(np.float32)
+    # Two observed tooltip alignments. Match all tiles to the same one.
+    # A dim quote can preserve mean brightness but adds edges to the paper.
+    for dx, dy in ((0, 0), (-1, 1)):
+        band = pixels[3+dy:23+dy, 1+dx:242+dx]
+        means = band[:, :240].reshape(20, 12, 20).mean(axis=(0, 2))
+        if np.max(np.abs(means - levels)) > 2:
+            continue
+        gradients = np.diff(band, axis=1).reshape(20, 12, 20)
+        rms = np.sqrt((gradients**2).mean(axis=(0, 2)))
+        if np.max(np.abs(rms * 10 - contrast)) > 7:
+            continue
+        # Reject local flat fills and high-contrast remnants as well.
+        variance = cv2.blur(pixels * pixels, (9, 9)) - cv2.blur(pixels, (9, 9)) ** 2
+        return bool(variance[4:-4, 4:-4].min() >= 1 and variance.max() <= 32**2)
+    return False
+
+
 def glyph_shape(mask):
     """Compare the ink alone, independent of the background and font size."""
     shape = cv2.resize(mask.astype(np.float32), (16, 24)).ravel()
@@ -154,9 +205,17 @@ class DigitReader:
         data = {}
         for side, start in zip(SIDES, (94, 355)):
             rows = data[side] = []
-            for i in range(5):
+            for i in range(6):
+                if len(rows) == 5:
+                    break  # The optional sixth line is never executable depth.
                 y = start + round(30.7*i)
                 stripe = image[y-14:y+14]
+                if i and empty_level(stripe, y):
+                    continue
+                if i != len(rows):
+                    # Require a continuous blank tail including the summary.
+                    # An obscured middle quote must never shift later levels up.
+                    raise ValueError(f"{side} row {i+1}: Unconfirmed depth after blank row")
                 try:
                     rows.append(dict(ratio=self.cell(stripe[:, 4:134], "ratio"),
                                      stock=self.cell(stripe[:, 136:246], "stock")))

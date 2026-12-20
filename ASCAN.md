@@ -284,6 +284,10 @@ Desktop `live/plans/` keeps the request by scanner session and scan ID. Successf
 
 ### Laptop OCR recovery
 
+With `--digits-first`, each side can have one to five consecutive levels. The reader checks the background in both columns across every remaining line of a short book, including the summary area. A verified blank tail needs no vision model. A missing field, an interior gap, an empty side or uncertain pixels can still trigger whole-image fallback. The desktop independently reads the original PNG and requires matching metadata, row numbers, ratios and stocks. Model output alone cannot clear a failed check.
+
+After replacing `exchange_digits.py`, restart an idle laptop watchdog with `--digits-first` and use the new desktop reader on the next ascan launch. The file check compares the staged copies on disk. A running process can still have the old code in memory.
+
 If Windows briefly denies access to a queue file during a replacement, leave the watchdog running. It retries the poll, marks OCR unavailable after three consecutive denials, and restores readiness after a successful poll. A sustained `[RETRY]` means to check the named file and folder permissions. Scan 14 exposed this after all six images were processed but before the completion marker was written. Restart recovery can finish the marker from those originals without re-appending the rows.
 
 - **Before capture** the watchdog writes `ocr_status.json` every two seconds. A missing, stopped, wrong-league, wrong-version or stale heartbeat blocks capture. The time tolerance is ten seconds old or two seconds ahead. If blocked, check the laptop console and clocks, then run `python .\ascan.py --check` on the desktop. A crash can take up to ten seconds to detect. A Windows file lock prevents two v8 consumers.
