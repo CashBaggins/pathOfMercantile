@@ -51,6 +51,11 @@
       "click_zone": [8,8,240,30],
       "clear_icon_region": [1520,1220,80,68]
     },
+    "picker_all": {
+      "template": "templates/picker_all.png",
+      "region": [690,184,88,70],
+      "highlight_region": [868,208,44,24]
+    },
     "currency_search_results_region": [980,230,900,950],
     "pre_screenshot_hover_target": {
       "template": "templates/market_ratio_box_text.png",

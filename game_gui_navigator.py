@@ -1,5 +1,6 @@
 import pyautogui
-from PIL import Image
+from PIL import Image, ImageStat
+from typing import NamedTuple
 import json
 import os
 import uuid
@@ -138,17 +139,63 @@ def _is_centered():
     return _exchange_layout() == "centered"
 
 
+class Picker(NamedTuple):
+    frame: Image.Image
+    search_point: tuple[int, int]
+    all_selected: bool
+
+
 def _picker_frame():
-    """The focused search field has no placeholder. Its clear icon stays visible."""
+    """Verify the search clear icon and the All tab in the same centered picker."""
     require_game_focus()
     search = config["navigation"]["search_box"]
+    tab = config["navigation"]["picker_all"]
     with Image.open(search["template"]) as template:
         icon = template.crop((template.width-37, 7, template.width-3, 36))
     frame = pyautogui.screenshot()
+    if frame.size != (2560, 1440):
+        return None
     clear = _match(icon, frame, search["clear_icon_region"])
-    if clear:
-        return frame, clear
+    if not clear or not _match(tab["template"], frame, tab["region"], 0.8):
+        return None
+    search_point = (int(clear.left)-150, int(clear.top)+clear.height//2)
+    # The All label is identical in both states. Its blank right end is
+    # light parchment when selected (~155) and dark when inactive (~100).
+    x, y, w, h = tab["highlight_region"]
+    patch = frame.crop((x, y, x+w, y+h)).convert("L")
+    light = ImageStat.Stat(patch).median[0]
+    if 75 <= light <= 125:
+        return Picker(frame, search_point, False)
+    if 140 <= light <= 185:
+        return Picker(frame, search_point, True)
     return None
+
+
+def _confirmed_all():
+    picker = _picker_frame()
+    return picker if picker and picker.all_selected else None
+
+
+def _open_all_currencies():
+    """The Have and Want pickers can choose different defaults on every open."""
+    try:
+        picker = retry_action(_picker_frame, delay=0.2)
+    except ActionFailedException as exc:
+        raise ActionFailedException("Cannot verify the currency picker and All tab. Search stopped.") from exc
+    if picker.all_selected:
+        return picker
+    print("[ACTION] Selecting All currencies.")
+    x, y, w, h = config["navigation"]["picker_all"]["highlight_region"]
+    require_game_focus()
+    pyautogui.click(x + w//2, y + h//2)
+    # Verify away from the tab so a hover highlight cannot confirm a failed click.
+    require_game_focus()
+    pyautogui.moveTo(*picker.search_point)
+    human_like_delay(0.125, 0.25)
+    try:
+        return retry_action(_confirmed_all, delay=0.2)
+    except ActionFailedException as exc:
+        raise ActionFailedException("Could not confirm All currencies. Search stopped.") from exc
 
 
 def _find_and_click_currency(currency_name, picker=None):
@@ -160,10 +207,10 @@ def _find_and_click_currency(currency_name, picker=None):
         raise ActionFailedException(f"No template for currency '{currency_name}' in config.")
 
     search_region = config['navigation']['currency_search_results_region']
-    picker = picker or _picker_frame()
-    if not picker:
+    picker = picker or _confirmed_all()
+    if not picker or not picker.all_selected:
         return False
-    location = _match(template_path, picker[0], search_region)
+    location = _match(template_path, picker.frame, search_region)
 
     if location:
         center = pyautogui.center(location)
@@ -197,12 +244,11 @@ def select_currency(currency_name, window_config_key):
     print(f"\n--- Selecting '{currency_name}' in '{window_config_key}' ---")
     retry_action(_find_and_click, config_key=window_config_key, action='click')
     human_like_delay(0.375, 0.625)
-    picker = retry_action(_picker_frame, delay=0.2)
+    picker = _open_all_currencies()
     if not _find_and_click_currency(currency_name, picker):
         # Filter only when the requested currency isn't already in the grid.
-        clear = picker[1]
         require_game_focus()
-        pyautogui.click(int(clear.left)-150, int(clear.top)+clear.height//2)
+        pyautogui.click(*picker.search_point)
         human_like_delay(0.125, 0.25)
         print(f"[ACTION] Typing: '{currency_name}'")
         require_game_focus()
