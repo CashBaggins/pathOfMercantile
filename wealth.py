@@ -7,7 +7,7 @@ import sqlite3
 from collections import deque
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -82,6 +82,21 @@ def latest_reference(folder, when):
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return {}, None
+
+
+def check_quote_loss(folder, wallet, rates, stamp):
+    """Give a transient feed gap two retries. Never splice different quote times."""
+    previous, checked = latest_reference(folder, stamp)
+    if not checked or stamp - datetime.fromisoformat(checked) >= timedelta(minutes=90):
+        return
+    lost = {k for k, quantity in wallet.items() if quantity and k in previous and k not in rates}
+    if lost:
+        _, market = recent(folder)
+        if market:
+            lost.difference_update(market.rates)
+        if lost:
+            raise ValueError(f"Missing wallet prices for {', '.join(sorted(lost))}. "
+                             f"Kept reference from {checked} pending a complete refresh.")
 
 
 def read_rates(path, scan_id):

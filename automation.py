@@ -1,6 +1,7 @@
 """Desktop launcher for the Mercantile price, archive and recovery jobs."""
 import argparse
 import json
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 import archive_export as archive
 import archive_sync
+import wealth
 from archive_wire import digest, encode, now, read, save
 from ascan_settings import PROFILE, ROOT, WALLET_CATEGORIES, get_settings, read_json
 
@@ -73,6 +75,16 @@ def report(local, jobs):
         return datetime.fromisoformat(stamp).astimezone().strftime("%b %d %H:%M") if stamp else "waiting"
 
     failed = False
+    try:
+        view = wealth.report(PROFILE)
+        mark = view.mark
+        print(f"Wallet {mark['Priced']}/{mark['Held']} priced | Reference", local_time(view.reference_stamp))
+        if mark["missing"]:
+            print("  No wallet price for", ", ".join(mark["missing"]))
+            failed = True
+    except (OSError, KeyError, ValueError, sqlite3.Error) as error:
+        print("Wallet unavailable", error)
+        failed = True
     for title, path, stamp, minutes in [
             ("Desktop", local / "status.json", "finished", 15),
             ("Prices", jobs / "prices" / "collector.json", "heartbeat", 15),
@@ -90,7 +102,8 @@ def report(local, jobs):
                 stale |= (now() - datetime.fromisoformat(state["oldest"])).total_seconds() > 1200
             if title == "Archive" and state.get("published"):
                 stale |= (now() - datetime.fromisoformat(state["published"])).total_seconds() > 4500
-            issue = bool(state.get("error") or state.get("errors") or state.get("missing") or stale)
+            catalog_mismatch = title == "Prices" and set(state.get("categories", ())) != set(WALLET_CATEGORIES)
+            issue = bool(state.get("error") or state.get("errors") or state.get("missing") or stale or catalog_mismatch)
             failed |= issue
             print(title, "STALE" if stale else "CHECK" if issue else "OK", "|", local_time(state[stamp]))
             if title == "Desktop":
@@ -107,14 +120,23 @@ def report(local, jobs):
             elif title == "Prices":
                 items = state.get("catalog", {})
                 done = sum(state.get("done", {}).get(name) == now().date().isoformat() for name in items)
+                if catalog_mismatch:
+                    print("  Full price catalog not confirmed. Check deployment with python .\\automation.py prices")
+                else:
+                    print(f"  Categories {len(state['categories'])}/{len(WALLET_CATEGORIES)}")
                 print("  Latest", local_time(state.get("current")), "| Prices", state.get("prices", 0),
                       "| Daily histories today (UTC)", f"{done}/{len(items)}")
+                unquoted = set(state.get("unpriced", ())) - set(state.get("unlisted", ()))
+                if unquoted:
+                    print("  Listed without prices", ", ".join(sorted(unquoted)))
+                if state.get("unlisted"):
+                    print("  Unlisted watch items (may be unowned)", ", ".join(state["unlisted"]))
             else:
                 print("  Desktop commit", local_time(state.get("desktop_commit")),
                       "| Published prices", local_time(state.get("published")))
                 print("  Backup", state.get("backup", "waiting"),
                       "| Restore verified", local_time(state.get("verified")))
-            for key in ("errors", "error", "retry_at", "missing", "unlisted"):
+            for key in ("errors", "error", "retry_at", "missing"):
                 if state.get(key):
                     print(" ", key, state[key])
         except (OSError, KeyError, ValueError) as error:
@@ -125,7 +147,7 @@ def report(local, jobs):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "status", "sync", "reconcile", "disable", "reviews"])
+    parser.add_argument("action", choices=["install", "prices", "status", "sync", "reconcile", "disable", "reviews"])
     action = parser.parse_args(argv).action
     target = get_settings().archive_share
     if action == "status":
@@ -136,14 +158,20 @@ def main(argv=None):
         except Exception as error:
             print(f"Currency validation report unavailable: {error}")
         return report(archive_sync.LOCAL, target / "automation")
-    if action in ("install", "disable", "reviews"):
-        if action != "reviews":
+    if action in ("install", "disable", "reviews", "prices"):
+        if action in ("install", "disable"):
             scheduler("check")
-        files = release(configuration())
+        config = configuration()
+        if action == "prices" and read(target / "automation" / "active.json").get("profile") != config["profile"]:
+            raise ValueError("Price upgrade requires an existing installation for this league")
+        files = release(config)
         key = stage(target, files)
         print(f"Verified release {key[:12]}. Connecting to the NAS.", flush=True)
         subprocess.run(remote_command(key, action), check=True)
-        if action != "reviews":
+        if action == "prices":
+            print("Collector replaced. Check python .\\automation.py status after the next archive and sync cycles.")
+            return 0
+        if action in ("install", "disable"):
             scheduler(action)
         if action == "disable":
             return 0

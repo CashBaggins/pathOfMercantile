@@ -709,11 +709,15 @@ class WealthTrackerWindow(tk.Toplevel):
         try:
             screens = [win32api.GetMonitorInfo(m) for m, _, _ in win32api.EnumDisplayMonitors()]
             self.audit_window = AuditWindow(self.master, self.sync, self.update_wealth_display,
-                                            overlay_work_area(screens))
+                                            overlay_work_area(screens),
+                                            missing=self.report.mark["missing"] if self.report else ())
         except (OSError, ValueError) as exc:
             messagebox.showerror("Wallet unavailable", str(exc))
 
     def over_audit(self, event):
+        if (self.report and self.report.mark["missing"] and
+                510 <= event.x / self.scale <= 641 and 47 <= event.y / self.scale <= 73):
+            return True
         return (18 <= event.x / self.scale <= 159 and
                 4 <= (self.canvas.winfo_height() - event.y) / self.scale <= 34)
 

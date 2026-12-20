@@ -18,10 +18,25 @@ if [[ "$1" == disable ]]; then
   dc stop
   exit
 fi
-[[ "$1" == install || "$1" == reviews ]]
+[[ "$1" == install || "$1" == reviews || "$1" == prices ]]
 container=$(db ps -q db)
 [[ -n "$container" ]] || { echo "Start the existing archive database first" >&2; exit 1; }
 ARCHIVE_DB=$(docker inspect --format '{{.Name}}' "$container" | cut -c2-)
+activate_catalog() {
+  cp config.json "$jobs/active.partial"
+  chown "$JOB_UID:$JOB_GID" "$jobs/active.partial"
+  chmod 600 "$jobs/active.partial"
+  mv -f "$jobs/active.partial" "$jobs/active.json"
+}
+if [[ "$1" == prices ]]; then
+  [[ -f "$jobs/active.json" && -d "$jobs/prices" && ! -L "$jobs/prices" ]]
+  dc config --quiet
+  dc build collector
+  dc up -d --no-deps --wait --force-recreate collector
+  activate_catalog
+  dc ps collector
+  exit
+fi
 db exec -T db psql -X -v ON_ERROR_STOP=1 -U mercantile -d mercantile \
     -c 'SELECT count(*) FROM archive_packets' -c 'SELECT * FROM wealth_positions LIMIT 0'
 enable_reviews() {
@@ -49,8 +64,5 @@ db exec -T db psql -X -v ON_ERROR_STOP=1 -U mercantile -d mercantile < 003_refer
 enable_reviews
 dc up -d --wait --force-recreate
 dc ps
-cp config.json "$jobs/active.partial"
-chown "$JOB_UID:$JOB_GID" "$jobs/active.partial"
-chmod 600 "$jobs/active.partial"
-mv -f "$jobs/active.partial" "$jobs/active.json"
+activate_catalog
 echo "NAS workers started. Use python .\automation.py status on the desktop."

@@ -48,6 +48,19 @@ class WealthTests(unittest.TestCase):
         with wealth.ledger(self.root).open(newline="") as file:
             return list(csv.DictReader(file))
 
+    def test_desktop_reference_guards_only_held_uncovered_prices(self):
+        with patch.object(ascan, "prices", return_value=(self.prices, {})):
+            ascan.snapshot(self.root)
+        fewer = self.prices.copy()
+        del fewer[RIB]
+        with patch.object(ascan, "prices", return_value=(fewer, {})):
+            with self.assertRaisesRegex(ValueError, RIB):
+                ascan.snapshot(self.root)
+            self.assertEqual(len(self.rows()), 1)
+            self.write("my_currency.json", {**self.wallet, RIB: 0})
+            ascan.snapshot(self.root)
+        self.assertEqual(wealth.report(self.root).mark["missing"], [])
+
     def test_scan_prices_replace_overlapping_quotes_and_preserve_bones(self):
         mark = wealth.value_wallet(self.wallet, self.prices, {D:1, E:0.005, C:0.05})
         self.assertEqual((mark["ScanPriced"], mark["Priced"], mark["Held"]), (3,4,4))

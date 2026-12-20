@@ -16,8 +16,7 @@ import review_archive
 import review_audit
 import wealth
 from archive_wire import atomic, digest, encode, now, pack, read, save
-from ascan_settings import (LEGACY_WALLET_CATEGORIES, PROFILE, WALLET_CATEGORIES,
-                            get_settings, read_json, verify_league)
+from ascan_settings import PROFILE, WALLET_CATEGORIES, get_settings, read_json, verify_league
 from market_reference import league_clock
 
 LOCAL = archive_export.BUNDLE / "inbox" / "automation"
@@ -93,32 +92,42 @@ def deliver(db, remote):
     return acknowledged
 
 
+def check_sources(snapshot):
+    sources = snapshot.get("sources")
+    if not isinstance(sources, dict) or set(sources) != set(WALLET_CATEGORIES):
+        missing = sorted(set(WALLET_CATEGORIES) - set(sources or ()))
+        raise ValueError("NAS price categories mismatch. Kept prior reference. Missing " +
+                         (", ".join(missing) or "none (unexpected sources)") +
+                         ". Upgrade with python .\\automation.py prices")
+
+
 def reference(profile, snapshot, at):
     if not snapshot:
         return None
     config = read_json(profile / "league.json")
     stamp = datetime.fromisoformat(snapshot["checked_utc"])
+    check_sources(snapshot)
     rates = snapshot["divine_per_unit"]
     if (stamp.tzinfo is None or any(snapshot[k] != config[k] for k in ("league", "start_utc", "end_utc"))
             or snapshot.get("producer") != "nas" or stamp > at or stamp.utcoffset().total_seconds() != 0
             or snapshot["league_day"] != league_clock(config, stamp)["league_day"]
-            # Desktop and collector roll out independently. Accept only complete releases.
-            or set(snapshot["sources"]) not in (set(LEGACY_WALLET_CATEGORIES), set(WALLET_CATEGORIES))
             or rates.get("Divine Orb") != 1 or "Exalted Orb" not in rates
             or not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in rates.values())):
         raise ValueError("Invalid or mismatched NAS reference")
     path = profile / "snapshots" / (stamp.strftime("%Y%m%dT%H%M%S_%fZ") + ".json")
-    if path.exists():
-        if read_json(path) != snapshot:
-            raise ValueError("Conflicting reference at same timestamp")
-    else:
-        save(path, snapshot)
     # Do not generate historical inventory. The recorded balance is the one
     # available at sync time, valued with the latest scan and reference.
     wallet = profile / "my_currency.json"
     with wealth._writer(wallet):
+        balances = read_json(wallet)
+        if path.exists():
+            if read_json(path) != snapshot:
+                raise ValueError("Conflicting reference at same timestamp")
+        else:
+            wealth.check_quote_loss(profile, balances, rates, stamp)
+            save(path, snapshot)
         if wealth.latest_reference(profile, at)[1] == snapshot["checked_utc"]:
-            wealth.record(profile, read_json(wallet), "Refresh", when=at)
+            wealth.record(profile, balances, "Refresh", when=at)
     return snapshot["checked_utc"]
 
 
@@ -240,10 +249,14 @@ def sync(profile=PROFILE, local=LOCAL, remote=None, shared=None, reconcile=False
             results = remote / "results"
             def pull():
                 snapshot = read(results / "latest.json")
-                if snapshot and db.execute("SELECT value FROM bookmarks WHERE key='reference'").fetchone() != (snapshot["checked_utc"],):
+                if not snapshot:
+                    return
+                if db.execute("SELECT value FROM bookmarks WHERE key='reference'").fetchone() != (snapshot["checked_utc"],):
                     stamp = reference(profile, snapshot, now())
                     with db:
                         db.execute("INSERT OR REPLACE INTO bookmarks VALUES ('reference',?)", (stamp,))
+                else:
+                    check_sources(snapshot)  # A bookmark from before a catalog upgrade.
                 status["reference"] = snapshot.get("checked_utc")
             connected = attempt("connection", connected_to_league)
             if connected:

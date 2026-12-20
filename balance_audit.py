@@ -20,7 +20,7 @@ def audit_rows(saved, audit):
 
 
 class AuditWindow(tk.Toplevel):
-    def __init__(self, root, sync, refresh, work):
+    def __init__(self, root, sync, refresh, work, *, missing=()):
         saved = read_json(sync.folder / "my_currency.json")
         super().__init__(root)
         self.title("Wallet audit")
@@ -42,6 +42,9 @@ class AuditWindow(tk.Toplevel):
                      font=font, wraplength=704).pack(fill="x", pady=(0, 6))
 
         line("Wallet audit", GOLD, ("Georgia", -22))
+        if missing:
+            extra = "  ·  All names in python ascan.py --wealth" if len(missing) > 4 else ""
+            line("No price   " + ", ".join(missing[:4]) + extra, AMBER)
         if audit:
             stamp = datetime.fromisoformat(audit["at"]).astimezone().strftime("%m/%d %H:%M:%S")
             checked = (datetime.fromisoformat(sync.last_read).astimezone().strftime("%m/%d %H:%M:%S")

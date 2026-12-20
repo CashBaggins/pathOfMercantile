@@ -31,17 +31,21 @@ def prices(league):
 
 
 def snapshot(folder):
-    def read(name):
-        return json.loads((folder / name).read_text(encoding="utf-8-sig"))
+    config = read_json(folder / "league.json")
+    rates, sources = prices(config["league"])
+    # Never hold the balance lock across HTTP requests.
+    with wealth._writer(folder / "my_currency.json"):
+        return save_reference(folder, config, rates, sources)
 
-    config = read("league.json")
-    wallet = read("my_currency.json")
+
+def save_reference(folder, config, rates, sources):
+    wallet = read_json(folder / "my_currency.json")
     gold, gold_utc = wealth.gold_balance(folder)
     if gold is not None and (type(gold) is not int or gold < 0):
         raise ValueError("Use nonnegative whole quantities for balances and gold.")
     now = datetime.now(timezone.utc)
     clock = league_clock(config, now)
-    rates, sources = prices(config["league"])
+    wealth.check_quote_loss(folder, wallet, rates, now)
     mark = wealth.value_wallet(wallet, rates, {})
     rows = {name: div / rates["Exalted Orb"] for name, div in mark["items"].items()}
     result = {**config, **clock, "checked_utc": now.isoformat(), "sources": sources,

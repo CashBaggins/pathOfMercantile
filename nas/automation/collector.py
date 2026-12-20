@@ -6,7 +6,7 @@ from pathlib import Path
 
 import requests
 
-from archive_wire import atomic, digest, now, pack, read, record, save
+from archive_wire import atomic, digest, encode, now, pack, read, record, save
 from market_reference import API, daily_rows, league_clock, overview_rates
 
 
@@ -63,9 +63,12 @@ def tick(folder, config, session, clock=now, sleep=time.sleep):
         save(path, state)
         return
     day = at.date().isoformat()
-    current_due = not state.get("current") or at >= datetime.fromisoformat(state["current"]) + timedelta(minutes=30)
-    daily_due = state.get("complete_day") != day and (
-        not state.get("history_retry_at") or at >= datetime.fromisoformat(state["history_retry_at"]))
+    signature = digest(encode([sorted(config["categories"]), sorted(config["names"])]))
+    changed = state.get("catalog_signature") != signature
+    current_due = (changed or not state.get("current") or
+                   at >= datetime.fromisoformat(state["current"]) + timedelta(minutes=30))
+    daily_due = changed or (state.get("complete_day") != day and (
+        not state.get("history_retry_at") or at >= datetime.fromisoformat(state["history_retry_at"])))
     if not current_due and not daily_due:
         return
     try:
@@ -88,7 +91,13 @@ def tick(folder, config, session, clock=now, sleep=time.sleep):
                         "producer": "nas", "checked_utc": stamp.isoformat(),
                         "divine_per_unit": rates, "sources": sources}
             publish(folder, [record(league, "reference", stamp.isoformat(), stamp.isoformat(), snapshot)])
+            if changed:
+                # A completed day for the old catalog says nothing about new names.
+                # Keep the per-item receipts so existing histories are not repeated.
+                state.update(complete_day=None, history_retry_at=None, missing={})
             state.update(current=stamp.isoformat(), prices=len(rates), catalog=items,
+                         categories=sorted(sources), catalog_signature=signature,
+                         unpriced=sorted(set(config["names"]) - rates.keys()),
                          unlisted=sorted(set(config["names"]) - set(items)))
             save(path, state)
         if daily_due:

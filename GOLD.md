@@ -156,7 +156,9 @@ The December 19 snapshot for that instant had 31 holdings, 261 Verisium, 2.65368
 
 ## Scheduled archive
 
-**First install or catalog upgrade.** Once the database setup has printed its successful restore check, run this in desktop PowerShell under the Windows account that can access the shares. Repeat once to deploy the expanded 13-category wallet catalog over the five-category release. It recreates the two NAS workers and updates the desktop task. The full catalog takes longer to backfill. A completed UTC day can defer new daily histories until the next day.
+**Collector upgrade on an existing installation.** From desktop PowerShell in the checkout run `python .\automation.py prices`. Enter SSH and sudo passwords only in that terminal. This verifies the league and release, rebuilds and replaces only the NAS collector, and leaves the archive worker, database and desktop task running. Changing the categories or watch list triggers fresh pricing and backfills newly available histories even on an already completed UTC day. Existing per-item receipts still apply. Allow for the next archive and desktop sync cycles before checking the wallet. The December 20 upgrade expanded the collector from five to 13 categories.
+
+**First install.** Once database setup has printed its successful restore check, run this in desktop PowerShell under the Windows account that can access the shares.
 
 ~~~powershell
 Set-Location -LiteralPath D:\github\pathOfMercantile
@@ -165,7 +167,7 @@ python .\automation.py install
 
 Enter the NAS SSH and sudo passwords privately when prompted. Leave the terminal open through the first Docker build. The launcher verifies the existing five bootstrap files, stages a versioned release on SMB, verifies the release manifest and starts the two workers over SSH. It adds the SQL view `reference_prices` to the existing database. Then it registers the Windows task and runs one sync. The database, game, capture processes and gold session stay running.
 
-**Routine check.** Run `python .\automation.py status` from the desktop checkout, allowing about ten minutes after a new install. Check the task result and the Desktop, Prices and Archive lines. **Ready** describes the Windows task only. Pending rows can be normal until a later import and receipt. Prices reports today's completed histories against the available catalog. Check `unlisted` separately. Times shown are local except for the UTC day used in daily progress and dump names.
+**Routine check.** Run `python .\automation.py status` from the desktop checkout, allowing about ten minutes after a new install. Check Wallet for priced holdings and excluded names, Prices for category coverage and outstanding histories, and Archive for the published timestamp. Unlisted watch items can include currencies you do not own. **Ready** describes the Windows task only. Pending rows can be normal until a later import and receipt. Times shown are local except for the UTC day used in daily progress and dump names.
 
 | Job | Timing | What it does |
 | --- | --- | --- |
@@ -182,7 +184,7 @@ The NAS uses the separate Compose project **mercantile-jobs**. Its public worker
 - If the NAS is unavailable, local rows accumulate in `nas/inbox/automation/queue.sqlite3`. Keep this file until PostgreSQL has acknowledged all batches. An offline laptop delays book collection. The archive still accepts local history. Reconnect the laptop share to pick up saved books.
 - Use `python .\automation.py sync` for an immediate pass. If **CHECK** or **STALE** persists, inspect the reported step and the age of the pending batch. Preserve a damaged packet and the previous good data for investigation. Run `python .\automation.py reconcile` after a database recovery to re-offer all records still available on the desktop. PostgreSQL rejects conflicting revisions under an existing key.
 - The NAS keeps automatic backups under `automation/backups`. The desktop keeps a checksum-checked copy of the newest dump and the latest restore-tested dump under `nas/inbox/automation/recovery`. Check `index.json` there for the two filenames and checksums. They may point to the same dump. Preserve the original league folders, raw laptop captures and the original export as well. Database dumps contain archived observations. Keep a protected offline copy for disaster recovery.
-- NAS price collection uses a watch list built at install. Review [the catalog](ASCAN.md#price-history) if a newly tracked item is absent. Reinstall to deploy an updated watch list or changed workers, or after replacing the database container. This replaces the job containers and refreshes the task. Ordinary balance or exchange preset changes require no installation. `python .\automation.py disable` stops both NAS jobs and disables the desktop task, retaining the database, queues and backups.
+- Review [the catalog](ASCAN.md#price-history) if a newly tracked item is absent. Use `prices` for a watch list or collector upgrade. Repeat the full install for changes to both workers or after replacing the database container. Ordinary balance or exchange preset changes require no installation. `python .\automation.py disable` stops both NAS jobs and disables the desktop task, retaining the database, queues and backups.
 
 ### Archived reviews
 

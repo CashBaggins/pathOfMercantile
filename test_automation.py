@@ -1,4 +1,5 @@
 """Isolated checks for the scheduled archive. No live sockets, task registration or NAS writes."""
+import csv
 import gzip
 import json
 import sqlite3
@@ -58,6 +59,79 @@ class ArchiveJobs(unittest.TestCase):
         session.get.side_effect = replies
         collector.tick(self.prices, self.config, session, lambda: self.at, lambda _: None)
         return read(self.prices / "collector.json")
+
+    def test_catalog_rollout_refreshes_now_and_again_at_next_interval(self):
+        before = self.tick(self.response(), self.response(True))
+        self.config["categories"].append("Breach")
+        self.config["names"].append("Breach Splinter")
+        series = self.response(True)
+        series.json.return_value["item"]["name"] = "Breach Splinter"
+        breach = self.response()
+        breach.json.return_value["items"][0]["name"] = "Breach Splinter"
+        self.at += timedelta(minutes=1)
+        failed = self.tick(self.response(), Mock(json=Mock(return_value={})))
+        self.assertTrue(failed["error"])
+        self.assertEqual(failed["catalog_signature"], before["catalog_signature"])
+        self.assertEqual(failed["current"], before["current"])
+        self.at = datetime.fromisoformat(failed["retry_at"])
+        state = self.tick(self.response(), breach, series)
+        self.assertIsNone(state["error"])
+        self.assertEqual(state["current"], self.at.isoformat())
+        self.assertEqual(state["done"], dict.fromkeys(self.config["names"], "2026-12-19"))
+        self.assertEqual(state["unpriced"], [])
+        self.at += timedelta(minutes=30)
+        recurring = self.tick(self.response(), breach)
+        self.assertEqual(recurring["current"], self.at.isoformat())
+        self.assertEqual(recurring["categories"], ["Breach", "Currency"])
+        self.assertIsNone(recurring["error"])
+        self.assertEqual(recurring["prices"], 4)
+
+    def test_collector_only_upgrade_does_not_touch_desktop_task(self):
+        save(self.jobs / "active.json", {"profile": self.profile})
+        with patch.object(automation, "get_settings", return_value=Mock(archive_share=self.root)), \
+                patch.object(automation, "configuration", return_value=self.config), \
+                patch.object(automation, "stage", return_value="test"), \
+                patch.object(automation, "scheduler") as scheduler, \
+                patch.object(automation.subprocess, "run") as run:
+            self.assertEqual(automation.main(["prices"]), 0)
+            scheduler.assert_not_called()
+            run.assert_called_once_with(automation.remote_command("test", "prices"), check=True)
+            save(self.jobs / "active.json", {"profile": {}})
+            with self.assertRaises(ValueError):
+                automation.main(["prices"])
+            self.assertEqual(run.call_count, 1)
+
+    def test_two_full_collections_price_the_whole_wallet_through_the_bridge(self):
+        # One tracked history and 38 holdings. Quotes come from every source,
+        # including items that are not on the separate daily history list.
+        self.config["categories"] = list(WALLET_CATEGORIES)
+        wallet = {"Divine Orb": 1, "Exalted Orb": 4}
+        replies = []
+        for i, category in enumerate(WALLET_CATEGORIES):
+            response = self.response()
+            data = response.json.return_value
+            names = [f"{category} {n}" for n in range(3 if i < 10 else 2)]
+            names[0] = {"Currency": "Chaos Orb", "Breach": "Breach Splinter",
+                        "Idols": "Cat Idol"}.get(category, names[0])
+            wallet.update(dict.fromkeys(names, 1))
+            data["items"] = [dict(id=k, detailsId=k, name=k) for k in names]
+            data["lines"] = [dict(id=k, primaryValue=.01) for k in names]
+            replies.append(response)
+        save(self.root / "league.json", self.profile)
+        save(self.root / "my_currency.json", wallet)
+        for i in range(2):
+            state = self.tick(*replies, *([self.response(True)] if not i else []))
+            self.assertIsNone(state["error"])
+            self.assertEqual(state["current"], self.at.isoformat())
+            for file in self.prices.glob("*.csv.gz"):
+                packet = maintenance.unpack(file, "Test")[1].decode()
+                for _, source, _, stamp, payload in csv.reader(packet.splitlines()):
+                    if source == "reference" and stamp == state["current"]:
+                        bridge.reference(self.root, json.loads(payload), self.at)
+            report = wealth.report(self.root, now=self.at)
+            self.assertEqual(report.reference_stamp, state["current"])
+            self.assertEqual((report.mark["Priced"], report.mark["Held"]), (38, 38))
+            self.at += timedelta(minutes=30)
 
     def test_rollover_current_and_daily_cadences_are_independent(self):
         state = self.tick(self.response(), self.response(True))
@@ -149,14 +223,39 @@ class ArchiveJobs(unittest.TestCase):
         with self.assertRaises(ValueError):
             bridge.reference(self.root, self.snap, self.at - timedelta(minutes=1))
 
-    def test_collector_upgrade_accepts_complete_previous_release_only(self):
+    def test_old_or_partial_release_cannot_displace_full_wallet(self):
         save(self.root / "league.json", self.profile)
         save(self.root / "my_currency.json", {"Chaos Orb": 3})
         legacy = dict.fromkeys(("Currency", "Abyss", "Forgemarks", "Ritual", "Verisium"), {})
-        bridge.reference(self.root, dict(self.snap, sources=legacy), self.at)
-        for incomplete in (legacy | {"Breach": {}}, dict.fromkeys(WALLET_CATEGORIES[:-1], {})):
-            with self.assertRaisesRegex(ValueError, "mismatched NAS"):
-                bridge.reference(self.root, dict(self.snap, sources=incomplete), self.at)
+        bridge.reference(self.root, self.snap, self.at)
+        later = self.at + timedelta(minutes=3)
+        for incomplete in (legacy, legacy | {"Breach": {}}, dict.fromkeys(WALLET_CATEGORIES[:-1], {})):
+            with self.assertRaisesRegex(ValueError, "Missing .*automation.py prices"):
+                bridge.reference(self.root, dict(self.snap, sources=incomplete, checked_utc=later.isoformat()), later)
+        self.assertEqual(wealth.latest_reference(self.root, later)[1], self.at.isoformat())
+
+    def test_missing_individual_quote_retries_then_reports_partial_without_mixing_times(self):
+        save(self.root / "league.json", self.profile)
+        save(self.root / "my_currency.json", {"Cat Idol": 1, "Chaos Orb": 3})
+        full = dict(self.snap, divine_per_unit={**self.snap["divine_per_unit"], "Cat Idol": .006})
+        bridge.reference(self.root, full, self.at)
+        for minutes in (30, 60):
+            stamp = self.at + timedelta(minutes=minutes)
+            with self.assertRaisesRegex(ValueError, "Cat Idol"):
+                bridge.reference(self.root, dict(self.snap, checked_utc=stamp.isoformat()), stamp)
+            self.assertEqual(wealth.latest_reference(self.root, stamp)[1], self.at.isoformat())
+        later = self.at + timedelta(minutes=90)
+        bridge.reference(self.root, dict(self.snap, checked_utc=later.isoformat()), later)
+        mark = wealth.report(self.root, now=later).mark
+        self.assertEqual(mark["missing"], ["Cat Idol"])
+        self.assertNotIn("Cat Idol", mark["rates"])
+        self.assertEqual((mark["Priced"], mark["Held"]), (1, 2))
+        with patch.object(automation, "PROFILE", self.root), patch("builtins.print") as output:
+            self.assertEqual(automation.report(self.root, self.jobs), 1)
+            self.assertIn("Cat Idol", str(output.call_args_list))
+        restored = later + timedelta(minutes=30)
+        bridge.reference(self.root, dict(full, checked_utc=restored.isoformat()), restored)
+        self.assertEqual(wealth.report(self.root, now=restored).mark["missing"], [])
 
     def test_history_never_overwrites_a_newer_local_observation(self):
         price_history.initialize(self.db, "Test")
