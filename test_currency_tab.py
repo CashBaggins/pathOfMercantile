@@ -347,6 +347,27 @@ class CurrencyTabTests(unittest.TestCase):
             self.assertEqual((before.bag[name], before.stash[name]), (1, 0))
             self.assertEqual((after.bag[name], after.stash[name]), (0, 1))
 
+    def test_abyss_bones_survive_deposit_without_merging_tiers(self):
+        names = [f"{tier} {part}" for tier in ("Gnawed", "Preserved", "Ancient")
+                 for part in ("Jawbone", "Rib", "Collarbone")]
+        names.extend(("Preserved Cranium", "Preserved Vertebrae", "Altered Collarbone"))
+        expected = {name: i for i, name in enumerate(names, 2)}
+        expected["Preserved Jawbone"] = 1
+        slots = BAG[44:56]  # Preserved Jawbone in row 4, column 12, then Extra 4.
+        for pos, (name, count) in zip(slots, expected.items()):
+            self.stack(pos, name, count)
+        self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), expected)
+        before = self.reader.from_image(self.frame)
+        self.assertFalse(before.warnings)
+        for (x, y), (u, v) in zip(slots, FLEX):
+            self.frame[v:v+68, u:u+68] = self.frame[y:y+68, x:x+68]
+            self.frame[y:y+68, x:x+68] = 28
+        after = self.reader.from_image(self.frame)
+        self.assertFalse(after.warnings)
+        self.assertEqual(after.combined(self.before), before.combined(self.before))
+        for name, count in expected.items():
+            self.assertEqual((after.stash[name], after.bag[name]), (count, 0), name)
+
     def test_inventory_references_compete_against_entire_catalog(self):
         x, y = BAG[0]
         tile = self.frame[y:y+68, x:x+68]
@@ -355,6 +376,34 @@ class CurrencyTabTests(unittest.TestCase):
             self.stack(BAG[0], name, 1)
             tile[26:61,8:61] = icon
             self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), {name: 1}, name)
+
+    def test_wider_bag_columns_retry_icon_only_and_require_a_clear_leader(self):
+        import cv2
+        item = "Preserved Jawbone"
+        x, y = BAG[-3]
+        tile = self.frame[y:y+68, x:x+68]
+        self.stack((x, y), item, 1)
+        # One extra sprite pixel and fractional vertical sampling. Keep the
+        # native numeral untouched so a rescaled count would fail.
+        art = cv2.resize(tile[24:], (69, 44), interpolation=cv2.INTER_AREA)[:, :68]
+        tile[24:] = cv2.addWeighted(art, .54, np.roll(art, 1, axis=0), .46, 0)
+        for pos in (BAG[0], BAG[-1]):
+            self.assertIsNone(self.reader.identify(tile, None, bag=True, position=pos)[0])
+        for pos in (BAG[4], BAG[-3]):
+            self.assertEqual(self.reader.identify(tile, None, bag=True, position=pos)[0], item)
+        self.assertIsNone(self.reader.identify(tile, None, position=BAG[4])[0])
+        self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), {item: 1})
+        self.reader.icons["lookalike"] = self.reader.icons[item].copy()
+        self.assertIsNone(self.reader.identify(tile, None, bag=True, position=BAG[4])[0])
+
+    def test_alchemy_inventory_variant_is_scoped_to_the_bag(self):
+        x, y = BAG[-2]
+        self.stack((x, y), A, 1)
+        tile = self.frame[y:y+68, x:x+68]
+        tile[26:61, 8:61] = self.reader.bag_icons[A]
+        self.assertIsNone(self.reader.identify(tile, None)[0])
+        self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), {A: 1})
+        self.assertEqual(self.reader.from_image(self.frame).combined(self.before)[A], 17)
 
     def test_rounded_suffixes_never_enter_wallet(self):
         x, y = FLEX[1]
@@ -542,6 +591,9 @@ class CurrencyTabTests(unittest.TestCase):
                         cap = stack_marks.LIMITS[name]
                         expected = ((None, f"over limit {n}/{cap}")
                                     if panel == "bag" and n > cap else (n, None))
+                        if art.fringe is not None and n * 10 <= cap:
+                            # This short reference cannot disprove a hidden suffix.
+                            expected = (None, "digits")
                         self.assertEqual(self.reader.read_count(tile, name, panel=panel),
                                          expected, (panel, name, n, gap, stroke))
 
@@ -579,6 +631,49 @@ class CurrencyTabTests(unittest.TestCase):
             damaged = tile.copy()
             damaged[11, x+12] ^= 1
             self.assertIsNone(read(damaged))
+
+    def test_scrap_reflection_needs_both_digits_and_all_six_pixels(self):
+        name = "Armourer's Scrap"
+        art = self.reader.panel_art["tab", name][0]
+        tile = np.full((68, 68, 3), 28, np.uint8)
+        tile[:28, 65-art.tail.shape[1]:65] = art.tail
+        for digit, x, y in (("2", 9, 9), ("6", 19, 7)):
+            g = self.reader.digits[digit]
+            tile[y:y+g.shape[0], x:x+g.shape[1]][g] = 255
+        tile[15:19, 17] = tile[18, 15:18] = 255
+        tile[18, 17, 2] = 252
+        self.assertEqual(self.reader.count(tile, name, panel="tab"), 26)
+        self.assertIsNone(self.reader.count(tile, name, panel="bag"))
+        damaged = tile.copy()
+        damaged[18, 17, 2] = 255
+        self.assertIsNone(self.reader.count(damaged, name, panel="tab"))
+        tile[7:23, 19:29] = 28
+        self.assertIsNone(self.reader.count(tile, name, panel="tab"))
+
+    def test_exalted_bag_glint_rejects_clipped_zero_and_unproven_pixels(self):
+        import cv2
+        art, = [a for a in self.reader.panel_art["bag", E] if a.fringe is not None]
+        for text, left, second, top in (("20", 8, 18, 5), ("20", 8, 18, 6), ("10", 7, 15, 6)):
+            tile = np.full((68, 68, 3), 28, np.uint8)
+            tile[:28, 28:65] = art.tail
+            tile[:28, 26:28][art.fringe] = 255
+            ink = np.zeros((68, 68), np.uint8)
+            for digit, col in zip(text, (left, second)):
+                glyph = self.reader.digits[digit]
+                h, w = glyph.shape
+                ink[top:top+h, col:col+w] = glyph
+            tile[cv2.dilate(ink, np.ones((3, 3), np.uint8)) != 0] = 0
+            tile[ink != 0] = 255
+            self.assertEqual(self.reader.count(tile, E, panel="bag"), int(text))
+            self.assertIsNone(self.reader.count(tile, E, panel="tab"))
+            for row, col in ((4, 27), (4, 28), (22, 42)):
+                damaged = tile.copy()
+                damaged[row, col, 0] ^= 1
+                self.assertIsNone(self.reader.count(damaged, E, panel="bag"))
+            for cut in range(1, w + 1):
+                damaged = tile.copy()
+                damaged[top:top+h, second:second+cut] = 28
+                self.assertIsNone(self.reader.count(damaged, E, panel="bag"), (text, cut))
 
     def test_bauble_glints_require_correct_panel_and_intact_suffix(self):
         import cv2

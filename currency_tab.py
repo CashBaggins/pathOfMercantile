@@ -44,6 +44,8 @@ TIER_SLOTS = {name: (FIXED[base][0] + 81*(tier-1), FIXED[base][1])
               for name, (base, tier) in stack_marks.TIERS.items()}
 FLEX = [(168 + 81*i, 835 + 81*j) for j in range(2) for i in range(7)]
 BAG = [(1696 + round(70.15*i), 789 + round(70.15*j)) for j in range(5) for i in range(12)]
+# At 1440p, columns 5 and 10 can draw the 70 px sprite one pixel wider.
+WIDE_BAG_SLOTS = frozenset(BAG[4::12] + BAG[9::12])
 SAMPLE_ICONS = {**FIXED, "Scroll of Wisdom": BAG[-1], "Gnawed Jawbone": FLEX[0],
                 "Gnawed Collarbone": FLEX[1], "Gnawed Rib": FLEX[2]}
 # Stash heading, workbench border, flexible-slot rail, inventory heading and grid rail.
@@ -183,6 +185,18 @@ class StackArt:
     tail: np.ndarray
     leading: dict
     crown: np.ndarray | None = None
+    fringe: np.ndarray | None = None
+    between: np.ndarray | None = None
+
+    def between_match(self, tile, x, y, glyph, strokes):
+        # Only an entire reviewed reflection between two proven numerals.
+        # A trailing fragment can never be explained by this reference.
+        if (self.between is None or not strokes[0][0] < x
+                or x + glyph.shape[1] > strokes[-1][0]):
+            return False
+        rows, cols = np.nonzero(glyph)
+        rows, cols = rows + y, cols + x
+        return np.array_equal(np.column_stack((rows, cols, tile[rows, cols])), self.between)
 
     def exposed(self, tile, x, y, glyph):
         """Prove every pixel left over after removing one complete numeral."""
@@ -235,8 +249,10 @@ def panel_art(path=PANEL_ART):
     for (panel, name, _), parts in variants.items():
         tail = parts.pop("tail")
         crown = parts.pop("crown", None)
+        fringe = parts.pop("fringe", None)
+        between = parts.pop("between", None)
         leading = {tuple(map(int, xy.split(","))): patch for xy, patch in parts.items()}
-        result.setdefault((panel, name), []).append(StackArt(tail, leading, crown))
+        result.setdefault((panel, name), []).append(StackArt(tail, leading, crown, fringe, between))
     return result
 
 
@@ -309,7 +325,8 @@ class Reader:
         """A clipped highlight can begin *inside* the last digit's bounding box."""
         if not name or not strokes:
             return False
-        if art and art.leading_match(tile, x, y, glyph, strokes[0][0]):
+        if art and (art.leading_match(tile, x, y, glyph, strokes[0][0])
+                    or art.between_match(tile, x, y, glyph, strokes)):
             return True
         tail = art.tail if art else self.backgrounds.get(name)
         if tail is None:
@@ -317,7 +334,20 @@ class Reader:
             return (y < 6 or y + glyph.shape[0] > 25) and outline(tile, x, y, glyph) < .22
         start = 65 - tail.shape[1]
         if x < start:
-            return False
+            # A glint can extend into the two shadow columns before the bare
+            # strip. Only accept proven white pixels connected to the strip,
+            # never a separate component or a gap beyond the last numeral.
+            fringe = art.fringe if art else None
+            cut = start - x
+            end = strokes[-1][0] + strokes[-1][2].shape[1]
+            if (fringe is None or cut > fringe.shape[1] or cut >= glyph.shape[1]
+                    or start > end + 2):
+                return False
+            rows, cols = np.nonzero(glyph[:, :cut])
+            if (not fringe[y+rows, cols-cut].all()
+                    or not (tile[y+rows, x+cols] == 255).all()):
+                return False
+            x, glyph = start, glyph[:, cut:]
         h, w = glyph.shape
         art = tail[y:y+h, x-start:x-start+w]
         if not np.array_equal(tile[y:y+h, x:x+w][glyph], art[glyph]):
@@ -427,15 +457,17 @@ class Reader:
             art = self.base_art[name]
         if art and not art.clear_after(tile, end):
             return None
+        # A partial reference starts after a multi-digit count. It cannot
+        # disprove a hidden second digit after a possible inventory prefix.
+        if (art and art.fringe is not None and end + 2 < 65 - art.tail.shape[1]
+                and int(text) * 10 <= stack_marks.LIMITS[name]):
+            return None
         if any(not self.artwork(tile, name, x, y, glyph, strokes, art) for x,y,glyph in uncertain):
             return None
         return int(text)
 
-    def identify(self, tile, fixed, *, bag=False):
-        expected, expected_tier = stack_marks.TIERS.get(fixed, (fixed, 1))
+    def _rank_icons(self, region, expected, tier, bag):
         candidates = (expected,) if expected else self.icons
-        region = tile[20:67, 2:67]
-        tier = stack_marks.badge(tile) if not fixed or expected in stack_marks.FAMILIES else 1
         def score_for(template):
             return cv2.minMaxLoc(cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED))[1]
 
@@ -453,6 +485,22 @@ class Reader:
                 second, best, name = best, score, key
             elif score > second:
                 second = score
+        return name, best, second
+
+    def identify(self, tile, fixed, *, bag=False, position=None):
+        expected, expected_tier = stack_marks.TIERS.get(fixed, (fixed, 1))
+        region = tile[20:67, 2:67]
+        tier = stack_marks.badge(tile) if not fixed or expected in stack_marks.FAMILIES else 1
+        name, best, second = self._rank_icons(region, expected, tier, bag)
+        # Correct horizontal rounding only for a plausible, distinct leader.
+        # Both full comparisons must agree. Badge and count stay native.
+        if (bag and position in WIDE_BAG_SLOTS and .72 < best < .89
+                and best-second >= .018):
+            compact = cv2.resize(region, (region.shape[1]-1, region.shape[0]),
+                                 interpolation=cv2.INTER_AREA)
+            leader, score, runner = self._rank_icons(compact, expected, tier, bag)
+            if leader == name and score > best:
+                best, second = score, runner
         # Some Omens use the same shape in several colours. Never choose one
         # by iteration order when the margin is too close to trust.
         if best < .89 or best-second < .018:
@@ -518,7 +566,8 @@ class Reader:
             digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).digest()
             cached = self._matches.get(position)
             if not cached or digest != cached[0]:
-                cached = self._matches[position] = (digest, self.identify(tile, fixed, bag=totals is bag))
+                match = self.identify(tile, fixed, bag=totals is bag, position=position)
+                cached = self._matches[position] = (digest, match)
             name, score = cached[1]
             count, reason = self.read_count(tile, name, panel="bag" if totals is bag else "tab")
             if name and count:

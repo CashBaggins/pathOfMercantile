@@ -1,4 +1,14 @@
 {
+  "Abyss": {
+    "Altered Collarbone": "breachdesecration.webp",
+    "Ancient Collarbone": "ancientclavicle.webp",
+    "Ancient Jawbone": "ancientjawbone.webp",
+    "Ancient Rib": "ancientribs.webp",
+    "Preserved Collarbone": "preservedcalvicle.webp",
+    "Preserved Cranium": "preservedcranium.webp",
+    "Preserved Jawbone": "preservedjawbone.webp",
+    "Preserved Rib": "preservedribs.webp"
+  },
   "Forgemarks": {
     "Auric Gold": "refinedvermiliongold.webp",
     "Bloodvial of Eldra": "ezomytebossbloodvial.webp",
@@ -69,6 +79,7 @@
     "Omen of Reinforcements": "VoodooOmens4Purple.webp",
     "Omen of Sinistral Alchemy": "VoodooOmens1Green.webp",
     "Omen of Sinistral Coronation": "VoodooOmens1Red.webp",
-    "Omen of the Hunt": "VoodooOmens4Green.webp"
+    "Omen of the Hunt": "VoodooOmens4Green.webp",
+    "Preserved Vertebrae": "preservedspine.webp"
   }
 }
