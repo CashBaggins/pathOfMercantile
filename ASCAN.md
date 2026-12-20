@@ -70,7 +70,7 @@ The [reader](currency_tab.py) checks 37 fixed stash slots, 14 flexible slots and
 
 The December 20 [exchange catalog](https://poe2db.tw/us/Currency_Exchange) had 592 non-gem names. Of these, 559 have individual labels. Another 22 share four artwork groups that count without a price. Ten multi-cell items and Expedition Logbook fall outside this grid. Fourteen additional stackables have labels beyond that exchange list. See [exceptions](currency_catalog_exceptions.json). Catalog coverage measures available templates, not accuracy on unseen native images. The reader still needs exact digits. Missing or obscured counts, including unnumbered items, can hold a check.
 
-Run `python -B currency_catalog.py` for offline consistency or add `--online` to compare exchange names, fees and league price feeds without writing anything. Review differences before updating artwork, per-square limits, prices or fees. These checks never expand the trading checklist.
+Run `python -B currency_catalog.py` for offline consistency or add `--online` to compare exchange names, fees and league price feeds without writing anything. Review differences before updating artwork, per-square limits, prices or fees. These checks never expand the trading checklist. The [Data Capture handoff](DATA_CAPTURE_HANDOFF.md) lists regression cases, evidence and ownership.
 
 The bag and flexible slots distinguish Gnawed, Preserved and Ancient Jawbones, Ribs and Collarbones, plus Altered Collarbone, Preserved Cranium and Preserved Vertebrae. Moving a stack from the bag to a flexible slot changes the split while preserving the combined balance. A warning that moves with a stack can indicate missing artwork even when its quantity is legible.
 
