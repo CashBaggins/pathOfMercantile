@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 
+import grind
 import wealth
 from gold_activities import map_scene
 from gold_sessions import iso, period_starts, periods
@@ -104,6 +105,7 @@ class Board:
     warning: str = ""
     recorded_bar: bool = False
     progress: float | None = None
+    pace: grind.Pace | None = None
 
 
 def total(rows, label):
@@ -397,6 +399,27 @@ def read_snapshot(path):
             yield db
 
 
+def play_states(source, states, seen):
+    """Keep the most recent zero-duration publication for the indicator only."""
+    view = list(states)
+    if source and source[-1]["start"] == seen:
+        # timeline normally omits a freshly published transition until the
+        # next heartbeat. Decode it like any other state without adding time.
+        row = dict(source[-1], stop=seen + 1)
+        current = next(timeline([row], seen, seen + 1))
+        view.append(dict(current, b=seen))
+    by_start = {row["start"]: row.get("trace") for row in source}
+    for s in view:
+        raw = by_start.get(s["a"])
+        if isinstance(raw, str) and '"play"' in raw:
+            try:
+                signal = json.loads(raw).get("play")
+            except (AttributeError, TypeError, ValueError):
+                signal = "unavailable"
+            s = dict(s, play=signal)
+        yield s
+
+
 def read_board(path, now, feed, levels, step=10, xp_points=()):
     """One SQLite snapshot. No screenshots, remote fetches, writes or simulated rows."""
     end = now.timestamp()
@@ -489,6 +512,13 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
             logging.warning("Wallet unavailable: %s", exc)
             board.warning, moves, checks = "Check wallet", [], []
     changes = list(differences(gold, states))
+    complete = [b for b in blocks if b[0] >= start and b[1] <= seen]
+    status = "stopped" if live["ended"] is not None else "stale" if end - seen > 4 else None
+    board.pace = grind.measure(
+        list(play_states(source, states, seen)), changes, complete, outside_levels(sampled, complete),
+        live["last_read"], first_gold=epoch(gold[0]["observed_utc"]) if gold else None,
+        status=status,
+    )
     board.areas = area_rows(
         states,
         changes,

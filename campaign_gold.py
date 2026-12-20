@@ -206,6 +206,12 @@ def observe(db, session, stop=None):
     from monitor_xp import BarSampler, progress
     from session import desktop_stop, signaled
     xp = BarSampler()
+    try:
+        from grind_reader import PlayProbe
+        play = PlayProbe()
+    except Exception as exc:
+        print(f"Play signals unavailable. Gold tracking continues. {exc}", flush=True)
+        play = None
     bag_feed = visible_since = visible_zone = None
     try:
         bag_feed = CurrencyFeed(PROFILE.name)
@@ -363,6 +369,17 @@ def observe(db, session, stop=None):
                         bag_feed = None
                 trace = context.trace(probe is not None, resolution)
                 key = context.revision if focus == "foreground" and resolution == (2560, 1440) else None
+                if play is not None:
+                    valid = context.code and visibility in ("visible", "hidden", "unreadable")
+                    play_key = key if valid else None
+                    try:
+                        trace["play"] = play.poll(play_key, time.time(), capture)
+                    except (win32gui.error, mss.exception.ScreenShotError):
+                        play.reset()
+                        trace["play"] = "unavailable"
+                    except Exception as exc:
+                        print(f"Play signals disabled. Gold tracking continues. {exc}", flush=True)
+                        play = None
                 try:
                     trace["xp_bar"] = xp.poll(key, time.time(), read_bar)
                 except Exception as exc:
