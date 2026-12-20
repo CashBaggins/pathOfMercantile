@@ -382,7 +382,7 @@ def pace_rate(rate, estimated=False):
     value = number(amount, digits).removesuffix(".0") + unit
     if rate < 0:
         value = f"({value})"
-    return ("≈" if estimated and rate else "") + value
+    return ("≈" if estimated and "<" not in value else "") + value
 
 
 def draw_pace(p, pace):
@@ -419,7 +419,7 @@ def draw_xp(p, board, pct, *, error=False):
     p.text(13, 16, "LV", 13, HRS, font=STRONG)
     p.text(32, 16, str(level or "—"), 17, LIGHT, font=DEMI)
     segments(p, 62, 10, 236, pct / 100 if pct is not None else None, "#98c8b8")
-    draw_pace(p, None if error else getattr(board, "pace", None))
+    draw_pace(p, None if error else board.pace)
     if pct is None:
         away = (board.live or {}).get("focus") == "background"
         p.text(445, 16, "XP  ·  Away" if away else "Waiting for XP bar", 15, SUB, "e", LABEL, fit=143)
@@ -461,13 +461,15 @@ def draw_statement(p, s, pace=None, *, error=False):
     p.clear()
     values = minutes(s)
     p.text(13, 13, "SESSION", 13, LIGHT, font=STRONG)
-    activity = "retrying" if error else pace.activity if pace else "waiting"
-    if activity in ("retrying", "stale", "uncertain", "unobserved", "waiting"):
-        color = AMBER
+    if pace is None or error:
+        p.text(100, 13, "—", 13, SUB, font=STRONG)
     else:
-        color = MINT if pace and pace.grinding else SUB
-    p.c.create_oval(87, 10, 93, 16, fill=color, outline=color)
-    p.text(100, 13, activity.upper(), 13, color, font=STRONG, fit=90, limit=90)
+        color = MINT if pace.grinding else SUB
+        if pace.activity in ("stale", "uncertain", "unobserved"):
+            color = AMBER
+        if pace.activity not in ("stale", "stopped"):
+            p.c.create_oval(87, 10, 93, 16, fill=color, outline=color)
+        p.text(100, 13, pace.activity.upper(), 13, color, font=STRONG, fit=90, limit=90)
     p.text(p.w - 13, 13, "MINS", 13, MINS, "e", STRONG)
     p.line(13, 25, p.w - 13, 25)
     entries = [
@@ -768,7 +770,7 @@ class Monitor:
                 self.error = True
             self.next_read = t + 2.5
             session = self.data.periods.get("Session", Row(""))
-            draw_statement(self.statement, session, getattr(self.data, "pace", None), error=self.error)
+            draw_statement(self.statement, session, self.data.pace, error=self.error)
             draw_activity(self.activity, self.data, self.elapsed)
             draw_detail(self.detail, self.data, self.intervals, self.elapsed)
             draw_periods(self.performance, self.data, self.elapsed, self.view)

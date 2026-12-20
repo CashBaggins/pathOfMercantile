@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock
 
 import gold_monitor as ui
+import grind
 
 
 class PaceDisplayTests(unittest.TestCase):
@@ -47,15 +48,33 @@ class PaceDisplayTests(unittest.TestCase):
         self.board.pace = None
         self.assertEqual(self.strip()[586], "—")
 
+    def test_board_contract_and_interrupted_read(self):
+        self.board.pace = grind.measure(
+            [dict(a=0, b=75, focus="background"),
+             dict(a=75, b=100, focus="foreground", panel=None, kind="field", code="Map_Test")],
+            [], [], [(92, 97, 0, None, None)], 100, first_gold=2)
+        cells = self.strip()
+        self.assertEqual((cells[586], cells[636], cells[727]), ("25%", "—", "—"))
+        self.assertEqual((cells[885], cells[962]), ("0", "≈0"))
+        for pace, error in ((self.board.pace, True), (None, False)):
+            panel = Mock(w=242, h=211)
+            ui.draw_statement(panel, ui.Row("Session"), pace, error=error)
+            panel.c.create_oval.assert_not_called()
+            self.assertIn("—", [call.args[2] for call in panel.text.call_args_list])
+
     def test_activity_is_in_the_statement_header_only(self):
         original = None
         for mode, active, color in (("mapping", True, ui.MINT), ("vendor", True, ui.MINT),
                                     ("market", False, ui.SUB), ("uncertain", False, ui.AMBER),
-                                    ("stale", False, ui.AMBER), ("away", False, ui.SUB)):
+                                    ("stale", False, ui.AMBER), ("away", False, ui.SUB),
+                                    ("stopped", False, ui.SUB)):
             self.pace.activity, self.pace.grinding = mode, active
             panel = Mock(w=242, h=211)
             ui.draw_statement(panel, ui.Row("Session", town=300, home=120, unknown=60), self.pace)
-            panel.c.create_oval.assert_called_once_with(87, 10, 93, 16, fill=color, outline=color)
+            if mode in ("stale", "stopped"):
+                panel.c.create_oval.assert_not_called()
+            else:
+                panel.c.create_oval.assert_called_once_with(87, 10, 93, 16, fill=color, outline=color)
             labels = [call.args for call in panel.text.call_args_list]
             self.assertIn((100, 13, mode.upper(), 13, color), labels)
             rest = [item for item in labels if item[1] != 13]
