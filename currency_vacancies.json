@@ -1,0 +1,28 @@
+{
+  "bag": [
+    "12b9ef4f9bf92e9d3d79bd5a1d9aac3b",
+    "349be4c83d295ff0d44eb21799e51392",
+    "404dad1cfd48e8590e32ff6d3e06f861",
+    "b43334fd23c265cad5c1a252ab2bf342",
+    "bc3e42528ca0a52a367b6983639b9059",
+    "ec28cf0bbabc5ad8db8fe9b92ccd6686"
+  ],
+  "fixed": {
+    "Chaos Orb": "6599d0c94049f36f94953c40e09f81c1",
+    "Fracturing Orb": "1e698bf011d8d6c2e2bb63ca368d7a9f",
+    "Glassblower's Bauble": "603bc102993d2321b9a823f927aa609a",
+    "Hinekora's Lock": "2ab3e87cbc5968c2ab85fec2fbfdec49",
+    "Mirror of Kalandra": "bb88068354cc375d61f5ef00297c56f4",
+    "Orb of Annulment": "5ef617bc589d8a1528c6536986954ec1",
+    "Orb of Chance": "84cd9fe52245d21d898aa559fd6e3a0b",
+    "Perfect Jeweller's Orb": "4a49ad9086264893a16f1e2f1f882d92",
+    "Regal Shard": "58aef07125a3b8df17e0fe0d9734346b",
+    "Scroll of Wisdom": "73114cc7d652937b70109b01e6f150f4"
+  },
+  "flex": [
+    "cbc4cbf945750a7c1bb7e0dc16e7ac2d"
+  ],
+  "gear": [
+    "33d3236237b7ceb10db33d85f9bc7401"
+  ]
+}

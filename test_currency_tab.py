@@ -3,6 +3,7 @@ import csv
 import contextlib
 import io
 import json
+from hashlib import blake2b
 import sqlite3
 from datetime import datetime, timezone
 import sys
@@ -19,7 +20,7 @@ import stack_marks
 import arbitrage_opportunity as arb
 from ascan_settings import PROFILE, expected_pairs, read_json
 from balance_audit import audit_rows
-from currency_tab import (ANCHORS, BAG, FIXED, FLEX, PACK, TAB, WALLET_FRAME, BagTracker,
+from currency_tab import (ANCHORS, BAG, FIXED, FLEX, PACK, TAB, VACANCIES, WALLET_FRAME, BagTracker,
                           BalanceSync, Reader, Reading, ScreenSource, TIER_SLOTS, crop)
 import wealth
 
@@ -154,6 +155,11 @@ class CurrencyTabTests(unittest.TestCase):
     def setUp(self):
         self.reader = Reader()
         self.frame = np.full((1440, 2560, 3), 28, dtype=np.uint8)
+        # Declare the fixture's empty artwork explicitly. Uniform dark pixels
+        # have no such meaning on the live desktop.
+        blank = blake2b(bytes([28]) * (60*60*3), digest_size=16).hexdigest()
+        self.enterContext(patch.dict(VACANCIES, bag=[blank], flex=[blank],
+                                     fixed=dict.fromkeys({**FIXED, **TIER_SLOTS}, blank)))
         for box, ref in zip(ANCHORS, self.reader.anchors):
             x,y,r,b = box
             self.frame[y:b, x:r] = ref
@@ -177,6 +183,51 @@ class CurrencyTabTests(unittest.TestCase):
             h,w = mask.shape
             self.frame[y+7:y+7+h, x:x+w][mask] = 255
             x += w+gap
+
+    def test_dim_stack_never_saves_zero_even_after_repeated_checks(self):
+        name = "Artificer's Orb"
+        x, y = FIXED[name]
+        tile = self.frame[y:y+68,x:x+68]
+        self.stack((x, y), name, 15)
+        good = self.reader.from_image(self.frame)
+        self.assertFalse(good.warnings)
+        saved = good.combined({})
+        self.wallet.write_text(json.dumps(saved))
+        sync = BalanceSync(self.root)
+        sync.baseline = saved, good.bag
+        original = tile.copy()
+        for peak in (16, 28, 69, 110, 135):
+            tile[:] = original.astype(np.uint16) * peak // 255
+            for _ in range(4):
+                dim = self.reader.from_image(self.frame)
+                self.assertIn("unverified vacancy", dim.warnings[0])
+                self.assertFalse(sync.observe(dim))
+            self.assertTrue(sync.pending)
+            self.assertEqual(read_json(self.wallet), saved)
+        self.assertFalse(wealth.ledger(self.root).exists())
+        tile[:] = original
+        for _ in range(3):
+            sync.observe(self.reader.from_image(self.frame))
+        self.assertFalse(sync.pending)
+        self.assertEqual(read_json(self.wallet), saved)
+        tile[:] = 28
+        for _ in range(3):
+            sync.observe(self.reader.from_image(self.frame))
+        self.assertFalse(sync.pending)
+        self.assertEqual(read_json(self.wallet)[name], 0)
+
+    def test_blank_cache_rechecks_dark_count_area_and_respects_position(self):
+        for position in (BAG[0], FLEX[0], FIXED[E], next(iter(TIER_SLOTS.values()))):
+            x,y = position
+            slot = self.frame[y:y+68, x:x+68]
+            slot[:] = 28
+            self.assertFalse(self.reader.from_image(self.frame).warnings)
+            slot[8:20, 8:11] = 69
+            self.assertTrue(self.reader.from_image(self.frame).warnings)
+            if position in BAG:
+                self.assertIsNone(self.reader.read_bag(crop(self.frame, PACK)))
+            slot[:] = 28
+            self.assertFalse(self.reader.from_image(self.frame).warnings)
 
     def test_raised_digits_all_rows_and_repeated_bag_checks(self):
         item = "Scroll of Wisdom"
@@ -650,6 +701,32 @@ class CurrencyTabTests(unittest.TestCase):
         self.assertIsNone(self.reader.count(damaged, name, panel="tab"))
         tile[7:23, 19:29] = 28
         self.assertIsNone(self.reader.count(tile, name, panel="tab"))
+
+    def test_lower_bag_exalted_art_and_bauble_leading_glint(self):
+        import cv2
+        item = "Glassblower's Bauble"
+        art = self.reader.panel_art["bag", item][0]
+        tile = np.full((68,68,3), 28, np.uint8)
+        tile[:28,65-art.tail.shape[1]:65] = art.tail
+        tile[10:14,3:9] = art.leading[6,10]
+        tile[6:19,7:12][self.reader.digits["1"]] = 255
+        self.assertEqual(self.reader.count(tile, item, panel="bag"), 1)
+        tile[11,7,0] -= 1
+        self.assertIsNone(self.reader.count(tile, item, panel="bag"))
+        art = self.reader.panel_art["bag", E][2]
+        for value in (10, 20):
+            tile[:] = 28
+            tile[:28,14:65] = art.tail
+            ink = np.zeros((68,68), np.uint8)
+            for digit,x in zip(str(value), (7,15) if value==10 else (8,18)):
+                glyph = self.reader.digits[digit]
+                h,w = glyph.shape
+                ink[5:5+h,x:x+w] = glyph
+            tile[cv2.dilate(ink,np.ones((3,3),np.uint8)) != 0] = 0
+            tile[ink != 0] = 255
+            self.assertEqual(self.reader.count(tile, E, panel="bag"), value)
+            tile[4:20,18:25] = 28
+            self.assertIsNone(self.reader.count(tile, E, panel="bag"))
 
     def test_exalted_bag_glint_rejects_clipped_zero_and_unproven_pixels(self):
         import cv2

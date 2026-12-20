@@ -26,6 +26,7 @@ SAMPLES = Path(__file__).with_name("currency_stack_samples.npz")
 EXTRAS = SAMPLES.with_name("currency_extra_samples.npz")
 PANEL_ART = SAMPLES.with_name("currency_panel_art.npz")
 SLOT_SAMPLES = SAMPLES.with_name("currency_slot_samples.npz")
+VACANCIES = json.loads(SAMPLES.with_name("currency_vacancies.json").read_text(encoding="utf-8"))
 # Upper left of a 68 px square, in game client coordinates. Never identify a
 # flexible slot or a bag item by its position.
 FIXED = {
@@ -322,6 +323,7 @@ class Reader:
         if set(self.tracked) != set(stack_marks.LIMITS):
             raise ValueError("Currency catalog and inventory limits disagree")
         self._matches = {}
+        self._vacant = {}
         self.panel_art = panel_art()
         self.base_art = {name: StackArt(tail, {}) for name, tail in self.backgrounds.items()}
         self.widths = sorted({mask.shape[1] for mask in self.digits.values()})
@@ -592,6 +594,48 @@ class Reader:
         if result is not None and not result.warnings:
             return {name: n for name, n in result.bag.items() if n}
 
+    def _vacancy(self, core, position, fixed, bag):
+        """A faint number can survive a dark overlay. Require positive empty evidence."""
+        cached = self._vacant.get(position)
+        if cached is not None and np.array_equal(cached[0], core):
+            return cached[1]
+        stamp = blake2b(np.ascontiguousarray(core), digest_size=16).hexdigest()
+        if fixed:
+            vacant = stamp in (self.empty_tiers.get(fixed), VACANCIES["fixed"].get(fixed))
+        elif bag:
+            # An unprinted interior cell of a multi-square weapon is also clear.
+            vacant = stamp in VACANCIES["bag"] or stamp in VACANCIES["gear"]
+        else:
+            vacant = stamp in VACANCIES["flex"]
+        # Include the entire count area. An icon cache hit cannot prove vacancy.
+        self._vacant[position] = core.copy(), vacant
+        return vacant
+
+    def read_slot(self, tile, position, fixed, *, bag):
+        """Shared live and offline decision. Return item, quantity, problem and score."""
+        core = tile[4:64, 4:64]
+        peak = core.max()
+        if peak < 16:
+            return fixed, None, "obscured", None
+        if peak < 136 or (fixed in TIER_SLOTS and peak <= 160):
+            if self._vacancy(core, position, fixed, bag):
+                return None, 0, None, None
+            return fixed, None, "unverified vacancy", None
+
+        # Match artwork again only when it changes. Check quantities every time.
+        digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).digest()
+        cached = self._matches.get(position)
+        if not cached or digest != cached[0]:
+            match = self.identify(tile, fixed, bag=bag, position=position)
+            cached = self._matches[position] = (digest, match)
+        name, score = cached[1]
+        count, reason = self.read_count(tile, name, panel="bag" if bag else "tab")
+        if name and count:
+            return name, count, None, score
+        if fixed or name or count or score > .72 or not bag:
+            return name or fixed, count, reason if name else "icon", score
+        return None, None, None, score  # Unnumbered equipment in the inventory.
+
     def _scan(self, pack, tab=None, *, evidence=None, at=None):
         if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
             return None
@@ -600,44 +644,20 @@ class Reader:
         def visit(surface, origin, location, position, totals, fixed=None):
             x, y = position
             tile = crop(surface, (x, y, x+68, y+68), origin)
-            def note(value, item=None, reason=None, score=None):
-                if evidence is not None:
-                    evidence.record("bag" if totals is bag else "tab", position, tile.tobytes,
-                                    value, at=at, item=item, reason=reason,
-                                    match=score, paired=tab is not None)
-            peak = tile[4:64, 4:64].max()
-            if peak < 16:
-                note(None, fixed, "obscured")
+            name, count, issue, score = self.read_slot(tile, position, fixed, bag=totals is bag)
+            if evidence is not None and (issue or count is not None):
+                evidence.record("bag" if totals is bag else "tab", position, tile.tobytes,
+                                count, at=at, item=name, reason=issue, match=score, paired=tab is not None)
+            if issue == "obscured":
                 warnings.append(f"{location} obscured")
-                return
-            if fixed in TIER_SLOTS and 40 <= peak <= 160:
-                # A dim, vacant Perfect slot can exceed the normal cutoff.
-                # Only a known unowned silhouette can stand for zero here.
-                stamp = blake2b(tile[4:64,4:64].tobytes(), digest_size=16).hexdigest()
-                if stamp == self.empty_tiers[fixed]:
-                    note(0)
-                    return
-            elif peak < 136:
-                note(0)
-                return  # Empty square or dim, unowned currency silhouette.
-            # Match artwork again only when it changes. Retain at most one
-            # digest per slot, never its pixels. Read the number on every poll.
-            digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).digest()
-            cached = self._matches.get(position)
-            if not cached or digest != cached[0]:
-                match = self.identify(tile, fixed, bag=totals is bag, position=position)
-                cached = self._matches[position] = (digest, match)
-            name, score = cached[1]
-            count, reason = self.read_count(tile, name, panel="bag" if totals is bag else "tab")
-            if name and count:
-                note(count, name, score=score)
-                totals[name] += count
-            elif fixed or name or count or score > .72:
-                issue = reason if name else "icon"
-                note(count, name or fixed, issue, score)
+            elif issue:
+                digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).hexdigest()
                 detail = f" · {issue}" if issue and issue not in ("digits", "icon") else ""
                 warnings.append(f"{location} ({fixed or name or 'unknown stack'}{detail})")
-                diagnostics.append(f"{location} icon={digest.hex()[:12]} match={score:.3f} count={count}{detail}")
+                match = f"{score:.3f}" if score is not None else "unavailable"
+                diagnostics.append(f"{location} icon={digest[:12]} match={match} count={count}{detail}")
+            elif name and count:
+                totals[name] += count
 
         if tab is not None:
             for name, pos in FIXED.items():
