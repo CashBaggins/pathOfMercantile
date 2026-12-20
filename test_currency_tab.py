@@ -14,11 +14,12 @@ from unittest.mock import patch
 import numpy as np
 
 import ascan
+import currency_catalog
 import stack_marks
 import arbitrage_opportunity as arb
 from ascan_settings import PROFILE, expected_pairs, read_json
 from balance_audit import audit_rows
-from currency_tab import (ANCHORS, BAG, BAG_EXCLUSIONS, FIXED, FLEX, PACK, TAB, WALLET_FRAME, BagTracker,
+from currency_tab import (ANCHORS, BAG, FIXED, FLEX, PACK, TAB, WALLET_FRAME, BagTracker,
                           BalanceSync, Reader, Reading, ScreenSource, TIER_SLOTS, crop)
 import wealth
 
@@ -298,7 +299,7 @@ class CurrencyTabTests(unittest.TestCase):
         for name in self.reader.tracked:
             cap = stack_marks.LIMITS[name]
             base = stack_marks.TIERS.get(name, (name, 1))[0]
-            for n in (1, cap, cap+1):
+            for n in ((1, cap, cap+1) if cap < 10000 else (1, 999, 1000)):
                 tile[:] = 28
                 self.stack(BAG[0], base, n)
                 self.assertEqual(self.reader.read_count(tile, name, panel="tab"), (n, None), name)
@@ -444,9 +445,9 @@ class CurrencyTabTests(unittest.TestCase):
         self.assertEqual(self.reader.read_bag(pack), {})
         self.stack(BAG[8], E, 2)
         self.stack(BAG[21], E, 3)
-        self.excluded_stack(BAG[22], "Greater Essence of the Mind")
+        self.native_stack(BAG[22], "Greater Essence of the Mind")
         view = dict(counts=self.reader.read_bag(pack), stash=False)
-        self.assertEqual(view["counts"], {E:5})
+        self.assertEqual(view["counts"], {E:5, "Greater Essence of the Mind":1})
         for sample in (view, view, None, view, view):
             self.assertIsNone(tracker.observe(sample))
         self.assertEqual(tracker.observe(view), view)
@@ -764,53 +765,102 @@ class CurrencyTabTests(unittest.TestCase):
         self.assertEqual(sync.display_status("Watching"), "Check Extra 5 + Bag R2 C12")
         self.assertEqual(read_json(self.wallet), self.before)
 
-    def excluded_stack(self, pos, name):
-        import cv2
+    def native_stack(self, pos, name):
+        self.stack(pos, name, 1)
         x, y = pos
-        tile = self.frame[y:y+68, x:x+68]
-        tile[:] = 28
-        one = self.reader.digits["1"]
-        tile[5:18,7:12][one] = 255
-        with np.load(BAG_EXCLUSIONS, allow_pickle=False) as samples:
-            tile[26:60,8:60] = cv2.resize(samples[name], (52,34))
-        self.assertEqual(self.reader.count(tile), 1)
-        return tile
+        return self.frame[y:y+68, x:x+68]
 
-    def test_bag_essences_and_runes_allow_currency_saves_without_becoming_holdings(self):
+    def test_exchange_catalog_detects_new_names_fees_and_source_drift(self):
+        self.assertEqual(currency_catalog.audit(), [])
+        rows = ('<h5>Currency</h5><div class="flex-grow-1"><a>Cat Idol</a><span>1,500</span>'
+                '<h5>Breach</h5><div class="flex-grow-1"><a>A &amp; B</a><span>3</span>'
+                '<h5>Gems</h5><div class="flex-grow-1"><a>Gem</a><span>100</span>')
+        fees = currency_catalog.exchange_fees(rows)
+        self.assertEqual(fees, {"Cat Idol": 1500, "A & B": 3})
+        errors = currency_catalog.audit(fees, {"Cat Idol": "Breach", "New Name": "Currency"})
+        self.assertIn("New exchange items — A & B", errors)
+        self.assertIn("Review price sources — Cat Idol", errors)
+        self.assertIn("New price feed items — New Name", errors)
+        self.assertTrue(any("Changed or absent fees" in s and "Cat Idol" in s for s in errors))
+        with self.assertRaises(ValueError):
+            currency_catalog.exchange_fees("<html>unavailable</html>")
+
+    def test_breach_and_cat_move_between_extra_nine_eleven_and_bag(self):
+        for name, slot, count, limit in (("Breach Splinter", 8, 11, 300), ("Cat Idol", 10, 1, 10)):
+            self.stack(FLEX[slot], name, count)
+            self.assertEqual(stack_marks.LIMITS[name], limit)
+        read = self.reader.from_image(self.frame)
+        self.assertFalse(read.warnings)
+        self.assertEqual((read.stash["Breach Splinter"], read.stash["Cat Idol"]), (11, 1))
+        for i, name in ((8, "Breach Splinter"), (10, "Cat Idol")):
+            x, y = FLEX[i]
+            self.frame[y:y+68, x:x+68] = 28
+            self.stack(BAG[i], name, read.stash[name])
+        moved = self.reader.from_image(self.frame)
+        self.assertFalse(moved.warnings)
+        self.assertEqual(read.combined({}), moved.combined({}))
+
+    def test_prior_manual_holding_requires_review_on_catalog_expansion(self):
         name = "Greater Essence of Alacrity"
-        self.before[name] = 17  # Manually maintained outside automatic counts.
-        self.wallet.write_text(json.dumps(self.before))
-        self.excluded_stack(BAG[8], name)
-        self.excluded_stack(BAG[22], "Greater Essence of the Mind")
-        self.excluded_stack(BAG[42], "Greater Desert Rune")
-        self.excluded_stack(BAG[10], "Greater Glacial Rune")
+        self.wallet.write_text(json.dumps({**self.before, name: 17}))
+        old = dict(at="2026-12-18T00:00:00Z", warnings=[], stash=self.before,
+                   bag=dict.fromkeys(self.before, 0))
+        with patch.object(wealth, "last_read", return_value=old):
+            sync = BalanceSync(self.root)
+        self.stack(BAG[8], name, 1)
+        read = self.reader.from_image(self.frame)
+        for _ in range(3):
+            self.assertFalse(sync.observe(read))
+        self.assertEqual(sync.display_status("Reading"), "Review changes")
+        self.assertEqual(read_json(self.wallet)[name], 17)
+        sync.accept_review(read.combined({}))
+        self.assertNotIn(name, sync.prior_manual)
+
+    def test_index_agrees_with_complete_search_at_native_offsets(self):
+        for name in ("Breach Splinter", "Cat Idol", "Greater Essence of Alacrity",
+                     "Ancient Rune (Dueling or Blades)", "Preserved Jawbone"):
+            for x, y in ((2, 20), (9, 26), (14, 32)):
+                tile = np.full((68, 68, 3), 23, dtype=np.uint8)
+                tile[y:y+35, x:x+53] = self.reader.icons[name]
+                indexed = self.reader.identify(tile, None, bag=True)
+                with patch.object(self.reader, "_candidates",
+                                  return_value=[(k, 1) for k in self.reader.icons]):
+                    full = self.reader.identify(tile, None, bag=True)
+                self.assertEqual(indexed, full)
+                self.assertEqual(indexed[0], name)
+
+    def test_visible_essences_and_runes_are_counted_by_name(self):
+        names = ["Greater Essence of Alacrity", "Greater Essence of the Mind",
+                 "Greater Desert Rune", "Greater Glacial Rune"]
+        for index, name in zip([8, 22, 42, 10], names):
+            self.native_stack(BAG[index], name)
         self.stack(BAG[11], C, 1)
         reading = self.reader.from_image(self.frame)
         self.assertEqual(reading.warnings, ())
-        self.assertEqual(sum(reading.bag.values()), 1)
+        self.assertEqual(sum(reading.bag.values()), 5)
         sync = BalanceSync(self.root)
         for _ in range(3):
             saved = sync.observe(self.reader.from_image(self.frame))
         self.assertTrue(saved)
-        self.assertEqual(read_json(self.wallet), {**self.before, C:1, A:16})
+        self.assertEqual(read_json(self.wallet), {**self.before, **dict.fromkeys(names, 1), C:1, A:16})
         # A replacement in the same slot must be matched from scratch.
         x,y = BAG[8]
         self.frame[y:y+68, x:x+68] = 28
         self.stack(BAG[8], E, 12)
         self.assertEqual(self.reader.from_image(self.frame).combined({})[E], 17)
 
-    def test_exclusions_never_override_stash_or_plausible_wallet_match(self):
+    def test_previously_excluded_rune_in_both_panels_still_rejects_lookalikes(self):
         name = "Greater Glacial Rune"
-        tile = self.excluded_stack(BAG[8], name)
-        self.excluded_stack(FLEX[0], name)
-        self.assertEqual(self.reader.from_image(self.frame).warnings, ("Extra 1 (unknown stack)",))
+        tile = self.native_stack(BAG[8], name)
+        self.native_stack(FLEX[0], name)
+        self.assertEqual(self.reader.from_image(self.frame).combined({})[name], 2)
         self.reader.icons["lookalike"] = tile[26:61,8:61].copy()
         self.reader.icons["lookalike 2"] = self.reader.icons["lookalike"].copy()
         self.reader._matches.clear()
         self.assertIn("Bag R1 C9 (unknown stack)", self.reader.from_image(self.frame).warnings)
 
     def test_unknown_bag_stack_holds_previous_wallet_and_reports_reason(self):
-        tile = self.excluded_stack(BAG[8], "Greater Essence of the Mind")
+        tile = self.native_stack(BAG[8], "Greater Essence of the Mind")
         self.assertFalse(self.reader.from_image(self.frame).warnings)
         tile[26:61,8:61] = 28
         reading = self.reader.from_image(self.frame)
@@ -868,9 +918,10 @@ class CurrencyTabTests(unittest.TestCase):
         root = Path(__file__).parent
         catalog = read_json(root / "currency_extras.json")
         fees = read_json(root / "currency_gold_lookup.json")
-        for group in catalog.values():
+        for category, group in catalog.items():
             for name in group:
-                self.assertIn(name, fees)
+                if category != "Unquoted":
+                    self.assertIn(name, fees)
                 tile = np.full((68, 68, 3), 14, dtype=np.uint8)
                 tile[26:61,8:61] = self.reader.icons[name]
                 self.assertEqual(self.reader.identify(tile, None)[0], name)

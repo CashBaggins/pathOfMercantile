@@ -101,8 +101,7 @@ class AuditWindow(tk.Toplevel):
             except (ValueError, OSError, csv.Error, KeyError) as exc:
                 messagebox.showerror("Balances unchanged", str(exc), parent=self)
                 return
-            sync.pending = False
-            sync.status = "Auto-save on" if sync.automatic else "Review mode"
+            sync.accept_review(values)
             refresh()
             self.destroy()
 

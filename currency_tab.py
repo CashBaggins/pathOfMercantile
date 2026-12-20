@@ -24,7 +24,6 @@ from ascan_settings import read_json
 
 SAMPLES = Path(__file__).with_name("currency_stack_samples.npz")
 EXTRAS = SAMPLES.with_name("currency_extra_samples.npz")
-BAG_EXCLUSIONS = SAMPLES.with_name("bag_exclusions.npz")
 PANEL_ART = SAMPLES.with_name("currency_panel_art.npz")
 SLOT_SAMPLES = SAMPLES.with_name("currency_slot_samples.npz")
 # Upper left of a 68 px square, in game client coordinates. Never identify a
@@ -48,6 +47,11 @@ BAG = [(1696 + round(70.15*i), 789 + round(70.15*j)) for j in range(5) for i in 
 WIDE_BAG_SLOTS = frozenset(BAG[4::12] + BAG[9::12])
 SAMPLE_ICONS = {**FIXED, "Scroll of Wisdom": BAG[-1], "Gnawed Jawbone": FLEX[0],
                 "Gnawed Collarbone": FLEX[1], "Gnawed Rib": FLEX[2]}
+# The six vacant slots in the original calibration use catalog art. Never
+# train a positive template on an empty stash silhouette.
+FIXED.update({"Orb of Annulment": (500, 204), "Perfect Jeweller's Orb": (770, 204),
+              "Orb of Chance": (320, 294), "Fracturing Orb": (410, 294),
+              "Mirror of Kalandra": (365, 384), "Hinekora's Lock": (455, 384)})
 # Stash heading, workbench border, flexible-slot rail, inventory heading and grid rail.
 ANCHORS = ((376, 76, 513, 110), (380, 478, 513, 491), (164, 825, 727, 834),
            (2010, 77, 2210, 109), (1698, 777, 2530, 788))
@@ -138,6 +142,8 @@ def calibrate(path, second, dest=SAMPLES, *, resin_slot=None):
 
 
 def _sprite(icon):
+    if icon.shape == (80, 80, 4):
+        icon = cv2.resize(icon, (108, 108))
     if icon.shape != (108, 108, 4):
         raise ValueError(f"Unexpected icon size {icon.shape}")
     # The 1440p client draws 70 px sprites on a blue slot.
@@ -148,22 +154,12 @@ def _sprite(icon):
 
 
 def calibrate_extras(art, dest=EXTRAS):
-    """Build local templates from 108 px RGBA icons, away from the live read loop."""
+    """Build local templates from 80 or 108 px RGBA icons, away from the live read loop."""
     templates = {}
     for group in read_json(SAMPLES.with_name("currency_extras.json")).values():
         for name in group:
             templates[name] = _sprite(art[name])[26:61, 9:62]
     np.savez_compressed(dest, **templates)
-
-
-def calibrate_bag_exclusions(art, dest=BAG_EXCLUSIONS):
-    """Offline reference strips for numbered runes and essences outside the wallet."""
-    refs = {}
-    for name, icon in sorted(art.items()):
-        if not (name.endswith(" Rune") or "Essence of " in name):
-            raise ValueError(f"Unexpected bag exclusion {name}")
-        refs[name] = cv2.resize(_sprite(icon)[26:60, 8:60], (26, 17), interpolation=cv2.INTER_AREA)
-    np.savez_compressed(dest, **refs)
 
 
 @dataclass(frozen=True)
@@ -256,6 +252,55 @@ def panel_art(path=PANEL_ART):
     return result
 
 
+class IconIndex:
+    """Reject impossible matches before running hundreds of full comparisons.
+
+    TM_CCOEFF_NORMED is a dot product of channel-centred unit vectors.
+    Project both onto 5x5 block averages. The product of the two residual
+    norms bounds the discarded dot product, including the three edge columns.
+    Keep the maximum bound across *all* native translations, even for runners-up.
+    """
+
+    @staticmethod
+    def features(blocks, mean, energy):
+        projected = (blocks - mean[:, None, :]) * 5
+        projected = projected.reshape(len(blocks), -1) / np.sqrt(np.maximum(energy[:, None], 1))
+        residual = np.sqrt(np.maximum(0, 1 - np.square(projected).sum(axis=1)))
+        return np.column_stack((projected, residual)).astype(np.float32)
+
+    def __init__(self, icons):
+        self.keys = tuple(icons)
+        pixels = np.stack(list(icons.values())).astype(np.float32)
+        blocks = pixels[:, :, :50].reshape(-1, 7, 5, 10, 5, 3).mean(axis=(2, 4))
+        self.refs = self.features(blocks.reshape(len(pixels), 70, 3), pixels.mean(axis=(1, 2)),
+                                  pixels.var(axis=(1, 2)).sum(axis=1) * (35 * 53))
+
+    def possible(self, region):
+        h, w = region.shape[0] - 34, region.shape[1] - 52
+        pixels = region.astype(np.float32)
+        mean = cv2.boxFilter(pixels, -1, (53, 35), anchor=(0, 0))[:h, :w]
+        power = cv2.sqrBoxFilter(pixels, cv2.CV_32F, (53, 35), anchor=(0, 0))[:h, :w]
+        energy = (power - mean**2).sum(axis=2).reshape(-1) * (35 * 53)
+        grid = cv2.boxFilter(pixels, -1, (5, 5), anchor=(0, 0))
+        patches = np.lib.stride_tricks.sliding_window_view(grid, (35, 50), axis=(0, 1))
+        blocks = patches[:, :w, :, ::5, ::5].transpose(0, 1, 3, 4, 2).reshape(-1, 70, 3)
+        query = self.features(blocks, mean.reshape(-1, 3), energy)
+        bounds = (self.refs @ query.T).max(axis=1)
+        # Search likely matches first. Once an icon passes .89, anything
+        # below .87 cannot affect its .018 lead. Keep slack for roundoff.
+        for i in np.argsort(-bounds):
+            # A .72 leader can also trigger a wide-slot retry. Retain every
+            # rival within .018 of that threshold as well.
+            if bounds[i] < .70:
+                break
+            yield self.keys[i], bounds[i]
+
+
+def chroma(pixels):
+    rgb = pixels.astype(np.float32)
+    return rgb - rgb.mean(axis=2, keepdims=True)
+
+
 class Reader:
     def __init__(self, path=SAMPLES, extras=EXTRAS):
         with np.load(path, allow_pickle=False) as inputs:
@@ -269,19 +314,14 @@ class Reader:
                     self.backgrounds.setdefault(name, inputs[key])
         with np.load(extras, allow_pickle=False) as inputs:
             self.icons.update(inputs)
+        self.index = IconIndex(self.icons)
         with np.load(SLOT_SAMPLES, allow_pickle=False) as inputs:
             self.empty_tiers = json.loads(str(inputs["empty"]))
             self.bag_icons = {key: inputs[key] for key in inputs if key != "empty"}
         self.tracked = (*self.icons, *TIER_SLOTS)
         if set(self.tracked) != set(stack_marks.LIMITS):
             raise ValueError("Currency catalog and inventory limits disagree")
-        with np.load(BAG_EXCLUSIONS, allow_pickle=False) as inputs:
-            self.bag_exclusions = [
-                cv2.resize(cv2.GaussianBlur(inputs[k], (3, 3), .55), (52, 34))
-                for k in inputs if k not in self.icons
-            ]
         self._matches = {}
-        self._excluded = {}
         self.panel_art = panel_art()
         self.base_art = {name: StackArt(tail, {}) for name, tail in self.backgrounds.items()}
         self.widths = sorted({mask.shape[1] for mask in self.digits.values()})
@@ -466,13 +506,31 @@ class Reader:
             return None
         return int(text)
 
+    def _candidates(self, region, expected, tier, bag):
+        if expected:
+            yield expected, 1
+            return
+        if tuple(self.icons) != self.index.keys:
+            self.index = IconIndex(self.icons)
+        # These variants have a different comparison region from the index.
+        special = set(stack_marks.FAMILIES) if tier in (2, 3) else set()
+        if bag:
+            special.update(self.bag_icons)
+        for name in special:
+            yield name, 1
+        for key, bound in self.index.possible(region):
+            if key not in special:
+                yield key, bound
+
     def _rank_icons(self, region, expected, tier, bag):
-        candidates = (expected,) if expected else self.icons
         def score_for(template):
             return cv2.minMaxLoc(cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED))[1]
 
         best, second, name = 0, 0, None
-        for key in candidates:
+        contenders = {}
+        for key, bound in self._candidates(region, expected, tier, bag):
+            if best >= .89 and bound < .87:
+                break
             template = self.icons[key]
             # Only a complete badge permits excluding the badge area from
             # the family comparison. Other icons still compete at full size.
@@ -481,10 +539,21 @@ class Reader:
             score = score_for(template)
             if bag and key in self.bag_icons:
                 score = max(score, score_for(self.bag_icons[key]))
+            if score >= .87:
+                contenders[key] = score
             if score > best:
                 second, best, name = best, score, key
             elif score > second:
                 second = score
+        # Essence tiers share a bright crystal outline. Require an independent
+        # colour match to agree with the RGB winner before breaking a close tie.
+        if best >= .89 and best-second < .018 and all("Essence of " in k for k in contenders):
+            colors = chroma(region)
+            scores = {k: cv2.minMaxLoc(cv2.matchTemplate(colors, chroma(self.icons[k]),
+                                                        cv2.TM_CCOEFF_NORMED))[1] for k in contenders}
+            other = max(v for k, v in scores.items() if k != name)
+            if scores[name] >= .89 and scores[name] - other >= .018:
+                return name, scores[name], other
         return name, best, second
 
     def identify(self, tile, fixed, *, bag=False, position=None):
@@ -511,16 +580,6 @@ class Reader:
             if tier > 1:
                 name = ("Greater " if tier == 2 else "Perfect ") + name
         return name, best
-
-    def excluded_bag_stack(self, tile, position, digest):
-        """All qualifying matches have the same meaning. Never infer a subtype or price."""
-        cached = self._excluded.get(position)
-        if cached is None or cached[0] != digest:
-            region = cv2.GaussianBlur(tile[20:67, 2:67], (5, 5), 1.25)
-            matched = any(cv2.minMaxLoc(cv2.matchTemplate(
-                region, ref, cv2.TM_CCOEFF_NORMED))[1] >= .93 for ref in self.bag_exclusions)
-            cached = self._excluded[position] = (digest, matched)
-        return cached[1]
 
     def read(self, tab, pack, *, evidence=None, at=None):
         if not all(self.matches(crop(tab, box, TAB), i) for i, box in enumerate(ANCHORS[:3])):
@@ -573,11 +632,6 @@ class Reader:
             if name and count:
                 note(count, name, score=score)
                 totals[name] += count
-            elif (totals is bag and count and score <= .72
-                  and self.excluded_bag_stack(tile, position, digest)):
-                # A plausible wallet icon, even with unreadable digits, always
-                # takes precedence. Never apply bag exclusions to the stash.
-                return
             elif fixed or name or count or score > .72:
                 issue = reason if name else "icon"
                 note(count, name or fixed, issue, score)
@@ -756,6 +810,10 @@ class BalanceSync:
         # can update the saved wallet. Never create an opening gain from it.
         self.baseline = None
         saved = read_json(folder / "my_currency.json") if (folder / "my_currency.json").is_file() else {}
+        # An older paired audit lists zeroes too. A saved holding absent from
+        # that catalog was manually maintained and may live in another tab.
+        self.prior_manual = {k for k, v in saved.items()
+                             if v and self.audit and k not in self.audit["stash"]}
         if self.last_read:
             try:
                 carry = inventory_value.paired(self.audit, saved)
@@ -820,7 +878,9 @@ class BalanceSync:
         previous_bag = self.baseline[1]
         for item, stash in reading.stash.items():
             total = saved.get(item, 0)
-            if updated.get(item, 0) >= total:
+            # A prior manual total has no measured stash/bag split to compare.
+            # A change to it already requires explicit review.
+            if item in self.prior_manual or updated.get(item, 0) >= total:
                 continue
             old_bag, bag = previous_bag.get(item, 0), reading.bag[item]
             if (bag - old_bag) * (stash - (total - old_bag)) >= 0:
@@ -906,7 +966,8 @@ class BalanceSync:
                           bag=reading.bag, warnings=warnings)
         if self.checked and self.checked[1] == saved:
             self.audit["beforeAt"] = self.checked[0]
-        self.pending = bool(warnings) or (not self.automatic and updated != saved)
+        manual_change = any(saved.get(k) != updated.get(k) for k in self.prior_manual)
+        self.pending = bool(warnings) or manual_change or (not self.automatic and updated != saved)
         changed = False
         if self.pending:
             self.status = "Check reading" if warnings else "Review changes"
@@ -919,3 +980,12 @@ class BalanceSync:
         self.status += now.astimezone().strftime(" %H:%M")
         self.handled = reading
         return changed
+
+    def accept_review(self, values):
+        """Only take over manual names whose visible totals were approved."""
+        if self.pending and self.audit and not self.audit["warnings"]:
+            for name, count in self.audit["stash"].items():
+                if values.get(name) == count + self.audit["bag"][name]:
+                    self.prior_manual.discard(name)
+        self.pending = False
+        self.status = "Auto-save on" if self.automatic else "Review mode"

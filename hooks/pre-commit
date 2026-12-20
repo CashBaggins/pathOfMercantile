@@ -2,7 +2,8 @@
 # Offline checks only. Never read the game, player balances or saved screenshots.
 set -eu
 set -- currency_stack_samples.npz currency_extra_samples.npz currency_panel_art.npz \
-       currency_slot_samples.npz bag_exclusions.npz currency_extras.json \
+       currency_slot_samples.npz currency_catalog_exceptions.json currency_extras.json \
+       currency_catalog.py currency_gold_lookup.json ascan_settings.py \
        currency_stack_limits.json currency_tab.py stack_marks.py test_currency_tab.py
 if git diff --cached --quiet -- "$@"; then
     exit 0

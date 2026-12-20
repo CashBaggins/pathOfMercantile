@@ -11,7 +11,10 @@ PROFILE = ROOT / "leagues" / "conquerors-of-wraeclast"
 PRESETS = {"starter": "trade_config.json", "alchemy": "trade_config.alchemy.json",
            "alchemy-capped": "trade_config.alchemy-capped.json",
            "vaal": "trade_config.vaal.json"}
-WALLET_CATEGORIES = ("Currency", "Abyss", "Forgemarks", "Ritual", "Verisium")
+LEGACY_WALLET_CATEGORIES = ("Currency", "Abyss", "Forgemarks", "Ritual", "Verisium")
+WALLET_CATEGORIES = LEGACY_WALLET_CATEGORIES + (
+    "Breach", "Idols", "Essences", "Runes", "Delirium", "Expedition", "Fragments", "SoulCores",
+)
 
 
 class Settings(BaseSettings):

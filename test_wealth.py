@@ -62,7 +62,11 @@ class WealthTests(unittest.TestCase):
         items = {"Currency": ("exalted", E), "Abyss": ("gnawed-rib", RIB),
                  "Forgemarks": ("crimson-silver", "Sanguar Oil"),
                  "Ritual": ("omen-of-bartering", "Omen of Bartering"),
-                 "Verisium": ("verisium", "Verisium")}
+                 "Verisium": ("verisium", "Verisium"),
+                 "Breach": ("breach-splinter", "Breach Splinter"),
+                 "Idols": ("cat-idol", "Cat Idol")}
+        for category in ascan.WALLET_CATEGORIES:
+            items.setdefault(category, (category.lower(), category + " example"))
         def reply(url, params, timeout):
             key, name = items[params["type"]]
             response = Mock(url=url, headers={})
@@ -76,6 +80,8 @@ class WealthTests(unittest.TestCase):
         self.assertEqual(rates["Sanguar Oil"], .1)
         self.assertEqual(rates["Omen of Bartering"], .1)
         self.assertEqual(rates["Verisium"], .1)
+        self.assertAlmostEqual(wealth.value_wallet({"Breach Splinter": 11, "Cat Idol": 1},
+                                                  rates, {})["TotalDiv"], 1.2)
 
     def test_reference_history_gold_and_new_wallet_column(self):
         with sqlite3.connect(self.root / "observations.sqlite3") as db:

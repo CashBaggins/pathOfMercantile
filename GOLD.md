@@ -156,7 +156,7 @@ The December 19 snapshot for that instant had 31 holdings, 261 Verisium, 2.65368
 
 ## Scheduled archive
 
-**First install.** Once the database setup has printed its successful restore check, run this once in desktop PowerShell under the Windows account that can access the shares.
+**First install or catalog upgrade.** Once the database setup has printed its successful restore check, run this in desktop PowerShell under the Windows account that can access the shares. Repeat once to deploy the expanded 13-category wallet catalog over the five-category release. It recreates the two NAS workers and updates the desktop task. The full catalog takes longer to backfill. A completed UTC day can defer new daily histories until the next day.
 
 ~~~powershell
 Set-Location -LiteralPath D:\github\pathOfMercantile
@@ -169,7 +169,7 @@ Enter the NAS SSH and sudo passwords privately when prompted. Leave the terminal
 
 | Job | Timing | What it does |
 | --- | --- | --- |
-| NAS price collector | Checks on startup, then collects about every 30 minutes when due | Collects one complete poe.ninja reference across Currency, Abyss, Forgemarks, Ritual and Verisium. A failed category leaves the previous complete reference in place. Restarts honor the last successful collection time. |
+| NAS price collector | Checks on startup, then collects about every 30 minutes when due | Collects one complete poe.ninja reference across the [installed wallet categories](ASCAN.md). A failed category leaves the previous complete reference in place. Restarts honor the last successful collection time. |
 | NAS history | On startup if due, then each UTC day | Requests available daily buckets for the tracked catalog, including revisions. Resumes incomplete items and honors rate limits. History cannot reconstruct missed half-hour samples or exchange depth. |
 | Desktop sync | At sign-in and every five minutes while signed in and awake | Queues new archive records, imports the latest committed reference and daily history, and copies backups. The existing wallet records a price refresh at sync time. Quantities, trade matching, and the last successful scan retain their existing rules. |
 | NAS import | Every five minutes | Checks the packet digest, validates the data and wallet totals, commits each batch, then acknowledges it. A failed batch stays queued for review. |

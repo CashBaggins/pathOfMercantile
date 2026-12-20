@@ -149,6 +149,15 @@ class ArchiveJobs(unittest.TestCase):
         with self.assertRaises(ValueError):
             bridge.reference(self.root, self.snap, self.at - timedelta(minutes=1))
 
+    def test_collector_upgrade_accepts_complete_previous_release_only(self):
+        save(self.root / "league.json", self.profile)
+        save(self.root / "my_currency.json", {"Chaos Orb": 3})
+        legacy = dict.fromkeys(("Currency", "Abyss", "Forgemarks", "Ritual", "Verisium"), {})
+        bridge.reference(self.root, dict(self.snap, sources=legacy), self.at)
+        for incomplete in (legacy | {"Breach": {}}, dict.fromkeys(WALLET_CATEGORIES[:-1], {})):
+            with self.assertRaisesRegex(ValueError, "mismatched NAS"):
+                bridge.reference(self.root, dict(self.snap, sources=incomplete), self.at)
+
     def test_history_never_overwrites_a_newer_local_observation(self):
         price_history.initialize(self.db, "Test")
         self.db.execute("INSERT INTO daily VALUES ('Chaos Orb','2026-12-12','divine',.03,7,?)",

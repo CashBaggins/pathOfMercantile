@@ -16,7 +16,8 @@ import review_archive
 import review_audit
 import wealth
 from archive_wire import atomic, digest, encode, now, pack, read, save
-from ascan_settings import PROFILE, WALLET_CATEGORIES, get_settings, read_json, verify_league
+from ascan_settings import (LEGACY_WALLET_CATEGORIES, PROFILE, WALLET_CATEGORIES,
+                            get_settings, read_json, verify_league)
 from market_reference import league_clock
 
 LOCAL = archive_export.BUNDLE / "inbox" / "automation"
@@ -101,7 +102,8 @@ def reference(profile, snapshot, at):
     if (stamp.tzinfo is None or any(snapshot[k] != config[k] for k in ("league", "start_utc", "end_utc"))
             or snapshot.get("producer") != "nas" or stamp > at or stamp.utcoffset().total_seconds() != 0
             or snapshot["league_day"] != league_clock(config, stamp)["league_day"]
-            or set(snapshot["sources"]) != set(WALLET_CATEGORIES)
+            # Desktop and collector roll out independently. Accept only complete releases.
+            or set(snapshot["sources"]) not in (set(LEGACY_WALLET_CATEGORIES), set(WALLET_CATEGORIES))
             or rates.get("Divine Orb") != 1 or "Exalted Orb" not in rates
             or not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in rates.values())):
         raise ValueError("Invalid or mismatched NAS reference")
