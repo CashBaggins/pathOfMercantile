@@ -1,9 +1,11 @@
 """Read-only teleprompter projections. All clocks are epoch seconds until display."""
 import csv
+import json
 import logging
 import math
 import sqlite3
 import time
+from bisect import bisect_right
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -47,6 +49,7 @@ class Row:
     xp: int | None = None
     xp_focus: float = 0
     xp_span: float = 0
+    xp_estimated: bool = False
     current: bool = False
 
     @property
@@ -70,7 +73,7 @@ class Row:
         return (
             hourly(self.gold if elapsed else self.timed, t),
             hourly(self.div, t),
-            hourly(self.xp, self.xp_span if elapsed else self.xp_focus) if self.xp else None,
+            hourly(self.xp, self.xp_span if elapsed else self.xp_focus),
         )
 
     def add_time(self, kind, focus, seconds):
@@ -99,6 +102,8 @@ class Board:
     level: int | None = None
     place: str = ""
     warning: str = ""
+    recorded_bar: bool = False
+    progress: float | None = None
 
 
 def total(rows, label):
@@ -108,6 +113,7 @@ def total(rows, label):
         setattr(result, key, math.fsum(getattr(row, key) for row in rows))
     for key in ("gold", "timed", "div", "xp"):
         setattr(result, key, known(getattr(row, key) for row in rows))
+    result.xp_estimated = any(row.xp_estimated for row in rows)
     return result
 
 
@@ -123,10 +129,16 @@ def minutes(row):
 
 
 def place(s):
-    return s["scene"] if s["scene"] and not map_scene(s["scene"]) else s["code"]
+    scene = s["scene"]
+    return scene if scene and scene != "Atlas" and not map_scene(scene) else s["code"]
 
 
-def area_rows(states, changes, moves, blocks, active):
+def gross(values):
+    """Positive observed changes. Missing evidence stays unknown."""
+    return known(max(0, n) if n is not None else None for n in values)
+
+
+def area_rows(states, changes, moves, blocks, active, samples=()):
     """Group revisits by log ID. Charge a brief town trip only on direct return."""
     visits = []
     for s in states:
@@ -166,9 +178,19 @@ def area_rows(states, changes, moves, blocks, active):
             if e["code"] == code
             and not (e["mixed"] or e["away"] or e["panels"] or e["label"] == "Interrupted")
         ]
-        row.gold = row.timed = known(gold)
-        row.div = known(m["div"] for m in moves if m["area"] == code)
-        set_xp(row, [b for b in blocks if b[4] == code])
+        row.gold = row.timed = gross(gold)
+        row.div = gross(m["div"] for m in moves if m["area"] == code)
+        observed = [b for b in samples if b[4] == code]
+        exact = [b for b in blocks if b[4] == code]
+        # One denominator for the three area pairs, including short town returns.
+        if observed or exact:
+            partial = outside_levels(observed, exact)
+            # Milestones measure net advancement. Add back only observed losses
+            # within those brackets, leaving the session's net pace untouched.
+            losses = sum(-b[2] for b in observed if b[2] < 0 and b not in partial)
+            row.xp = sum(b[2] for b in exact) + losses + sum(max(0, b[2]) for b in partial)
+            row.xp_estimated = bool(partial or losses)
+            row.xp_focus, row.xp_span = row.focus, row.span
     return [row for _, row in recent]
 
 
@@ -237,7 +259,74 @@ def xp_blocks(db, levels, end):
     return blocks
 
 
-def set_xp(row, blocks):
+def bar_points(source, board, fallback):
+    """Use one source per session. Older recorder processes lack the XP trace key."""
+    points = []
+    for span in source:
+        if not span.get("trace"):
+            continue
+        try:
+            trace = json.loads(span["trace"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(trace, dict) or "xp_bar" not in trace:
+            continue
+        board.recorded_bar = True
+        point = trace["xp_bar"]
+        if not isinstance(point, list) or len(point) != 2:
+            continue
+        t, pct = point
+        if (all(type(v) in (int, float) for v in point) and 0 <= pct <= 100
+                and 0 <= span["start"] - t <= 12 and (not points or t > points[-1][0])):
+            # The same sample can remain in successive inventory/panel states.
+            points.append((span["start"], pct))
+    return points if board.recorded_bar else fallback
+
+
+def bar_blocks(states, levels, points):
+    """Estimate adjacent XP deltas inside a continuous focused visit only."""
+    previous = None
+    i = 0
+    for s in states:
+        code = s["code"]
+        eligible = code and s["focus"] == "foreground"
+        if not eligible or s.get("entry") or s.get("login") or (previous and previous[3] != code):
+            previous = None
+        while i < len(points) and points[i][0] < s["b"]:
+            t, pct = points[i]
+            i += 1
+            if not eligible or t < s["a"]:
+                continue
+            j = bisect_right(levels, (t, 101)) - 1
+            if j < 0:
+                continue
+            start, level = levels[j]
+            # Client.txt is second-resolution. Let the HUD finish wrapping.
+            if not 1 <= level < 100 or t - start < 2:
+                continue
+            value = XP[level] + round((XP[level+1] - XP[level]) * pct / 100)
+            if previous:
+                a, old, prior, _, last_pct = previous
+                if 0 < t-a <= 12:
+                    if old == level:
+                        yield a, t, value-prior, t-a, code
+                    elif old+1 == level and a < start < t and pct < last_pct:
+                        # Split at the milestone so the confirmed bracket can replace
+                        # its portion without swallowing progress on the new level.
+                        yield a, start, XP[level]-prior, start-a, code
+                        yield start, t, value-XP[level], t-start, code
+            previous = t, level, value, code, pct
+
+
+def outside_levels(samples, complete):
+    """The client log takes precedence over HUD estimates for the same time."""
+    return [p for p in samples if not any(p[0] < b[1] and b[0] < p[1] for b in complete)]
+
+
+def set_xp(row, blocks, samples=()):
+    partial = outside_levels(samples, blocks)
+    row.xp_estimated = bool(partial)
+    blocks = [*blocks, *partial]
     if blocks:
         row.xp = sum(b[2] for b in blocks)
         row.xp_focus = sum(b[3] for b in blocks)
@@ -308,7 +397,7 @@ def read_snapshot(path):
             yield db
 
 
-def read_board(path, now, feed, levels, step=10):
+def read_board(path, now, feed, levels, step=10, xp_points=()):
     """One SQLite snapshot. No screenshots, remote fetches, writes or simulated rows."""
     end = now.timestamp()
     board = Board()
@@ -340,6 +429,9 @@ def read_board(path, now, feed, levels, step=10):
         states = list(timeline(source, start, seen))
         if states:
             board.place = place(states[-1])
+            if states[-1]["scene"] == "Atlas":
+                board.place = next((place(s) for s in reversed(states)
+                                    if s["code"] == board.place and place(s) != board.place), board.place)
         gold = list(
             db.execute(
                 """SELECT * FROM gold_events WHERE session=? AND observed_utc>=? AND observed_utc<=?
@@ -353,13 +445,18 @@ def read_board(path, now, feed, levels, step=10):
         if levels:
             board.level = levels[-1][1]
         blocks = xp_blocks(db, levels, end)
+        points = bar_points(source, board, xp_points)
+        if points and 0 <= end - points[-1][0] <= 30 and (not levels or points[-1][0] >= levels[-1][0]):
+            board.progress = points[-1][1]
+        sampled = list(bar_blocks(states, levels, points))
         for name, p in periods(db, now, sid).items():
             row = board.periods[name] = Row(name, p.foreground, p.background, p.unobserved)
             if p.readings:
                 row.gold = p.net
                 if p.timed_changes or not p.untimed:
                     row.timed = p.net - p.untimed
-            set_xp(row, [b for b in blocks if b[0] >= starts[name]])
+            set_xp(row, [b for b in blocks if b[0] >= starts[name]],
+                   [b for b in sampled if b[0] >= starts[name]])
         current = board.periods["Session"]
         partition = Row("Session")
         for s in states:
@@ -398,6 +495,7 @@ def read_board(path, now, feed, levels, step=10):
         moves,
         [b for b in blocks if b[0] >= start],
         live["ended"] is None and end - seen <= 4,
+        sampled,
     )
     board.intervals = interval_rows(states, gold, moves, start, end, step, checks)
     return board

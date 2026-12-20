@@ -1,4 +1,5 @@
 """Accounting and render contracts for the read-only teleprompter."""
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -15,14 +16,17 @@ from monitor_data import (
     Row,
     area_rows,
     attach_wallet,
+    bar_blocks,
+    bar_points,
     hourly,
     interval_rows,
     minutes,
     read_snapshot,
+    set_xp,
     total,
     xp_blocks,
 )
-from monitor_xp import XP, Gauge, Milestones, progress
+from monitor_xp import XP, BarSampler, Gauge, Milestones, progress
 from session_review import partition_receipts, timeline
 
 
@@ -218,26 +222,95 @@ class AccountingTest(unittest.TestCase):
             finally:
                 db.close()
 
-    def test_provisional_bar_capped_and_excluded_from_peak(self):
+    def test_gross_pairs_share_right_edges_without_comparison_bars(self):
         p = Mock(w=761, h=211)
-        b = Board(
-            areas=[
-                Row("Creek", focus=121, timed=50000, current=True),
-                Row("Crypt", focus=150, timed=2500),
-                Row("Ravine", focus=150, timed=1250),
-            ]
-        )
+        visits = states(("MapCreek", 300, fg), ("MapCreek", 300, bg))
+        visits[-1]["scene"] = "Atlas"
+        changes = [dict(mixed=False, away=False, code="MapCreek", label="Field interval",
+                        net=n, panels=[]) for n in (5000, -2500)]
+        moves = [dict(area="MapCreek", div=n) for n in (.015, -.04)]
+        samples = [(10, 20, 2000000, 10, "MapCreek"), (30, 40, -1000000, 10, "MapCreek")]
+        b = Board(areas=area_rows(visits, changes, moves, [], True, samples))
+        row, = b.areas
+        self.assertEqual((row.label, row.gold, row.div, row.xp), ("MapCreek", 5000, .015, 2000000))
+        self.assertEqual(row.rates(), (60000, .18, 24000000))
+        self.assertEqual(row.rates(True), (30000, .09, 12000000))
         ui.draw_detail(p, b, False, False)
-        bars = [
-            call
-            for call in p.line.call_args_list
-            if call.kwargs.get("width") == 3 and call.kwargs.get("color") != ui.FRAME
-        ]
-        self.assertEqual([call.args[2] - call.args[0] for call in bars], [29, 29, 14])
-        self.assertNotEqual(bars[0].kwargs["color"], bars[1].kwargs["color"])
+        self.assertFalse(any(c.kwargs.get("width") == 3 for c in p.line.call_args_list))
+        headers = {c.args[0]: c.args[2] for c in p.text.call_args_list if c.args[1] == 13}
+        for y in (36, 193):
+            cells = {headers[c.args[0]]: c.args[2] for c in p.text.call_args_list
+                     if c.args[1] == y and c.args[0] in headers}
+            self.assertEqual(list(cells.items())[-6:], [
+                ("GOLD (K)", "5.0"), ("GPH (K)", "60"), ("DIV", "0.015"),
+                ("DPH", "0.18"), ("XP (M)", "≈2.0"), ("XPH (M)", "≈24")])
 
 
 class ExperienceTest(unittest.TestCase):
+    def test_fractional_progress_per_area_without_a_level_up(self):
+        visits = states(("MapA", 90, fg), ("MapB", 100, fg))
+        reads = [(12, 10), (22, 10.4), (85, 50), (92, 55), (99, 56), (106, 56)]
+        blocks = list(bar_blocks(visits, [(0, 67)], reads))
+        self.assertEqual([(a, b, code) for a,b,_,_,code in blocks],
+                         [(12,22,"MapA"), (92,99,"MapB"), (99,106,"MapB")])
+        b, a = area_rows(visits, [], [], [], True, blocks)
+        self.assertAlmostEqual(b.xp, .01*(XP[68]-XP[67]), delta=1)
+        self.assertAlmostEqual(a.xp, .004*(XP[68]-XP[67]), delta=1)
+        self.assertEqual(b.rates()[2], 36*b.xp)
+        self.assertEqual(total([a,b],"All").rates()[2], (a.xp+b.xp)*3600/190)
+        zero = Row("Zero", xp=0, xp_focus=65)
+        self.assertEqual(zero.rates()[2], 0)
+
+    def test_level_wrap_replaces_covered_delta_exactly_once(self):
+        visits = states(("MapA", 130, fg))
+        samples = list(bar_blocks(visits, [(0,65), (100,66)], [(95,99), (101,99), (104,1)]))
+        self.assertEqual([(a,b) for a,b,*_ in samples], [(95,100), (100,104)])
+        row = Row("Session")
+        set_xp(row, [(0,100, XP[66]-XP[65], 100, "MapA")], samples)
+        self.assertEqual(row.xp, XP[66]-XP[65]+round((XP[67]-XP[66])*.01))
+        self.assertEqual(row.xp_focus,104)
+        self.assertTrue(row.xp_estimated)
+
+    def test_gross_counts_observed_penalty_recovery_once_during_complete_level(self):
+        visits = states(("MapA", 130, fg))
+        samples = [(10, 18, -12000, 8, "MapA"), (18, 26, 15000, 8, "MapA")]
+        exact = [(0, 100, 3000000, 100, "MapA")]
+        row, = area_rows(visits, [], [], exact, True, samples)
+        self.assertEqual(row.xp, 3012000)
+        self.assertTrue(row.xp_estimated)
+        period = Row("Session")
+        set_xp(period, exact, samples)
+        self.assertEqual(period.xp, 3000000)
+        self.assertFalse(period.xp_estimated)
+
+    def test_no_xp_bridge_across_gaps_entry_or_missing_character_level(self):
+        points = [(38, 10), (42, 20)]
+        for focus in (bg, "unobserved"):
+            visits = states(("MapA", 39, fg), ("MapA", 1, focus), ("MapA", 16, fg))
+            self.assertFalse(list(bar_blocks(visits, [(0, 68)], points)))
+        visits[1].update(focus=fg, entry=True)
+        self.assertFalse(list(bar_blocks(visits, [(0,68)], points)))
+        self.assertFalse(list(bar_blocks(states(("MapA", 100, fg)), [], points)))
+
+    def test_sampler_keeps_stable_endpoints_and_drops_old_context(self):
+        sampler = BarSampler()
+        poll = lambda t,pct: sampler.poll("A", t, lambda: pct)
+        for t, pct in [(0,5), (2,5), (4,5.1)]:
+            self.assertIsNone(poll(t, pct))
+        self.assertEqual(poll(6,5.2), (6,5.1))
+        self.assertEqual(poll(8,5.2), (8,5.2))
+        for t in range(10,16,2):
+            self.assertEqual(poll(t,5.2), (8,5.2))
+        self.assertEqual(poll(16,5.2), (16,5.2))
+        self.assertIsNone(sampler.poll("B", 18, lambda: 5.2))
+        board = Board()
+        old = [(2,33)]
+        self.assertEqual(bar_points([],board,old), old)
+        source = [dict(start=t, trace=json.dumps(dict(xp_bar=point)))
+                  for t,point in [(6,[6,5.1]),(7,[6,5.1]),(8,[8,5.2]),(9,None),(10,[10,101])]]
+        self.assertEqual(bar_points(source,board,old), [(6,5.1),(8,5.2)])
+        self.assertTrue(board.recorded_bar)
+
     def test_one_character_incremental_tail(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "Client.txt"
@@ -279,7 +352,7 @@ class ExperienceTest(unittest.TestCase):
             strip[4160 + round(2.5 + 51.5 * i)] = 170
         for y in (12, 13):
             strip[y * 1040 + 10 : y * 1040 + 520] = bytes([210]) * 510
-        self.assertEqual(progress(strip), 50)
+        self.assertEqual(progress(strip), 49.9)  # Centre divider hides the precise boundary.
         strip[12480 + 280] = strip[13520 + 280] = 60
         self.assertIsNone(progress(strip))
         self.assertIsNone(progress(bytes(len(strip))))

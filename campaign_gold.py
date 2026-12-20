@@ -203,7 +203,9 @@ def observe(db, session, stop=None):
     from ascan_settings import read_json
     from currency_status import CurrencyFeed
     from capture_evidence import Evidence
+    from monitor_xp import BarSampler, progress
     from session import desktop_stop, signaled
+    xp = BarSampler()
     bag_feed = visible_since = visible_zone = None
     try:
         bag_feed = CurrencyFeed(PROFILE.name)
@@ -244,6 +246,10 @@ def observe(db, session, stop=None):
                 return None
             patch = grabber.grab((left, top, left + width, top + height))
             return patch if win32gui.GetForegroundWindow() == hwnd else None
+
+        def read_bar():
+            strip = capture(760, 1416, 1040, 21)
+            return progress(strip.rgb[1::3]) if strip is not None else None
 
         while stop is None or win32event.WaitForSingleObject(stop, 0) != 0:
             if desktop is not None and signaled(desktop):
@@ -355,9 +361,17 @@ def observe(db, session, stop=None):
                     except Exception as exc:
                         print(f"Bag feed paused. Gold tracking continues. {exc}", flush=True)
                         bag_feed = None
+                trace = context.trace(probe is not None, resolution)
+                key = context.revision if focus == "foreground" and resolution == (2560, 1440) else None
+                try:
+                    trace["xp_bar"] = xp.poll(key, time.time(), read_bar)
+                except Exception as exc:
+                    # Optional evidence must never take down gold or bag observation.
+                    trace["xp_bar"] = None
+                    print(f"XP strip unavailable: {exc}", flush=True)
                 session.update(time.time(), focus, visibility, context, confirmed,
                                panel=panel, map_gold=map_gold, bag=bag,
-                               trace=context.trace(probe is not None, resolution))
+                               trace=trace)
                 time.sleep(delay)
 
 

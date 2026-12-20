@@ -149,7 +149,7 @@ def progress(green):
     """Validate all 19 separators, the dark rail and one continuous fill front.
 
     Input is the green channel of (760, 1416, 1800, 1437) in game client pixels.
-    The UI hides a few pixels under each divider. Return a whole percent.
+    The UI hides a few pixels under each divider. Retain tenths for small gains.
     """
     if len(green) != 1040 * 21:
         return None
@@ -173,7 +173,7 @@ def progress(green):
             return None
     if not 0 < first_dark - last_light <= 12:
         return None
-    return round((last_light + first_dark - 19) * 50 / 1020)
+    return round((last_light + first_dark - 19) * 50 / 1020, 1)
 
 
 def sample():
@@ -200,12 +200,43 @@ def sample():
 
 class Gauge:
     def __init__(self):
-        self.level = self.pending = self.value = self.at = None
+        self.level = self.pending = self.previous = self.value = self.at = None
 
     def update(self, level, now, observation):
         if self.level != level:
-            self.level, self.pending, self.value, self.at = level, None, None, None
+            self.level = level
+            self.pending = self.previous = self.value = self.at = None
         if observation is not None and observation == self.pending:
             self.value, self.at = observation, now
-        self.pending = observation
+        elif (observation is not None and self.previous is not None and self.pending is not None
+              and self.previous < self.pending < observation):
+            # Fast kills may never repeat a pixel. Both neighbours support the middle read.
+            self.value, self.at = self.pending, now
+        self.previous, self.pending = self.pending, observation
         return self.value if self.at is not None and now - self.at <= 30 else None
+
+
+class BarSampler:
+    """One foreground strip reader. Keep changed readings and occasional stable endpoints."""
+
+    def __init__(self):
+        self.gauge = Gauge()
+        self.key = self.point = None
+        self.due = 0
+
+    def poll(self, key, now, read):
+        if key != self.key or now > self.due + 3:
+            self.key, self.point = key, None
+            self.gauge = Gauge()
+            self.due = now + 0.5
+        if key is None or now < self.due:
+            return self.point
+        self.due = now + 1.7
+        value = self.gauge.update(key, now, read())
+        # The gauge may retain a visible percentage for 30 s. Never record a cached
+        # value as a new observation, especially under an obscured HUD.
+        if self.gauge.at == now and (not self.point or self.point[1] != value or now - self.point[0] >= 8):
+            self.point = (now, value)
+        if self.point and now - self.point[0] > 12:
+            self.point = None
+        return self.point

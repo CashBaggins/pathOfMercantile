@@ -17,7 +17,7 @@ This is the December 19, 2026 decision record for the [implemented display](http
 
 ## Why the three tables differ
 
-- **Areas ask “Where was my time productive?”** Compare rates alongside zone and town time. A short trip back to town can be part of a run’s cost. A sale during that trip needs its own evidence. Brief and active visits are provisional. A dim bar can compare an in-progress area with established results without letting it set the scale.
+- **Areas ask “Where was my time productive?”** Pair gross gold, Divine value and XP with each hourly rate alongside zone and town time. These pairs replace the original comparison bars so a short burst and a sustained return are distinguishable. A short trip back to town can be part of a run’s cost. A sale during that trip needs its own evidence. Brief and active visits are provisional. Mark estimates derived from the XP strip with ≈.
 - **Intervals ask “When did the change occur?”** Read distinct consecutive windows. A loss beside substantial hideout time suggests where to investigate. It does not prove that a trade occurred.
 - **Periods ask “How is my pace changing?”** Compare the same measures over rolling windows, a session or a calendar boundary. The top balances retain their session context.
 

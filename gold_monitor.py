@@ -16,7 +16,7 @@ from campaign_gold import DB
 from currency_status import CurrencyFeed
 from gold_sessions import add_lifetime, periods
 from monitor_data import LONG, SHORT, Board, Row, minutes, read_board, total
-from monitor_xp import XP, Gauge, Milestones, sample
+from monitor_xp import XP, BarSampler, Milestones, sample
 
 
 def history_rows(db):
@@ -379,12 +379,12 @@ def draw_xp(p, board, pct):
         away = (board.live or {}).get("focus") == "background"
         p.text(p.w - 13, 16, "XP  ·  Away" if away else "Waiting for XP bar", 15, SUB, "e", LABEL)
         return
-    p.text(p.w - 98, 16, f"≈ {pct}%", 17, LIGHT, "e", DEMI)
+    p.text(p.w - 98, 16, f"≈ {pct:.0f}%", 17, LIGHT, "e", DEMI)
     p.text(p.w - 87, 16, "ETA", 13, SUB, font=STRONG)
-    # Estimate from the session's completed level brackets, in focused minutes.
+    # The session can have a measured pace before the first level-up.
     rate = board.periods.get("Session", Row("")).rates()[2]
     eta = "—"
-    if level and level < 100 and rate and pct < 100:
+    if level and level < 100 and rate and rate > 0 and pct < 100:
         minutes_left = (XP[level + 1] - XP[level]) * (1 - pct / 100) * 60 / rate
         eta = number(minutes_left) + " min"
     p.text(p.w - 13, 16, eta, 16, LIGHT, "e", DEMI, fit=50)
@@ -453,15 +453,18 @@ def draw_statement(p, s):
 
 # Heading, relative width, value, decimals, scale, ink. Shared right edges for headers and data.
 AREA = (
-    ("AREA", 163, "label", 0, 1, LIGHT),
-    ("ZONE", 53, "field", 1, 60, MINS),
-    ("TOWN", 51, "town", 1, 60, MINS),
-    ("FOCUS", 61, "focus", 1, 60, LIGHT),
-    ("MINS", 53, "span", 1, 60, MINS),
-    ("UP %", 47, "up", 0, 1, LIGHT),
-    ("GPH (K)", 103, "gph", 0, 1e3, GOLD),
-    ("DPH", 102, "dph", 2, 1, DIV),
-    ("XPH (M)", 102, "xph", 0, 1e6, LIGHT),
+    ("AREA · GROSS", 152, "label", 0, 1, LIGHT),
+    ("ZONE", 44, "field", 1, 60, MINS),
+    ("TOWN", 44, "town", 1, 60, MINS),
+    ("FOCUS", 48, "focus", 1, 60, LIGHT),
+    ("MINS", 46, "span", 1, 60, MINS),
+    ("UP %", 45, "up", 0, 1, LIGHT),
+    ("GOLD (K)", 64, "gold", 1, 1e3, GOLD),
+    ("GPH (K)", 60, "gph", 0, 1e3, GOLD),
+    ("DIV", 61, "div", 3, 1, DIV),
+    ("DPH", 57, "dph", 2, 1, DIV),
+    ("XP (M)", 58, "xp", 1, 1e6, LIGHT),
+    ("XPH (M)", 56, "xph", 0, 1e6, LIGHT),
 )
 INTERVAL = (
     ("INTERVAL (MIN)", 112, "label", 0, 1, LIGHT),
@@ -494,8 +497,8 @@ PERIOD = (
 def draw_table(p, columns, rows, elapsed, summary=None):
     p.clear()
     # Separate semantic groups by their last key so reordered columns stay aligned.
-    dividers = {"focus", "up"} if columns is AREA else {"up", "gph"}
-    if columns is PERIOD:
+    dividers = {"up", "gph"}
+    if columns is PERIOD or columns is AREA:
         dividers.add("dph")
     span = sum(c[1] for c in columns)
     rates = {id(r): dict(zip(("gph", "dph", "xph"), r.rates(elapsed))) for r in rows + [summary] if r}
@@ -516,8 +519,6 @@ def draw_table(p, columns, rows, elapsed, summary=None):
             p.text(left, 13, heading, 13, LIGHT, font=STRONG)
         else:
             p.text(right, 13, heading, 13, color, "e", STRONG, fit=right - left - 1)
-        bars = columns is AREA and key in ("gph", "dph", "xph")
-        peak = max([0] + [rates[id(r)][key] or 0 for r in rows if not r.provisional]) if bars else 0
         for j, row in enumerate(rows + ([summary] if summary else [])):
             subtotal = row is summary
             y = 193 if subtotal else 36 + j * (23 if columns is PERIOD else 22)
@@ -547,14 +548,8 @@ def draw_table(p, columns, rows, elapsed, summary=None):
             ink = SUB if value is None else RED if negative else color
             label = number(value, precision, scale)
             room = right - left - 4
-            if bars and not subtotal and peak > 0 and value and value > 0:
-                x = left + 9
-                p.line(x, y, x + 29, y, color=FRAME, width=3)
-                tint = {"gph": "#bba272", "dph": "#66acb8", "xph": "#82aa9f"}[key]
-                if row.provisional:
-                    tint = {"gph": "#897855", "dph": "#487d86", "xph": "#59766f"}[key]
-                p.line(x, y, x + max(1, round(29 * min(1, value / peak))), y, color=tint, width=3)
-                room -= 38
+            if key in ("xp", "xph") and row.xp_estimated and value is not None and "<" not in label:
+                label = "≈" + label
             if key == "span" and row.gap >= 1:
                 label = "· " + label
             p.text(
@@ -624,10 +619,11 @@ class Monitor:
         self.view = SHORT
         self.data = Board()
         self.levels = Milestones()
-        self.gauge = Gauge()
+        self.bar = BarSampler()
+        self.xp_points = []
         self.shortcut = RangeShortcut(root, self.toggle_range, self.toggle_detail)
         self.feed_key = None
-        self.next_read = self.next_xp = 0
+        self.next_read = 0
         self.error = False
         self.tick()
 
@@ -712,7 +708,7 @@ class Monitor:
         if t >= self.next_read or self.feed_key != feed_key:
             self.feed_key = feed_key
             try:
-                self.data = read_board(self.path, now, feed, self.levels.read(), self.step)
+                self.data = read_board(self.path, now, feed, self.levels.read(), self.step, self.xp_points)
                 self.error = False
             except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
                 if not self.error:
@@ -730,15 +726,20 @@ class Monitor:
         if self.data.warning or self.error:
             reading["state"] = "Retrying" if self.error else self.data.warning
         draw_currency(self.currency, reading, now, live.get("id"))
-        if t >= self.next_xp:
-            self.next_xp = t + 1.7
-            pct = None
-            if live.get("focus") == "foreground" and live.get("ended") is None:
-                try:
-                    pct = sample()
-                except Exception:
-                    logging.exception("XP strip unavailable")
-            draw_xp(self.xp, self.data, self.gauge.update(self.data.level, t, pct))
+        # An already running recorder predating XP sampling can finish its
+        # session without restarting. New recorders own the only HUD reader.
+        if not self.data.recorded_bar:
+            key = None
+            if (live.get("focus") == "foreground" and live.get("ended") is None
+                    and now.timestamp() - live["seen"] <= 4 and not self.error):
+                key = live["id"], live.get("area"), self.data.level
+            try:
+                point = self.bar.poll(key, now.timestamp(), sample)
+                if point and (not self.xp_points or self.xp_points[-1][0] < point[0]):
+                    self.xp_points.append(point)
+            except Exception:
+                logging.exception("XP strip unavailable")
+        draw_xp(self.xp, self.data, self.data.progress)
 
 
 def main():
