@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+from statistics import median
 import time
 
 from archive_wire import atomic, digest, now, read, save
@@ -157,6 +158,62 @@ def synthetic(reader):
     return failed
 
 
+def _diagnosis(reader, meta, tile, issue):
+    """Triage hints for a human. Never supply a label or change a live decision."""
+    if not issue:
+        return None
+    if issue in ("unverified vacancy", "obscured"):
+        return issue
+    if issue.startswith(("abbreviated ", "decimal ", "over limit ")):
+        return "quantity format or limit"
+    # An opaque white digit cannot be present in this band. Some items have
+    # no count, so only treat a dark band as a clue, never proof of occlusion.
+    if tile[2:26, 4:26].min(axis=2).max() < 200:
+        return "possible dimming or obstruction"
+    if issue != "icon":
+        return "unreadable quantity"
+
+    import currency_tab as ct
+    import stack_marks
+
+    xy = tuple(meta["origin"])
+    if meta["source"] == "tab" and xy not in ct.FLEX:
+        return "fixed artwork or tier mismatch"
+    # Inspect both contenders without relaxing the live score or margin.
+    _, best, other = reader._rank_icons(
+        tile[20:67, 2:67], None, stack_marks.badge(tile), meta["source"] == "bag"
+    )
+    if best >= 0.89 and best - other < 0.018:
+        return "ambiguous identity"
+    if best >= 0.89:
+        return "unconfirmed tier or identity"
+    return "unmatched artwork or obstruction"
+
+
+def _metrics(cases, rows):
+    """Use only hand-checked regression labels for decision quality."""
+    checked = [c for c in cases if c["role"] == "regression"]
+    clear = [c for c in checked if c["value"] is not None]
+    blocked = [c for c in checked if c["value"] is None]
+    unsafe = [c for c in checked if c["result"] == "unsafe"]
+    # An ignored slot and a returned zero both risk loss, but are distinct.
+    timings = sorted(r["ms"] for r in rows)
+    return dict(
+        clear_cases=len(clear),
+        exact=sum(c["result"] == "pass" for c in clear),
+        unnecessary_holds=sum(c["result"] == "held" for c in clear),
+        must_hold=len(blocked),
+        correctly_held=sum(c["result"] == "pass" for c in blocked),
+        false_acceptances=sum(c["actual"][1] is not None for c in unsafe),
+        unsafe_omissions=sum(c["actual"][1] is None for c in unsafe),
+        replay_slot_ms={
+            "samples": len(timings),
+            "median": round(median(timings), 3) if timings else None,
+            "p95": timings[(95 * len(timings) - 1) // 100] if timings else None,
+        },
+    )
+
+
 def _compare(reader, path):
     raw, meta, tile = _load(path)
     start = time.perf_counter()
@@ -179,6 +236,7 @@ def _compare(reader, path):
         reader=meta.get("reader"),
         original=old,
         replay=[item, value, issue],
+        diagnosis=_diagnosis(reader, meta, tile, issue),
         result=result,
         ms=ms,
         key=fingerprint,
@@ -221,10 +279,27 @@ def _retain(folder, pins, raw, row):
 
 
 def _coverage(target, reader, cases, rows, failed):
+    import currency_tab as ct
+
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(
-        ["Label", "Synthetic pass", "Reviewed bag", "Reviewed tab", "Ring sightings"]
+        [
+            "Label",
+            "Synthetic pass",
+            "Reviewed bag",
+            "Reviewed tab",
+            "Ring sightings",
+            "Fixed empty reference",
+            "Vacancy checks",
+        ]
+    )
+    fixed = {**ct.FIXED, **ct.TIER_SLOTS}
+    empty = set(reader.empty_tiers) | set(ct.VACANCIES["fixed"])
+    checks = Counter(
+        tuple(r["origin"])
+        for r in rows
+        if r["source"] == "tab" and r["replay"][2] == "unverified vacancy"
     )
     reviewed = Counter(
         (case["item"], case["source"])
@@ -242,10 +317,12 @@ def _coverage(target, reader, cases, rows, failed):
                 reviewed[name, "bag"],
                 reviewed[name, "tab"],
                 sightings[name],
+                ("ready" if name in empty else "needed") if name in fixed else "",
+                checks[fixed[name]] if name in fixed else "",
             ]
         )
     atomic(target, output.getvalue().encode("utf-8"))
-    return len({name for name, panel in reviewed})
+    return len({name for name, panel in reviewed}), len(set(fixed) - empty)
 
 
 def refresh(profile, *, force=False):
@@ -333,7 +410,9 @@ def refresh(profile, *, force=False):
             continue
         results[name] = row
         _retain(pins, kept, raw, row)
-    verified = _coverage(dest / "coverage.csv", reader, cases, results.values(), failed)
+    verified, missing_empty = _coverage(
+        dest / "coverage.csv", reader, cases, results.values(), failed
+    )
     counts = Counter(r["result"] for r in results.values())
     problems = [c for c in cases if c["result"] != "pass"]
     issues = Counter(r["replay"][2] for r in results.values() if r["replay"][2])
@@ -343,9 +422,14 @@ def refresh(profile, *, force=False):
         catalogued=len(reader.tracked),
         synthetic=len(reader.tracked) - len(failed),
         verified=verified,
+        missing_empty_references=missing_empty,
         reviewed=len(cases),
         failures=len(problems),
         counts=dict(counts),
+        metrics=_metrics(cases, results.values()),
+        triage=dict(
+            Counter(r["diagnosis"] for r in results.values() if r["diagnosis"])
+        ),
         catalog_errors=len(errors),
         holds=dict(issues),
         retained=len(kept),

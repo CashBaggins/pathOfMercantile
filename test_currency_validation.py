@@ -1,4 +1,5 @@
 """Offline tests for bounded evidence, trusted replay and scheduler isolation."""
+import csv
 import os
 from pathlib import Path
 import tempfile
@@ -85,6 +86,9 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(report["counts"], {"disagreed": 1, "held": 2})
             self.assertEqual(report["retained"], 3)
             self.assertEqual(report["verified"], 0)
+            self.assertEqual(report["metrics"]["clear_cases"], 0)
+            self.assertEqual(report["metrics"]["replay_slot_ms"]["samples"], 3)
+            self.assertEqual(sum(report["triage"].values()), 2)
             self.assertIn("CHECK", audit.status(self.root))
             data = read(self.dest / "report.json")
             self.assertEqual(data["samples"]["0000.png"]["reader"], audit.revision())
@@ -97,12 +101,73 @@ class ReplayTests(unittest.TestCase):
             report = audit.refresh(self.root)
             self.assertEqual(report["retained"], 3)
             self.assertFalse(report["counts"])
+            self.assertIsNone(report["metrics"]["replay_slot_ms"]["p95"])
             self.assertEqual(report["retained_changes"], 1)
             self.assertIn("CHECK", audit.status(self.root))
             synthetic.assert_called_once()
             self.assertFalse((self.root / "my_currency.json").exists())
             self.assertFalse((self.live / "wealth_log.csv").exists())
             self.assertEqual(len(list((self.dest / "examples").glob("*.png"))), 3)
+
+    def test_review_quality_separates_calibration_uncertainty_and_omissions(self):
+        def case(value, actual, result, role="regression"):
+            return dict(value=value, actual=actual, result=result, role=role)
+
+        cases = [
+            case(7, ["Exalted Orb", 7, None], "pass"),
+            case(None, [None, None, "digits"], "pass"),
+            case(1, [None, None, "icon"], "held"),
+            case(15, [None, 0, None], "unsafe"),
+            case(None, ["Chaos Orb", 2, None], "unsafe"),
+            case(5, [None, None, None], "unsafe"),
+            case(0, [None, 0, None], "pass", "calibration"),
+        ]
+        metrics = audit._metrics(cases, [{"ms": v} for v in range(20, 0, -1)])
+        self.assertEqual(metrics["clear_cases"], 4)
+        self.assertEqual(metrics["exact"], 1)
+        self.assertEqual(metrics["unnecessary_holds"], 1)
+        self.assertEqual(metrics["must_hold"], 2)
+        self.assertEqual(metrics["correctly_held"], 1)
+        self.assertEqual(metrics["false_acceptances"], 2)
+        self.assertEqual(metrics["unsafe_omissions"], 1)
+        self.assertEqual(metrics["replay_slot_ms"]["p95"], 19)
+
+    def test_diagnostic_hints_distinguish_low_light_close_icons_and_missing_art(self):
+        meta = dict(source="bag", origin=ct.BAG[0])
+        tile = np.full((68, 68, 3), 141, np.uint8)
+
+        def explain(reason):
+            return audit._diagnosis(self.reader, meta, tile, reason)
+
+        self.assertIsNone(explain(None))
+        self.assertEqual(explain("digits"), "possible dimming or obstruction")
+        self.assertEqual(explain("over limit 11/10"), "quantity format or limit")
+        tile[7:23, 7:12] = 255
+        self.assertEqual(explain("digits"), "unreadable quantity")
+        with patch.object(self.reader, "_rank_icons", return_value=("A", 0.95, 0.94)):
+            self.assertEqual(explain("icon"), "ambiguous identity")
+        with patch.object(self.reader, "_rank_icons", return_value=("A", 0.47, 0.46)):
+            self.assertEqual(explain("icon"), "unmatched artwork or obstruction")
+
+    def test_vacancies_have_their_own_coverage_separate_from_positive_sightings(self):
+        target = self.root / "coverage.csv"
+        name = "Artificer's Orb"
+        failed = dict(
+            source="tab",
+            origin=ct.FIXED[name],
+            replay=[name, None, "unverified vacancy"],
+        )
+        with patch.object(ct, "VACANCIES", {"fixed": {"Divine Orb": "known"}}):
+            labels, missing = audit._coverage(target, self.reader, [], [failed], [])
+        self.assertEqual(labels, 0)
+        self.assertGreater(missing, 0)
+        with target.open(encoding="utf8") as f:
+            rows = {row["Label"]: row for row in csv.DictReader(f)}
+        self.assertEqual(rows[name]["Vacancy checks"], "1")
+        self.assertEqual(rows[name]["Fixed empty reference"], "needed")
+        self.assertEqual(rows[name]["Ring sightings"], "0")
+        self.assertEqual(rows["Divine Orb"]["Fixed empty reference"], "ready")
+        self.assertEqual(rows["Gnawed Rib"]["Fixed empty reference"], "")
 
     def test_retention_is_bounded_per_problem_and_deduplicated(self):
         pins = {}
