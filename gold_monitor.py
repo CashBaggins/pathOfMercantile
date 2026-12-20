@@ -369,25 +369,70 @@ def draw_currency(p, reading, now, session=None):
     reading_footer(p, now, reading.get("last_read"), state, color, currency=True)
 
 
-def draw_xp(p, board, pct):
+def pace_rate(rate, estimated=False):
+    """Compact hourly amounts. Keep measured zero distinct from an absent rate."""
+    if rate is None:
+        return "—"
+    amount = abs(rate)
+    for unit in ("", "K", "M", "B", "T"):
+        if amount < 999.5 or unit == "T":
+            break
+        amount /= 1000
+    digits = 1 if unit and amount < 10 else 0
+    value = number(amount, digits).removesuffix(".0") + unit
+    if rate < 0:
+        value = f"({value})"
+    return ("≈" if estimated and rate else "") + value
+
+
+def draw_pace(p, pace):
+    # The detector supplies both denominators. Neither follows the table's
+    # focus/wall toggle, and unavailable XP must not turn into a zero.
+    p.line(459, 6, 459, 25)
+    p.line(771, 6, 771, 25)
+    p.text(473, 16, "GRIND", 13, MINT, font=STRONG)
+    p.text(785, 16, "SESSION", 13, LIGHT, font=STRONG)
+    duration = "—"
+    if pace:
+        mins = pace.grind.seconds / 60
+        duration = number(mins) + "m" if mins < 999.5 else number(mins / 60) + "h"
+    share = number(pace.share * 100) + "%" if pace and pace.share is not None else "—"
+    p.text(546, 16, duration, 17, LIGHT, "e", DEMI, fit=35)
+    p.text(586, 16, share, 16, MINS, "e", FONT, fit=38)
+    for kind, gold_x, xp_x in (("grind", 636, 727), ("session", 885, 962)):
+        rates = getattr(pace, kind, None)
+        gold = pace_rate(rates.gph) if rates else "—"
+        xp = "—"
+        if rates:
+            estimated = pace.xp_estimated or (kind == "grind" and pace.mixed_xp != 0)
+            xp = pace_rate(rates.xph, estimated)
+        p.text(gold_x, 16, gold, 17, GOLD, "e", DEMI, fit=46)
+        p.text(gold_x + 5, 16, "GPH", 13, GOLD, font=STRONG)
+        p.text(xp_x, 16, xp, 17, LIGHT, "e", DEMI, fit=xp_x - gold_x - 34)
+    p.text(732, 16, "XPH", 13, MINS, font=STRONG)
+    p.text(995, 16, "XPH", 13, MINS, "e", STRONG)
+
+
+def draw_xp(p, board, pct, *, error=False):
     p.clear()
     level = board.level
     p.text(13, 16, "LV", 13, HRS, font=STRONG)
     p.text(32, 16, str(level or "—"), 17, LIGHT, font=DEMI)
-    segments(p, 62, 10, p.w - 222, pct / 100 if pct is not None else None, "#98c8b8")
+    segments(p, 62, 10, 236, pct / 100 if pct is not None else None, "#98c8b8")
+    draw_pace(p, None if error else getattr(board, "pace", None))
     if pct is None:
         away = (board.live or {}).get("focus") == "background"
-        p.text(p.w - 13, 16, "XP  ·  Away" if away else "Waiting for XP bar", 15, SUB, "e", LABEL)
+        p.text(445, 16, "XP  ·  Away" if away else "Waiting for XP bar", 15, SUB, "e", LABEL, fit=143)
         return
-    p.text(p.w - 98, 16, f"≈ {pct:.0f}%", 17, LIGHT, "e", DEMI)
-    p.text(p.w - 87, 16, "ETA", 13, SUB, font=STRONG)
+    p.text(360, 16, f"≈ {pct:.0f}%", 17, LIGHT, "e", DEMI, fit=59)
+    p.text(371, 16, "ETA", 13, SUB, font=STRONG)
     # The session can have a measured pace before the first level-up.
     rate = board.periods.get("Session", Row("")).rates()[2]
     eta = "—"
     if level and level < 100 and rate and rate > 0 and pct < 100:
         minutes_left = (XP[level + 1] - XP[level]) * (1 - pct / 100) * 60 / rate
         eta = number(minutes_left) + " min"
-    p.text(p.w - 13, 16, eta, 16, LIGHT, "e", DEMI, fit=50)
+    p.text(445, 16, eta, 16, LIGHT, "e", DEMI, fit=50)
 
 
 def draw_activity(p, board, elapsed):
@@ -412,10 +457,17 @@ def draw_activity(p, board, elapsed):
         p.text(879, 19, "WALL", 12, AMBER, "center", STRONG)
 
 
-def draw_statement(p, s):
+def draw_statement(p, s, pace=None, *, error=False):
     p.clear()
     values = minutes(s)
     p.text(13, 13, "SESSION", 13, LIGHT, font=STRONG)
+    activity = "retrying" if error else pace.activity if pace else "waiting"
+    if activity in ("retrying", "stale", "uncertain", "unobserved", "waiting"):
+        color = AMBER
+    else:
+        color = MINT if pace and pace.grinding else SUB
+    p.c.create_oval(87, 10, 93, 16, fill=color, outline=color)
+    p.text(100, 13, activity.upper(), 13, color, font=STRONG, fit=90, limit=90)
     p.text(p.w - 13, 13, "MINS", 13, MINS, "e", STRONG)
     p.line(13, 25, p.w - 13, 25)
     entries = [
@@ -716,7 +768,7 @@ class Monitor:
                 self.error = True
             self.next_read = t + 2.5
             session = self.data.periods.get("Session", Row(""))
-            draw_statement(self.statement, session)
+            draw_statement(self.statement, session, getattr(self.data, "pace", None), error=self.error)
             draw_activity(self.activity, self.data, self.elapsed)
             draw_detail(self.detail, self.data, self.intervals, self.elapsed)
             draw_periods(self.performance, self.data, self.elapsed, self.view)
@@ -739,7 +791,7 @@ class Monitor:
                     self.xp_points.append(point)
             except Exception:
                 logging.exception("XP strip unavailable")
-        draw_xp(self.xp, self.data, self.data.progress)
+        draw_xp(self.xp, self.data, self.data.progress, error=self.error)
 
 
 def main():
