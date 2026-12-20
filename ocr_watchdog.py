@@ -328,6 +328,10 @@ def process_screenshot_job(png_path, extractor, *, validate=None):
                 if table.exists():
                     shutil.copyfile(table, tmp)
                 transform_and_save_data(data, png_path.name, meta, tmp)
+    except PermissionError:
+        # A sharing violation isn't a bad image. The next poll checks whether
+        # the CSV already contains this lot before trying to append anything.
+        raise
     except Exception as error:
         print(f"[FAILED] {lot}: {error}", flush=True)
         archive(files, root / "failed")
@@ -409,32 +413,54 @@ def run_service(queue):
     # loses readiness even if the pulse thread itself is still scheduled.
     stop = threading.Event()
     progress = time.monotonic()
+    blocked = False
+    publishing = threading.Lock()
 
-    def publish(ready):
-        protocol.write(queue.folder / "ocr_status.json",
-                       dict(version=protocol.PROTOCOL, league=queue.league, at=time.time(),
-                            service=queue.service, ready=ready))
+    def publish():
+        with publishing:
+            ready = not (blocked or stop.is_set()) and time.monotonic() - progress < protocol.CAPTURE_TIMEOUT
+            try:
+                protocol.write(queue.folder / "ocr_status.json",
+                               dict(version=protocol.PROTOCOL, league=queue.league, at=time.time(),
+                                    service=queue.service, ready=ready))
+            except OSError as error:
+                print(f"[HEARTBEAT] {error}", flush=True)
 
     def pulse():
         while not stop.wait(2):
-            try:
-                publish(time.monotonic() - progress < protocol.CAPTURE_TIMEOUT)
-            except OSError as error:
-                print(f"[HEARTBEAT] {error}", flush=True)
+            publish()
 
     worker = threading.Thread(target=pulse, daemon=True)
     worker.start()
     try:
-        publish(True)
+        publish()
         print("--- SERVICE RUNNING (v8) | Ctrl+C to stop ---", flush=True)
+        failures = 0
         while True:
-            queue.poll()
+            try:
+                queue.poll()
+            except PermissionError as exc:
+                # Windows can deny a read during an atomic replace over SMB.
+                # Re-list the queue rather than reusing a stale capture state.
+                failures += 1
+                if failures == 3:
+                    blocked = True
+                    publish()
+                if failures in (1, 3) or failures % 15 == 0:
+                    print(f"[RETRY] Check file access. Retrying automatically: {exc}", flush=True)
+                time.sleep(.15 if failures < 3 else 2)
+                continue
             progress = time.monotonic()
+            if failures:
+                failures = 0
+                blocked = False
+                publish()
+                print("[RECOVERY] Queue accessible again.", flush=True)
             time.sleep(0.5)
     finally:
         stop.set()
         worker.join()
-        publish(False)
+        publish()
 
 
 if __name__ == "__main__":

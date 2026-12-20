@@ -157,6 +157,45 @@ class ScanTest(unittest.TestCase):
         png.write_bytes(b"original")
         return png
 
+    def test_sharing_violation_after_last_image_preserves_service_and_finishes_once(self):
+        with self.capture():
+            self.image(0)
+            self.image(1)
+            self.queue.poll()
+        before = self.csv.read_bytes()
+        read = protocol.read
+        attempts = []
+
+        def locked(path, *args):
+            if path.name == "run_state.json":
+                attempts.append(read(self.pulse)["ready"])
+                if len(attempts) <= 3:
+                    raise PermissionError(13, "Sharing violation", str(path))
+                if len(attempts) == 5:
+                    raise KeyboardInterrupt()
+            return read(path, *args)
+
+        with (patch.object(protocol, "read", side_effect=locked),
+              patch.object(ocr.time, "sleep"), self.assertRaises(KeyboardInterrupt)):
+            ocr.run_service(self.queue)
+        self.assertEqual(attempts, [True, True, True, False, True])
+        self.assertFalse(read(self.pulse)["ready"])
+        self.assertEqual(read(self.signal)["status"], "complete")
+        self.assertEqual(read(self.signal)["processed"], 2)
+        self.assertEqual(self.csv.read_bytes(), before)
+        self.assertEqual(self.reader.read.call_count, 2)
+
+    def test_locked_sidecar_is_retried_in_place(self):
+        with self.capture():
+            png = self.image(0)
+            with patch.object(protocol, "read", side_effect=PermissionError()):
+                with self.assertRaises(PermissionError):
+                    ocr.process_screenshot_job(png, self.reader)
+            self.assertTrue(png.exists())
+            self.assertTrue(png.with_suffix(".json").exists())
+            self.queue.poll()
+            self.assertEqual(self.reader.read.call_count, 1)
+
     def test_missing_service_stops_before_game_input(self):
         import ascan
         import ascan_settings
