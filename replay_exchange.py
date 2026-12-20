@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import arbitrage_opportunity as arb
+import scan_planner
 import wealth
 from ascan_settings import PRESETS, PROFILE, ROOT, read_json, expected_pairs, verify_league
 from exchange_digits import DigitReader
@@ -26,7 +27,14 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
     saved = baseline / "trade_config.json"
     template = profile / PRESETS[preset or "starter"]
     inputs = baseline if saved.exists() else profile
-    config = read_json(saved if saved.exists() else template)
+    session = read_json(captures[0].with_suffix(".json")).get("session")
+    if not saved.exists() and not preset and scan_planner.planned(session):
+        # Custom baskets may not have a named preset. Never infer missing
+        # books from the set of files that happened to survive.
+        plan = scan_planner.snapshot(profile, session, scan_id)
+        config = scan_planner.effective(plan, plan["baseline"])
+    else:
+        config = read_json(saved if saved.exists() else template)
     checklist = expected_pairs(config)
     if saved.exists() and preset:
         requested = read_json(template)
@@ -44,6 +52,8 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
         meta = read_json(image.with_suffix(".json"))
         if meta["scan_id"] != scan_id or meta["league"] != league or image.stem != meta["lot_id"]:
             raise ValueError(f"Wrong scan, league or lot for {image}")
+        if meta.get("session") != session:
+            raise ValueError("Mixed scanner sessions in replay")
         captured.add((meta["currency_have"], meta["currency_want"]))
     if captured != checklist or len(captures) != len(checklist):
         raise ValueError("Captures do not match the checklist. Check the source and --preset.")
@@ -59,7 +69,7 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
             raise ValueError(f"Conflicting saved replay input {destination}")
     checklist_path = folder / "trade_config.json"
     if not checklist_path.exists():
-        shutil.copyfile(template, checklist_path)
+        checklist_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     if read_json(checklist_path) != config:
         raise ValueError(f"Conflicting saved replay preset at {checklist_path}")
     reader = DigitReader()

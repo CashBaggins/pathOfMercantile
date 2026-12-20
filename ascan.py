@@ -180,7 +180,8 @@ def check_live(profile=PROFILE, shared=SHARED):
         raise ValueError("Invalid scan timing")
     print(f"{config['league']} | Day {clock['league_day']} | {shared.resolve()}")
     print("Staged OCR files match desktop.")
-    print(f"{len(pairs)} pairs | {trade['number_of_cycles']} cycle(s)")
+    print(f"Shared checklist: {len(pairs)} pairs | {trade['number_of_cycles']} cycle(s)")
+    print("Arbitrage Alert shows the next manual scan. Each request uses one cycle and the shared limits.")
     if limits := trade.get("trade_limits"):
         print(f"Fee ceiling {limits['max_gold']:,} gold | Up to {limits['max_divines']} Divine from wallet")
     for base, target in sorted(pairs):
@@ -208,7 +209,7 @@ def live():
     (PROFILE / "live").mkdir(exist_ok=True)
     # Redirected Windows logs otherwise inherit the ANSI code page, which
     # cannot print the route arrows and can abort analysis after capture.
-    env = dict(os.environ, POM_PROFILE=str(PROFILE), POM_SHARED=str(SHARED), POM_SESSION=uuid4().hex,
+    env = dict(os.environ, POM_PROFILE=str(PROFILE), POM_SHARED=str(SHARED), POM_SESSION="desk-"+uuid4().hex,
                PYTHONIOENCODING="utf-8:backslashreplace", PYTHONUNBUFFERED="1")
     root = PROFILE.parents[1]
     env["POM_ASCAN_STOP"] = "Local\\PathOfMercantileScan-" + env["POM_SESSION"]

@@ -24,6 +24,8 @@ from PIL import Image, ImageTk
 import wealth
 import trade_log
 import alert_panel
+import scan_desk
+import scan_planner
 import wallet_panel
 from currency_status import CurrencyFeed
 from ascan_settings import get_settings, read_json, matches_run
@@ -61,7 +63,7 @@ LINE_SPACING = 18
 
 # Main overlay window dimensions
 WINDOW_WIDTH = wallet_panel.WIDTH
-WINDOW_HEIGHT = 300
+WINDOW_HEIGHT = scan_desk.HEIGHT + 56 if scan_planner.planned(SETTINGS.session) else 300
 
 
 def overlay_work_area(screens):
@@ -152,6 +154,8 @@ class ArbitrageOverlay(tk.Toplevel):
         self.saved_trade = None
         self.current_alert_data = None
         self.alert_record = {}
+        self.desk = scan_desk.Desk() if scan_planner.planned(SETTINGS.session) else None
+        self.desk_hits = []
 
         # --- Window Configuration ---
         self.overrideredirect(False)
@@ -172,15 +176,20 @@ class ArbitrageOverlay(tk.Toplevel):
         )
         self.display_font = tkFont.Font(family=FONT_FAMILY, size=FONT_SIZE)
         self.canvas.bind("<Configure>", lambda event: self.update_display())
+        if self.desk:
+            self.resizable(False, False)
+            self.canvas.bind("<Button-1>", self.choose_market)
+            self.canvas.bind("<Motion>", lambda e: self.canvas.configure(
+                cursor="hand2" if self.desk_target(e) is not None else ""))
 
-        button_frame = tk.Frame(main_frame, bg=BACKGROUND_COLOR, height=WINDOW_HEIGHT-alert_panel.HEIGHT)
+        button_frame = tk.Frame(main_frame, bg=BACKGROUND_COLOR, height=56)
         button_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=24)
         button_frame.pack_propagate(False)
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         def action(label, command):
             return tk.Button(button_frame, text=label, command=command, relief="flat", borderwidth=0,
-                             padx=15, pady=6, font=("Segoe UI", -15, "bold"), cursor="hand2",
+                             padx=10 if self.desk else 15, pady=6, font=("Segoe UI", -15, "bold"), cursor="hand2",
                              bg=wallet_panel.RULE, fg=TEXT_COLOR,
                              activebackground=wallet_panel.GOLD, activeforeground=BACKGROUND_COLOR)
 
@@ -189,6 +198,11 @@ class ArbitrageOverlay(tk.Toplevel):
         if SETTINGS.profile:
             self.history_button = action("Trade history", lambda: self.open_trades(self.saved_trade))
             self.history_button.pack(side=tk.LEFT)
+        if self.desk:
+            self.markets_button = action("Markets", lambda: self.desk_action("markets"))
+            self.markets_button.pack(side=tk.LEFT, padx=(8, 0))
+            self.mode_button = action("Discovery", lambda: self.desk_action(
+                "discover" if self.desk.choice is not None else 0))
         self.dismiss_button = action("Skip trade", self.on_dismiss)
 
         self.scan_process = None
@@ -200,6 +214,27 @@ class ArbitrageOverlay(tk.Toplevel):
 
         # --- Start Polling ---
         self.update_loop()
+
+    def desk_target(self, event):
+        for (l, t, r, b), target in self.desk_hits:
+            if l <= event.x <= r and t <= event.y <= b:
+                return target
+
+    def choose_market(self, event):
+        target = self.desk_target(event)
+        if target is not None:
+            self.desk_action(target)
+
+    def desk_action(self, target):
+        self.desk.action(target)
+        self.update_actions()
+        self.update_display()
+
+    def sync_desk(self):
+        self.desk.poll(PROFILE, BASE_SHARED_DIR, self.alert_record, self.saved_trade,
+                       self.dismissed_timestamp, self.scan_process is not None)
+        self.update_actions()
+        self.update_display()
 
     def request_quit(self, close):
         """Guard the shortcut adjacent to Scan without opening a focus-stealing dialog."""
@@ -228,9 +263,21 @@ class ArbitrageOverlay(tk.Toplevel):
                 "Confirm Scan", "Start a new market scan?", parent=self):
             return
         try:
-            self.scan_process = subprocess.Popen([sys.executable, str(GAME_SCANNER_SCRIPT)])
+            options = {}
+            if isinstance(self.desk, scan_desk.Desk):
+                request = self.desk.start()
+                if request is None:
+                    self.scan_status.config(text="Finish selection" if self.desk.edit is not None
+                                            else "Waiting for readiness")
+                    return
+                options["env"] = dict(os.environ, POM_SCAN_REQUEST=json.dumps(request))
+                self.update_actions()
+                self.update_display()
+            self.scan_process = subprocess.Popen([sys.executable, str(GAME_SCANNER_SCRIPT)], **options)
         except OSError as error:
             self.scan_status.config(text="Launch failed. Check the log.")
+            if self.desk:
+                self.desk.warn("Launch failed. Check the desktop log.")
             print(f"Failed to launch scan: {error}", flush=True)
             return
         print("Capture requested. Keep Path of Exile 2 focused.", flush=True)
@@ -248,7 +295,10 @@ class ArbitrageOverlay(tk.Toplevel):
                   protocol.Offline.exit_code: protocol.OFFLINE,
                   protocol.Pending.exit_code: protocol.PENDING,
                   protocol.EXIT_PREFLIGHT: "Check share and staged code. Run ascan --check."}
-        self.scan_status.config(text=status.get(code, "Capture stopped. Check the log."))
+        message = status.get(code, "Capture stopped. Check focus and desktop log.")
+        self.scan_status.config(text=message)
+        if code and self.desk:
+            self.desk.warn(message)
         print(f"Capture exited with code {code}.", flush=True)
 
     def update_actions(self):
@@ -256,6 +306,19 @@ class ArbitrageOverlay(tk.Toplevel):
         self.log_trade_button.pack_forget()
         self.dismiss_button.pack_forget()
         saved = self.saved_trade
+        if self.desk:
+            self.mode_button.pack_forget()
+            editing = self.desk.edit is not None
+            self.markets_button.config(state=tk.DISABLED if editing or self.desk.progress else tk.NORMAL)
+            if self.scan_process is None and not self.quit_until:
+                self.scan_status.config(text="Finish selection" if editing else
+                                        "Waiting for result" if self.desk.progress else
+                                        "Scan unavailable" if self.desk.block else "Ctrl+Shift+F8 to scan")
+            if editing or self.desk.progress:
+                return
+            if self.desk.ideas:
+                self.mode_button.config(text="Discovery" if self.desk.choice is not None else "Refresh")
+                self.mode_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
         if SETTINGS.profile:
             label = "Trade history"
             if saved and not self.dismissed_timestamp:
@@ -274,8 +337,12 @@ class ArbitrageOverlay(tk.Toplevel):
         self.dismiss_button.pack(side=tk.RIGHT, before=self.scan_status)
 
     def update_loop(self):
-        self.read_alert_file_and_update()
-        self.after(POLL_INTERVAL_MS, self.update_loop)
+        try:
+            self.read_alert_file_and_update()
+            if self.desk:
+                self.sync_desk()
+        finally:
+            self.after(POLL_INTERVAL_MS, self.update_loop)
 
     def read_alert_file_and_update(self):
         try:
@@ -316,11 +383,16 @@ class ArbitrageOverlay(tk.Toplevel):
             self.log_trade_button.config(state=tk.NORMAL if self.current_alert_data else tk.DISABLED)
             self.update_actions()
             self.update_display()
-        elif self.current_alert_data and record.get("oldest_utc"):
+        elif not self.desk and self.current_alert_data and record.get("oldest_utc"):
             self.update_display()
 
     def update_display(self):
         self.canvas.delete("all")
+        if self.desk:
+            panel, self.desk_hits = scan_desk.render(self.desk)
+            self.alert_photo = ImageTk.PhotoImage(panel, master=self.canvas)
+            self.canvas.create_image(0, 0, image=self.alert_photo, anchor="nw")
+            return
         scan_id_text = f" (Scan {self.alert_record['scan_id']})" if "scan_id" in self.alert_record else ""
 
         if self.dismissed_timestamp and self.saved_trade:
@@ -397,6 +469,9 @@ class ArbitrageOverlay(tk.Toplevel):
             print("Alert dismissed.", flush=True)
             self.dismissed_timestamp = self.last_alert_timestamp
         self.current_alert_data = None
+        if self.desk:
+            self.sync_desk()
+            return
         self.update_actions()
         self.update_display()
 
@@ -471,6 +546,9 @@ class ArbitrageOverlay(tk.Toplevel):
             self.dismissed_timestamp = None
         self.saved_trade = row
         self.current_alert_data = None
+        if self.desk:
+            self.sync_desk()
+            return
         self.update_actions()
         self.update_display()
 

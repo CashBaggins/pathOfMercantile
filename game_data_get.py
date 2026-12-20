@@ -1,4 +1,5 @@
 import scan_protocol as protocol
+import scan_planner
 import sys
 import os
 import json
@@ -92,6 +93,10 @@ if __name__ == '__main__':
     try:
         with open(CONFIG_FILE, 'r') as f:
             config = json.load(f)
+        if SETTINGS.profile and scan_planner.planned(SETTINGS.session):
+            # Only the displayed, explicitly triggered plan may drive this child.
+            request = json.loads(os.environ["POM_SCAN_REQUEST"])
+            config = scan_planner.effective(request, config)
         TRADE_SESSIONS = config['trade_sessions']
         CYCLE_WAIT_SECONDS = config['cycle_wait_seconds']
         NUMBER_OF_CYCLES = config['number_of_cycles']
@@ -101,6 +106,9 @@ if __name__ == '__main__':
     except KeyError as e:
         print(f"[FATAL] The configuration file is missing a required key: {e}. Aborting.")
         sys.exit(1)
+    except (ValueError, TypeError, IndexError) as error:
+        print(f"Invalid scan plan: {error}")
+        sys.exit(protocol.EXIT_PREFLIGHT)
 
     if SETTINGS.profile:
         print("Focus Path of Exile 2 within 15 seconds. Waiting for the game...")
@@ -123,11 +131,17 @@ if __name__ == '__main__':
         print(f"\n{'='*60}\n--- STARTING CYCLE {cycle_num + 1}/{NUMBER_OF_CYCLES} | SCAN ID: {current_scan_id} ---\n{'='*60}")
         if SETTINGS.profile:
             try:
+                if scan_planner.planned(SETTINGS.session):
+                    config = scan_planner.bind(SETTINGS.profile, SHARED, SETTINGS.session,
+                                               current_scan_id, request)
                 with protocol.capture(SHARED, current_scan_id, SETTINGS.session, config, league):
-                    capture_cycle(current_scan_id, TRADE_SESSIONS)
+                    capture_cycle(current_scan_id, config["trade_sessions"])
             except (protocol.Offline, protocol.Pending) as exc:
                 print(f"Scan stopped: {exc}")
                 sys.exit(exc.exit_code)
+            except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
+                print(f"Scan stopped: {exc}")
+                sys.exit(protocol.EXIT_PREFLIGHT)
         else:
             protocol.write(SHARED / "run_state.json", {"last_scan_id": current_scan_id})
             capture_cycle(current_scan_id, TRADE_SESSIONS)

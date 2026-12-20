@@ -1,6 +1,7 @@
 import pandas as pd
 import wealth
 import scan_protocol as protocol
+import scan_planner
 import trade_gold
 from ascan_settings import get_settings, read_json, verify_league, expected_pairs, matches_run
 import math
@@ -526,6 +527,13 @@ def check_captures(rows, scan_id, shared, league, *, session=None):
 
 def publish_alert(record):
     protocol.write(ARBITRAGE_ALERT_FILE, record)
+    if record.get("plan"):
+        # Desktop evidence only. A subsequent capture replaces the shared alert.
+        try:
+            saved = scan_planner.path(PROFILE, record["session"], record["scan_id"])
+            protocol.write(saved.with_suffix(".result.json"), record)
+        except OSError as error:
+            print(f" [WARN] Could not save scan comparison: {error}")
 
 
 def reject_scan(scan_id, reason):
@@ -534,11 +542,10 @@ def reject_scan(scan_id, reason):
                        profitable=False, best_loop=None, problem=str(reason)))
 
 
-def verify_live(state, checklist, league, oldest):
+def verify_live(state, checklist, league, oldest, request=None):
     if read_json(SHARED / "run_state.json") != state:
         raise ValueError("Scan superseded.")
-    current_config = read_json(SHARED / "trade_config.json")
-    if current_config != checklist:
+    if scan_planner.resolve(PROFILE, SHARED, state) != (checklist, request):
         raise ValueError("Checklist changed during analysis. Run a new scan.")
     protocol.verify_result(SHARED, state, checklist, league)
     first = datetime.fromisoformat(oldest).timestamp()
@@ -560,6 +567,7 @@ def run_analysis(scan_id, *, replay_limits=None):
     print("\n[PHASE 1: LOAD & PREPARE DATA]")
     oldest = None
     limits = replay_limits
+    request = None
     if SETTINGS.profile:
         league = verify_league(PROFILE, SHARED)["league"]
         state = read_json(SHARED / "run_state.json")
@@ -567,13 +575,13 @@ def run_analysis(scan_id, *, replay_limits=None):
             print(" [SKIP] Completion belongs to a previous run or a superseded scan.")
             return
         try:
-            checklist = read_json(SHARED / "trade_config.json")
+            checklist, request = scan_planner.resolve(PROFILE, SHARED, state)
             protocol.verify_result(SHARED, state, checklist, league)
             df, oldest = validated_books(load_and_filter_data(DATA_FILE, scan_id), expected_pairs(checklist))
             limits = checklist.get("trade_limits")
             check_captures(df, scan_id, SHARED, league, session=SETTINGS.session)
-            verify_live(state, checklist, league, oldest)
-        except (ValueError, KeyError, TypeError, AttributeError, OSError, ImportError) as error:
+            verify_live(state, checklist, league, oldest, request)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, ImportError) as error:
             return reject_scan(scan_id, error)
     else:
         df = load_and_filter_data(DATA_FILE, scan_id)
@@ -836,13 +844,15 @@ def run_analysis(scan_id, *, replay_limits=None):
     # Simulation can outlive the quote or a recorder checkpoint.
     if SETTINGS.profile:
         try:
-            verify_live(state, checklist, league, oldest)
+            verify_live(state, checklist, league, oldest, request)
+            if request and (not starting_investments or read_json(MY_CURRENCY_FILE) != starting_investments):
+                raise ValueError("Wallet changed during analysis. Check balances and rescan.")
             if limits:
                 latest = trade_gold.confirmed(PROFILE, state["started"])
                 if latest["session"] != gold["session"] or min(limits["max_gold"], latest["balance"]) != gold_cap:
                     raise ValueError("Available gold changed during analysis. Rescan.")
                 gold = latest
-        except (ValueError, OSError, KeyError, TypeError) as error:
+        except (ValueError, OSError, KeyError, TypeError, IndexError) as error:
             return reject_scan(scan_id, error)
 
     # --- 5. Report & Save Results ---
@@ -850,10 +860,12 @@ def run_analysis(scan_id, *, replay_limits=None):
     print("[PHASE 4: FINAL RESULTS & REPORTING]")
     print(f" [INFO] Arbitrage Scan Complete. Found {len(ranked_loops)} modeled profitable starts.")
     
-    best_loop_data = None
-    if ranked_loops:
-        ranked_loops.sort(key=lambda x: x['efficiency'], reverse=True)
-        best_loop_data = ranked_loops[0]
+    ranked_loops.sort(key=lambda x: x['efficiency'], reverse=True)
+    best_loop_data = ranked_loops[0] if ranked_loops else None
+    if request:
+        best_loop_data, plan = scan_planner.decision(request, ranked_loops)
+
+    if best_loop_data:
 
         print("\n" + "!"*30 + " BEST LOOP FOUND " + "!"*30)
         print(f"  Path:         {best_loop_data['path_string']}")
@@ -881,6 +893,8 @@ def run_analysis(scan_id, *, replay_limits=None):
         ]
         append_to_csv(OPPORTUNITY_LOG_FILE, log_header, log_row)
 
+    elif ranked_loops:
+        print("[DISCOVERY] Candidates only. Manually refresh a route before trading.")
     else:
         print("\n" + "-"*30 + " NO PROFITABLE LOOPS FOUND " + "-"*30 + "\n")
 
@@ -893,6 +907,8 @@ def run_analysis(scan_id, *, replay_limits=None):
 
     if SETTINGS.profile:
         alert_data.update(session=SETTINGS.session, oldest_utc=oldest)
+        if request:
+            alert_data["plan"] = plan
         if limits:
             alert_data.update(trade_limits=limits, gold_cap=gold_cap, gold_read=gold, over_budget=over_budget)
         if best_loop_data:
