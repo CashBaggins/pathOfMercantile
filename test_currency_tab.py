@@ -418,6 +418,79 @@ class CurrencyTabTests(unittest.TestCase):
                     tile[ink != 0] = 255
                     self.assertEqual(self.reader.count(tile, name), n, (name, n, gap, stroke))
 
+    def test_panel_artwork_under_other_counts(self):
+        import cv2
+        # Exercise every reviewed alignment, including joined and raised
+        # digits, without saving any player's frames or wallet in the suite.
+        for (panel, name), variants in self.reader.panel_art.items():
+            for art in variants:
+                for n in range(1, 101):
+                    for gap, stroke in ((0, 1), (2, 1), (3, 2)):
+                        tile = np.full((68,68,3), 28, np.uint8)
+                        tile[:28,65-art.tail.shape[1]:65] = art.tail
+                        ink = np.zeros(tile.shape[:2], np.uint8)
+                        left = 8
+                        for digit in str(n):
+                            glyph = self.reader.digits[digit]
+                            h, w = glyph.shape
+                            top = (3 if panel == "bag" else 7) + (16-h)//2
+                            ink[top:top+h, left:left+w] = glyph
+                            left += w + gap
+                        tile[cv2.dilate(ink, np.ones((2*stroke+1,)*2, np.uint8)) != 0] = 0
+                        tile[ink != 0] = 255
+                        self.assertEqual(self.reader.count(tile, name, panel=panel), n,
+                                         (panel, name, n, gap, stroke))
+
+    def test_bauble_glints_require_correct_panel_and_intact_suffix(self):
+        import cv2
+        name = "Glassblower's Bauble"
+        for panel, left, top in (("tab", 8, 7), ("bag", 7, 3)):
+            art = self.reader.panel_art[panel, name][0]
+            tile = np.full((68,68,3), 28, np.uint8)
+            tile[:28,65-art.tail.shape[1]:65] = art.tail
+            ink = np.zeros(tile.shape[:2], np.uint8)
+            ink[top+2:top+15,left:left+5] = self.reader.digits["1"]
+            x = left + 8
+            ink[top:top+16,x:x+10] = self.reader.digits["6"]
+            tile[cv2.dilate(ink, np.ones((3,3), np.uint8)) != 0] = 0
+            tile[ink != 0] = 255
+            for (col, row), patch in art.leading.items():
+                h, w = patch.shape[:2]
+                tile[row:row+h,col-3:col-3+w] = patch
+            def read(frame):
+                return self.reader.count(frame, name, panel=panel)
+
+            self.assertEqual(read(tile), 16)
+            self.assertIsNone(self.reader.count(tile, name, panel="bag" if panel == "tab" else "tab"))
+            self.assertIsNone(self.reader.count(tile, A, panel=panel))
+            damaged = tile.copy()
+            row, col = (13, 4) if panel == "tab" else (2, 60)
+            damaged[row,col,0] ^= 1
+            self.assertIsNone(read(damaged))
+            for cut in range(1, 10):
+                damaged = tile.copy()
+                damaged[top:top+16,x:x+cut] = 28
+                self.assertIsNone(read(damaged), (panel, cut))
+            damaged = tile.copy()
+            damaged[8:19,28:32] = 255
+            self.assertIsNone(read(damaged))
+
+    def test_panel_art_rejects_ambiguous_reference_and_unexplained_gap(self):
+        variants = self.reader.panel_art["bag", E]
+        tail = variants[0].tail
+        x, y = BAG[0]
+        self.stack((x, y), E, 2)
+        tile = self.frame[y:y+68,x:x+68]
+        tile[:28,65-tail.shape[1]:65] = tail
+        self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), {E: 2})
+        variants.append(variants[0])
+        self.assertIsNone(self.reader.read_bag(crop(self.frame, PACK)))
+        variants.pop()
+        # One changed pixel between digit and anchor is too small to form
+        # a glyph. A clean right edge alone cannot clear this discrepancy.
+        tile[9,20,0] ^= 1
+        self.assertIsNone(self.reader.read_bag(crop(self.frame, PACK)))
+
     def test_both_panels_split_stacks_flex_and_empty_slots(self):
         self.stack(BAG[0], E, 2)
         self.stack(BAG[19], E, 11)

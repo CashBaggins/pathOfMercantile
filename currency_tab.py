@@ -24,6 +24,7 @@ from ascan_settings import read_json
 SAMPLES = Path(__file__).with_name("currency_stack_samples.npz")
 EXTRAS = SAMPLES.with_name("currency_extra_samples.npz")
 BAG_EXCLUSIONS = SAMPLES.with_name("bag_exclusions.npz")
+PANEL_ART = SAMPLES.with_name("currency_panel_art.npz")
 # Upper left of a 68 px square, in game client coordinates. Never identify a
 # flexible slot or a bag item by its position.
 FIXED = {
@@ -172,6 +173,50 @@ class Reading:
                             if key in saved or self.stash[key] or self.bag[key]}}
 
 
+@dataclass
+class StackArt:
+    """Bare strips and optional isolated highlights for one native icon alignment."""
+    tail: np.ndarray
+    leading: dict
+
+    def aligned(self, tile, end):
+        # Match the exposed right edge independently of suspect ink. A long
+        # count may cover the first few columns of this anchor with its shadow.
+        width = min(24, self.tail.shape[1], 65 - end - 2)
+        return width >= 12 and np.array_equal(tile[:28, 65-width:65], self.tail[:, -width:])
+
+    def clear_after(self, tile, end):
+        # Covering the beginning of a trailing digit can remove its component
+        # entirely. Verify exposed art beyond the last proven digit's shadow.
+        start = 65 - self.tail.shape[1]
+        clear = max(start, end + 2)
+        return np.array_equal(tile[:28, clear:65], self.tail[:, clear-start:])
+
+    def leading_match(self, tile, x, y, glyph, first):
+        # A reflection can protrude from under the first digit. Require its
+        # full bounding box and three adjacent columns of untouched artwork.
+        ref = self.leading.get((x, y))
+        h, w = glyph.shape
+        return (ref is not None and x < first < x + w
+                and np.array_equal(tile[y:y+h, x-3:x+w], ref))
+
+
+def panel_art(path=PANEL_ART):
+    """Read reviewed, count-free patches. A panel can have several pixel alignments."""
+    variants = {}
+    with np.load(path, allow_pickle=False) as refs:
+        for key in refs:
+            panel, name, variant, region = key.split(":")
+            parts = variants.setdefault((panel, name, variant), {})
+            parts[region] = refs[key]
+    result = {}
+    for (panel, name, _), parts in variants.items():
+        tail = parts.pop("tail")
+        leading = {tuple(map(int, xy.split(","))): patch for xy, patch in parts.items()}
+        result.setdefault((panel, name), []).append(StackArt(tail, leading))
+    return result
+
+
 class Reader:
     def __init__(self, path=SAMPLES, extras=EXTRAS):
         with np.load(path, allow_pickle=False) as inputs:
@@ -192,6 +237,8 @@ class Reader:
             ]
         self._matches = {}
         self._excluded = {}
+        self.panel_art = panel_art()
+        self.base_art = {name: StackArt(tail, {}) for name, tail in self.backgrounds.items()}
         self.widths = sorted({mask.shape[1] for mask in self.digits.values()})
 
     def matches(self, image, index):
@@ -229,11 +276,13 @@ class Reader:
                         paths[end] = None if end in paths or prefix is None else prefix + digit
         return paths.get(width)
 
-    def artwork(self, tile, name, x, y, glyph, strokes):
+    def artwork(self, tile, name, x, y, glyph, strokes, art):
         """A clipped highlight can begin *inside* the last digit's bounding box."""
         if not name or not strokes:
             return False
-        tail = self.backgrounds.get(name)
+        if art and art.leading_match(tile, x, y, glyph, strokes[0][0]):
+            return True
+        tail = art.tail if art else self.backgrounds.get(name)
         if tail is None:
             # Only exclude obvious non-font glints outside the number baseline.
             return (y < 6 or y + glyph.shape[0] > 25) and outline(tile, x, y, glyph) < .22
@@ -256,7 +305,7 @@ class Reader:
         shadow = (edge != 0) & (tile[:28, x:65].max(axis=2) < 224)
         return bool(np.all((delta == 0) | (core != 0) | shadow))
 
-    def count(self, tile, name=None):
+    def count(self, tile, name=None, *, panel=None):
         """Reject gaps, unknown glyphs and leading zeroes instead of guessing digits."""
         text = ""
         end = 0
@@ -278,9 +327,26 @@ class Reader:
             text += digits
             end = x + glyph.shape[1]
             strokes.append((x,y,glyph))
-        if any(not self.artwork(tile, name, x, y, glyph, strokes) for x,y,glyph in uncertain):
+        if not text or text[0] == "0":
             return None
-        return int(text) if text and text[0] != "0" else None
+        # Match one alignment for the entire count. Never combine a glint
+        # from one view with a background from another. Offline callers can
+        # omit the panel when the pixels themselves identify a unique view.
+        panels = (panel,) if panel else ("tab", "bag")
+        art = None
+        for source in panels:
+            for ref in self.panel_art.get((source, name), ()):
+                if ref.aligned(tile, end):
+                    if art is not None:
+                        return None
+                    art = ref
+        if art is None and name in self.base_art and self.base_art[name].aligned(tile, end):
+            art = self.base_art[name]
+        if art and not art.clear_after(tile, end):
+            return None
+        if any(not self.artwork(tile, name, x, y, glyph, strokes, art) for x,y,glyph in uncertain):
+            return None
+        return int(text)
 
     def identify(self, tile, fixed):
         candidates = (fixed,) if fixed else self.icons
@@ -346,7 +412,7 @@ class Reader:
             if not cached or digest != cached[0]:
                 cached = self._matches[position] = (digest, self.identify(tile, fixed))
             name, score = cached[1]
-            count = self.count(tile, name)
+            count = self.count(tile, name, panel="bag" if totals is bag else "tab")
             if name and count:
                 note(count, name, score=score)
                 totals[name] += count
