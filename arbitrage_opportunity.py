@@ -1,5 +1,7 @@
 import pandas as pd
 import wealth
+import scan_protocol as protocol
+import trade_gold
 from ascan_settings import get_settings, read_json, verify_league, expected_pairs, matches_run
 import math
 from fractions import Fraction
@@ -65,8 +67,7 @@ def get_last_processed_scan():
 def set_last_processed_scan(scan_id):
     """Writes the new last processed scan ID to our state file."""
     try:
-        with open(LAST_PROCESSED_FILE, 'w') as f:
-            json.dump({'last_processed_id': scan_id}, f, indent=4)
+        protocol.write(LAST_PROCESSED_FILE, {'last_processed_id': scan_id})
     except IOError as e:
         print(f"CRITICAL ERROR: Could not write to {LAST_PROCESSED_FILE}: {e}")
 
@@ -495,7 +496,7 @@ def validated_books(df, pairs):
     return rows, dates.min().isoformat()
 
 
-def check_captures(rows, scan_id, shared, league):
+def check_captures(rows, scan_id, shared, league, *, session=None):
     """Gate alerts on the actual pixels, even when laptop OCR used a model."""
     from exchange_digits import DigitReader
     reader = DigitReader()
@@ -506,6 +507,7 @@ def check_captures(rows, scan_id, shared, league):
         location = shared / "completed"
         meta = read_json(location / f"{lot}.json")
         if (meta.get("scan_id") != scan_id or meta.get("league") != league or meta.get("lot_id") != lot
+                or (session is not None and meta.get("session") != session)
                 or any(not group[key].eq(meta.get(key)).all()
                        for key in ("currency_have", "currency_want", "timestamp_utc"))):
             raise ValueError(f"Capture metadata mismatch for {lot}")
@@ -523,15 +525,25 @@ def check_captures(rows, scan_id, shared, league):
 
 
 def publish_alert(record):
-    tmp = ARBITRAGE_ALERT_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(record, indent=4), encoding="utf-8")
-    tmp.replace(ARBITRAGE_ALERT_FILE)
+    protocol.write(ARBITRAGE_ALERT_FILE, record)
 
 
 def reject_scan(scan_id, reason):
     print(f" [STOP] Scan {scan_id}: {reason}")
     publish_alert(dict(scan_id=scan_id, session=SETTINGS.session, timestamp=datetime.now(timezone.utc).isoformat(),
                        profitable=False, best_loop=None, problem=str(reason)))
+
+
+def verify_live(state, checklist, league, oldest):
+    if read_json(SHARED / "run_state.json") != state:
+        raise ValueError("Scan superseded.")
+    current_config = read_json(SHARED / "trade_config.json")
+    if current_config != checklist:
+        raise ValueError("Checklist changed during analysis. Run a new scan.")
+    protocol.verify_result(SHARED, state, checklist, league)
+    first = datetime.fromisoformat(oldest).timestamp()
+    if not int(state["started"]) <= first <= time.time() < first + protocol.QUOTE_TTL:
+        raise ValueError("Quotes expired. Run a new scan.")
 
 
 def run_analysis(scan_id, *, replay_limits=None):
@@ -554,15 +566,17 @@ def run_analysis(scan_id, *, replay_limits=None):
         if not matches_run({"scan_id": scan_id, "session": SETTINGS.session}, state, SETTINGS.session):
             print(" [SKIP] Completion belongs to a previous run or a superseded scan.")
             return
-    df = load_and_filter_data(DATA_FILE, scan_id)
-    if SETTINGS.profile:
         try:
             checklist = read_json(SHARED / "trade_config.json")
-            df, oldest = validated_books(df, expected_pairs(checklist))
+            protocol.verify_result(SHARED, state, checklist, league)
+            df, oldest = validated_books(load_and_filter_data(DATA_FILE, scan_id), expected_pairs(checklist))
             limits = checklist.get("trade_limits")
-            check_captures(df, scan_id, SHARED, league)
+            check_captures(df, scan_id, SHARED, league, session=SETTINGS.session)
+            verify_live(state, checklist, league, oldest)
         except (ValueError, KeyError, TypeError, AttributeError, OSError, ImportError) as error:
             return reject_scan(scan_id, error)
+    else:
+        df = load_and_filter_data(DATA_FILE, scan_id)
     if df is None:
         print(" [STOP] Failed to load data. Aborting analysis.")
         return
@@ -625,10 +639,11 @@ def run_analysis(scan_id, *, replay_limits=None):
             raise ValueError("Missing exchange fee for a scanned currency")
         gold_cap = limits["max_gold"]
         if SETTINGS.profile:
-            balance, observed = wealth.gold_balance(PROFILE)
-            if not observed or type(balance) is not int or balance < 0:
-                return reject_scan(scan_id, "No recorded gold available. Show inventory before scanning.")
-            gold_cap = min(gold_cap, balance)
+            try:
+                gold = trade_gold.confirmed(PROFILE, state["started"])
+            except ValueError as error:
+                return reject_scan(scan_id, error)
+            gold_cap = min(gold_cap, gold["balance"])
         print(f" [LIMIT] Up to {gold_cap:,} gold and {limits['max_divines']} Divine from holdings.")
     divine_stock = starting_investments.get(BENCHMARK_CURRENCY, 0)
     divines_to_convert = math.floor(divine_stock * 0.75) # Using 75% as in your script
@@ -818,6 +833,18 @@ def run_analysis(scan_id, *, replay_limits=None):
 
             print("-" * 60)
 
+    # Simulation can outlive the quote or a recorder checkpoint.
+    if SETTINGS.profile:
+        try:
+            verify_live(state, checklist, league, oldest)
+            if limits:
+                latest = trade_gold.confirmed(PROFILE, state["started"])
+                if latest["session"] != gold["session"] or min(limits["max_gold"], latest["balance"]) != gold_cap:
+                    raise ValueError("Available gold changed during analysis. Rescan.")
+                gold = latest
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            return reject_scan(scan_id, error)
+
     # --- 5. Report & Save Results ---
     print("\n" + "="*80)
     print("[PHASE 4: FINAL RESULTS & REPORTING]")
@@ -867,7 +894,7 @@ def run_analysis(scan_id, *, replay_limits=None):
     if SETTINGS.profile:
         alert_data.update(session=SETTINGS.session, oldest_utc=oldest)
         if limits:
-            alert_data.update(trade_limits=limits, gold_cap=gold_cap, over_budget=over_budget)
+            alert_data.update(trade_limits=limits, gold_cap=gold_cap, gold_read=gold, over_budget=over_budget)
         if best_loop_data:
             alert_data["rates"] = robust_rates
     publish_alert(alert_data)
@@ -875,6 +902,42 @@ def run_analysis(scan_id, *, replay_limits=None):
     print("\n" + "="*80)
     print(f"--- ANALYSIS COMPLETE FOR SCAN ID: {scan_id} ---")
     print("="*80 + "\n")
+
+
+def poll_scan():
+    """Retire orphaned live requests once, even if the laptop never comes back."""
+    previous = get_last_processed_scan()
+    done = get_latest_complete_scan()
+    if SETTINGS.profile:
+        state = protocol.read(SHARED / "run_state.json", {})
+        current = state.get("last_scan_id", -1)
+        if current <= previous:
+            return
+        # A stop between publishing the outcome and advancing the cursor
+        # must not turn the same terminal request into a second alert.
+        if state.get("session") == SETTINGS.session and state.get("service"):
+            try:
+                published = protocol.read(ARBITRAGE_ALERT_FILE, {})
+            except ValueError:
+                published = {}  # An unreadable previous alert cannot prove completion.
+            if matches_run(published, state, SETTINGS.session):
+                set_last_processed_scan(current)
+                return
+            if done != current:
+                try:
+                    if protocol.service_id(SHARED, state["league"]) != state["service"]:
+                        raise ValueError("OCR restarted. Wait for recovery and rescan.")
+                    if time.time() - state["started"] > protocol.CAPTURE_TIMEOUT:
+                        raise ValueError("Scan timed out. Check laptop OCR and rescan.")
+                except ValueError as error:
+                    reject_scan(current, error)
+                    set_last_processed_scan(current)
+        if done != current:
+            return
+    if done > previous:
+        print(f"[WATCHER] OCR finished scan {done} (last processed: {previous})")
+        run_analysis(done)
+        set_last_processed_scan(done)
 
 
 # --- Main Watcher Loop ---
@@ -890,15 +953,7 @@ def main():
 
     while not scan_stopping():
         try:
-            my_last_scan = get_last_processed_scan()
-            latest_complete_scan = get_latest_complete_scan()
-
-            if latest_complete_scan > my_last_scan:
-                print(f"\n[WATCHER] New complete scan detected: {latest_complete_scan} (last processed: {my_last_scan})")
-                run_analysis(latest_complete_scan)
-                set_last_processed_scan(latest_complete_scan)
-                print(f"[WATCHER] Analysis complete. Waiting for next scan (>{latest_complete_scan})...")
-
+            poll_scan()
             wait_or_stop(POLL_INTERVAL_SECONDS)
 
         except KeyboardInterrupt:

@@ -2,6 +2,7 @@
 from datetime import datetime
 import json
 
+from scan_protocol import QUOTE_TTL
 from PIL import Image, ImageDraw
 
 import trade_log
@@ -67,7 +68,7 @@ def render(alert, row=None, *, now=None):
         text(36, 26, "!", 15, color, BOLD)
     else:
         draw.line((38, 21, 38, 27, 42, 29), fill=color, width=2)
-    text(60, 26, TITLES.get(status, "Trade opportunity"), 22, color, SERIF, limit=432)
+    title = TITLES.get(status, "Trade opportunity")
     if row:
         clock = datetime.fromisoformat(row["UpdatedUTC"]).astimezone().strftime("%H:%M:%S")
         label = f"Scan {row['ScanID']}    ·    Saved {clock}"
@@ -77,6 +78,9 @@ def render(alert, row=None, *, now=None):
             oldest = datetime.fromisoformat(alert["oldest_utc"])
             age = max(0, int(((now or datetime.now(oldest.tzinfo)) - oldest).total_seconds()))
             label += f"    ·    Oldest quote {age:,}s ago"
+            if age >= QUOTE_TTL:
+                title, color = "Quotes expired · Rescan before trading", AMBER
+    text(60, 26, title, 22, color, SERIF, limit=432)
     text(772, 27, label, 15, MUTED, BOLD, right=True, limit=270)
 
     if row and status != "Pending":

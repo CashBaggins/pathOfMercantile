@@ -7,7 +7,7 @@ From desktop PowerShell in this checkout, run `python .\session.py start` once f
 
 | Task | Where to start |
 | --- | --- |
-| Check the next scan | Desktop `python .\ascan.py --check` reads the [shared checklist](ASCAN.md#active-checklist-and-available-presets). It does not start capture or check whether laptop OCR is running. |
+| Check the next scan | Desktop `python .\ascan.py --check` reads the [shared checklist](ASCAN.md#active-checklist-and-available-presets). It checks the laptop heartbeat and pending work without starting capture. |
 | Capture exchange books | Confirm the [laptop watchdog and desktop controls](ASCAN.md#run-a-scan) first. Ctrl+Shift+F8 starts capture without a confirmation prompt. Orders are manual. |
 | Check holdings or reconcile trades | Desktop `python .\ascan.py --wealth` and `python .\ascan.py --trades` read the [wallet](ASCAN.md#wallet-estimate) and [trade history](ASCAN.md#trade-history) offline. |
 | Interpret a session | [Measurement guide](GOLD.md#reading-the-numbers) and [session reports](GOLD.md#reports) explain rates, coverage and missing measurements. |

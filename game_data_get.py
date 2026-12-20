@@ -1,3 +1,4 @@
+import scan_protocol as protocol
 import sys
 import os
 import json
@@ -24,14 +25,52 @@ def load_or_initialize_scan_id():
         print(f"[INFO] '{STATE_FILE}' not found. Initializing with scan_id -1.")
         return -1
 
-def save_scan_id(new_id):
-    """Saves the new last_scan_id to the state file."""
-    state_data = {'last_scan_id': new_id}
-    if SETTINGS.profile:
-        state_data['session'] = SETTINGS.session
-    with open(STATE_FILE, 'w') as f:
-        json.dump(state_data, f, indent=4)
+def capture_cycle(current_scan_id, trade_sessions):
+    # --- Initialize a counter for this scan cycle ---
+    screenshot_counter = 0
 
+    # --- Phase 1: Open Trade Window (Once per cycle) ---
+    try:
+        print("\n[PHASE 1/2] Performing initial setup...")
+        nav.open_trade_window()
+        print("\n[SUCCESS] Trade window is open for this cycle.")
+    except ActionFailedException as e:
+        sys.exit(f"Exchange setup failed. Stopping without further input: {e}")
+
+    # --- Phase 2: Loop Through Trade Sessions ---
+    print("\n[PHASE 2/2] Starting data collection sessions...")
+    for session in trade_sessions:
+        base_currency = session["base_currency"]
+        target_currencies = session["target_currencies"]
+
+        print(f"\n--- Starting Trade Session: Base Currency = {base_currency} ---")
+
+        try:
+            nav.select_currency(base_currency, "currency_have_window")
+            print(f"[SUCCESS] Base currency '{base_currency}' selected.")
+        except ActionFailedException as e:
+            sys.exit(f"Could not select I Have '{base_currency}'. Capture stopped: {e}")
+
+        # --- Data Collection for the current session ---
+        for target_currency in target_currencies:
+            print(f"\n--- Processing Pair: {target_currency} vs. {base_currency} ---")
+            try:
+                nav.select_currency(target_currency, "currency_want_window")
+                nav.human_like_delay(0.35, 0.50)
+                nav.capture_market_data(
+                    scan_id=current_scan_id,
+                    screenshot_index=screenshot_counter,
+                    currency_want=target_currency,
+                    currency_have=base_currency
+                )
+                screenshot_counter += 1
+                print(f"[SUCCESS] Successfully captured data for {target_currency}.")
+            except ActionFailedException as e:
+                sys.exit(f"Capture stopped at '{target_currency}' vs '{base_currency}': {e}")
+
+    # --- Close the trade window at the very end of the cycle ---
+    print("\n--- All sessions for this cycle are complete. Closing trade window. ---")
+    nav.close_trade_window()
 
 if __name__ == '__main__':
     if SETTINGS.profile:
@@ -39,7 +78,16 @@ if __name__ == '__main__':
         from session import scan_stopping, wait_or_stop
         if scan_stopping():
             sys.exit("Scan cancelled before startup.")
-        check_live(SETTINGS.profile, SHARED)
+        try:
+            check_live(SETTINGS.profile, SHARED)
+            league = protocol.read(SETTINGS.profile / "league.json")["league"]
+            protocol.ready(SHARED, league)
+        except (protocol.Offline, protocol.Pending) as exc:
+            print(f"Preflight failed: {exc}")
+            sys.exit(exc.exit_code)
+        except (OSError, ValueError) as exc:
+            print(f"Preflight failed: {exc}")
+            sys.exit(protocol.EXIT_PREFLIGHT)
     # --- Load all configuration from the JSON file ---
     try:
         with open(CONFIG_FILE, 'r') as f:
@@ -66,61 +114,23 @@ if __name__ == '__main__':
     else:
         pyautogui.hotkey('alt', 'tab')
         human_like_delay(0.5, 0.7)
-    
+
     # --- Main Loop ---
     for cycle_num in range(NUMBER_OF_CYCLES):
         nav.require_game_focus()
         last_id = load_or_initialize_scan_id()
         current_scan_id = last_id + 1
         print(f"\n{'='*60}\n--- STARTING CYCLE {cycle_num + 1}/{NUMBER_OF_CYCLES} | SCAN ID: {current_scan_id} ---\n{'='*60}")
-        save_scan_id(current_scan_id)
-        
-        # --- Initialize a counter for this scan cycle ---
-        screenshot_counter = 0
-
-        # --- Phase 1: Open Trade Window (Once per cycle) ---
-        try:
-            print("\n[PHASE 1/2] Performing initial setup...")
-            nav.open_trade_window()
-            print("\n[SUCCESS] Trade window is open for this cycle.")
-        except ActionFailedException as e:
-            sys.exit(f"Exchange setup failed. Stopping without further input: {e}")
-
-        # --- Phase 2: Loop Through Trade Sessions ---
-        print("\n[PHASE 2/2] Starting data collection sessions...")
-        for session in TRADE_SESSIONS:
-            base_currency = session["base_currency"]
-            target_currencies = session["target_currencies"]
-
-            print(f"\n--- Starting Trade Session: Base Currency = {base_currency} ---")
-
+        if SETTINGS.profile:
             try:
-                # --- NEW LOGIC: Just select the base currency, don't re-open the window ---
-                nav.select_currency(base_currency, "currency_have_window")
-                print(f"[SUCCESS] Base currency '{base_currency}' selected.")
-            except ActionFailedException as e:
-                sys.exit(f"Could not select I Have '{base_currency}'. Capture stopped: {e}")
-
-            # --- Data Collection for the current session ---
-            for target_currency in target_currencies:
-                print(f"\n--- Processing Pair: {target_currency} vs. {base_currency} ---")
-                try:
-                    nav.select_currency(target_currency, "currency_want_window")
-                    nav.human_like_delay(0.35, 0.50)
-                    nav.capture_market_data(
-                        scan_id=current_scan_id,
-                        screenshot_index=screenshot_counter,
-                        currency_want=target_currency,
-                        currency_have=base_currency
-                    )
-                    screenshot_counter += 1
-                    print(f"[SUCCESS] Successfully captured data for {target_currency}.")
-                except ActionFailedException as e:
-                    sys.exit(f"Capture stopped at '{target_currency}' vs '{base_currency}': {e}")
-
-        # --- Close the trade window at the very end of the cycle ---
-        print("\n--- All sessions for this cycle are complete. Closing trade window. ---")
-        nav.close_trade_window()
+                with protocol.capture(SHARED, current_scan_id, SETTINGS.session, config, league):
+                    capture_cycle(current_scan_id, TRADE_SESSIONS)
+            except (protocol.Offline, protocol.Pending) as exc:
+                print(f"Scan stopped: {exc}")
+                sys.exit(exc.exit_code)
+        else:
+            protocol.write(SHARED / "run_state.json", {"last_scan_id": current_scan_id})
+            capture_cycle(current_scan_id, TRADE_SESSIONS)
 
         # --- Wait at the end of a full cycle ---
         if cycle_num < NUMBER_OF_CYCLES - 1:

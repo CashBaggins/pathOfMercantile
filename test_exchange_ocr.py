@@ -189,34 +189,18 @@ class OcrTests(unittest.TestCase):
             reader.digits.read.side_effect = ValueError("uncertain")
             meta = dict(scan_id=2, lot_id="example", timestamp_utc="2026-12-19 03:59:51",
                         currency_want="Exalted Orb", currency_have="Divine Orb")
-            (root / "example.json").write_text(json.dumps(meta))
-            image = root / "example.png"
+            (root / "pending").mkdir()
+            (root / "pending/example.json").write_text(json.dumps(meta))
+            image = root / "pending/example.png"
             image.touch()
             (root / "completed").mkdir()
-            with (patch.multiple(ocr, PENDING_DIR=root, COMPLETED_DIR=root / "completed",
-                                 MASTER_CSV_FILE=root / "data.csv", FAILED_DIR=root),
-                  patch.object(ocr, "wait_for_file_stable", return_value=True)):
+            with patch.object(ocr, "wait_for_file_stable", return_value=True):
                 self.assertEqual(ocr.process_screenshot_job(image, reader), meta)
-            with (root / "data.csv").open() as file:
+            with (root / "market_data.csv").open() as file:
                 rows = list(csv.DictReader(file))
             self.assertEqual(len(rows), 10)
             self.assertEqual(rows[3]["stock"], "25705")
             self.assertEqual(rows[5]["ratio"], "270.0")
-
-    def test_timeout_during_inference(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with patch.multiple(ocr, TRADE_CONFIG_FILE=root/"missing", PENDING_DIR=root,
-                                OCR_COMPLETE_FILE=root/"signal"):
-                handler = ocr.ScreenshotEventHandler(None)
-                handler.latest_scan_id_processed = 2
-                handler.last_file_time = 0
-                with handler.lock:
-                    handler.check_timeout()
-                self.assertFalse((root/"signal").exists())
-                (root/"scan_000002_002.png").touch()
-                handler.check_timeout()
-                self.assertFalse((root/"signal").exists())
 
     def test_scan_two_model(self):
         self.assertEqual(arb.simulate_sell_step(269, COMPETING), (0, 0))

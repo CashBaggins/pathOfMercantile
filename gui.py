@@ -237,14 +237,18 @@ class ArbitrageOverlay(tk.Toplevel):
         self.poll_capture()
 
     def poll_capture(self):
+        import scan_protocol as protocol
         code = self.scan_process.poll()
         if code is None:
             self.scan_status.config(text="Scan active. Keep PoE 2 focused.")
             self.after(250, self.poll_capture)
             return
         self.scan_process = None
-        self.scan_status.config(text="Capture ended. Check results." if code == 0
-                                else "Capture stopped. Check the log.")
+        status = {0: "Capture ended. Check results.",
+                  protocol.Offline.exit_code: protocol.OFFLINE,
+                  protocol.Pending.exit_code: protocol.PENDING,
+                  protocol.EXIT_PREFLIGHT: "Check share and staged code. Run ascan --check."}
+        self.scan_status.config(text=status.get(code, "Capture stopped. Check the log."))
         print(f"Capture exited with code {code}.", flush=True)
 
     def update_actions(self):
@@ -968,15 +972,6 @@ def install_shortcuts(root, actions):
 
 # --- Main Execution & Hotkey Setup ---
 if __name__ == "__main__":
-    # Need to add pandas to requirements
-    try:
-        import pandas as pd
-        import dateutil.parser
-    except ImportError:
-        print("Error: 'pandas' or 'python-dateutil' is not installed.")
-        print("Please run: pip install pandas python-dateutil")
-        sys.exit(1)
-        
     # Match the native frame and work-area coordinates, including on mixed-DPI displays.
     if hasattr(ctypes.windll.user32, "SetThreadDpiAwarenessContext"):
         ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))

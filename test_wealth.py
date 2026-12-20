@@ -233,11 +233,21 @@ class WealthTests(unittest.TestCase):
     def test_only_complete_live_batches_advance_wealth_even_without_trades(self):
         self.write("shared/trade_config.json", {"trade_sessions":[
             {"base_currency":D,"target_currencies":[E,C]}]})
-        self.write("shared/run_state.json", {"session":"a", "last_scan_id":4})
+        import scan_protocol as protocol
+        now = datetime.now(timezone.utc)
+        config = json.loads((self.shared/"trade_config.json").read_text())
+        def complete(scan):
+            self.write("shared/run_state.json", dict(session="a", last_scan_id=scan, league="Test",
+                       started=now.timestamp()-10, pairs=protocol.pairs(config), service="ocr", phase="finished"))
+            self.write("shared/ocr_complete.json", dict(session="a", latest_complete_scan=scan,
+                       service="ocr", status="complete", processed=2, expected=2))
+            self.write("shared/ocr_status.json", dict(league="Test", service="ocr", ready=True,
+                       version=protocol.PROTOCOL, at=now.timestamp()))
+        complete(4)
         # Two pairs with no profitable cycle. Both produce valid benchmarks.
         frame = arb.pd.DataFrame([
             dict(scan_id=4,currency_have=D,currency_want=item,lot_id=item,trade_type=side,
-                 row_num=1,ratio=rate,stock=200,timestamp_utc="2025-03-10 12:00:00")
+                 row_num=1,ratio=rate,stock=200,timestamp_utc=now.isoformat())
             for item,price in [(E,200),(C,20)]
             for side,rate in [("available_trades",price-1),("competing_trades",price)]])
         data = self.shared / "market_data.csv"
@@ -251,7 +261,7 @@ class WealthTests(unittest.TestCase):
             arb.run_analysis(4)
             self.assertFalse((self.live/"opportunities.csv").exists())
             self.assertEqual(len(self.rows()), 1)
-            self.write("shared/run_state.json", {"session":"a", "last_scan_id":5})
+            complete(5)
             frame.iloc[:-1].assign(scan_id=5).to_csv(data,index=False)
             arb.run_analysis(5)
             self.assertIn("problem", json.loads((self.shared/"alert.json").read_text()))

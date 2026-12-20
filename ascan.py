@@ -89,7 +89,7 @@ def prepare(shared=SHARED):
     for name in ("pending", "completed", "failed"):
         (shared / name).mkdir(parents=True, exist_ok=True)
     for source in (PROFILE / "league.json", PROFILE / "trade_config.json",
-                   ROOT / "ocr_watchdog.py", ROOT / "exchange_digits.py",
+                   ROOT / "ocr_watchdog.py", ROOT / "exchange_digits.py", ROOT / "scan_protocol.py",
                    *sorted((ROOT / "templates" / "numbers").glob("template_*_[0-9].png"))):
         dest = shared / (source.relative_to(ROOT) if source.suffix == ".png" else source.name)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -174,10 +174,12 @@ def check_live(profile=PROFILE, shared=SHARED):
         raise ValueError("Existing scan data without run_state.json. Recover the counter before capture.")
     if (ROOT / "exchange_digits.py").read_bytes() != (shared / "exchange_digits.py").read_bytes():
         raise ValueError("Staged digit reader differs from desktop. Compare both copies before scanning.")
+    if (ROOT / "scan_protocol.py").read_bytes() != (shared / "scan_protocol.py").read_bytes():
+        raise ValueError("Staged scan protocol differs from desktop. Update laptop OCR before scanning.")
     if trade["number_of_cycles"] < 1 or trade["cycle_wait_seconds"] < 0:
         raise ValueError("Invalid scan timing")
     print(f"{config['league']} | Day {clock['league_day']} | {shared.resolve()}")
-    print("Staged OCR matches desktop. Confirm SERVICE RUNNING on the laptop before capture.")
+    print("Staged OCR files match desktop.")
     print(f"{len(pairs)} pairs | {trade['number_of_cycles']} cycle(s)")
     if limits := trade.get("trade_limits"):
         print(f"Fee ceiling {limits['max_gold']:,} gold | Up to {limits['max_divines']} Divine from wallet")
@@ -255,7 +257,10 @@ if __name__ == "__main__":
         elif args.preset:
             set_preset(args.preset)
         elif args.check:
+            import scan_protocol
             check_live()
+            scan_protocol.ready(SHARED, read_json(PROFILE / "league.json")["league"])
+            print("Laptop OCR heartbeat current. Queue clear.")
         elif args.live:
             from session import scanner_lock
             with scanner_lock():

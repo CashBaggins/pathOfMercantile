@@ -26,7 +26,7 @@ Finish capture, wait for desktop analysis and reconcile any outstanding trade fi
 | Change or task | Action |
 | --- | --- |
 | Read balances or check the archive | No restart or exchange scan. Use [Wallet estimate](#wallet-estimate) or [Scheduled archive](GOLD.md#scheduled-archive). |
-| Change the shared checklist between scans | No restart. The next capture reads the file and the laptop checks for changes on incoming images. |
+| Change the shared checklist between scans | No restart. The desktop snapshots the next checklist and limits in the scan request. OCR uses that list for the entire scan. |
 | Reload only desktop ascan or its arb watcher | Press Ctrl+Shift+F9 twice within three seconds, wait for ascan to stop, then run `python .\ascan.py --live` in a separate desktop terminal. Keep the original gold recorder running. This standalone replacement follows game exit but has its own stop controls. |
 | Reload just the teleprompter | Use **Close overlays** and [reopen the display](GOLD.md#teleprompter) against the existing recorder. |
 | Change staged OCR code or number templates | Review and stage matching files between scans. Restart the laptop watchdog to load them. Run `python .\ascan.py --check` on the desktop. Reload any affected long-running desktop code separately. |
@@ -40,7 +40,7 @@ ascan is private desktop automation with laptop OCR. Ted controls capture, trade
 
 Use the league paths below. Some root-level files belong to the older workflow and remain tracked by Git. Avoid launching `gui.py` directly or using the root-level wallet, counter or CSVs for this league. The [private PostgreSQL archive](GOLD.md#nas-setup) receives desktop history. Local observation can continue during NAS downtime. The laptop share is a separate dependency.
 
-Use the established desktop Python 3.11 environment. [requirements.txt](requirements.txt) includes `pydantic-settings>=2,<3`. The live GUI also imports `keyboard` and the capture code imports `pyautogui`. Check those separately on a fresh desktop. The laptop has its own OCR environment.
+Use the established Windows desktop Python 3.11 environment. For a fresh desktop run `python -m pip install -r .\requirements.txt` from the repository. This includes the keyboard hook, PyAutoGUI, image and time libraries. The laptop uses its existing OCR venv. Keep DocStrange, torch and its CUDA stack separate from the desktop requirements. No new laptop packages are needed for v8.
 
 ## Wallet estimate
 
@@ -134,7 +134,7 @@ The watcher validates both sides of every configured pair, depth, capture metada
 - Without a funding conversion, a positive starting stock of **up to 100 units inclusive** is tested at every whole size from 1 through that stock, after any starting Divine cap. Larger stocks use the configured percentage steps rounded down.
 - Optional funding also uses percentage steps. The conversion budget starts at 75% of owned Divines rounded down, subject to any preset cap. One owned Divine therefore allows a direct one-Divine start but supplies zero for a funding conversion. Funding and principal recovery can add orders beyond the cycle itself.
 
-A new scan or desktop ascan session invalidates previous quotes. Quote age starts at the oldest capture and has no automatic expiry. Recheck every leg, available stock and actual posting fee before trading. The [fee table](currency_gold_lookup.json) is a modeling input. It has only partial in-game verification.
+A new scan or desktop ascan session invalidates previous quotes. The oldest capture must be under 120 seconds old when validated and when the result is issued. An existing unsaved plan shows **Quotes expired** once it reaches that age. This warning leaves trade logging and reconciliation available for orders already placed. Recheck every leg, available stock and actual posting fee before trading. The [fee table](currency_gold_lookup.json) is a modeling input. It has only partial in-game verification.
 
 ## Trade history
 
@@ -181,7 +181,7 @@ The laptop (BagginsCache) owns `D:\mercantile_processing`. The corresponding des
 
 ### Active checklist and available presets
 
-**Check the next scan on the desktop** with `python .\ascan.py --check`. This read-only preflight prints the resolved share, pairs, cycles and any preset limits. It checks league metadata and dates, wallet, directories, checklist, scan counter state and the staged `ocr_watchdog.py` and `exchange_digits.py` against the desktop copies. It also runs at live startup and before capture. It cannot confirm a running laptop process, code already in memory, template equality or game controls.
+**Check the next scan on the desktop** with `python .\ascan.py --check`. This read-only preflight prints the resolved share, pairs, cycles and limits. It checks league metadata and dates, wallet, directories, checklist, counter and the staged `ocr_watchdog.py`, `scan_protocol.py` and `exchange_digits.py` against the desktop copies. It also requires a current laptop heartbeat and a clear queue. A failure exits nonzero. Live startup checks files and configuration but allows the OCR process to be offline for passive play. Ctrl+Shift+F8 checks readiness again before changing the counter or sending game input. Neither check tests the game controls, template contents or GPU inference.
 
 **Deployment checked Dec 19, 2026.** The active `P:\leagues\conquerors-of-wraeclast\trade_config.json` matched `alchemy-capped` for pairs and limits. Six books, one cycle, 50,000 gold maximum and at most one Divine from the wallet. The stored 60-second cycle wait only matters for multiple cycles. The shared file determines the next capture. The repository's [starter file](leagues/conquerors-of-wraeclast/trade_config.json) seeds a new deployment.
 
@@ -194,9 +194,29 @@ The laptop (BagginsCache) owns `D:\mercantile_processing`. The corresponding des
 
 **Historical experiments.** Scans 8 and 9 captured all nine Vaal-preset books. The checklist backup from 08:32 UTC on Dec 19 contains that configuration. Scans 10–12 returned to the six Alchemy books. Six books alone cannot distinguish the two Alchemy presets. Inspect `trade_limits` or the preflight output.
 
-For either capped preset, live analysis uses the lesser of the configured gold ceiling and the latest observed balance, including funding and buyback fees in the cost. It requires a recorded balance but does not check its age. Show inventory before scanning. Caps affect proposed routes only. Selecting `starter` or `alchemy` removes both caps. See [trade pricing and sizing](#which-prices-drive-a-trade).
+For either capped preset, the fee budget is the lesser of the ceiling and [confirmed gold](trade_gold.py), including funding and buyback fees. The recorder must be active since scan start with a checkpoint within four seconds. A three-sample confirmation in that session must be at most 120 seconds old. The confirmation time advances even with unchanged gold. Neither a prior session nor manual `gold.json` can fund a trade. Caps affect proposed routes only. Selecting `starter` or `alchemy` removes both caps.
+
+Opening the exchange usually exposes gold briefly. Closing inventory normally is fine. A recording gap, loss of focus, unreadable or obscured wallet, or area change after the last confirmation requires a new reading. The watcher rechecks before announcing a result. If gold is unavailable or the effective budget changed, follow the scan message. Check the tracker, show inventory in the focused game until Gold Reserve updates, close panels and rescan. Valid books can still update prices when only the fee budget failed.
 
 **To change the next scan intentionally**, use `python .\ascan.py --preset NAME` on the desktop with a name from the table. Wait for `pending` to empty and the desktop's `last_processed_id` to catch up with the shared `last_scan_id`. A change backs up the prior checklist to `live/checklist-*.json` on the desktop, replaces pairs and limits, and retains timing and cycle count. The choice persists. Verify with `--check`. No capture starts until Ctrl+Shift+F8.
+
+### Upgrade the existing v7 laptop folder
+
+Finish any active capture and trade follow-up. Stop the old watchdog on the laptop with Ctrl+C and leave it stopped during the copy. From the **desktop** repository use the following for the existing Conquerors share. The digit reader is unchanged in this upgrade. Preserve the config, counter, data and pending files.
+
+```powershell
+$share = 'P:\leagues\conquerors-of-wraeclast'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+foreach ($name in 'scan_protocol.py','ocr_watchdog.py') {
+    $dest = Join-Path $share $name
+    if (Test-Path -LiteralPath $dest) {
+        Copy-Item -LiteralPath $dest -Destination "$dest.$stamp.bak" -ErrorAction Stop
+    }
+    Copy-Item -LiteralPath (Join-Path $PWD $name) -Destination $dest -ErrorAction Stop
+}
+```
+
+Start the laptop command below and run `python .\ascan.py --check` on the desktop. Let any recovery finish. Reload only [desktop ascan](#what-to-restart) if already running, or use the normal combined launcher next session. No recorder, teleprompter, archive or NAS upgrade is needed.
 
 ### Run a scan
 
@@ -208,17 +228,21 @@ For either capped preset, live analysis uses the lesser of the configured gold c
    & 'D:\dev\pathOfMercantile\venv\Scripts\python.exe' .\ocr_watchdog.py --digits-first
    ```
 
-   Wait for the v7 banner, expected pair count and **SERVICE RUNNING**. Leave it open. With `--digits-first` the watcher loads DocStrange only on fallback. Omitting the flag selects DocStrange for every frame.
+   Wait for the v8 banner, expected pair count and **SERVICE RUNNING**. Leave it open. With `--digits-first` the watcher loads DocStrange only on fallback. Omitting the flag selects DocStrange for every frame.
 3. **Desktop.** Use the [combined launcher](#desktop-sessions) once. If ascan is already running, reuse it. Standalone `python .\ascan.py --live` starts only ascan and its watcher. With the game or ascan focused, Ctrl+Shift+F5 audits balances, Ctrl+Shift+F6 opens the shared file in Notepad, and Ctrl+Shift+F7 toggles wallet visibility. Hiding the wallet leaves reading enabled.
 4. **In game.** Refresh balances for [trade matching](#trade-history). Stand near Ange in the hideout with her name visible and all panels closed. Press Ctrl+Shift+F8 once and release. There is no confirmation dialog. If triggered from ascan, focus the game within 15 seconds. On the calibrated 2560 × 1440 primary display, capture uses the mouse and keyboard. It presses I if needed to recenter the exchange and checks the result. Leave the controls alone until capture ends. Each pair needs one image with both sides. If navigation fails, close any panels before retrying.
-5. **Wait for analysis.** Capture exit, the laptop's `ocr_complete.json` and the desktop's `live/last_processed.json` are separate milestones. Even a timed-out scan can be signaled and processed. Check the desktop result for rejection, no profitable loop or a proposal. Recheck quotes and fees in game before any manual orders. For discrepancies compare each completed image and its metadata to the same scan and lot in the shared `market_data.csv`.
+5. **Wait for analysis.** Capture exit, the laptop's `ocr_complete.json` and the desktop's `live/last_processed.json` are separate milestones. A completion marker is a terminal outcome, including failures. Check the desktop result for rejection, no profitable loop or a proposal. Recheck quotes and fees in game before any manual orders. For discrepancies compare each completed image and its metadata to the same scan and lot in the shared `market_data.csv`.
 6. **Continue playing.** Leave the trackers up for passive reads and any trade follow-up. Normal game exit closes the desktop tools. To stop only ascan, press Ctrl+Shift+F9 twice within three seconds after capture. Holding the keys counts once. The quit shortcut is disabled during capture. To stop OCR separately, wait for processing to finish and use Ctrl+C in its laptop terminal.
 
 ### Laptop OCR recovery
 
-The v7 watcher reacts to **new PNGs**. It reads the checklist on incoming files, accepts DocStrange Markdown, HTML and legacy JSON, and excludes cumulative rows beginning with `<` or `>`. A parse failure can leave raw text in `failed` beside the capture. Inference time is separate from file stabilization.
+- **Before capture** the watchdog writes `ocr_status.json` every two seconds. A missing, stopped, wrong-league, wrong-version or stale heartbeat blocks capture. The time tolerance is ten seconds old or two seconds ahead. If blocked, check the laptop console and clocks, then run `python .\ascan.py --check` on the desktop. A crash can take up to ten seconds to detect. A Windows file lock prevents two v8 consumers.
+- **During capture** the desktop records the scanner session, watchdog instance, ordered pairs, limits, start time and capture phase in `run_state.json`. It publishes each closed PNG beside its JSON. The laptop polls disk on startup and every half second while idle. It accepts DocStrange Markdown, HTML and legacy JSON, excluding cumulative rows beginning with `<` or `>`. Raw rejected text can accompany a failed image.
+- **After interruption** restart the same staged watchdog with `--digits-first`. It checks the current unfinalized scan against its original request, continues eligible lots, and uses committed CSV lots and completed files to resume without double appends. Original images and metadata move to `completed` or `failed`. Stale, conflicting and orphaned files stay in `failed`, with separate folders on name collisions. Keep these for inspection or offline replay. Never reset the counter, requeue old images as new or fabricate a marker.
+- **Completion** includes processed and expected counts. Once capture closes and queued work drains, even zero successful frames produce a signal. A missing final phase after a desktop crash times out at 180 seconds from scan start. Legacy requests without a watchdog identity use the staged checklist and a 25-second startup grace period. The desktop retires a request on loss of OCR or after 180 seconds without a result. A stuck inference can require a laptop restart.
+- **Trading** requires a complete scan from the same desktop session and OCR instance, unchanged pairs and limits, and fresh verified books. Incomplete, late and recovered work never issues a new live opportunity. A previously retired scan stays retired. Wait for `--check` to pass and trigger a fresh scan. Recovered books remain available for historical backfill.
 
-After a successful image, a partial scan can time out after 25 idle seconds once inference is idle and no PNG for that scan is pending. A scan with no successfully processed image may never signal. Restarting the watcher does not replay existing files or restore in-memory pair progress. If a scan stalls, inspect `pending`, `failed` and the laptop console first. Resolve the cause and run a fresh supervised scan with the same checklist. Preserve captures and counters. Never fabricate a completion marker.
+Scan 12 illustrated the risk. Its first quote preceded analysis by about 252 seconds. An isolated recovery of the six saved pairs reproduced all 60 rows, with the result classified as recovered.
 
 If DocStrange rejects NumPy 2, leave the laptop's global packages alone. The helper `find_ocr.py` was staged separately in the laptop league folder. `--prepare` does not copy it. Run `python .\find_ocr.py` there. It reads package metadata from the current interpreter and common project and environment folders. You can append another project directory to search. Use a recognized interpreter in the [watchdog command](#run-a-scan), retaining `--digits-first`. GPU initialization can wait for a fallback.
 
@@ -230,13 +254,15 @@ The optional digit reader uses NumPy and OpenCV plus the 20 local template image
 
 Use `python replay_exchange.py 2` or `python replay_exchange.py 5` for the saved local examples when their captures are present. For another scan, supply the ID and `--source` pointing to matching PNG/JSON files. The digit reader stops on uncertainty. On the first replay select the **original** checklist with `--preset`. The default is `starter`. Use `alchemy` for the uncapped six, `alchemy-capped` for the capped six, or `vaal` for nine. Replays apply saved limits without consulting live gold.
 
-The first run saves the **current** wallet, league and selected checklist in `leagues/conquerors-of-wraeclast/replays/scan_NNNNNN`. Later runs reuse those files, including the saved limits. Passing another preset with the same pairs does not replace them. Source images are read in place. Supply `--source` again unless copies are in the replay directory. A rerun replaces derived replay files. The report uses the current fee lookup and analysis time. The CSV retains capture times. No live signal or trade is written.
+The first run saves the **current** wallet, league and selected checklist in `leagues/conquerors-of-wraeclast/replays/scan_NNNNNN`. Omit `--preset` to reproduce those saved inputs. An explicit preset with different pairs is rejected. The same pairs with different limits run under `comparisons/PRESET` with the original replay wallet. For example, `python replay_exchange.py 5 --preset alchemy-capped` compares against the saved uncapped six. The original inputs and outputs remain intact. Check `output`, `comparison`, `pairs` and `trade_limits` in the result. A null limit means uncapped. Comparisons cannot record wealth.
+
+Source images are read in place. Supply `--source` again unless copies are in the replay directory. Reruns replace derived files only in the selected directory. The report uses the current fee lookup and analysis time. The CSV retains capture times. No live signal or trade is written.
 
 Use `--record-wealth` only when the saved replay wallet is appropriate for the capture. This optionally adds one labeled historical estimate per scan ID at the oldest capture time. Ordinary replay leaves the wallet history alone. Neither operation publishes trade alerts. The original reference and replays 2 and 3 were recorded for this league.
 
 ## Recovery and handoff
 
-The shared league folder holds `market_data.csv`, capture directories, `trade_config.json`, `run_state.json`, `ocr_complete.json` and `arbitrage_alert.json`. Desktop logs and `last_processed.json` are in `leagues/conquerors-of-wraeclast/live`. Scan IDs are local to a league. Keep legacy state separate.
+The shared league folder holds `market_data.csv`, capture directories, `trade_config.json`, `run_state.json`, `ocr_status.json`, `ocr_complete.json` and `arbitrage_alert.json`. Desktop logs and `last_processed.json` are in `leagues/conquerors-of-wraeclast/live`. Scan IDs are local to a league. Keep legacy state separate.
 
 Git excludes league balances, snapshots, archives and live logs. Keep those with the league metadata and preserve the laptop books, config and scan counter together. Pause capture before taking copies. Use SQLite's backup API for each database. Restore into a new local directory and run `PRAGMA integrity_check`. Compare `profile`, `daily`, `fetches`, `scans`, `logged` and `benchmarks` in the price archive with the source. For `observations.sqlite3` compare sessions, states, wallet rows, gold links and paired checks where present. Never reset the counter to recover a missing file. The provider may cease serving older dates.
 

@@ -279,13 +279,16 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
             from ascan import league_clock
             with (get_settings().profile / "league.json").open(encoding="utf-8") as src:
                 league = json.load(src)
-            metadata.update(league=league["league"], **league_clock(league, datetime.now(timezone.utc)))
+            metadata.update(session=get_settings().session, league=league["league"], **league_clock(league, datetime.now(timezone.utc)))
         metadata_path = os.path.join(screenshots_dir, f'{file_basename}.json')
-        with open(metadata_path, 'w') as f:
+        with open(metadata_path, 'x') as f:
             json.dump(metadata, f, indent=4)
         print(f"  [SUCCESS] Metadata saved for Lot ID: {file_basename}")
         require_game_focus()
-        pyautogui.screenshot(screenshot_path, region=capture_region)
+        # Publish only a closed PNG. Leave a partial file for diagnosis on interruption.
+        with open(screenshot_path + ".part", "xb") as frame:
+            pyautogui.screenshot(region=capture_region).save(frame, format="PNG")
+        os.rename(screenshot_path + ".part", screenshot_path)
         print(f"  [SUCCESS] Screenshot saved to {screenshot_path}")
 
         human_like_delay(0.6, 1.05)

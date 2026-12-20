@@ -1,12 +1,17 @@
-aiohttp
-psycopg2-binary
-SQLAlchemy
+# Desktop, Python 3.11. The laptop OCR venv and NAS containers are separate.
+pydantic>=2,<3
 pydantic-settings>=2,<3
 requests>=2,<3
 mss>=7
 Pillow>=9.1
 pywin32; sys_platform == 'win32'
-watchdog>=4
-opencv-python>=4.8
+keyboard>=0.13.5
+PyAutoGUI>=0.9.54
+opencv-python>=4.7.0.72
 numpy>=1.26
 pandas>=2
+python-dateutil>=2.8
+pytz
+# Standalone desktop metadata utilities
+aiohttp
+python-dotenv

@@ -1,0 +1,60 @@
+"""Live fee budget. Historical reporting and saved replays do not use this gate."""
+import sqlite3
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+
+READ_TTL = 120
+HEARTBEAT_TTL = 4
+REFRESH = "Show inventory with PoE focused until Gold Reserve updates, then rescan."
+OFFLINE = "Gold tracker unavailable. Check the desktop session, then rescan."
+
+
+def confirmed(folder, scan_started, *, now=None):
+    """Read one consistent recorder checkpoint, including unchanged confirmations."""
+    uri = (folder / "observations.sqlite3").resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as db:
+            db.execute("BEGIN")
+            row = db.execute("""SELECT id,start,seen,ended,last_read FROM gold_sessions
+                                ORDER BY start DESC,rowid DESC LIMIT 1""").fetchone()
+            now = time.time() if now is None else now
+            if not row or row[3] is not None:
+                raise ValueError(OFFLINE)
+            session, start, seen, _, read = row
+            if not (start <= scan_started <= now and 0 <= now - seen <= HEARTBEAT_TTL):
+                raise ValueError(OFFLINE)
+            if read is None or not (start <= read <= seen and now - read <= READ_TTL):
+                raise ValueError(REFRESH)
+            event = db.execute("""SELECT balance,observed_utc FROM gold_events
+                                  WHERE session=? ORDER BY seq DESC LIMIT 1""", (session,)).fetchone()
+            if not event or type(event[0]) is not int or event[0] < 0:
+                raise ValueError(REFRESH)
+            try:
+                observed = datetime.fromisoformat(event[1])
+            except ValueError as exc:
+                raise ValueError(REFRESH) from exc
+            # Ledger timestamps are ISO datetimes. Compare at the same precision.
+            confirmed_at = datetime.fromtimestamp(read, timezone.utc)
+            if observed.tzinfo is None or not datetime.fromtimestamp(start, timezone.utc) <= observed <= confirmed_at:
+                raise ValueError(REFRESH)
+            # The exchange normally closes inventory. Hidden is fine after a
+            # confirmed reading. Other interruptions require a new confirmation.
+            states = db.execute("""SELECT start,stop,focus,wallet_state,area FROM gold_states
+                                   WHERE session=? AND (stop>? OR start>=?) ORDER BY start""",
+                                (session, read, read)).fetchall()
+            if not states or states[0][3] != "visible":
+                raise ValueError(REFRESH)
+            through = read
+            for a, b, focus, visibility, area in states:
+                if (a > through or b < a or focus != "foreground" or area != states[0][4]
+                        or visibility not in ("visible", "hidden")
+                        or (visibility == "visible" and a > read)):
+                    raise ValueError(REFRESH)
+                through = b
+            if through != seen:
+                raise ValueError(REFRESH)
+            return dict(balance=event[0], session=session,
+                        confirmed_utc=confirmed_at.isoformat())
+    except (sqlite3.Error, OSError, TypeError, OverflowError) as exc:
+        raise ValueError(OFFLINE) from exc
