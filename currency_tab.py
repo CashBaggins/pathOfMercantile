@@ -182,6 +182,24 @@ class StackArt:
     """Bare strips and optional isolated highlights for one native icon alignment."""
     tail: np.ndarray
     leading: dict
+    crown: np.ndarray | None = None
+
+    def exposed(self, tile, x, y, glyph):
+        """Prove every pixel left over after removing one complete numeral."""
+        rows, cols = np.nonzero(glyph)
+        rows, cols = rows + y, cols + x
+        start = 65 - self.tail.shape[1]
+        before = cols < start
+        if before.any():
+            # A few icons reflect light above the number before the bare tail.
+            if self.crown is None:
+                return False
+            h, w = self.crown.shape[:2]
+            if (min(cols) < start-w or max(rows[before]) >= h
+                    or not np.array_equal(tile[:h, start-w:start], self.crown)):
+                return False
+        r, c = rows[~before], cols[~before]
+        return np.array_equal(tile[r, c], self.tail[r, c-start])
 
     def aligned(self, tile, end):
         # Match the exposed right edge independently of suspect ink. A long
@@ -216,8 +234,9 @@ def panel_art(path=PANEL_ART):
     result = {}
     for (panel, name, _), parts in variants.items():
         tail = parts.pop("tail")
+        crown = parts.pop("crown", None)
         leading = {tuple(map(int, xy.split(","))): patch for xy, patch in parts.items()}
-        result.setdefault((panel, name), []).append(StackArt(tail, leading))
+        result.setdefault((panel, name), []).append(StackArt(tail, leading, crown))
     return result
 
 
@@ -318,6 +337,41 @@ class Reader:
     def count(self, tile, name=None, *, panel=None):
         return self.read_count(tile, name, panel=panel)[0]
 
+    def reflected_suffix(self, tile, name, panel, groups):
+        """Retry a joined highlight only with exact ink, spacing and panel artwork."""
+        strokes = [(x, y, g) for x, y, g, d in groups if d]
+        if not strokes or not panel:
+            return None
+        end = strokes[-1][0] + strokes[-1][2].shape[1]
+        arts = self.panel_art.get((panel, name), ()) or [self.base_art.get(name)]
+        matches = []
+        for i, (x, y, glyph, text) in enumerate(groups):
+            h, w = glyph.shape
+            if text or x > end+4 or x+w <= end or h < 13 or y == 0 or x+w >= 65:
+                continue
+            for digit, ref in self.digits.items():
+                dh, dw = ref.shape
+                if h < dh or w < dw or glyph.sum() <= ref.sum():
+                    continue
+                # The outline can touch the icon diagonally. Do not erode the digit
+                # or relax the mismatch tolerance to make a wider blob fit.
+                for dx in range(max(0, end-x), min(w-dw, end+4-x)+1):
+                    for dy in range(h-dh+1):
+                        if not glyph[dy:dy+dh, dx:dx+dw][ref].all():
+                            continue
+                        rest = glyph.copy()
+                        rest[dy:dy+dh, dx:dx+dw] ^= ref
+                        for art in arts:
+                            if (not art or not art.aligned(tile, x+dx+dw)
+                                    or not art.exposed(tile, x, y, rest)):
+                                continue
+                            candidate = groups.copy()
+                            candidate[i] = (x+dx, y+dy, ref, digit)
+                            value = self._integer(tile, name, panel, candidate)
+                            if value is not None:
+                                matches.append(value)
+        return matches[0] if len(matches) == 1 else None
+
     def read_count(self, tile, name=None, *, panel=None):
         groups = [(x, y, glyph, self.read_group(glyph) if y > 0 and x+glyph.shape[1] < 65 else None)
                   for x, y, glyph in sorted(ink_regions(tile), key=lambda group: group[0])]
@@ -328,6 +382,8 @@ class Reader:
                 return None, f"{reason} {label}"
         base = stack_marks.TIERS.get(name, (name, 1))[0]
         value = self._integer(tile, base, panel, groups)
+        if value is None:
+            value = self.reflected_suffix(tile, base, panel, groups)
         if value is None:
             return None, "digits"
         if panel == "bag" and name in stack_marks.LIMITS and value > stack_marks.LIMITS[name]:

@@ -545,6 +545,41 @@ class CurrencyTabTests(unittest.TestCase):
                         self.assertEqual(self.reader.read_count(tile, name, panel=panel),
                                          expected, (panel, name, n, gap, stroke))
 
+    def test_suffix_touching_a_verified_reflection(self):
+        import cv2
+        # Synthetic tab numerals touching the exposed glint directly or diagonally.
+        for name, prefix, left, x in [(E, "10", 7, 26), ("Glassblower's Bauble", "1", 8, 15)]:
+            art = (self.reader.panel_art.get(("tab", name)) or [self.reader.base_art[name]])[0]
+            start = 65-art.tail.shape[1]
+            tile = np.full((68, 68, 3), 28, np.uint8)
+            tile[:28, start:65] = art.tail
+            ink = np.zeros((68, 68), np.uint8)
+            for col, d in [(left, "1"), (x, "7")] + ([(15, "0")] if len(prefix) == 2 else []):
+                ref = self.reader.digits[d]
+                h, w = ref.shape
+                ink[9:9+h, col:col+w] = ref
+            tile[cv2.dilate(ink, np.ones((3,3), np.uint8)) != 0] = 0
+            tile[ink != 0] = 255
+            if art.crown is not None:
+                tile[:9, 14:21] = art.crown
+                highlight = (8, 14)
+            else:
+                tile[9,25] = art.tail[9,25-start]
+                highlight = (9, 25)
+            def read(frame):
+                return self.reader.count(frame, name, panel="tab")
+
+            self.assertEqual(read(tile), int(prefix + "7"))
+            damaged = tile.copy()
+            damaged[highlight][0] ^= 1
+            self.assertIsNone(read(damaged))
+            damaged = tile.copy()
+            damaged[9, x+4] = 0
+            self.assertIsNone(read(damaged))
+            damaged = tile.copy()
+            damaged[11, x+12] ^= 1
+            self.assertIsNone(read(damaged))
+
     def test_bauble_glints_require_correct_panel_and_intact_suffix(self):
         import cv2
         name = "Glassblower's Bauble"
