@@ -18,6 +18,7 @@ from PIL import Image
 
 import wealth
 import inventory_value
+import stack_marks
 from ascan_settings import read_json
 
 
@@ -25,6 +26,7 @@ SAMPLES = Path(__file__).with_name("currency_stack_samples.npz")
 EXTRAS = SAMPLES.with_name("currency_extra_samples.npz")
 BAG_EXCLUSIONS = SAMPLES.with_name("bag_exclusions.npz")
 PANEL_ART = SAMPLES.with_name("currency_panel_art.npz")
+SLOT_SAMPLES = SAMPLES.with_name("currency_slot_samples.npz")
 # Upper left of a 68 px square, in game client coordinates. Never identify a
 # flexible slot or a bag item by its position.
 FIXED = {
@@ -38,6 +40,8 @@ FIXED = {
     "Scroll of Wisdom": (769, 620), "Transmutation Shard": (274, 735),
     "Regal Shard": (364, 735), "Chance Shard": (455, 735), "Artificer's Shard": (545, 735),
 }
+TIER_SLOTS = {name: (FIXED[base][0] + 81*(tier-1), FIXED[base][1])
+              for name, (base, tier) in stack_marks.TIERS.items()}
 FLEX = [(168 + 81*i, 835 + 81*j) for j in range(2) for i in range(7)]
 BAG = [(1696 + round(70.15*i), 789 + round(70.15*j)) for j in range(5) for i in range(12)]
 SAMPLE_ICONS = {**FIXED, "Scroll of Wisdom": BAG[-1], "Gnawed Jawbone": FLEX[0],
@@ -230,6 +234,12 @@ class Reader:
                     self.backgrounds.setdefault(name, inputs[key])
         with np.load(extras, allow_pickle=False) as inputs:
             self.icons.update(inputs)
+        with np.load(SLOT_SAMPLES, allow_pickle=False) as inputs:
+            self.empty_tiers = json.loads(str(inputs["empty"]))
+            self.bag_icons = {key: inputs[key] for key in inputs if key != "empty"}
+        self.tracked = (*self.icons, *TIER_SLOTS)
+        if set(self.tracked) != set(stack_marks.LIMITS):
+            raise ValueError("Currency catalog and inventory limits disagree")
         with np.load(BAG_EXCLUSIONS, allow_pickle=False) as inputs:
             self.bag_exclusions = [
                 cv2.resize(cv2.GaussianBlur(inputs[k], (3, 3), .55), (52, 34))
@@ -306,17 +316,34 @@ class Reader:
         return bool(np.all((delta == 0) | (core != 0) | shadow))
 
     def count(self, tile, name=None, *, panel=None):
+        return self.read_count(tile, name, panel=panel)[0]
+
+    def read_count(self, tile, name=None, *, panel=None):
+        groups = [(x, y, glyph, self.read_group(glyph) if y > 0 and x+glyph.shape[1] < 65 else None)
+                  for x, y, glyph in sorted(ink_regions(tile), key=lambda group: group[0])]
+        if len(groups) > 1:
+            label = stack_marks.abbreviation(tile, groups)
+            if label:
+                reason = "abbreviated" if label.endswith("K") else "decimal"
+                return None, f"{reason} {label}"
+        base = stack_marks.TIERS.get(name, (name, 1))[0]
+        value = self._integer(tile, base, panel, groups)
+        if value is None:
+            return None, "digits"
+        if panel == "bag" and name in stack_marks.LIMITS and value > stack_marks.LIMITS[name]:
+            return None, f"over limit {value}/{stack_marks.LIMITS[name]}"
+        return value, None
+
+    def _integer(self, tile, name, panel, groups):
         """Reject gaps, unknown glyphs and leading zeroes instead of guessing digits."""
         text = ""
         end = 0
         strokes, uncertain = [], []
-        for x, y, glyph in sorted(ink_regions(tile), key=lambda group: group[0]):
+        for x, y, glyph, digits in groups:
             if x < 4:
                 if x + glyph.shape[1] >= 5 and outline(tile, x, y, glyph) > .60:
                     return None
                 continue
-            # An edge cut through a glyph cannot prove a complete number.
-            digits = self.read_group(glyph) if y > 0 and x + glyph.shape[1] < 65 else None
             if digits is None:
                 # A clipped suffix may lose its leftmost columns as well.
                 if x <= 11 or (text and x <= end+6):
@@ -348,20 +375,38 @@ class Reader:
             return None
         return int(text)
 
-    def identify(self, tile, fixed):
-        candidates = (fixed,) if fixed else self.icons
+    def identify(self, tile, fixed, *, bag=False):
+        expected, expected_tier = stack_marks.TIERS.get(fixed, (fixed, 1))
+        candidates = (expected,) if expected else self.icons
         region = tile[20:67, 2:67]
+        tier = stack_marks.badge(tile) if not fixed or expected in stack_marks.FAMILIES else 1
+        def score_for(template):
+            return cv2.minMaxLoc(cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED))[1]
+
         best, second, name = 0, 0, None
         for key in candidates:
-            score = cv2.minMaxLoc(cv2.matchTemplate(
-                region, self.icons[key], cv2.TM_CCOEFF_NORMED))[1]
+            template = self.icons[key]
+            # Only a complete badge permits excluding the badge area from
+            # the family comparison. Other icons still compete at full size.
+            if tier in (2, 3) and key in stack_marks.FAMILIES:
+                template = template[:, :36]
+            score = score_for(template)
+            if bag and key in self.bag_icons:
+                score = max(score, score_for(self.bag_icons[key]))
             if score > best:
                 second, best, name = best, score, key
             elif score > second:
                 second = score
         # Some Omens use the same shape in several colours. Never choose one
         # by iteration order when the margin is too close to trust.
-        return (name if best >= .89 and best-second >= .018 else None), best
+        if best < .89 or best-second < .018:
+            return None, best
+        if name in stack_marks.FAMILIES:
+            if tier is None or (fixed and tier != expected_tier):
+                return None, best
+            if tier > 1:
+                name = ("Greater " if tier == 2 else "Perfect ") + name
+        return name, best
 
     def excluded_bag_stack(self, tile, position, digest):
         """All qualifying matches have the same meaning. Never infer a subtype or price."""
@@ -402,7 +447,14 @@ class Reader:
                 note(None, fixed, "obscured")
                 warnings.append(f"{location} obscured")
                 return
-            if peak < 136:
+            if fixed in TIER_SLOTS and 40 <= peak <= 160:
+                # A dim, vacant Perfect slot can exceed the normal cutoff.
+                # Only a known unowned silhouette can stand for zero here.
+                stamp = blake2b(tile[4:64,4:64].tobytes(), digest_size=16).hexdigest()
+                if stamp == self.empty_tiers[fixed]:
+                    note(0)
+                    return
+            elif peak < 136:
                 note(0)
                 return  # Empty square or dim, unowned currency silhouette.
             # Match artwork again only when it changes. Retain at most one
@@ -410,9 +462,9 @@ class Reader:
             digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).digest()
             cached = self._matches.get(position)
             if not cached or digest != cached[0]:
-                cached = self._matches[position] = (digest, self.identify(tile, fixed))
+                cached = self._matches[position] = (digest, self.identify(tile, fixed, bag=totals is bag))
             name, score = cached[1]
-            count = self.count(tile, name, panel="bag" if totals is bag else "tab")
+            count, reason = self.read_count(tile, name, panel="bag" if totals is bag else "tab")
             if name and count:
                 note(count, name, score=score)
                 totals[name] += count
@@ -422,18 +474,22 @@ class Reader:
                 # takes precedence. Never apply bag exclusions to the stash.
                 return
             elif fixed or name or count or score > .72:
-                note(count, name or fixed, "digits" if name else "icon", score)
-                warnings.append(f"{location} ({fixed or name or 'unknown stack'})")
-                diagnostics.append(f"{location} icon={digest.hex()[:12]} match={score:.3f} count={count}")
+                issue = reason if name else "icon"
+                note(count, name or fixed, issue, score)
+                detail = f" · {issue}" if issue and issue not in ("digits", "icon") else ""
+                warnings.append(f"{location} ({fixed or name or 'unknown stack'}{detail})")
+                diagnostics.append(f"{location} icon={digest.hex()[:12]} match={score:.3f} count={count}{detail}")
 
         if tab is not None:
             for name, pos in FIXED.items():
+                visit(tab, TAB, "Tab", pos, stash, name)
+            for name, pos in TIER_SLOTS.items():
                 visit(tab, TAB, "Tab", pos, stash, name)
             for i, pos in enumerate(FLEX):
                 visit(tab, TAB, f"Extra {i+1}", pos, stash)
         for i, pos in enumerate(BAG):
             visit(pack, PACK, f"Bag R{i//12+1} C{i%12+1}", pos, bag)
-        return Reading({k: stash[k] for k in self.icons}, {k: bag[k] for k in self.icons},
+        return Reading({k: stash[k] for k in self.tracked}, {k: bag[k] for k in self.tracked},
                        tuple(warnings), tuple(diagnostics))
 
     def from_image(self, image):

@@ -16,10 +16,10 @@ WORKERS = archive.BUNDLE / "automation"
 
 
 def configuration():
-    from currency_tab import SAMPLE_ICONS
+    from currency_tab import SAMPLE_ICONS, TIER_SLOTS
     profile = read_json(PROFILE / "league.json")
     extras = read_json(ROOT / "currency_extras.json")
-    names = set(SAMPLE_ICONS) | set(read_json(PROFILE / "my_currency.json"))
+    names = set(SAMPLE_ICONS) | set(TIER_SLOTS) | set(read_json(PROFILE / "my_currency.json"))
     for group, items in extras.items():
         if group != "Unquoted":
             names.update(items)

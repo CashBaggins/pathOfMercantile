@@ -14,11 +14,12 @@ from unittest.mock import patch
 import numpy as np
 
 import ascan
+import stack_marks
 import arbitrage_opportunity as arb
 from ascan_settings import PROFILE, expected_pairs, read_json
 from balance_audit import audit_rows
 from currency_tab import (ANCHORS, BAG, BAG_EXCLUSIONS, FIXED, FLEX, PACK, TAB, WALLET_FRAME, BagTracker,
-                          BalanceSync, Reader, Reading, ScreenSource, crop)
+                          BalanceSync, Reader, Reading, ScreenSource, TIER_SLOTS, crop)
 import wealth
 
 
@@ -284,9 +285,109 @@ class CurrencyTabTests(unittest.TestCase):
             tile[:] = 28
             self.stack((x, y), A, number, gap=0)
             self.assertEqual(self.reader.count(tile), number, str(number))
+        self.assertIsNone(self.reader.read_bag(crop(self.frame, PACK)))
+        tile[:] = 28
+        self.stack((x, y), A, 11, gap=0)
         self.stack(FIXED[E], E, 555, gap=0)
         reading = self.reader.from_image(self.frame)
-        self.assertEqual((reading.bag[A], reading.stash[E], reading.warnings), (999, 555, ()))
+        self.assertEqual((reading.bag[A], reading.stash[E], reading.warnings), (11, 555, ()))
+
+    def test_inventory_caps_apply_to_each_square_only(self):
+        x, y = BAG[0]
+        tile = self.frame[y:y+68, x:x+68]
+        for name in self.reader.tracked:
+            cap = stack_marks.LIMITS[name]
+            base = stack_marks.TIERS.get(name, (name, 1))[0]
+            for n in (1, cap, cap+1):
+                tile[:] = 28
+                self.stack(BAG[0], base, n)
+                self.assertEqual(self.reader.read_count(tile, name, panel="tab"), (n, None), name)
+                expected = (n, None) if n <= cap else (None, f"over limit {n}/{cap}")
+                self.assertEqual(self.reader.read_count(tile, name, panel="bag"), expected, name)
+        tile[:] = 28
+        for pos in BAG[:2]:
+            self.stack(pos, D, 10)
+        self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), {D: 20})
+        tile[:] = 28
+        self.stack(BAG[0], D, 11)
+        reading = self.reader.from_image(self.frame)
+        self.assertIn("over limit 11/10", reading.warnings[0])
+        self.assertIsNone(self.reader.read_bag(crop(self.frame, PACK)))
+        sync = BalanceSync(self.root)
+        for _ in range(4):
+            self.assertFalse(sync.observe(reading))
+        self.assertEqual(read_json(self.wallet), self.before)
+
+    def test_tier_badges_and_transfers(self):
+        self.assertEqual(set(TIER_SLOTS), set(self.reader.empty_tiers))
+        for i, (name, (base, tier)) in enumerate(stack_marks.TIERS.items()):
+            x, y = BAG[i]
+            self.stack(BAG[i], base, 1)
+            tile = self.frame[y:y+68, x:x+68]
+            tile[42:62, 45:65] = 0
+            for left in range(59, 59-6*tier, -6):
+                tile[45:59,left:left+3] = 255
+            self.assertEqual(self.reader.identify(tile, None, bag=True)[0], name)
+            self.assertIsNone(self.reader.identify(tile, base)[0])
+            partial = tile.copy()
+            partial[45:54,59-6*(tier-1):62-6*(tier-1)] = 0
+            self.assertIsNone(self.reader.identify(partial, None, bag=True)[0])
+        expected = {name: 1 for name in TIER_SLOTS}
+        self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), expected)
+        before = self.reader.from_image(self.frame)
+        self.assertFalse(before.warnings)
+        for (x,y), (u,v) in zip(BAG, TIER_SLOTS.values()):
+            self.frame[v:v+68,u:u+68] = self.frame[y:y+68,x:x+68]
+            self.frame[y:y+68,x:x+68] = 28
+        after = self.reader.from_image(self.frame)
+        self.assertFalse(after.warnings)
+        self.assertEqual(after.bag[E], 0)
+        self.assertEqual(after.stash[E], 5)
+        for name in expected:
+            self.assertEqual((before.bag[name], before.stash[name]), (1, 0))
+            self.assertEqual((after.bag[name], after.stash[name]), (0, 1))
+
+    def test_inventory_references_compete_against_entire_catalog(self):
+        x, y = BAG[0]
+        tile = self.frame[y:y+68, x:x+68]
+        for name, icon in list(self.reader.icons.items()) + list(self.reader.bag_icons.items()):
+            tile[:] = 28
+            self.stack(BAG[0], name, 1)
+            tile[26:61,8:61] = icon
+            self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), {name: 1}, name)
+
+    def test_rounded_suffixes_never_enter_wallet(self):
+        x, y = FLEX[1]
+        tile = self.frame[y:y+68, x:x+68]
+        for label in ("1K", "12K", "49.5K"):
+            tile[:] = 28
+            tile[26:61,8:61] = self.reader.icons["Verisium"]
+            left = 7
+            for ch in label[:-1]:
+                if ch == ".":
+                    tile[19:21,left-1:left+1] = 255
+                    left += 2
+                    continue
+                glyph = self.reader.digits[ch]
+                h, w = glyph.shape
+                tile[7:7+h,left:left+w][glyph] = 255
+                left += w + 2
+            if "." in label:
+                self.assertEqual(self.reader.read_count(tile, "Verisium", panel="tab"),
+                                 (None, f"decimal {label[:-1]}"))
+            tile[7:21, left:left+2] = 255
+            for i in range(14):
+                arm = left + 2 + abs(6-i)
+                tile[7+i,arm:arm+3] = 255
+            self.assertEqual(self.reader.read_count(tile, "Verisium", panel="tab"),
+                             (None, f"abbreviated {label}"))
+            reading = self.reader.from_image(self.frame)
+            self.assertIn(f"abbreviated {label}", reading.warnings[0])
+            self.assertIsNone(self.reader.count(tile, "Verisium", panel="bag"))
+        sync = BalanceSync(self.root)
+        for _ in range(4):
+            self.assertFalse(sync.observe(reading))
+        self.assertEqual(read_json(self.wallet), self.before)
 
     def test_bag_alone_requires_clear_stacks_and_a_stable_visit(self):
         tracker = BagTracker()
@@ -438,8 +539,11 @@ class CurrencyTabTests(unittest.TestCase):
                             left += w + gap
                         tile[cv2.dilate(ink, np.ones((2*stroke+1,)*2, np.uint8)) != 0] = 0
                         tile[ink != 0] = 255
-                        self.assertEqual(self.reader.count(tile, name, panel=panel), n,
-                                         (panel, name, n, gap, stroke))
+                        cap = stack_marks.LIMITS[name]
+                        expected = ((None, f"over limit {n}/{cap}")
+                                    if panel == "bag" and n > cap else (n, None))
+                        self.assertEqual(self.reader.read_count(tile, name, panel=panel),
+                                         expected, (panel, name, n, gap, stroke))
 
     def test_bauble_glints_require_correct_panel_and_intact_suffix(self):
         import cv2
