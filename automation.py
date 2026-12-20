@@ -130,6 +130,11 @@ def main(argv=None):
     target = get_settings().archive_share
     if action == "status":
         scheduler("status")
+        try:
+            from currency_validation import status
+            print(status(PROFILE))
+        except Exception as error:
+            print(f"Currency validation report unavailable: {error}")
         return report(archive_sync.LOCAL, target / "automation")
     if action in ("install", "disable", "reviews"):
         if action != "reviews":
@@ -142,7 +147,17 @@ def main(argv=None):
             scheduler(action)
         if action == "disable":
             return 0
-    result = archive_sync.sync(reconcile=action == "reconcile")
+    try:
+        result = archive_sync.sync(reconcile=action == "reconcile")
+    finally:
+        if action == "sync":
+            # Local diagnostics continue even when the share is unavailable.
+            # Keep their outcome separate from the archive result.
+            try:
+                from currency_validation import scheduled
+                scheduled(PROFILE)
+            except Exception as error:
+                print(f"Currency validation paused: {error}")
     print(json.dumps(result, indent=2))
     if action == "install":
         print("Check python .\\automation.py status after the first two five-minute cycles.")

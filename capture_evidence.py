@@ -28,10 +28,20 @@ class Evidence:
         self.queue = Queue(maxsize=48)
         self.failed = self.skipped = self.written = 0
         self.previous = {}
+        self.rejected_pixels = {}
         self.capacity = 40 if writer == "currency" else 12
         self.tokens = self.capacity
         self.tick = self.next_sample = time.monotonic()
         self.enabled = os.getenv("POM_CAPTURE_EVIDENCE", "1") != "0"
+        self.reader_revision = None
+        if self.enabled and writer == "currency":
+            # Read once at startup, never in the polling loop. Diagnostics
+            # must not disable the reader on a partially updated checkout.
+            try:
+                from currency_validation import revision
+                self.reader_revision = revision()
+            except Exception as exc:
+                print(f"Currency revision unavailable: {exc}")
         self.thread = None
 
     def __enter__(self):
@@ -68,6 +78,7 @@ class Evidence:
         reason=None,
         match=None,
         paired=None,
+        signature=None,
     ):
         """Only the selected crop is copied, synchronously, before queuing bytes."""
         if not self.enabled:
@@ -77,7 +88,8 @@ class Evidence:
             key = source, xy
             state = item, value, reason
             old = self.previous.get(key)
-            if old == state:
+            changed_failure = bool(reason and signature and signature != self.rejected_pixels.get(key))
+            if old == state and not changed_failure:
                 # One occasional control across this whole writer, not per slot.
                 if (
                     reason
@@ -124,6 +136,8 @@ class Evidence:
                 trigger=trigger,
                 previous=old,
             )
+            if self.writer == "currency":
+                meta.update(reader=self.reader_revision, skipped=self.skipped, failed=self.failed)
             if self.thread is None:
                 self.thread = Thread(
                     target=self._write, daemon=True, name="ocr-evidence"
@@ -132,6 +146,10 @@ class Evidence:
             self.queue.put_nowait((size, data, meta))
             self.tokens -= 1
             self.previous[key] = state
+            if reason and signature:
+                self.rejected_pixels[key] = signature
+            else:
+                self.rejected_pixels.pop(key, None)
             if trigger == "control" or self.next_sample <= now:
                 self.next_sample = now + random.uniform(45, 90)
         except Exception as exc:

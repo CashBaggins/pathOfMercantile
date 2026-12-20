@@ -645,9 +645,12 @@ class Reader:
             x, y = position
             tile = crop(surface, (x, y, x+68, y+68), origin)
             name, count, issue, score = self.read_slot(tile, position, fixed, bag=totals is bag)
+            # Changed artwork can produce the same failure code and count.
+            signature = blake2b(np.ascontiguousarray(tile), digest_size=12).digest() if issue else None
             if evidence is not None and (issue or count is not None):
                 evidence.record("bag" if totals is bag else "tab", position, tile.tobytes,
-                                count, at=at, item=name, reason=issue, match=score, paired=tab is not None)
+                                count, at=at, item=name, reason=issue, match=score, paired=tab is not None,
+                                signature=signature)
             if issue == "obscured":
                 warnings.append(f"{location} obscured")
             elif issue:
