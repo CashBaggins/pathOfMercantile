@@ -47,33 +47,40 @@ fg, bg = "foreground", "background"
 
 
 class AccountingTest(unittest.TestCase):
-    def test_quick_return_and_no_town_earnings(self):
+    def test_quick_hideout_return_no_hub_earnings_or_town_time(self):
         places = states(
             ("MapCreek", 100, fg),
-            ("G6_town", 40, fg),
-            ("G6_town", 20, bg),
+            ("HideoutA", 40, fg),
+            ("HideoutA", 20, bg),
             ("MapCreek", 25, bg),
             ("MapCreek", 50, fg),
-            ("G6_town", 61, fg),
+            ("HideoutA", 61, fg),
             ("MapCreek", 30, fg),
-            ("G6_town", 5, fg),
-            ("MapCrypt", 20, fg),
             ("HideoutA", 5, fg),
+            ("MapCrypt", 20, fg),
+            ("G6_town", 5, fg),
             ("MapCrypt", 80, fg),
         )
         valid = dict(mixed=False, away=False, code="MapCreek", label="Field interval", net=100, panels=[])
         entries = [
             valid,
             dict(valid, code="G6_town"),
+            dict(valid, code="HideoutA"),
             dict(valid, away=True),
             dict(valid, mixed=True),
             dict(valid, panels=["vendor"]),
         ]
         movements = [dict(area="MapCreek", div=1), dict(area=None, div=5), dict(area="G6_town", div=3)]
-        crypt, creek = area_rows(places, entries, movements, [], True)
+        movements.append(dict(area="HideoutA", div=2))
+        crypt, creek = area_rows(places, entries, movements, [], True, [(1, 2, 50, 0, "MapCreek")])
         self.assertEqual(
-            (creek.label, creek.focus, creek.bg, creek.field, creek.town), ("MapCreek", 220, 45, 180, 40)
+            (creek.label, creek.focus, creek.bg, creek.field, creek.home), ("MapCreek", 220, 45, 180, 40)
         )
+        self.assertEqual((creek.xp_focus, creek.xp_span, creek.town, crypt.home), (220, 265, 0, 0))
+        self.assertEqual((ui.AREA[2][0], ui.AREA[2][2]), ("HIDEOUT", "home"))
+        self.assertEqual([c[0] for c in ui.INTERVAL[2:4]], ["TOWN", "HIDEOUT"])
+        interval, = interval_rows(places, [], [], 0, places[-1]["b"], 15)
+        self.assertEqual((interval.town, interval.home), (5, 106))
         self.assertEqual((creek.gold, creek.div), (100, 1))
         self.assertTrue(crypt.current)
         self.assertFalse(creek.provisional)
@@ -84,7 +91,7 @@ class AccountingTest(unittest.TestCase):
         places = states(
             *[(f"MapA{i}", 90, fg) for i in range(8)],
             ("MapA0", 10, fg),
-            ("G1_town", 3, fg),
+            ("HideoutA", 3, fg),
             ("", 1, "unobserved"),
             ("MapA0", 5, fg),
         )
@@ -92,7 +99,7 @@ class AccountingTest(unittest.TestCase):
         self.assertEqual(
             [r.label for r in rows], ["MapA0", "MapA7", "MapA6", "MapA5", "MapA4", "MapA3", "MapA2"]
         )
-        self.assertEqual((rows[0].field, rows[0].town), (105, 0))
+        self.assertEqual((rows[0].field, rows[0].home), (105, 0))
 
     def test_exclusive_boundaries_gap_and_missing(self):
         s = states(

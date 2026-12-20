@@ -139,7 +139,7 @@ def gross(values):
 
 
 def area_rows(states, changes, moves, blocks, active, samples=()):
-    """Group revisits by log ID. Charge a brief town trip only on direct return."""
+    """Group revisits by log ID. Charge only short, round-trip hideout visits."""
     visits = []
     for s in states:
         code = s["code"] if s["focus"] != "unobserved" else ""
@@ -153,7 +153,7 @@ def area_rows(states, changes, moves, blocks, active, samples=()):
             continue
         if kind in HUBS:
             if (
-                kind != "town"
+                kind != "hideout"
                 or not 0 < i < len(visits) - 1
                 or spans[-1]["b"] - spans[0]["a"] > 60
                 or visits[i - 1][0] != visits[i + 1][0]
@@ -182,7 +182,7 @@ def area_rows(states, changes, moves, blocks, active, samples=()):
         row.div = gross(m["div"] for m in moves if m["area"] == code)
         observed = [b for b in samples if b[4] == code]
         exact = [b for b in blocks if b[4] == code]
-        # One denominator for the three area pairs, including short town returns.
+        # One denominator for the three area pairs, including short hideout returns.
         if observed or exact:
             partial = outside_levels(observed, exact)
             # Milestones measure net advancement. Add back only observed losses

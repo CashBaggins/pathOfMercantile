@@ -453,9 +453,9 @@ def draw_statement(p, s):
 
 # Heading, relative width, value, decimals, scale, ink. Shared right edges for headers and data.
 AREA = (
-    ("AREA · GROSS", 152, "label", 0, 1, LIGHT),
+    ("AREA · GROSS", 132, "label", 0, 1, LIGHT),
     ("ZONE", 44, "field", 1, 60, MINS),
-    ("TOWN", 44, "town", 1, 60, MINS),
+    ("HIDEOUT", 64, "home", 1, 60, MINS),
     ("FOCUS", 48, "focus", 1, 60, LIGHT),
     ("MINS", 46, "span", 1, 60, MINS),
     ("UP %", 45, "up", 0, 1, LIGHT),
