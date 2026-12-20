@@ -106,6 +106,16 @@ The `VendorBatch` and `compare_bartering` helpers in [gold_activities.py](gold_a
 - For the Omen decision, value the extra net gold at a realistic Divine return per million gold. Optionally deduct the gold that could have been earned in the extra time. Subtract any extra non-Omen input cost. Convert the remaining Divine budget to Exalts and divide by Omens consumed for the break-even Ex price per Omen. A nonpositive budget supports no positive price. Compare repeated matched lots before drawing conclusions.
 - `python ascan.py --backfill` tracks Omen of Bartering separately from balances. Use `python ascan.py --history "Omen of Bartering"` for daily references. Confirm actual prices before buying. No automatic purchase or live pair was added.
 
+## Native OCR diagnostics
+
+The desktop gold recorder and ascan sample small, native-resolution PNGs in the league’s private `live/capture-evidence` directory. They use pixels already inspected during ordinary foreground checks. There is no additional screen polling. The recorder keeps only the 150 × 60 inventory gold counter or 136 × 40 campaign counter when the coin matches. Ascan keeps individual 68 × 68 stash or inventory tiles after the panel checks. No full screen, panel headings, order books or recording media enter this buffer. These files stay local and rotate independently of the NAS history.
+
+The sample includes first values, changes, recognition failures and occasional unchanged controls. Repeated identical failures are suppressed. PNG metadata under `observation` carries UTC, a monotonic clock reading, source, client coordinates, reader version, result and rejection reason when available. Currency crops include an icon match score when measured. A crop records one recognition attempt. Consult the wallet ledger or paired check for confirmation. An absent crop never proves that a transaction did not happen.
+
+Desktop PowerShell from the checkout can show sizes and the ten newest entries per writer with `python .\capture_evidence.py`. Preserve any needed examples privately before rotation. Set `$env:POM_CAPTURE_EVIDENCE = '0'` before starting the two desktop readers to disable new samples. Existing samples remain. Remove that variable to restore the default.
+
+Each writer refills at one crop per second, allowing bursts of 40 currency tiles or 12 gold counters. Each has a nonblocking 48-entry queue. A busy or unavailable writer can lose samples while measurement continues. The currency ring holds 1,024 files of at most 16 KiB and the gold ring 512 files of at most 32 KiB. That is 32 MiB per league in retained PNG data, plus up to two temporary writes and filesystem overhead.
+
 ## What counts as evidence
 
 - The first reading in each new session establishes its baseline. Resuming an existing session retains its prior balance. A later focus break marks the next difference as interrupted. No wallet means no reading. A short opening or fast intermediate purchase can be missed.

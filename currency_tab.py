@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image
 
 import wealth
+import inventory_value
 from ascan_settings import read_json
 
 
@@ -61,10 +62,12 @@ def ink_regions(tile):
     mask[cv2.subtract(top.max(axis=2), top.min(axis=2)) > 4] = 0
     _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
     for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
-        # Keep wide components. Dropping a joined suffix can turn 271 into 2.
-        if 4 <= y <= 11 and 12 <= h <= 19 and w >= 4 and area >= 26:
+        # Slot origins round independently from the font. A tall 6 or 8
+        # can begin at y=3 while the adjacent digit starts at y=5.
+        # Pass edge components through too. Dropping one silently saves a prefix.
+        if y <= 11 and 12 <= h <= 19 and w >= 4 and area >= 26:
             yield int(x), int(y), (labels[y:y+h, x:x+w] == i)
-        elif 4 <= y <= 16 and y+h <= 26 and h >= 6 and area >= 10 and w >= 2:
+        elif y <= 19 and y+h <= 26 and h >= 2 and area >= 6 and w >= 2:
             # A partly covered digit is evidence of an incomplete count. Keep
             # outlined fragments for count() to reject or prove as artwork.
             piece = labels[y:y+h, x:x+w] == i
@@ -260,10 +263,14 @@ class Reader:
         strokes, uncertain = [], []
         for x, y, glyph in sorted(ink_regions(tile), key=lambda group: group[0]):
             if x < 4:
+                if x + glyph.shape[1] >= 5 and outline(tile, x, y, glyph) > .60:
+                    return None
                 continue
-            digits = self.read_group(glyph)
+            # An edge cut through a glyph cannot prove a complete number.
+            digits = self.read_group(glyph) if y > 0 and x + glyph.shape[1] < 65 else None
             if digits is None:
-                if x <= 11 or (text and x <= end+4):
+                # A clipped suffix may lose its leftmost columns as well.
+                if x <= 11 or (text and x <= end+6):
                     uncertain.append((x,y,glyph))
                 continue
             if (not text and x > 11) or (text and not 0 <= x-end <= 4):
@@ -300,18 +307,18 @@ class Reader:
             cached = self._excluded[position] = (digest, matched)
         return cached[1]
 
-    def read(self, tab, pack):
+    def read(self, tab, pack, *, evidence=None, at=None):
         if not all(self.matches(crop(tab, box, TAB), i) for i, box in enumerate(ANCHORS[:3])):
             return None
-        return self._scan(pack, tab)
+        return self._scan(pack, tab, evidence=evidence, at=at)
 
-    def read_bag(self, pack):
+    def read_bag(self, pack, *, evidence=None, at=None):
         """A clear bag may be empty. An uncertain bag is never a zero balance."""
-        result = self._scan(pack)
+        result = self._scan(pack, evidence=evidence, at=at)
         if result is not None and not result.warnings:
             return {name: n for name, n in result.bag.items() if n}
 
-    def _scan(self, pack, tab=None):
+    def _scan(self, pack, tab=None, *, evidence=None, at=None):
         if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
             return None
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
@@ -319,11 +326,18 @@ class Reader:
         def visit(surface, origin, location, position, totals, fixed=None):
             x, y = position
             tile = crop(surface, (x, y, x+68, y+68), origin)
+            def note(value, item=None, reason=None, score=None):
+                if evidence is not None:
+                    evidence.record("bag" if totals is bag else "tab", position, tile.tobytes,
+                                    value, at=at, item=item, reason=reason,
+                                    match=score, paired=tab is not None)
             peak = tile[4:64, 4:64].max()
             if peak < 16:
+                note(None, fixed, "obscured")
                 warnings.append(f"{location} obscured")
                 return
             if peak < 136:
+                note(0)
                 return  # Empty square or dim, unowned currency silhouette.
             # Match artwork again only when it changes. Retain at most one
             # digest per slot, never its pixels. Read the number on every poll.
@@ -334,6 +348,7 @@ class Reader:
             name, score = cached[1]
             count = self.count(tile, name)
             if name and count:
+                note(count, name, score=score)
                 totals[name] += count
             elif (totals is bag and count and score <= .72
                   and self.excluded_bag_stack(tile, position, digest)):
@@ -341,6 +356,7 @@ class Reader:
                 # takes precedence. Never apply bag exclusions to the stash.
                 return
             elif fixed or name or count or score > .72:
+                note(count, name or fixed, "digits" if name else "icon", score)
                 warnings.append(f"{location} ({fixed or name or 'unknown stack'})")
                 diagnostics.append(f"{location} icon={digest.hex()[:12]} match={score:.3f} count={count}")
 
@@ -363,12 +379,18 @@ class Reader:
 class ScreenSource:
     """Check a small title crop first. Never open panels, move the cursor or retain frames."""
 
-    def __init__(self):
+    def __init__(self, evidence=None):
         import mss
+        self.evidence = evidence
         self.reader = Reader()
         self.screen = mss.mss()
         self.status = "Watching"
         self.bag = None
+
+    def close(self):
+        if self.evidence is not None:
+            self.evidence.close()
+        self.screen.close()
 
     def poll(self):
         import win32api
@@ -418,9 +440,10 @@ class ScreenSource:
         if not stash or not self.reader.matches(grab(ANCHORS[1]), 1):
             self.status = "Check tab" if stash else "Bag unclear"
             pack = grab(PACK)
+            at = datetime.now(timezone.utc).isoformat()
             if (clear(boxes) and self.reader.matches(grab(ANCHORS[3]), 3)
                     and self.reader.matches(grab(ANCHORS[0]), 0) == stash):
-                counts = self.reader.read_bag(pack)
+                counts = self.reader.read_bag(pack, evidence=self.evidence, at=at)
                 if counts is not None:
                     self.bag = dict(counts=counts, stash=stash)
                     if not stash:
@@ -431,6 +454,7 @@ class ScreenSource:
         # grids to RGB and discard the intervening pixels before recognition.
         l, t, r, b = WALLET_FRAME
         frame = np.asarray(self.screen.grab((l+left, t+top, r+left, b+top)))
+        at = datetime.now(timezone.utc).isoformat()
         if not clear(boxes):
             return None
 
@@ -442,7 +466,7 @@ class ScreenSource:
             return None
         tab, pack = panel(TAB), panel(PACK)
         del frame
-        reading = self.reader.read(tab, pack)
+        reading = self.reader.read(tab, pack, evidence=self.evidence, at=at)
         self.status = "Reading" if reading else "Check panels"
         if reading is not None and not reading.warnings:
             self.bag = dict(counts={k: n for k, n in reading.bag.items() if n}, stash=True)
@@ -501,6 +525,17 @@ class BalanceSync:
         self.previous = self.handled = None
         self.checked = None
         self.last_read = self.audit["at"] if self.audit and not self.audit["warnings"] else None
+        # A prior split can flag suspicious transfers. Only a new clear pair
+        # can update the saved wallet. Never create an opening gain from it.
+        self.baseline = None
+        saved = read_json(folder / "my_currency.json") if (folder / "my_currency.json").is_file() else {}
+        if self.last_read:
+            try:
+                carry = inventory_value.paired(self.audit, saved)
+            except (TypeError, ValueError):
+                carry = None
+            if carry is not None:
+                self.baseline = saved, carry
         self.visit = None
         self.db_path = folder / "observations.sqlite3"
         if self.db_path.exists():
@@ -508,10 +543,19 @@ class BalanceSync:
                 with closing(sqlite3.connect(self.db_path.resolve().as_uri()+"?mode=ro", uri=True,
                                              timeout=.1)) as db:
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='currency_checks'").fetchone():
-                        last = db.execute("SELECT max(confirmed_utc) FROM currency_checks").fetchone()[0]
+                        cols = {r[1] for r in db.execute("PRAGMA table_info(currency_checks)")}
+                        field = "bag" if "bag" in cols else "NULL"
+                        row = db.execute(f"SELECT confirmed_utc,{field} FROM currency_checks "
+                                         "ORDER BY confirmed_utc DESC LIMIT 1").fetchone()
+                        last = row[0] if row else None
                         if last and (not self.last_read or datetime.fromisoformat(last) >
                                      datetime.fromisoformat(self.last_read)):
                             self.last_read = last
+                            self.baseline = None
+                            if row[1]:
+                                carry = inventory_value.counts(json.loads(row[1]))
+                                if all(saved.get(k, 0) >= n for k, n in carry.items()):
+                                    self.baseline = saved, carry
             except (sqlite3.Error, ValueError) as error:
                 print(f"Could not load last currency check: {error}", flush=True)
         self.matches = 0
@@ -537,9 +581,29 @@ class BalanceSync:
         self.checked = (self.last_read, balances)
         if self.visit is None:
             self.visit = self.last_read
+            self.baseline = balances, self.previous.bag
             self.visit_bag = json.dumps({k:n for k,n in self.previous.bag.items() if n},
                                         sort_keys=True, separators=(",", ":"))
             self._checkpoint()
+
+    def _transfer_warnings(self, reading, saved, updated):
+        """Guard either direction without forcing conservation across gameplay."""
+        if not self.baseline or self.baseline[0] != saved:
+            return
+        previous_bag = self.baseline[1]
+        for item, stash in reading.stash.items():
+            total = saved.get(item, 0)
+            if updated.get(item, 0) >= total:
+                continue
+            old_bag, bag = previous_bag.get(item, 0), reading.bag[item]
+            if (bag - old_bag) * (stash - (total - old_bag)) >= 0:
+                continue
+            # A valid-looking prefix in either slot can mimic spending during
+            # a withdrawal/deposit. Hold it for a fresh view or an F5 audit.
+            for seen, expected in ((bag, total - stash), (stash, total - bag)):
+                if seen > 0 and str(expected).startswith(str(seen)):
+                    yield f"Transfer ({item})"
+                    break
 
     def display_status(self, source_status):
         if source_status == "Reading" and self.matches < 3:
@@ -559,6 +623,8 @@ class BalanceSync:
             place, _, item = warnings[0].removesuffix(")").partition(" (")
             if place == "Tab" and item:
                 return "Check " + item
+            if place == "Transfer" and item:
+                return "Check transfer · " + item
             if place.startswith("Bag ") and item:
                 reason = "icon" if item == "unknown stack" else "count"
                 prefix = "Check" if source_status == "Reading" else "Held"
@@ -604,6 +670,8 @@ class BalanceSync:
         saved = read_json(self.folder / "my_currency.json")
         updated = reading.combined(saved)
         warnings = list(reading.warnings)
+        if not warnings:
+            warnings.extend(self._transfer_warnings(reading, saved, updated))
         removed = [k for k, n in saved.items() if n and not updated[k]]
         if len(removed) >= 3 or not any(updated.values()):
             warnings.append("Several stacks disappeared or the wallet is empty")

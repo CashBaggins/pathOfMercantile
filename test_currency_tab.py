@@ -176,6 +176,107 @@ class CurrencyTabTests(unittest.TestCase):
             self.frame[y+7:y+7+h, x:x+w][mask] = 255
             x += w+gap
 
+    def test_raised_digits_all_rows_and_repeated_bag_checks(self):
+        item = "Scroll of Wisdom"
+        for row in range(5):
+            x, y = BAG[row * 12 + 11]
+            tile = self.frame[y:y+68, x:x+68]
+            for n in range(1, 41):
+                tile[:] = 28
+                tile[26:61, 8:61] = self.reader.icons[item]
+                col = 8
+                for digit in str(n):
+                    glyph = self.reader.digits[digit]
+                    h, w = glyph.shape
+                    top = (3 if digit in "68" else 5) + (row % 2)
+                    tile[top:top+h, col:col+w][glyph] = 255
+                    col += w + row
+                self.assertEqual(self.reader.count(tile, item), n, (row, n))
+                if n in (16, 18, 26, 28, 36, 38):
+                    self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), {item: n})
+                    result = self.reader.from_image(self.frame)
+                    self.assertEqual((result.bag[item], result.warnings), (n, ()))
+            tile[:] = 28
+
+    def test_clipped_suffix_never_saves_the_prefix(self):
+        x, y = BAG[-1]
+        tile = self.frame[y:y+68,x:x+68]
+        item = "Scroll of Wisdom"
+        tile[26:61, 8:61] = self.reader.icons[item]
+        for suffix in "68":
+            for lost in (0, 3, 9, 12, 14):
+                tile[:26] = 28
+                first, second = self.reader.digits["3"], self.reader.digits[suffix]
+                tile[5:20,8:16][first] = 255
+                top = 3 if lost else 0
+                tile[top:top+16,17:27][second] = 255
+                tile[:top+lost,17:27] = 28
+                self.assertIsNone(self.reader.read_bag(crop(self.frame, PACK)))
+                reading = self.reader.from_image(self.frame)
+                self.assertIn("Bag R5 C12 (Scroll of Wisdom)", reading.warnings)
+                sync = BalanceSync(self.root)
+                for _ in range(4):
+                    self.assertFalse(sync.observe(reading))
+                self.assertEqual(read_json(self.wallet), self.before)
+                self.assertIsNone(sync.checked)
+
+    def test_transfer_prefix_held_after_restart_and_corrected_without_gain(self):
+        import campaign_gold
+        item = "Scroll of Wisdom"
+        saved = {**self.before,item:38}
+        self.wallet.write_text(json.dumps(saved))
+        with contextlib.closing(sqlite3.connect(self.root / "observations.sqlite3")) as db:
+            campaign_gold.initialize(db)
+        def check(sync, stash, bag):
+            sync.observe(None)
+            reading = Reading({item:stash}, {item:bag}, ())
+            for _ in range(4):
+                sync.observe(reading)
+        sync = BalanceSync(self.root)
+        check(sync, 38, 0)
+        for stash, bag in ((0,3), (3,0)):
+            sync = BalanceSync(self.root)
+            last = sync.last_read
+            check(sync, stash, bag)
+            self.assertEqual(sync.audit["warnings"], ["Transfer (Scroll of Wisdom)"])
+            self.assertTrue(sync.pending)
+            self.assertEqual(sync.last_read, last)
+            self.assertEqual(read_json(self.wallet), saved)
+            check(sync, stash and 38, bag and 38)
+            self.assertFalse(sync.pending)
+            self.assertEqual(read_json(self.wallet), saved)
+        self.assertFalse(wealth.ledger(self.root).exists())
+        check(sync, 28, 8)  # Two genuinely used, ten removed from stash.
+        self.assertFalse(sync.pending)
+        self.assertEqual(read_json(self.wallet)[item], 36)
+
+    def test_wallet_diagnostics_are_slot_only_and_hold_bad_counts(self):
+        from capture_evidence import Evidence
+        from PIL import Image
+        item = "Scroll of Wisdom"
+        x, y = BAG[-1]
+        self.stack((x, y), item, 38)
+        pack = crop(self.frame, PACK)
+        tab = crop(self.frame, TAB)
+        with patch.dict("os.environ", POM_CAPTURE_EVIDENCE="1"), Evidence(self.root, "currency") as store:
+            broken = pack.copy()
+            broken[:100] = 0
+            self.assertIsNone(self.reader.read(tab, broken, evidence=store, at="a"))
+            self.assertIsNone(store.thread)
+            for _ in range(3):
+                self.assertEqual(self.reader.read(tab, pack, evidence=store, at="b").bag[item], 38)
+            self.frame[y:y+26, x:x+65] = 0
+            self.assertIsNone(self.reader.read_bag(pack, evidence=store, at="c"))
+        bag = []
+        for path in sorted(store.folder.glob("*.png")):
+            with Image.open(path) as img:
+                self.assertEqual(img.size, (68,68))
+                row = json.loads(img.info["observation"])
+                if row["source"] == "bag":
+                    self.assertEqual(row["origin"], [x,y])
+                    bag.append((row["utc"],row["value"],row["reason"],row["paired"]))
+        self.assertEqual(bag, [("b",38,None,True), ("c",None,"digits",False)])
+
     def test_touching_stack_digits_and_repeats(self):
         x, y = BAG[0]
         tile = self.frame[y:y+68, x:x+68]

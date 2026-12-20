@@ -98,6 +98,25 @@ class ProbeTests(unittest.TestCase):
         with patch.object(reader, "_digits", side_effect=[116, None, 116, 116]):
             self.assertEqual(reader.map_counter(sample), 116)
 
+    def test_only_the_native_map_coin_can_supply_probe_evidence(self):
+        from unittest.mock import Mock
+        evidence = Mock()
+        probe = reader.Probe(evidence)
+        zone = SimpleNamespace(scene="Act 5", code="G5_1", revision=1)
+        def capture(*box):
+            return SimpleNamespace(bgra=bytes([0,1,2,3]) * (box[2]*box[3]))
+        probe.poll(0, zone, False, capture)
+        evidence.record.assert_not_called()
+        with patch.object(reader, "map_counter", return_value=18000):
+            probe.poll(.2, zone, False, capture)
+        source, origin, pixels, value = evidence.record.call_args.args
+        self.assertEqual((source,origin,value), ("map",(1104,1200),18000))
+        self.assertEqual(pixels(), bytes([2,1,0])*(136*40))
+        zone.scene = "Home"
+        zone.code = "HideoutTest"
+        probe.poll(1, zone, True, capture)
+        evidence.record.assert_called_once()
+
     def test_stability_breaks_and_unrelated_areas(self):
         probe = reader.Probe()
         zone = SimpleNamespace(scene="Quarry", code="G5_1", revision=1)

@@ -202,6 +202,7 @@ def observe(db, session, stop=None):
     from ascan import league_clock
     from ascan_settings import read_json
     from currency_status import CurrencyFeed
+    from capture_evidence import Evidence
     from session import desktop_stop, signaled
     bag_feed = visible_since = visible_zone = None
     try:
@@ -228,9 +229,12 @@ def observe(db, session, stop=None):
     last_tick = next_zone_check = time.time()
     x, y, w, h = BOX
     print("Waiting for PoE 2 at 2560 x 1440. Alt-tab freely. End with Ctrl+C.", flush=True)
-    with mss.mss() as grabber:
+    with mss.mss() as grabber, Evidence(PROFILE, "gold", session.id) as evidence:
+        if probe:
+            probe.evidence = evidence
+
         def capture(rx, ry, width, height):
-            # Same foreground and coverage checks as the wallet. Never retain a frame.
+            # Same foreground and coverage checks as the wallet. No full frames.
             left, top = win32gui.ClientToScreen(hwnd, (rx, ry))
             if win32gui.GetForegroundWindow() != hwnd or any(
                 win32gui.WindowFromPoint((left + dx, top + dy)) != hwnd
@@ -317,6 +321,11 @@ def observe(db, session, stop=None):
                     if confirmed:
                         context.crossings.clear()
                     delay = 0.08
+                if visibility in ("visible", "unreadable"):
+                    # Only when the coin was recognized. Never save a hidden UI.
+                    evidence.record("wallet", (x, y), lambda: raw, last_value,
+                                    at=stamp.isoformat(),
+                                    reason="digits" if last_value is None else None)
                 if probe:
                     try:
                         panel, map_gold = probe.poll(now, context, visibility == "visible", capture)

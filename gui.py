@@ -562,9 +562,10 @@ class WealthTrackerWindow(tk.Toplevel):
             print(f"Currency status display unavailable. {exc}", flush=True)
         try:
             from currency_tab import BagTracker, BalanceSync, ScreenSource
+            from capture_evidence import Evidence
             self.bag_tracker = BagTracker()
             self.sync = BalanceSync(PROFILE)
-            self.source = ScreenSource()
+            self.source = ScreenSource(Evidence(PROFILE, "currency"))
         except Exception as exc:
             print(f"Currency reader unavailable. F5 manual entry remains available. {exc}", flush=True)
             return
@@ -579,7 +580,9 @@ class WealthTrackerWindow(tk.Toplevel):
             paused = self.audit_window is not None and self.audit_window.winfo_exists()
             reading = None if paused else self.source.poll()
             saved = self.sync.observe(reading)
-            bag = self.bag_tracker.observe(None if paused else self.source.bag)
+            # A held pair must never reach the passive bag feed as a split.
+            held = reading is not None and self.sync.pending
+            bag = self.bag_tracker.observe(None if paused or held else self.source.bag)
             if saved:
                 print("Updated wallet from currency tab and inventory.", flush=True)
                 self.update_wealth_display()
@@ -905,7 +908,7 @@ def on_closing(overlay, wealth_window, root):
         if wealth_window.sync:
             wealth_window.sync.observe(None)
         if wealth_window.source is not None:
-            wealth_window.source.screen.close()
+            wealth_window.source.close()
         wealth_window.destroy()
     if root:
         root.quit()

@@ -1,4 +1,5 @@
-"""Small English 1440p UI probes. Never synthesize a wallet reading or save pixels."""
+"""Small English 1440p UI probes. Only the native map counter permits diagnostics."""
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 import re
@@ -144,7 +145,8 @@ def map_counter(gray):
 class Probe:
     """Drive from the gold loop, with no threads and no input callbacks."""
 
-    def __init__(self):
+    def __init__(self, evidence=None):
+        self.evidence = evidence
         self.reset()
 
     def reset(self):
@@ -178,6 +180,14 @@ class Probe:
                     interpolation=cv2.INTER_AREA,
                 )
                 result = map_counter(gray) if on_map else heading(gray)
+                if on_map and self.evidence is not None:
+                    if result is not None or match(gray[8:25, 11:37], signatures()["coin"]) >= .85:
+                        self.evidence.record(
+                            "map", tuple(v * 4 // 3 for v in box[:2]),
+                            lambda: cv2.cvtColor(pixels, cv2.COLOR_BGRA2RGB).tobytes(),
+                            result, at=datetime.now(timezone.utc).isoformat(),
+                            reason="digits" if result is None else None,
+                        )
             self.count = self.count + 1 if result == self.candidate else 1
             self.candidate = result
             if self.count >= (3 if on_map else 2):
