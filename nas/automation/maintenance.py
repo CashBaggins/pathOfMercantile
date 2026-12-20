@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from archive_wire import atomic, digest, encode, now, read, save
+from market_store import load, series, stamp
 
 DB = "mercantile"
 COUNTS = """SELECT (SELECT count(*) FROM archive), (SELECT count(*) FROM archive_packets),
@@ -65,6 +66,47 @@ def ingest(path, results, league, importer):
     path.unlink()
 
 
+def ingest_research(root, config):
+    """Read the public worker's immutable files. PostgreSQL is the receipt index."""
+    folder = series(root / "markets", config)
+    # Read all series keys in one call. No interpolation of league or item names.
+    keys = json.loads(sql("""SELECT coalesce(json_agg(json_build_array(league,
+        extract(epoch FROM league_start)::bigint,kind,extract(epoch FROM slot)::bigint)), '[]')
+        FROM market_research"""))
+    start = datetime.fromisoformat(config["start_utc"])
+    done = {(kind, slot) for league, first, kind, slot in keys
+            if league == config["league"] and first == start.timestamp()}
+    pending = []
+    for kind in ("forecasts", "hours"):
+        for path in (folder / kind).glob("*.json.gz"):
+            slot = int(path.name.split(".")[0])
+            if (kind, slot) not in done:
+                pending.append((slot, kind, path))
+    # Bound first-install memory and the time taken away from wallet imports.
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    batch = sorted(pending, reverse=True)[:32]
+    for slot, kind, path in batch:
+        obj = load(path)
+        if obj["league"] != config["league"] or obj["start_utc"] != config["start_utc"]:
+            raise ValueError("Research record belongs to another league")
+        body = encode(obj)
+        writer.writerow([obj["league"], obj["start_utc"], kind, stamp(slot),
+                         obj["seen"], digest(body), body.decode()])
+    if batch:
+        run("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", DB,
+            "-c", "BEGIN; CREATE TEMP TABLE research_batch (LIKE market_research INCLUDING ALL);",
+            "-c", r"\copy research_batch FROM STDIN WITH (FORMAT csv, ENCODING 'UTF8')",
+            "-c", """INSERT INTO market_research SELECT * FROM research_batch ON CONFLICT DO NOTHING;
+                DO $$ BEGIN IF EXISTS (SELECT FROM research_batch b JOIN market_research m
+                    USING (league,league_start,kind,slot) WHERE b.checksum <> m.checksum)
+                    THEN RAISE EXCEPTION 'Different exchange records for one slot'; END IF; END $$;
+                COMMIT;""", data=buf.getvalue().encode())
+        done.update((kind, slot) for slot, kind, _ in batch)
+    return dict(hours=sum(kind == "hours" for kind, _ in done),
+                forecasts=sum(kind == "forecasts" for kind, _ in done), pending=len(pending)-len(batch))
+
+
 def publish(results, config, state):
     league = config["league"]
     if not re.fullmatch(r"[A-Za-z0-9 '()-]+", league):
@@ -102,18 +144,22 @@ def checksum(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def backup(folder, at):
+def backup(folder, at, research=False):
     dest = folder / f"auto-{at:%Y-%m-%d}.dump"
     meta = dest.with_suffix(".json")
     if dest.is_file() and meta.is_file():
         return dest
     tmp = dest.with_suffix(".partial")
     counts = sql(COUNTS)
+    if research:
+        research_count = sql("SELECT count(*) FROM market_research")
     run("pg_dump", "-Fc", "-d", DB, "-f", str(tmp))
     run("pg_restore", "-l", str(tmp))
     if counts != sql(COUNTS):
         raise RuntimeError("Archive changed during dump. Retrying on next cycle.")
     info = dict(created=at.isoformat(), digest=checksum(tmp), counts=counts)
+    if research:
+        info["research_count"] = research_count
     os.replace(tmp, dest)
     save(meta, info)
     return dest
@@ -129,6 +175,8 @@ def restore_check(dest):
         run("pg_restore", "--exit-on-error", "-d", scratch, str(dest))
         if sql(COUNTS, scratch) != info["counts"]:
             raise ValueError("Restored counts differ from dump")
+        if "research_count" in info and sql("SELECT count(*) FROM market_research", scratch) != info["research_count"]:
+            raise ValueError("Restored market history differs from dump")
     finally:
         run("dropdb", scratch)
 
@@ -163,8 +211,14 @@ def tick(root, config, importer, at=None):
         publish(results, config, state)
     except Exception as error:
         errors["publish"] = str(error)
+    research = (root / "markets").is_dir()
+    if research:
+        try:
+            state["markets"] = ingest_research(root, config)
+        except Exception as error:
+            errors["markets"] = str(error)
     try:
-        dest = backup(backups, at)
+        dest = backup(backups, at, research)
         state["backup"] = dest.name
         if not state.get("verified") or at - datetime.fromisoformat(state["verified"]) >= timedelta(days=7):
             restore_check(dest)

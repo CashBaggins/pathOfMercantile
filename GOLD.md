@@ -136,7 +136,9 @@ Bag counts use the existing ascan reader and shared currency feed. The gold reco
 
 **Start in Windows desktop PowerShell**
 
-**Existing installation.** Check `python .\automation.py status` first. The Dec 19 deployment already had the database, both workers and the desktop task. Routine play requires no staging, installation or manual sync.
+**Existing installation.** Check `python .\automation.py status` first. The Dec 19 deployment already had the database, the price and archive workers and the desktop task. Routine play requires no staging, installation or manual sync.
+
+**Market intelligence upgrade.** For an existing archive, run `python .\automation.py markets` once on the desktop to add hourly exchange research and update maintenance. See [backfill, verification and the prediction study](MARKETS.md).
 
 **Initial setup only.** Follow the desktop deployment workflow in the private CashBaggins handbook (`docs/web-services.md` in the sibling `cashbaggins-dev` checkout). Use desktop PowerShell. The launcher handles NAS commands over SSH. This setup is independent of the game, gold recorder and laptop watchdog.
 
@@ -167,26 +169,27 @@ Set-Location -LiteralPath D:\github\pathOfMercantile
 python .\automation.py install
 ~~~
 
-Enter the NAS SSH and sudo passwords privately when prompted. Leave the terminal open through the first Docker build. The launcher verifies the existing five bootstrap files, stages a versioned release on SMB, verifies the release manifest and starts the two workers over SSH. It adds the SQL view `reference_prices` to the existing database. Then it registers the Windows task and runs one sync. The database, game, capture processes and gold session stay running.
+Enter the NAS SSH and sudo passwords privately when prompted. Leave the terminal open through the first Docker build. The launcher verifies the existing five bootstrap files, stages a versioned release on SMB, verifies the release manifest and starts the three workers over SSH. It adds the reference, review and market research schema to the existing database. Then it registers the Windows task and runs one sync. The database, game, capture processes and gold session stay running.
 
 **Routine check.** Run `python .\automation.py status` from the desktop checkout, allowing about ten minutes after a new install. Check Wallet for priced holdings and excluded names, Prices for category coverage and outstanding histories, and Archive for the published timestamp. Unlisted watch items can include currencies you do not own. **Ready** describes the Windows task only. Pending rows can be normal until a later import and receipt. Times shown are local except for the UTC day used in daily progress and dump names.
 
 | Job | Timing | What it does |
 | --- | --- | --- |
+| NAS market research | Polls every minute, collects completed UTC hours | Backfills the league from launch and freezes a dated cross-market screen. Maintenance imports up to 32 research records per cycle. Market research never enters wallet valuation. |
 | NAS price collector | Checks on startup, then collects about every 30 minutes when due | Collects one complete poe.ninja reference across the [installed wallet categories](ASCAN.md). A failed category leaves the previous complete reference in place. Restarts honor the last successful collection time. |
 | NAS history | On startup if due, then each UTC day | Requests available daily buckets for the tracked catalog, including revisions. Resumes incomplete items and honors rate limits. History cannot reconstruct missed half-hour samples or exchange depth. |
 | Desktop sync | At sign-in and every five minutes while signed in and awake | Queues new archive records, imports the latest committed reference and daily history, and copies backups. The existing wallet records a price refresh at sync time. Quantities, trade matching, and the last successful scan retain their existing rules. |
 | NAS import | Every five minutes | Checks the packet digest, validates the data and wallet totals, commits each batch, then acknowledges it. A failed batch stays queued for review. |
 | NAS recovery | Startup and daily UTC, with a restore at least every seven days while healthy | Creates a PostgreSQL custom dump, checks its catalog and saves its checksum and counts. Restores to a fresh scratch database, compares counts and removes the scratch database. A successful drill allows pruning automatic dumps over 30 days old. Manual dumps are separate. |
 
-The NAS uses the separate Compose project **mercantile-jobs**. Its public worker sees the item catalog and its own queue. The private worker uses the existing database container's loopback and has no published ports. Neither worker mounts the Docker socket. Both have restart policies. The installer requires Docker Compose v2 with build and wait support, Bash, flock, sha256sum and access to the upstream container and package registries. Use the existing desktop Python 3.11 environment. The Windows task **PathOfMercantile-ArchiveSync** runs pythonw with the current user's interactive token and the checkout as its working directory. Scheduled transfers use SMB without prompts or SSH keys.
+The NAS uses the separate Compose project **mercantile-jobs**. Its two public workers have separate writable directories. The market worker receives no PostgreSQL credentials. The private worker uses the existing database container's loopback and has no published ports. No worker mounts the Docker socket. All have restart policies. The installer requires Docker Compose v2 with build and wait support, Bash, flock, sha256sum and access to the upstream container and package registries. Use the existing desktop Python 3.11 environment. The Windows task **PathOfMercantile-ArchiveSync** runs pythonw with the current user's interactive token and the checkout as its working directory. Scheduled transfers use SMB without prompts or SSH keys.
 
 **Operations and recovery**
 
 - If the NAS is unavailable, local rows accumulate in `nas/inbox/automation/queue.sqlite3`. Keep this file until PostgreSQL has acknowledged all batches. An offline laptop delays book collection. The archive still accepts local history. Reconnect the laptop share to pick up saved books.
 - Use `python .\automation.py sync` for an immediate pass. If **CHECK** or **STALE** persists, inspect the reported step and the age of the pending batch. Preserve a damaged packet and the previous good data for investigation. Run `python .\automation.py reconcile` after a database recovery to re-offer all records still available on the desktop. PostgreSQL rejects conflicting revisions under an existing key.
 - The NAS keeps automatic backups under `automation/backups`. The desktop keeps a checksum-checked copy of the newest dump and the latest restore-tested dump under `nas/inbox/automation/recovery`. Check `index.json` there for the two filenames and checksums. They may point to the same dump. Preserve the original league folders, raw laptop captures and the original export as well. Database dumps contain archived observations. Keep a protected offline copy for disaster recovery.
-- Review [the catalog](ASCAN.md#price-history) if a newly tracked item is absent. Use `prices` for a watch list or collector upgrade. Repeat the full install for changes to both workers or after replacing the database container. Ordinary balance or exchange preset changes require no installation. `python .\automation.py disable` stops both NAS jobs and disables the desktop task, retaining the database, queues and backups.
+- Review [the catalog](ASCAN.md#price-history) if a newly tracked item is absent. Use `prices` for a watch list or collector upgrade. Repeat the full install for changes across all workers or after replacing the database container. Ordinary balance or exchange preset changes require no installation. `python .\automation.py disable` stops all NAS jobs and disables the desktop task, retaining the database, queues and backups.
 
 ### Archived reviews
 

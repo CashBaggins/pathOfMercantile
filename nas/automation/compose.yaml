@@ -27,6 +27,16 @@ services:
     healthcheck:
       <<: *health
       test: ["CMD", "python3", "-c", "import os,time,sys; sys.exit(time.time()-os.stat('/prices/collector.json').st_mtime > 900)"]
+  markets:
+    <<: *job
+    build:
+      context: .
+      target: markets
+    volumes:
+      - ../../markets:/markets
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "-c", "from pathlib import Path; import time,json,sys; from market_store import series; sys.exit(time.time()-(series(Path('/markets'),json.load(open('config.json')))/'status.json').stat().st_mtime > 900)"]
   maintenance:
     <<: *job
     build:
@@ -42,6 +52,7 @@ services:
       PGPASSWORD: "${POSTGRES_PASSWORD:?Missing existing archive password}"
     volumes:
       - ../../prices:/prices
+      - ../../markets:/markets:ro
       - ../../desktop:/desktop
       - ../../results:/results
       - ../../backups:/backups

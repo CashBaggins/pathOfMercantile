@@ -18,7 +18,7 @@ if [[ "$1" == disable ]]; then
   dc stop
   exit
 fi
-[[ "$1" == install || "$1" == reviews || "$1" == prices ]]
+[[ "$1" == install || "$1" == reviews || "$1" == prices || "$1" == markets ]]
 container=$(db ps -q db)
 [[ -n "$container" ]] || { echo "Start the existing archive database first" >&2; exit 1; }
 ARCHIVE_DB=$(docker inspect --format '{{.Name}}' "$container" | cut -c2-)
@@ -52,15 +52,27 @@ if [[ "$1" == reviews ]]; then
   echo "Review schema ready. Desktop sync will submit staged revisions."
   exit
 fi
-for dir in prices desktop results backups; do
+for dir in markets prices desktop results backups; do
   [[ ! -L "$jobs/$dir" ]]
+  if [[ "$1" == markets && "$dir" != markets ]]; then
+    [[ -d "$jobs/$dir" ]]
+    continue
+  fi
   mkdir -p "$jobs/$dir"
   chown "$JOB_UID:$JOB_GID" "$jobs/$dir"
   chmod 700 "$jobs/$dir"
 done
 dc config --quiet
+if [[ "$1" == markets ]]; then
+  dc build markets maintenance
+  db exec -T db psql -X -v ON_ERROR_STOP=1 -U mercantile -d mercantile < 005_markets.sql
+  dc up -d --no-deps --wait --force-recreate markets maintenance
+  dc ps markets maintenance
+  exit
+fi
 dc build
 db exec -T db psql -X -v ON_ERROR_STOP=1 -U mercantile -d mercantile < 003_reference.sql
+db exec -T db psql -X -v ON_ERROR_STOP=1 -U mercantile -d mercantile < 005_markets.sql
 enable_reviews
 dc up -d --wait --force-recreate
 dc ps

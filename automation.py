@@ -1,6 +1,7 @@
 """Desktop launcher for the Mercantile price, archive and recovery jobs."""
 import argparse
 import json
+import math
 import sqlite3
 import subprocess
 import sys
@@ -11,6 +12,8 @@ from uuid import uuid4
 import archive_export as archive
 import archive_sync
 import wealth
+import market_store
+from market_signals import HUBS
 from archive_wire import digest, encode, now, read, save
 from ascan_settings import PROFILE, ROOT, WALLET_CATEGORIES, get_settings, read_json
 
@@ -32,8 +35,9 @@ def configuration():
 def release(config):
     paths = [WORKERS / name for name in
              ("compose.yaml", "install.sh", "Dockerfile", "collector.py", "maintenance.py", "003_reference.sql",
-              "004_reviews.sql")]
-    paths += [archive.BUNDLE / "import.sql", ROOT / "archive_wire.py", ROOT / "market_reference.py"]
+              "004_reviews.sql", "005_markets.sql", "markets.py")]
+    paths += [archive.BUNDLE / "import.sql", ROOT / "archive_wire.py", ROOT / "market_reference.py",
+              ROOT / "market_store.py", ROOT / "market_signals.py"]
     files = {p.name: p.read_bytes().replace(b"\r\n", b"\n") for p in paths}
     files["config.json"] = encode(config)
     files["manifest"] = "".join(f"{digest(data)}  {name}\n" for name, data in sorted(files.items())).encode()
@@ -68,6 +72,53 @@ def scheduler(mode):
     subprocess.run(["powershell.exe", "-NoProfile", "-File",
                     str(ROOT / "schedule_sync.ps1"), "-Mode", mode,
                     "-Python", str(Path(sys.executable).with_name("pythonw.exe"))], check=True)
+
+
+def research_report(jobs, config, detail=False):
+    folder = market_store.series(jobs / "markets", config)
+    state = read(folder / "status.json")
+    if not state:
+        print("Markets awaiting activation. Run python .\\automation.py markets")
+        return int(detail)
+    at = now()
+    current = market_store.interval(config, at).stop
+    stale = (at - datetime.fromisoformat(state["heartbeat"])).total_seconds() > 900
+    slot = state.get("forecast")
+    issue = any(state.get(k) for k in ("missing", "error", "catalog_error")) or slot != current
+    archive_state = read(jobs / "results" / "maintenance.json")
+    committed = archive_state.get("markets", {})
+    issue |= bool(archive_state.get("errors", {}).get("markets") or not committed)
+    print("Markets", "STALE" if stale else "CHECK" if issue else "OK",
+          f"| Hours {state['downloaded']}/{state['expected']} | Forecast through",
+          market_store.stamp(slot) if slot else "waiting")
+    if committed and committed["hours"] < state.get("downloaded", 0):
+        print("  Awaiting archive import of", state["downloaded"] - committed["hours"], "hour(s)")
+    print("  Archived hours", committed.get("hours", "waiting"), "| Forecasts", committed.get("forecasts", 0),
+          "| Pending", committed.get("pending", "waiting"), "| Unmapped names", state.get("unknown", 0))
+    for field in ("oldest_gap", "error", "catalog_error", "retry_at"):
+        if state.get(field):
+            print(" ", field, state[field])
+    if detail and slot == current and not stale:
+        board = market_store.load(folder / "forecasts" / f"{slot}.json.gz")
+        if board["league"] != config["league"] or board["start_utc"] != config["start_utc"]:
+            raise ValueError("Wrong research profile")
+        print("  Research only. Signed hourly gaps are not executable returns. Published", board["seen"])
+        hubs = dict(zip(HUBS, ("D", "E", "C")))
+        selectors = read_json(ROOT / "game_config.json")["currency_name_templates"]
+        for title, existing in (("Template on disk", True), ("Exploration", False)):
+            print(title, " | pair | 6h gap | 24h gap | typical weaker flow (D/h)")
+            shown = set()
+            for row in board["rows"]:
+                x = row["name"]
+                if (not x or x in shown or not row["priority"] or row["flow"] < 50
+                        or (x in selectors and (ROOT / selectors[x]).is_file()) != existing):
+                    continue
+                shown.add(x)
+                print(f"  {x} | {hubs[row['a']]}/{hubs[row['b']]} | {math.expm1(row['gap6']):.1%}"
+                      f" | {math.expm1(row['gap24']):.1%} | {row['flow']:,.0f}")
+                if len(shown) == 6:
+                    break
+    return int(stale or issue)
 
 
 def report(local, jobs):
@@ -142,14 +193,22 @@ def report(local, jobs):
         except (OSError, KeyError, ValueError) as error:
             print(title, "unavailable", error)
             failed = True
+    try:
+        failed |= bool(research_report(jobs, read_json(PROFILE / "league.json")))
+    except (OSError, ValueError, KeyError) as error:
+        print("Markets unavailable", error)
+        failed = True
     return int(failed)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "prices", "status", "sync", "reconcile", "disable", "reviews"])
+    parser.add_argument("action", choices=["install", "prices", "status", "sync", "reconcile", "disable",
+                                           "reviews", "markets", "market-report"])
     action = parser.parse_args(argv).action
     target = get_settings().archive_share
+    if action == "market-report":
+        return research_report(target / "automation", read_json(PROFILE / "league.json"), True)
     if action == "status":
         scheduler("status")
         try:
@@ -158,16 +217,19 @@ def main(argv=None):
         except Exception as error:
             print(f"Currency validation report unavailable: {error}")
         return report(archive_sync.LOCAL, target / "automation")
-    if action in ("install", "disable", "reviews", "prices"):
+    if action in ("install", "disable", "reviews", "prices", "markets"):
         if action in ("install", "disable"):
             scheduler("check")
         config = configuration()
-        if action == "prices" and read(target / "automation" / "active.json").get("profile") != config["profile"]:
-            raise ValueError("Price upgrade requires an existing installation for this league")
+        if action in ("prices", "markets") and read(target / "automation" / "active.json").get("profile") != config["profile"]:
+            raise ValueError("Upgrade requires an existing installation for this league")
         files = release(config)
         key = stage(target, files)
         print(f"Verified release {key[:12]}. Connecting to the NAS.", flush=True)
         subprocess.run(remote_command(key, action), check=True)
+        if action == "markets":
+            print("Market collection and archive import started. Check python .\\automation.py market-report")
+            return 0
         if action == "prices":
             print("Collector replaced. Check python .\\automation.py status after the next archive and sync cycles.")
             return 0

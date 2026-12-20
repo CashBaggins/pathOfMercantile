@@ -11,6 +11,7 @@ From desktop PowerShell in this checkout, run `python .\session.py start` once f
 | Capture exchange books | Follow the [scan procedure](ASCAN.md#run-a-scan). Ctrl+Shift+F8 runs one discovery. Select a route and press the shortcut again for a focused refresh. Only a successful refresh shows orders. Trading is manual. |
 | Check holdings or reconcile trades | Desktop `python .\ascan.py --wealth` and `python .\ascan.py --trades` read the [wallet](ASCAN.md#wallet-estimate) and [trade history](ASCAN.md#trade-history) offline. |
 | Interpret a session | [Measurement guide](GOLD.md#reading-the-numbers) and [session reports](GOLD.md#reports) explain rates, coverage and missing measurements. |
+| Research exchange markets | Desktop `python .\automation.py market-report` shows [hourly market research and archive coverage](MARKETS.md). `python .\market_study.py` evaluates forecasts against later manual scans. |
 | Check prices and backups | Desktop `python .\automation.py status` reports [scheduled jobs](GOLD.md#scheduled-archive). The [database setup](GOLD.md#nas-setup) and worker install are separate from daily startup. |
 
 Before changing the overlay, read [Teleprompter design decisions](DESIGN.md) for the layout, the reasons behind the three tables, and links to the shared design guidance and visual examples.
