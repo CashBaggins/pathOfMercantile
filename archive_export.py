@@ -67,7 +67,9 @@ def records(folder, league):
                     for r in db.execute("SELECT * FROM gold_states"):
                         # Preserve byte-identical historical packets across the additive migration.
                         data = {k: v for k, v in dict(r).items()
-                                if k not in ("panel", "map_gold", "bag") or v is not None}
+                                if k not in ("panel", "map_gold", "bag", "trace") or v is not None}
+                        if "trace" in data:
+                            data["trace"] = json.loads(data["trace"])
                         yield record(league, "state", [r["session"], r["start"], r["stop"]], utc(r["stop"]), data)
                     for r in db.execute("""SELECT l.*, w.observed_utc FROM gold_links l
                                            LEFT JOIN wallet w ON w.id=l.id"""):

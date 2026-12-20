@@ -1,6 +1,6 @@
 """Player level milestones and a passive 2560x1440 HUD gauge. No game input."""
 import os
-import re
+import gameplay_log
 from datetime import datetime
 from pathlib import Path
 
@@ -117,12 +117,7 @@ class Milestones:
 
     def __init__(self, path=None, character=None):
         self.path = Path(path or get_settings().client_log)
-        character = character or os.getenv("POM_CHARACTER", "FlashBaggins")
-        self.pattern = re.compile(
-            rb"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d) \d+ \w+ \[(?:INFO|DEBUG) Client \d+\] : "
-            + re.escape(character.encode())
-            + rb" \([^)]+\) is now level (\d+)\.?\r?\n$"
-        )
+        self.character = character or gameplay_log.character()
         self.events = []
         self.key = None
         self.pos = 0
@@ -140,11 +135,11 @@ class Milestones:
                     self.pos += len(line)
                     if b"is now level " not in line:
                         continue
-                    hit = self.pattern.match(line)
-                    if hit and 2 <= int(hit[2]) <= 100:
-                        stamp = datetime.strptime(hit[1].decode(), "%Y/%m/%d %H:%M:%S").timestamp()
+                    hit = gameplay_log.parse(line[:-1], self.character)
+                    if hit and "utc" in hit and hit["kind"] == "level" and hit["level"] >= 2:
+                        stamp = datetime.fromisoformat(hit["utc"]).timestamp()
                         if not self.events or stamp > self.events[-1][0]:
-                            self.events.append((stamp, int(hit[2])))
+                            self.events.append((stamp, hit["level"]))
         except (OSError, ValueError):
             pass
         return self.events

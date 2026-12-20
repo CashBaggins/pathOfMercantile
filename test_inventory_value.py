@@ -70,6 +70,14 @@ class Projections(unittest.TestCase):
         self.assertEqual(iv.adjusted({E: 12}, confirmed), {E: 12})
         self.assertEqual(self.run_bag(states, live=False), [])
 
+    def test_login_rebases_and_fresh_instance_blocks_credit(self):
+        login = iv.add_context(state(3, 20), '{"events":[{"kind":"login"}]}')
+        states = [state(1, 0), state(2, 5), login, state(4, 21)]
+        self.assertEqual([m["delta"] for m in self.run_bag(states)], [1])
+        self.assertEqual([m["delta"] for m in session_review.bag_movements(states)], [5, None, 1])
+        entry = iv.add_context(state(2, 1), '{"events":[{"kind":"entry"}]}')
+        self.assertIsNone(self.run_bag([state(1, 0), entry])[0]["area"])
+
     def test_withdrawal_gap_and_vendor_rebase(self):
         for barrier in (
             state(2, 6, stash=True),

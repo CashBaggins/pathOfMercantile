@@ -82,6 +82,13 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(reader.heading(image), "exchange")
         put("stash")
         self.assertIsNone(reader.heading(image))
+        image = np.zeros((240, 534), np.uint8)
+        put("vendor")
+        tab = np.repeat(np.repeat(reader.signatures()["buyback"], 2, axis=0), 2, axis=1)
+        image[199:227, 431:527] = tab
+        self.assertEqual(reader.heading(image), "buyback")
+        image[199:227, 431:527] = tab // 2
+        self.assertEqual(reader.heading(image), "vendor")
 
     def test_resampling_does_not_resolve_conflicts_or_accept_one_threshold(self):
         sample = map_image("112,300")
@@ -238,6 +245,7 @@ class ReviewTests(unittest.TestCase):
         self.db.execute("ALTER TABLE gold_states DROP COLUMN panel")
         self.db.execute("ALTER TABLE gold_states DROP COLUMN map_gold")
         self.db.execute("ALTER TABLE gold_states DROP COLUMN bag")
+        self.db.execute("ALTER TABLE gold_states DROP COLUMN trace")
         self.db.commit()
         before = list(records(self.root, "demo"))
         self.db.execute("PRAGMA query_only=1")

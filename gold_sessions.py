@@ -36,7 +36,7 @@ def install(db):
     """
     )
     columns = {row[1] for row in db.execute("PRAGMA table_info(gold_states)")}
-    for name, kind in (("panel", "TEXT"), ("map_gold", "INTEGER"), ("bag", "TEXT")):
+    for name, kind in (("panel", "TEXT"), ("map_gold", "INTEGER"), ("bag", "TEXT"), ("trace", "TEXT")):
         if name not in columns:
             db.execute(f"ALTER TABLE gold_states ADD COLUMN {name} {kind}")
 
@@ -67,8 +67,8 @@ class Session:
         if self.state and end >= self.start:
             self.db.execute(
                 """INSERT OR REPLACE INTO gold_states
-                   (session,start,stop,focus,wallet_state,area,scene,level,panel,map_gold,bag)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                   (session,start,stop,focus,wallet_state,area,scene,level,panel,map_gold,bag,trace)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (self.id, self.start, end, *self.state),
             )
         self.db.execute(
@@ -76,7 +76,7 @@ class Session:
         )
         self.flush = end
 
-    def update(self, now, focus, visibility, context, read=False, *, panel=None, map_gold=None, bag=None):
+    def update(self, now, focus, visibility, context, read=False, *, panel=None, map_gold=None, bag=None, trace=None):
         now = max(now, self.last)
         if focus != "foreground":
             panel = None
@@ -84,7 +84,8 @@ class Session:
         if focus == "foreground" and visibility == "visible" and bag is not None:
             carried = json.dumps(bag, sort_keys=True, separators=(",", ":"))
         state = (focus, visibility, context.code, context.scene, context.level,
-                 panel, map_gold if panel == "map" else None, carried)
+                 panel, map_gold if panel == "map" else None, carried,
+                 json.dumps(trace, separators=(",", ":")) if trace else None)
         if read:
             self.last_read = now
         if now - self.last > 3 or self.state != state:
@@ -92,7 +93,7 @@ class Session:
                 if now - self.last > 3 or self.state is None:
                     self._write(self.last)
                     self.start = self.last
-                    self.state = ("unobserved", "unknown", "", "", None, None, None, None)
+                    self.state = ("unobserved", "unknown", "", "", None, None, None, None, None)
                 self._write(now)
                 self.start, self.state = now, state
                 self._write(now)  # Publish new state immediately, even before elapsed time accrues.

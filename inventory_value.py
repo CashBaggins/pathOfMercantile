@@ -103,6 +103,19 @@ def settled(movements, before, after, stamp):
                 yield dict(m, confirmed=stamp)
 
 
+def add_context(s, trace):
+    """Preserve continuity boundaries in both the desktop and exit-report readers."""
+    if trace:
+        try:
+            data = json.loads(trace)
+            kinds = {e["kind"] for e in data.get("events", [])}
+            s.update(seed=data.get("seed"), login="login" in kinds, entry="entry" in kinds)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            # A damaged boundary must not allow a bag comparison across characters.
+            s["login"] = True
+    return s
+
+
 def replay(states, initial, events, *, live):
     """Walk a single session. A panel or recording gap breaks the bag comparison."""
     wallet = initial
@@ -137,12 +150,18 @@ def replay(states, initial, events, *, live):
             event = next(queue, None)
         if s is None:
             break
+        if s.get("login"):
+            # A new login may expose another bag. Neither bag is a transfer receipt.
+            moves.clear()
+            pending.clear()
+            previous = None
+            from_check = False
         place = (s["code"], s["scene"])
         gap = last_end is not None and s["a"] > last_end
         last_end = s["b"]
         if gap or s["focus"] == "unobserved":
             previous = None
-        if place != zone or s["focus"] != "foreground" or map_scene(place[1]):
+        if s.get("entry") or place != zone or s["focus"] != "foreground" or map_scene(place[1]):
             interrupted = True
         view = json.loads(s["bag"]) if s.get("bag") else None
         if s["panel"] not in (None, "map") or (view and view["stash"]):
@@ -211,8 +230,10 @@ def recent_in_snapshot(db, changes):
     """Caller owns the read transaction shared with session time and gold."""
     if not changes.session or not changes.receipts:
         return []
-    if "bag" not in {r[1] for r in db.execute("PRAGMA table_info(gold_states)")}:
+    columns = {r[1] for r in db.execute("PRAGMA table_info(gold_states)")}
+    if "bag" not in columns:
         return []
+    trace = "trace" if "trace" in columns else "NULL"
     moves = []
     sessions = db.execute(
         """SELECT * FROM gold_sessions WHERE seen>=? OR id=? ORDER BY start""",
@@ -222,11 +243,11 @@ def recent_in_snapshot(db, changes):
         # Preserve boundaries and panel evidence without decoding screenshots.
         states = list(
             map(
-                dict,
+                lambda row: add_context(dict(row), row["trace"]),
                 db.execute(
-                    """
+                    f"""
             SELECT start AS a, stop AS b, focus, wallet_state AS wallet, area AS code,
-                   scene, panel, bag FROM gold_states WHERE session=? ORDER BY start""",
+                   scene, panel, bag, {trace} AS trace FROM gold_states WHERE session=? ORDER BY start""",
                     (row["id"],),
                 ),
             )

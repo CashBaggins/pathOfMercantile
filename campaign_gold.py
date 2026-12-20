@@ -3,7 +3,6 @@ import argparse
 import json
 from collections import deque
 import os
-import re
 import sqlite3
 import time
 from contextlib import closing
@@ -14,19 +13,24 @@ from uuid import uuid4
 from ascan_settings import PROFILE, get_settings
 from gold_sessions import Session, install, periods, add_lifetime, show_summary
 from gold_activities import activity, show
+import gameplay_log
 from wallet_reader import BOX, has_wallet_icon, read_balance
 
 DB = PROFILE / "observations.sqlite3"
 STOP_EVENT = r"Local\PathOfMercantileWalletStop"
-AREA = re.compile(rb'\[DEBUG Client \d+\] Generating level (\d+) area "([\w-]+)" with seed ')
-SCENE = re.compile(rb"\[INFO Client \d+\] \[SCENE\] Set Source \[([^\]]+)\]")
 
 
 class Context:
-    """Tail only zone messages. Discard unrelated lines, including chat."""
+    """Preserve area entry identity and selected milestones between recorder ticks."""
 
-    def __init__(self, path):
+    def __init__(self, path, since=0):
         self.path = path
+        self.since = since
+        self.pid = None
+        self.watch = gameplay_log.character()
+        self.playthrough = os.getenv("POM_PLAYTHROUGH", "").strip()[:80]
+        self.seed = None
+        self.pending = []
         self.offset = self.identity = None
         self.code = self.scene = ""
         self.level = None
@@ -35,20 +39,43 @@ class Context:
         self.partial = b""
 
     def consume(self, line):
-        if match := AREA.search(line):
-            self.level = int(match[1])
-            self.code = match[2].decode("ascii")
+        event = gameplay_log.parse(line, self.watch, self.pid)
+        if event and "utc" in event and datetime.fromisoformat(event["utc"]).timestamp() >= self.since:
+            self.pending.append(event)
+        if event and event["kind"] == "login":
+            self.clear_zone()
+        elif event and event["kind"] == "entry":
+            self.seed = event["seed"]
+            self.level = event["level"]
+            self.code = event["area"]
             self.crossings.append((self.code, self.level))
             self.scene = ""
             self.revision += 1
-        elif match := SCENE.search(line):
-            scene = match[1].decode("utf-8", errors="replace")
+        elif match := gameplay_log.SCENE.match(line):
+            if self.pid and match[3] != str(self.pid).encode():
+                return
+            scene = match[4].decode("utf-8", errors="replace")
             if scene != self.scene:
                 self.revision += 1
                 if scene == "(null)":
                     self.scene = ""
                 else:
                     self.scene = scene
+
+    def trace(self, panels, resolution=None):
+        data = dict(version=1, watch=self.watch, seed=self.seed, panels=panels,
+                    log=self.offset is not None, resolution=resolution)
+        if self.playthrough:
+            data["playthrough"] = self.playthrough
+        if self.pending:
+            data["events"], self.pending = self.pending, []
+        return data
+
+    def clear_zone(self):
+        self.code = self.scene = ""
+        self.level = self.seed = None
+        self.crossings.clear()
+        self.revision += 1
 
     def poll(self):
         try:
@@ -58,10 +85,7 @@ class Context:
                     self.offset = max(0, stat.st_size - 65536)
                     self.identity = stat.st_ino
                     self.partial = b""
-                    self.code = self.scene = ""
-                    self.level = None
-                    self.crossings.clear()
-                    self.revision += 1
+                    self.clear_zone()
                 src.seek(self.offset)
                 block = src.read(65536)
                 self.offset = src.tell()
@@ -71,9 +95,9 @@ class Context:
                     self.consume(line)
         except OSError:
             if self.offset is not None:
-                revision = self.revision
-                self.__init__(self.path)
-                self.revision = revision + 1
+                self.identity = self.offset = None
+                self.partial = b""
+                self.clear_zone()
         return self.code, self.scene, self.revision
 
 
@@ -197,7 +221,7 @@ def observe(db, session, stop=None):
     config = read_json(PROFILE / "league.json")
     league_clock(config, datetime.now(timezone.utc))
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
-    context = Context(get_settings().client_log)
+    context = Context(get_settings().client_log, session.start)
     ledger = Ledger(db, session.id)
     last_crop = last_value = game = game_pid = None
     rejected = "hidden"
@@ -230,6 +254,7 @@ def observe(db, session, stop=None):
                 return
             focus, visibility, confirmed = "unobserved", "unknown", False
             panel = map_gold = None
+            resolution = None
             delay = 0.25
             try:
                 hwnd = win32gui.FindWindow(None, "Path of Exile 2")
@@ -242,6 +267,7 @@ def observe(db, session, stop=None):
                 if game_pid is None:
                     game = win32api.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
                     game_pid = pid
+                    context.pid = pid
                 if pid != game_pid:
                     continue
                 if now >= next_zone_check:
@@ -251,7 +277,9 @@ def observe(db, session, stop=None):
                     focus = "background"
                     continue
                 focus = "foreground"
-                if win32gui.GetClientRect(hwnd) != (0, 0, 2560, 1440):
+                rect = win32gui.GetClientRect(hwnd)
+                resolution = rect[2:]
+                if rect != (0, 0, 2560, 1440):
                     visibility = "size"
                     continue
                 left, top = win32gui.ClientToScreen(hwnd, (x, y))
@@ -319,7 +347,8 @@ def observe(db, session, stop=None):
                         print(f"Bag feed paused. Gold tracking continues. {exc}", flush=True)
                         bag_feed = None
                 session.update(time.time(), focus, visibility, context, confirmed,
-                               panel=panel, map_gold=map_gold, bag=bag)
+                               panel=panel, map_gold=map_gold, bag=bag,
+                               trace=context.trace(probe is not None, resolution))
                 time.sleep(delay)
 
 

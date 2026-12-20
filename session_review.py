@@ -14,6 +14,7 @@ from gold_activities import activity, map_scene
 from gold_sessions import iso
 import wealth
 import inventory_value
+import historical_analysis
 
 
 HUBS = {"town", "hideout"}
@@ -21,6 +22,8 @@ PANEL_NAMES = {
     "vendor": "Vendor",
     "market": "Item market",
     "merchant": "Merchant",
+    "purchase": "Merchant purchase window",
+    "buyback": "Buyback",
     "exchange": "Exchange",
     "stash": "Stash",
     "map": "Act map",
@@ -65,6 +68,9 @@ def timeline(rows, start, end):
             panel=panel,
             number=number,
         )
+        if row.get("trace"):
+            inventory_value.add_context(span, row["trace"])
+            span["level"] = row.get("level")
         if row.get("bag") and span["focus"] == "foreground" and span["wallet"] == "visible":
             span["bag"] = row["bag"]
         yield span
@@ -492,6 +498,11 @@ def bag_movements(states):
     zones = set()
     interrupted = panel_open = False
     for s in states:
+        if s.get("login"):
+            previous = lower = None
+            zones.clear()
+        if s.get("entry"):
+            interrupted = True
         interrupted |= s["focus"] != "foreground"
         zones.add((s["code"], s["scene"]))
         panel_open |= bool(s["panel"])
@@ -499,7 +510,9 @@ def bag_movements(states):
             continue
         bag = json.loads(s["bag"])
         counts = bag["counts"]
-        if not isinstance(counts, dict) or any(type(n) is not int or n <= 0 for n in counts.values()):
+        if not isinstance(counts, dict) or any(
+            isinstance(n, bool) or not isinstance(n, int) or n <= 0 for n in counts.values()
+        ):
             raise ValueError("Invalid bag counts")
         panel = "Stash" if bag["stash"] else PANEL_NAMES.get(s["panel"], "Inventory")
         # Keep where we SAW it separate from what occurred between the two views.
@@ -586,7 +599,8 @@ def review(db, folder, session_id=None):
     state_rows = cur.execute(
         "SELECT * FROM gold_states WHERE session=? ORDER BY start", (s["id"],)
     )
-    states = list(timeline(map(dict, state_rows), start, end))
+    state_rows = list(map(dict, state_rows))
+    states = list(timeline(state_rows, start, end))
     rows = cur.execute(
         "SELECT * FROM gold_events WHERE session=? ORDER BY observed_utc, seq",
         (s["id"],),
@@ -655,8 +669,17 @@ def review(db, folder, session_id=None):
         warnings.append(
             "Wallet readings have a break. Measured changes may exclude missing gold movements."
         )
+    try:
+        history = historical_analysis.project(
+            folder / "live" / "reviews" / (s["id"] + ".history.json"),
+            s, state_rows, states, rows, changes,
+        )
+    except BAD_DATA:
+        history = None
+        warnings.append("Check historical evidence or wallet continuity. Statement withheld.")
     return dict(
         id=s["id"],
+        history=history,
         start=start,
         end=end,
         ended=s["ended"] is not None,

@@ -11,14 +11,15 @@ from gold_activities import activity, map_scene
 # Coordinates in the 1080p reference space of the recording. Crop on the desktop
 # at native resolution, then reduce just the relevant patch to this grid.
 MAP = (828, 900, 102, 30)
-HEADINGS = (240, 48, 534, 186)
-CENTERED = (240, 48, 864, 186)
+HEADINGS = (240, 48, 534, 240)
+CENTERED = (240, 48, 864, 240)
 TITLES = {
     "vendor": (564, 197, 128, 22),
     "obscurities": (564, 197, 128, 22),
     "market": (257, 59, 149, 23),
     "stash": (257, 59, 149, 23),
     "merchant": (257, 59, 149, 23),
+    "purchase": (556, 144, 144, 24),
     "exchange": (503, 118, 246, 26),
 }
 # Independent from inventory and exchange calibration. Widths include the comma.
@@ -59,7 +60,7 @@ def match(observed, template):
 
 def heading(gray):
     """Require a single strong title. Reject ambiguous or covered panels."""
-    if gray.shape not in ((186, 534), (186, 864)):
+    if gray.shape not in ((186, 534), (186, 864), (240, 534), (240, 864)):
         return None
     refs = signatures()
     scores = []
@@ -74,6 +75,11 @@ def heading(gray):
             scores.append((match(small, refs[name]), name))
     (score, name), (runner, _) = sorted(scores, reverse=True)[:2]
     if score >= 0.83 and score - runner >= 0.14:
+        if name == "vendor" and gray.shape[0] == 240:
+            # The label is also visible while inactive. Require its lit underline.
+            tab = cv2.resize(gray[199:227, 431:527], (48, 14), interpolation=cv2.INTER_AREA)
+            if match(tab, refs["buyback"]) >= 0.83 and gray[222:225, 441:511].mean() > 100:
+                return "buyback"
         return "vendor" if name == "obscurities" else name
     return None
 
