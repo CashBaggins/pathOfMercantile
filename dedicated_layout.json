@@ -1,5 +1,26 @@
 {
   "essence": {
+  "count_art": {
+    "Greater Essence of the Body": {
+      "left": [9, "57c9a4737d3809dacc04c222bea7fcb1"],
+      "right": [16, "adfde39df1ed912596f9d3e0e5081337"]
+    },
+    "Greater Essence of Enhancement": {
+      "left": [9, "2679a2bd9dbe0a0050e21c6fa87d8be3"],
+      "right": [16, "8b1e27d8089209fe8e0d710844f9b380"]
+    },
+    "Essence of Ice": {
+      "right": [16, "298b23dda8531437258fe30f4abe6e32"]
+    },
+    "Greater Essence of Abrasion": {
+      "left": [10, "14087713e82dae98a4306f92bde2a482"],
+      "right": [17, "211def8c3655525b73cb8ac3102646e0"]
+    },
+    "Greater Essence of Sorcery": {
+      "left": [10, "c251192e0967afd250bcdf5969d98ef1"],
+      "right": [17, "7d9c79765bc91ea7cd499ef3e4d50c1d"]
+    }
+  },
   "marks": [
     [
       [

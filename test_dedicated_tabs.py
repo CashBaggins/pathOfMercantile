@@ -65,6 +65,73 @@ class Recognition(unittest.TestCase):
             self.assertIsNone(n)
             self.assertTrue(issue)
 
+    def reflected(self, name, *, left, leading):
+        # Synthetic bare artwork. Use different crystals from the private
+        # examples and fingerprint the strips before adding any digits.
+        tile = self.tile(name, "")
+        if leading:
+            tile[11:13, left-1] = 255
+            tile[13, left-2] = 255
+        else:
+            for i in range(18):
+                tile[10+i, left+10+i:left+13+i] = 255
+        right = left + 7
+        ref = {"right": [right, tabs._stamp(tile[:28, right:65])]}
+        if leading:
+            ref["left"] = [left, tabs._stamp(tile[:28, 4:left])]
+        self.enterContext(patch.dict(tabs.LAYOUT["essence"], count_art={name: ref}))
+        pos = next(p for p, item in tabs.ESSENCE.items() if item == name)
+
+        def numbered(text):
+            out = tile.copy()
+            x = left
+            for d in text:
+                glyph = self.reader.digits[d]
+                h, w = glyph.shape
+                out[10:10+h, x:x+w][glyph] = 255
+                x += w + 2
+            return out
+
+        def read(t):
+            return tabs.read_slot(self.reader, "essence", pos, t)[:3]
+
+        return numbered, read
+
+    def test_merged_left_reflection_requires_exact_ink_and_trusted_edges(self):
+        for x in (9, 10):
+            tile, read = self.reflected(FIRE, left=x, leading=True)
+            self.assertEqual(self.reader.read_count(tile("1"), FIRE, panel="essence"), (None, "digits"))
+            for text in ("1", "10", "11", "18", "121", "1000"):
+                original = tile(text)
+                self.assertEqual(read(original), (FIRE, int(text), None), text)
+                np.testing.assert_array_equal(original, tile(text))
+            for y, col in ((11, x-1), (15, x+3), (17, x+8)):
+                changed = tile("1")
+                changed[y, col, 0] ^= 1 if col != x+3 else 255
+                self.assertEqual(read(changed), (FIRE, None, "digits"))
+            for text in ("", "01", "5001"):
+                self.assertIsNone(read(tile(text))[1])
+            clipped = tile("18")
+            clipped[9:27, x+12:] = 28
+            self.assertEqual(read(clipped), (FIRE, None, "digits"))
+            # A compact tab correction cannot transfer to a bag or extra slot.
+            self.assertIsNone(self.reader.read_count(tile("1"), FIRE, panel="bag")[0])
+            extra = next(iter(tabs.OVERFLOW))
+            self.assertIsNone(tabs.read_slot(self.reader, "essence", extra, tile("1"))[1])
+
+    def test_streak_to_right_requires_all_exposed_art_and_a_real_number(self):
+        tile, read = self.reflected(ICE, left=9, leading=False)
+        self.assertEqual(self.reader.read_count(tile("1"), ICE, panel="essence"), (None, "digits"))
+        self.assertEqual(read(tile("1")), (ICE, 1, None))
+        self.assertEqual(read(tile("")), (ICE, None, "digits"))
+        for y, x in ((10, 11), (11, 21), (17, 50)):
+            damaged = tile("1")
+            damaged[y, x, 0] ^= 255 if x == 11 else 1
+            self.assertEqual(read(damaged), (ICE, None, "digits"))
+        covered = tile("1")
+        covered[10:23, 16:20] = 255
+        self.assertIsNone(read(covered)[1])
+
     def test_only_positive_omens_and_runes_on_their_own_pages(self):
         for panel, name, other in (("ritual", OMEN, RUNE), ("runes", RUNE, OMEN)):
             pos = next(iter(tabs.SLOTS[panel]))

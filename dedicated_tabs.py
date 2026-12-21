@@ -130,6 +130,38 @@ class Crystals:
         return name, float(scores[best])
 
 
+def _crystal_count(reader, name, tile):
+    """Retry only on a verified fixed-slot crystal. No quantity is inferred.
+
+    The small icons can touch the first numeral or resemble a clipped suffix.
+    Fingerprints cover bare RGB artwork only, across the full height of the
+    ink band. Leave every unverified column available to the normal reader.
+    """
+    from currency_tab import ink_regions
+
+    ref = LAYOUT["essence"]["count_art"].get(name)
+    if not ref:
+        return None, "digits"
+    right, stamp = ref["right"]
+    bare_tail = _stamp(tile[:28, right:65]) == stamp
+    clean = tile.copy()
+    if "left" in ref:
+        left, stamp = ref["left"]
+        if _stamp(tile[:28, 4:left]) != stamp:
+            return None, "digits"
+        clean[:28, 4:left] = 0
+    elif not bare_tail:
+        return None, "digits"
+    if bare_tail:
+        clean[:28, right:65] = 0
+    else:
+        # A wider count can legitimately obscure the reference. Do not
+        # rescue a short prefix when a damaged suffix changed those pixels.
+        if not any(x + glyph.shape[1] > right for x, _, glyph in ink_regions(clean)):
+            return None, "digits"
+    return reader.read_count(clean, name, panel="essence", exact=True)
+
+
 def read_slot(reader, panel, pos, tile):
     fixed = SLOTS[panel][pos]
     core = tile[4:64, 4:64]
@@ -154,6 +186,8 @@ def read_slot(reader, panel, pos, tile):
     if name not in GROUPS[panel]:
         return fixed, None, "icon", score
     n, issue = reader.read_count(tile, name, panel=panel)
+    if panel == "essence" and fixed and issue == "digits":
+        n, issue = _crystal_count(reader, name, tile)
     if n and n > 5000:
         return name, None, "over limit", score
     return name, n, issue, score

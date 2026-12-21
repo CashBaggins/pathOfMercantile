@@ -357,12 +357,12 @@ class Reader:
         # The stash flag crosses the JSON feed. A NumPy comparison returns np.bool_.
         return image.shape == template.shape and bool(cv2.absdiff(image, template).mean() < 9)
 
-    def read_group(self, glyph):
+    def read_group(self, glyph, *, exact=False):
         """Use only stack numerals. Joined digits must have one exact full-width split."""
         width = glyph.shape[1]
         if width <= self.widths[-1]:
             matches = [digit for digit, ref in self.digits.items()
-                       if ref.shape == glyph.shape and np.count_nonzero(glyph != ref) <= 5]
+                       if ref.shape == glyph.shape and np.count_nonzero(glyph != ref) <= (0 if exact else 5)]
             if matches:
                 return matches[0] if len(matches) == 1 else None
         if width < 2 * self.widths[0]:
@@ -468,17 +468,22 @@ class Reader:
                                 matches.append(value)
         return matches[0] if len(matches) == 1 else None
 
-    def read_count(self, tile, name=None, *, panel=None):
-        groups = [(x, y, glyph, self.read_group(glyph) if y > 0 and x+glyph.shape[1] < 65 else None)
+    def read_count(self, tile, name=None, *, panel=None, exact=False):
+        groups = [(x, y, glyph, self.read_group(glyph, exact=exact)
+                   if y > 0 and x+glyph.shape[1] < 65 else None)
                   for x, y, glyph in sorted(ink_regions(tile), key=lambda group: group[0])]
         if len(groups) > 1:
             label = stack_marks.abbreviation(tile, groups)
             if label:
                 reason = "abbreviated" if label.endswith("K") else "decimal"
                 return None, f"{reason} {label}"
+        # After subtracting reviewed artwork, every remaining component must
+        # be a complete numeral. Never combine a repair with a fuzzy read.
+        if exact and any(not digits or x < 4 for x, _, _, digits in groups):
+            return None, "digits"
         base = stack_marks.TIERS.get(name, (name, 1))[0]
         value = self._integer(tile, base, panel, groups)
-        if value is None:
+        if value is None and not exact:
             value = self.reflected_suffix(tile, base, panel, groups)
         if value is None:
             return None, "digits"
