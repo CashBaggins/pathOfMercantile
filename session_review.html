@@ -1056,15 +1056,20 @@
           })),
         },
         Timing: {
-          hint: "Clear bag changes count at first sight. Unobserved opening differences appear under Currency and stay out of earnings. Later unmatched amounts count at confirmation. Div uses closing prices where available.",
-          headers: ["Counted", "Area credited", "First seen in", "Quantity", "Closing Div", "Confirmed"],
-          list: D.earnings.map((m) => ({
-            t: m.t,
-            group: m.confirmed == null ? "Estimated" : m.t === m.confirmed ? "At check" : "Earlier inventory",
-            columns: [m.scene || "Unassigned", m.seen || "Unknown", signed(m.delta) + " " + m.item,
-                      m.div == null ? "—" : m.div.toFixed(5),
-                      m.confirmed == null ? "Estimated" : time(m.confirmed)],
-          })),
+          hint: "≈ marks an inferred area. Stack sightings help locate a wallet change without moving its counted time. Exchange intervals indicate hub activity. They do not prove a fill. Opening differences stay under Currency. Div uses closing prices.",
+          headers: ["Counted", "Area credited", "Evidence", "Quantity", "Closing Div", "Confirmed"],
+          list: D.earnings.map((m, i) => {
+            const loc = D.locations?.[i];
+            const area = loc?.non_field ? "Exchange interval" : loc?.basis ? "≈ " + loc.scene : m.scene;
+            const source = loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
+            return {
+              t: m.t,
+              group: m.confirmed == null ? "Estimated" : m.t === m.confirmed ? "At check" : "Earlier inventory",
+              columns: [area || "Unassigned", source || "Unknown", signed(m.delta) + " " + m.item,
+                        m.div == null ? "—" : m.div.toFixed(5),
+                        m.confirmed == null ? "Estimated" : time(m.confirmed)],
+            };
+          }),
         },
         Currency: {
           hint: "Recorded Div uses prices at the time. Closing Div uses a single set of rates. Unobserved changes affect wealth only. Their timestamps show when they were discovered.",

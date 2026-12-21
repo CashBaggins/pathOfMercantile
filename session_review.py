@@ -10,6 +10,7 @@ import re
 import sqlite3
 
 from archive_wire import atomic
+import area_evidence
 from gold_activities import activity, map_scene
 from gold_sessions import iso
 import wealth
@@ -623,6 +624,19 @@ def review(db, folder, session_id=None):
             timing_available = True
         except BAD_DATA:
             warnings.append("Inventory timing unavailable. Confirmed wallet entries are unchanged.")
+    # Preserve the original economic timeline. Only the Timing display and
+    # its archived rendering need the separate location evidence.
+    locations = {}
+    if earnings:
+        try:
+            _, anchors = inventory_value.anchors(db, receipts, start, end, states)
+            projected = area_evidence.project(folder, session_id, start, states, earnings, anchors)
+            locations = {
+                str(i): {k: m[k] for k in ("scene", "basis", "observed_at", "non_field") if k in m}
+                for i, m in enumerate(projected) if m.get("inferred") or m.get("non_field")
+            }
+        except BAD_DATA:
+            warnings.append("Area estimates unavailable. Confirmed wallet entries are unchanged.")
     if len(evidence) != sum(len(m.get("links", [])) for m in markers):
         warnings.append(
             "Some recording sightings had no unique match. No quantities were added."
@@ -686,6 +700,7 @@ def review(db, folder, session_id=None):
         changes=changes,
         currency=markers,
         earnings=earnings,
+        locations=locations,
         timing_available=timing_available,
         between_sessions=[dict(t=t, items=items) for t, items in between.items()],
         bag=movements,

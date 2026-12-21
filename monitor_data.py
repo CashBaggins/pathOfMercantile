@@ -188,7 +188,7 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
             row.add_time(kind, s["focus"], s["b"] - s["a"])
     recent = list(rows.items())[::-1][:LIMIT]
     compared = {code for code, equal in area_evidence.observations(states) if equal}
-    unplaced = any(not m["area"] and m.get("delta", 1) > 0 for m in moves)
+    unplaced = any(not m["area"] and not m.get("non_field") and m.get("delta", 1) > 0 for m in moves)
     for code, row in recent:
         gold = [
             e["net"]
@@ -594,7 +594,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
             moves = attach_wallet(board, view, feed, start, end)
             if board.wallet and not board.warning:
                 _, anchors = inventory_value.anchors(db, view.receipts, start, end, states)
-                area_moves = area_evidence.classify(states, moves, anchors)
+                area_moves = area_evidence.project(path.parent, sid, start, states, moves, anchors)
                 board.currency_evidence = area_evidence.summary(area_moves)
             if not board.wallet or board.warning:
                 checks = []

@@ -176,6 +176,10 @@ def add_context(s, trace):
             data = json.loads(trace)
             if data.get("bag_items"):
                 s["bag_items"] = counts(data["bag_items"])
+            # Point sightings have their own UTC, and can arrive after the bag
+            # closes. Only the location projection consumes these frames.
+            if isinstance(data.get("bag_cells"), list):
+                s["bag_cells"] = data["bag_cells"]
             if data.get("panels") is False or data.get("log") is False:
                 s["unreliable"] = True
             kinds = {e["kind"] for e in data.get("events", [])}
@@ -234,12 +238,13 @@ def replay(states, initial, events, *, live, first=None):
             pending.clear()
             previous = None
             from_check = False
-        place = (s["code"], s["scene"])
+        place = (s["code"], s["scene"], s.get("seed"))
         gap = last_end is not None and s["a"] > last_end
         last_end = s["b"]
         if gap or s["focus"] == "unobserved":
             previous = None
-        if s.get("entry") or place != zone or s["focus"] != "foreground" or map_scene(place[1]):
+        if (s.get("entry") or place != zone or s["focus"] != "foreground"
+                or s.get("unreliable") or map_scene(place[1])):
             interrupted = True
         view = json.loads(s["bag"]) if s.get("bag") else None
         if s["panel"] not in (None, "map") or (view and view["stash"]):
@@ -270,7 +275,7 @@ def replay(states, initial, events, *, live, first=None):
                 if not delta or wallet.get(name, 0) + pending[name] + delta < 0:
                     continue
                 pending[name] += delta
-                exact = not interrupted and all(place)
+                exact = not interrupted and all(place[:2])
                 moves.append(
                     dict(
                         t=s["a"],
@@ -282,7 +287,7 @@ def replay(states, initial, events, *, live, first=None):
                         confirmed=None,
                     )
                 )
-        previous, zone, interrupted = bag, place, False
+        previous, zone, interrupted = bag, place, bool(s.get("unreliable"))
         from_check = False
     if live:
         yield from moves
