@@ -413,7 +413,8 @@ def observe(db, session, stop=None, merchant=None):
                     try:
                         merchant.poll(hwnd, game_pid,
                                       key is not None and visibility in ("visible","hidden","unreadable"),
-                                      panel or ("inventory" if visibility == "visible" else None))
+                                      panel or ("inventory" if visibility == "visible" else None),
+                                      exchange_hint=getattr(probe, "candidate", None) == "exchange")
                     except Exception as exc:
                         print(f"Merchant evidence paused. Gold continues. {exc}",flush=True)
                         merchant = None

@@ -1,35 +1,74 @@
 # Passive currency exchange cards
 
-Offline reader for the English personal order grid. Nothing in this package
-starts a service, accesses a window, reads OBS, chooses an order ID or updates
-a wallet. It needs a reviewed local calibration pack. Keep the pack, crops,
-manifests and journal outside the checkout.
+Passive reader for the English personal order grid. The merchant child supplies
+the existing guarded pixels. Capture has no game inputs, OBS dependency,
+order identity, financial claims or wallet authority.
+
+## Trade Tracking handoff
+
+Use this read-only API from the journal consumer. No exchange folder or
+database is needed on the consumer side until the first producer startup.
+
+```python
+from order_cards.archive import spool_path, read_events, read_pixels
+path = spool_path(profile)  # profile is the league directory
+if path.is_file():
+    rows = read_events(path, after=last_committed_seq, limit=256)
+```
+
+The live path on the checkout drive is
+`Mercantile-private/<league>/exchange/observations.sqlite3`. Alternate
+test profiles resolve to their own `live/exchange-capture` folder. The
+spool is SQLite WAL. Read with the API, never copy the main file alone.
+An absent or starting producer may have no table yet. Retry a busy reader.
+
+Each row has `seq`, `session` (gold recorder ID), `at` (UTC ISO text),
+`kind` and `packet`. For kind `panel`, pass the entire packet unchanged to
+`execution_sources.import_panel(journal, attempt_ids, packet)`, including
+empty, partial and repeated observations. For kind `gap`, the packet itself
+is a standalone gap with `start`, `stop`, `reason` and optional diagnostics.
+Preserve these separately, alongside any gaps inside a panel packet.
+The stable sequence increases across restarts and recorder sessions.
+Persist a per-spool cursor only after durable import or private staging
+of unlinked evidence. Start at 0. A jump past the next sequence means
+expired coverage. Reading stops at a pending decode until it is recovered.
+Keep pending attempts across sessions. A new observer run breaks continuity.
+
+`read_pixels(path, digest)` returns verified native BGR pixels or None
+after expiry. Use packet `digest` for a panel or `card_digest` for a
+changed card. Archive proofs needed for longer investigations independently.
+There is no implied lifecycle event on a missing image, gap or empty panel.
 
 ## Worker boundary
 
-Use one reader per consumer. The exchange sampler owns the foreground, geometry,
-title and queue checks. The consumer must preserve each accepted sample before
-decoding and record a gap on loss, invalid input, shutdown or reader failure.
-Never bypass a failed sampler check with a guessed crop. The sampler and
-execution journal belong to the trade tracking code.
+The normal `python .\session.py start` launch starts the below-normal-priority
+[merchant child](../merchant_capture/runtime.py). It runs the merchant probe
+first. A confirmed or tentative exchange heading permits the [observer](capture.py)
+to call the existing [sampler](../execution_capture.py) with that same guarded
+capture callback. Every capture must pass process, focus, client geometry,
+origin and coverage checks. Both layouts require the title in the same pixels
+as the order grid. A rejected capture cannot authorize a guessed crop.
 
-```python
-from order_cards import Reader
-from execution_sources import import_panel
+The target is 2 Hz, briefly up to 4 Hz for one second after the reader sees
+a change in terms, label, position or counters. Bursts start at most once
+per two seconds. Actual cadence depends on recorder ticks and capture latency.
+No exchange pixels are requested during ordinary play. Unavailable views,
+missed intervals, queue pressure and recognition failures are gaps.
 
-reader = Reader(private_control_path)
-# On the background consumer, after preserving a guarded packet
-packet = reader.read(sample, session=recorder_session)
-import_panel(journal, relevant_attempt_ids, packet)
-```
+One background consumer takes at most three queued panels in FIFO order.
+It commits native pixels before decoding, preserves the original readings
+and records the final pending gap on shutdown. A later launch recovers
+committed pending frames before appending the new session. Changed calibration
+or damaged pixels cause an explicit gap. An abrupt exit can lose uncommitted
+work. Every restart marks discontinuity even for a resumed gold session.
 
-Keep evidence even when there are no known attempts. The current journal
-adapter can link observations only when given attempt IDs. Retain unlinked
-packets and replay them when appropriate. A passive producer must never
-depend on an alert, a manual trade entry or a recording. During integration,
-reuse the existing merchant child's guarded capture callback. Keep exchange
-work off the gold thread and out of the merchant earnings tables. Enforce
-bounded private retention and drain the sampler's final gap on shutdown.
+The private database keeps the most recent 60,000 events. Compressed image
+budgets are 512 MiB for panels and 128 MiB for changed card proofs. SQLite
+pages, event JSON, indexes and WAL are additional. Identical crops share
+storage. Lossless differences reference one protected base, never a chain.
+Zstandard is preferred. New captures can use zlib if unavailable. Keep
+Zstandard installed to reopen earlier Zstandard proofs. Crop expiry does
+not erase a reading. The observer never requires an alert or journal.
 
 The sampler supplies a timezone-aware `at`, optional `gap`, `layout`
 (`inventory` or `centered`), native client `xywh`, SHA-256 `digest`
@@ -78,6 +117,28 @@ and gaps. Preserve it intact, including packets without readable cards.
 
 ## Calibration and tests
 
+Use an access-restricted private folder. Provision reviewed `controls.npz`
+beside the exchange database before starting a session. Keep the original
+control manifest and calibration fingerprints with private regression data.
+The glyph bank can include multiple examples per digit on different currency
+backgrounds. Add reviewed examples to the manifest and rebuild. Keep alternate
+timestamps and independent recordings for validation. Do not fill missing
+digits from the editor, forecast or adjacent cards.
+
+Check `exchange` in the merchant [health report](../merchant_capture/README.md).
+After opening the exchange, `accepted`, `saved`, `decoded` and `last_decode`
+should advance. A verified empty view counts separately from `unresolved`.
+`partial` includes terminal ambiguity. `gaps_only`, `degraded`, `unresolved`,
+`stalled` or `failed` warrant checking `last_failure`, `fault`, queue
+high-water mark, drops and decode errors. `waiting_for_exchange` before
+opening and `away` after leaving are normal. Check the enclosing session
+and timestamp to rule out a stale report.
+
+Run `python -B -m unittest test_order_cards test_order_capture` for offline
+tests. To include a private reviewed case, set `ORDER_CARD_REGRESSION` to
+the absolute recognition JSON path and `ORDER_CARD_CONTROLS` to the pack.
+Treat calibration-neighbor tests as regression checks only.
+
 Run `python -m unittest test_order_cards` for synthetic tests. Run
 `python -m order_cards.calibrate MANIFEST OUTPUT.npz` to build private
 controls. The JSON paths are relative to the manifest. A synthetic example
@@ -109,5 +170,5 @@ A catalog icon match alone does not establish quantity coverage.
 Keep calibration separate from evaluation. Test unseen currencies, changed
 numbers, cursor coverage, tooltips, repeated frames, multiple positions and
 returns after long gaps. Score rejected panels separately from unreadable
-fields. Native 1440p captures and real multi-order cases remain necessary
-before relying on this reader for live evidence.
+fields. Verify native 1440p captures and independent multi-order cases
+before treating replay performance as representative of live play.

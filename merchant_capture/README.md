@@ -4,6 +4,10 @@ The normal `python .\session.py start` workflow enables private merchant observa
 
 ## Live capture
 
+The child also hosts the [passive exchange observer](../order_cards/README.md).
+It reuses the guarded capture callback after the merchant probe and reports
+independent counters under `exchange` in `health.json`.
+
 `campaign_gold.py --watch` starts a below-normal-priority child via `bridge.Bridge`. On each tick the recorder offers window, process, visibility, panel and monotonic time to a one-slot queue. A separate sender writes to the child's stdin. The child rejects stale ticks and rechecks foreground, process, title, 2560 × 1440 client and obstruction before capture. Unsupported or inactive time is a gap. All image processing, storage and reporting run outside the gold process. The injected `live.companion` context remains available for offline testing.
 
 Two reference strips (39 × 548 and 31 × 548), scaled to native resolution, trigger a second check of the notification buttons within the text crop. The right strip uses the inner 16 columns of the control at its calibrated position. This avoids the adjacent display's resize border while preserving the full text crop. A failed strip creates a gap. The other strip and the balance check can still contribute positive evidence. Quiet intervals require both strips.

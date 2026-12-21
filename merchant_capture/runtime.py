@@ -38,6 +38,7 @@ class Desktop:
 
     def tick(self, owner, msg):
         now = time.time()
+        exchange = getattr(owner, "exchange", None)
         hwnd, pid = msg["hwnd"], msg["pid"]
         age = time.monotonic() - msg["t"]
         if (
@@ -48,6 +49,8 @@ class Desktop:
             or (self.pid and self.pid != pid)
         ):
             owner.poll(now, False, None, None)
+            if exchange is not None:
+                exchange.poll(False, False, None)
             return
         self.pid = pid
 
@@ -86,6 +89,13 @@ class Desktop:
             return None
 
         owner.poll(now, True, msg["panel"], capture)
+        if exchange is not None:
+            # A tentative heading can start sampling earlier. A second title
+            # check inside each crop is mandatory before any pixels leave here.
+            fresh = 0 <= time.monotonic() - msg["t"] <= 0.75
+            exchange.poll(
+                fresh, msg["panel"] == "exchange" or msg.get("exchange_hint"), capture
+            )
 
 
 def status(owner, state, consumer=None):
@@ -120,6 +130,12 @@ def status(owner, state, consumer=None):
         earnings=getattr(consumer, "status", None),
         earnings_error=getattr(consumer, "last_error", None),
     )
+    exchange = getattr(owner, "exchange", None)
+    info["exchange"] = (
+        exchange.health()
+        if exchange
+        else dict(status="unavailable", fault=getattr(owner, "exchange_error", None))
+    )
     path = owner.folder / "health.json"
     try:
         tmp = path.with_suffix(".tmp")
@@ -152,7 +168,17 @@ def serve(profile, sid, lines, desktop):
         consumer = None
         final = False
         stopped = False
+        owner.exchange = None
         try:
+            try:
+                from order_cards.capture import Observer
+
+                observer = Observer(profile, owner.gold, owner.metrics)
+                observer.start()
+                owner.exchange = observer
+            except Exception as exc:
+                owner.exchange_error = type(exc).__name__
+                LOG.warning("Exchange observer unavailable (%s)", owner.exchange_error)
             try:
                 consumer = attach(profile, owner)
             except Exception:
@@ -170,9 +196,13 @@ def serve(profile, sid, lines, desktop):
                     status(owner, "open", consumer)
                     next_check = time.monotonic() + 15
         finally:
+            if owner.exchange:
+                owner.exchange.stop.set()
             if not stopped:
                 owner.probe.emit(time.time(), "gap", reason="recorder disconnected")
             closed = owner.close(final=final)
+            if owner.exchange:
+                owner.exchange.close(timeout=0.5)
             state = "closed" if closed else "paused" if not final else "pending"
             if consumer is not None:
                 try:
