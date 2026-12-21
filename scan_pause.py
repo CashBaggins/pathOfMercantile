@@ -24,14 +24,14 @@ def remaining(groups, count):
 
 @contextmanager
 def watching(nav):
-    """Latch a brief focus change even during an ordinary navigation delay."""
+    """Invalidate the current view on focus loss, including during typing or capture."""
     stop, lost = Event(), Event()
 
     def watch():
         try:
             while not stop.wait(0.02):
                 if not nav.game_is_focused():
-                    break
+                    lost.set()
         finally:
             lost.set()
 

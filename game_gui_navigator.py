@@ -4,7 +4,7 @@ from PIL import Image, ImageStat
 from typing import NamedTuple
 import json
 import os
-import uuid
+import time
 from ascan_settings import get_settings
 from datetime import datetime, timezone
 from game_helper_functions import (
@@ -32,19 +32,23 @@ def game_is_focused():
     import win32gui
     import win32process
     from session import scan_stopping
+
     if scan_stopping():
         raise SystemExit("Scan cancelled. The overlay has closed.")
     hwnd = win32gui.GetForegroundWindow()
     pid = os.environ.get("POM_DESKTOP_GAME") or os.environ.get("POM_CAPTURE_PID")
-    return (bool(hwnd) and win32gui.GetWindowText(hwnd) == "Path of Exile 2"
-            and (not pid or win32process.GetWindowThreadProcessId(hwnd)[1] == int(pid)))
+    return (
+        bool(hwnd)
+        and win32gui.GetWindowText(hwnd) == "Path of Exile 2"
+        and (not pid or win32process.GetWindowThreadProcessId(hwnd)[1] == int(pid))
+    )
 
 
 focus_lost = None
 
 
 def require_game_focus():
-    if get_settings().profile and ((focus_lost and focus_lost.is_set()) or not game_is_focused()):
+    if get_settings().profile and (not game_is_focused() or (focus_lost and focus_lost.is_set())):
         raise FocusLost("Scan interrupted. Path of Exile 2 lost focus.")
 
 
@@ -52,9 +56,93 @@ def focused_tween(progress):
     require_game_focus()
     return pyautogui.easeOutQuad(progress)
 
+
+def _owns_target(point):
+    """Require a visible, unobstructed point inside the original calibrated game client."""
+    import win32api
+    import win32gui
+    import win32process
+
+    pid = os.environ.get("POM_DESKTOP_GAME") or os.environ.get("POM_CAPTURE_PID")
+    if not pid or not pid.isdecimal():
+        return False
+    try:
+        hwnd = win32gui.WindowFromPoint(tuple(map(int, point)))
+        return (
+            bool(hwnd)
+            and win32gui.GetWindowText(hwnd) == "Path of Exile 2"
+            and win32process.GetWindowThreadProcessId(hwnd)[1] == int(pid)
+            and win32gui.IsWindowVisible(hwnd)
+            and not win32gui.IsIconic(hwnd)
+            and win32gui.GetClientRect(hwnd) == (0, 0, 2560, 1440)
+            and win32gui.ClientToScreen(hwnd, (0, 0)) == (0, 0)
+            and not any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (1, 2, 4, 16, 17, 18, 91, 92))
+        )
+    except win32gui.error:
+        return False
+
+
+def _new_view(*, selector=False):
+    """Discard any previous view. The caller must match the next screen from scratch."""
+    if focus_lost is not None:
+        focus_lost.clear()
+    try:
+        require_game_focus()
+    except FocusLost:
+        if selector and _owns_target((1280, 720)):
+            if focus_lost is not None:
+                focus_lost.set()
+            return
+        # A short focus flicker before a new visual check needs no manual restart.
+        for _ in range(8):
+            time.sleep(0.1)
+            if game_is_focused():
+                if focus_lost is not None:
+                    focus_lost.clear()
+                require_game_focus()
+                return
+        raise
+
+
+def _target_guard(point, verify=None):
+    """Only a normal, template-backed selector click may restore foreground focus."""
+    try:
+        require_game_focus()
+    except FocusLost:
+        if not _owns_target(point):
+            raise
+        if verify is not None and (not verify() or not _owns_target(point)):
+            raise FocusLost("Selector changed. Check the exchange before resuming.")
+    else:
+        # A topmost window can cover a target without taking keyboard focus.
+        if (
+            verify is not None
+            and focus_lost is not None
+            and (os.environ.get("POM_DESKTOP_GAME") or os.environ.get("POM_CAPTURE_PID"))
+            and not _owns_target(point)
+        ):
+            raise FocusLost("The game no longer owns the selector target.")
+
+
+def _move_to_selector(point):
+    def tween(progress):
+        _target_guard(point)
+        return pyautogui.easeOutQuad(progress)
+
+    _target_guard(point)
+    pyautogui.moveTo(*point, duration=get_mouse_speed(), tween=tween)
+
+
+def _banner_matches(template, location, confidence):
+    frame = pyautogui.screenshot()
+    return (frame.size == (2560, 1440) and _layout_in(frame) == "centered"
+            and bool(_match(template, frame, location, confidence)))
+
+
 def _find_and_click(config_key, action='click', search_region=None, confidence=0.8):
     """Internal function to find a template and perform a mouse action."""
-    require_game_focus()
+    selector = config_key in ("currency_have_window", "currency_want_window")
+    _new_view(selector=selector)
     print(f"[INFO] Searching for template '{config_key}'...")
     item_config = config['navigation'].get(config_key)
     if not item_config:
@@ -69,7 +157,8 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
 
     print(f"  [SUCCESS] Found '{config_key}' at {location}.")
 
-    require_game_focus()
+    if not selector:
+        require_game_focus()
     if action == 'click':
         click_zone = item_config.get('click_zone')
         if not isinstance(click_zone, list) or len(click_zone) != 4:
@@ -80,8 +169,11 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
         target_x, target_y = gaussian_random_point_in_rect(zone_x, zone_y, zone_w, zone_h)
 
         print(f"  [ACTION] Clicking '{config_key}' at ({target_x}, {target_y})")
-        require_game_focus()
-        pyautogui.moveTo(target_x, target_y, duration=get_mouse_speed(), tween=focused_tween)
+        if selector:
+            _move_to_selector((target_x, target_y))
+        else:
+            require_game_focus()
+            pyautogui.moveTo(target_x, target_y, duration=get_mouse_speed(), tween=focused_tween)
         human_like_delay(0.25, 0.35)
 
         # --- Preserving the special case for the NPC ---
@@ -99,8 +191,12 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
             pyautogui.click()  # Second click for the actual interaction
             print("  [INFO] Performed special double-click for trader NPC.")
         else:
-            require_game_focus()
-            pyautogui.mouseDown()
+            if selector:
+                _target_guard((target_x, target_y),
+                              lambda: _banner_matches(template_path, location, confidence))
+            else:
+                require_game_focus()
+            pyautogui.mouseDown(target_x, target_y)
             human_like_delay(0.027, 0.035)
             pyautogui.mouseUp()
         # -----------------------------------------------------------------
@@ -126,8 +222,11 @@ def _match(template, frame, region, confidence=0.9):
 
 def _exchange_layout():
     """Distinguish the two calibrated 2560x1440 layouts before sending keys."""
-    require_game_focus()
-    frame = pyautogui.screenshot()
+    _new_view(selector=True)
+    return _layout_in(pyautogui.screenshot())
+
+
+def _layout_in(frame):
     if frame.size != (2560, 1440):
         raise ActionFailedException(f"Unexpected primary screen size: {frame.size}")
     have = config["navigation"]["currency_have_window"]
@@ -160,7 +259,7 @@ class Picker(NamedTuple):
 
 def _picker_frame():
     """Verify the search clear icon and the All tab in the same centered picker."""
-    require_game_focus()
+    _new_view(selector=True)
     search = config["navigation"]["search_box"]
     tab = config["navigation"]["picker_all"]
     with Image.open(search["template"]) as template:
@@ -189,6 +288,12 @@ def _confirmed_all():
     return picker if picker and picker.all_selected else None
 
 
+def _same_picker(picker):
+    live = _picker_frame()
+    return bool(live and live.all_selected == picker.all_selected
+                and live.search_point == picker.search_point)
+
+
 def _open_all_currencies():
     """The Have and Want pickers can choose different defaults on every open."""
     try:
@@ -199,10 +304,10 @@ def _open_all_currencies():
         return picker
     print("[ACTION] Selecting All currencies.")
     x, y, w, h = config["navigation"]["picker_all"]["highlight_region"]
-    require_game_focus()
+    _target_guard((x + w//2, y + h//2), lambda: _same_picker(picker))
     pyautogui.click(x + w//2, y + h//2)
     # Verify away from the tab so a hover highlight cannot confirm a failed click.
-    require_game_focus()
+    _target_guard(picker.search_point)
     pyautogui.moveTo(*picker.search_point)
     human_like_delay(0.125, 0.25)
     try:
@@ -213,7 +318,6 @@ def _open_all_currencies():
 
 def _find_and_click_currency(currency_name, picker=None):
     """Internal function to find and click a specific currency template."""
-    require_game_focus()
     print(f"[INFO] Searching for currency template '{currency_name}'...")
     template_path = config['currency_name_templates'].get(currency_name)
     if not template_path:
@@ -227,12 +331,13 @@ def _find_and_click_currency(currency_name, picker=None):
 
     if location:
         center = pyautogui.center(location)
-        require_game_focus()
         print(f"  [SUCCESS] Found currency '{currency_name}' at {location}.")
-        require_game_focus()
-        pyautogui.moveTo(center, duration=get_mouse_speed(), tween=focused_tween)
-        require_game_focus()
-        pyautogui.mouseDown()
+        def same_result():
+            live = _confirmed_all()
+            return live and _match(template_path, live.frame, search_region) == location
+        _move_to_selector(center)
+        _target_guard(center, same_result)
+        pyautogui.mouseDown(*center)
         human_like_delay(0.05, 0.12)
         pyautogui.mouseUp()
         human_like_delay(0.086, 0.122)
@@ -261,11 +366,23 @@ def select_currency(currency_name, window_config_key):
     picker = _open_all_currencies()
     if not _find_and_click_currency(currency_name, picker):
         # Filter only when the requested currency isn't already in the grid.
-        require_game_focus()
+        _target_guard(picker.search_point, lambda: _same_picker(picker))
         pyautogui.click(*picker.search_point)
         human_like_delay(0.125, 0.25)
         print(f"[ACTION] Typing: '{currency_name}'")
-        require_game_focus()
+        try:
+            require_game_focus()
+        except FocusLost:
+            # No characters have been sent yet. Reacquire a verified search
+            # box once. A focus change mid-word still stops immediately.
+            _new_view()
+            if not _same_picker(picker):
+                raise
+            require_game_focus()
+            _target_guard(picker.search_point, lambda: _same_picker(picker))
+            pyautogui.click(*picker.search_point)
+            human_like_delay(0.125, 0.25)
+            require_game_focus()
         if get_settings().profile:
             interval = secs_between_keys()
             for character in currency_name:
