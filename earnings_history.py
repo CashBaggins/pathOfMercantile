@@ -167,8 +167,8 @@ def gold_intervals(db, context, session):
         )
 
 
-def build(folder, account, league, events):
-    """Reconcile just one shared wallet across every completed session."""
+def collect(folder, account, league, events, *, selected=None):
+    """Read historical evidence once. A named runtime selection may include open sessions."""
     folder = Path(folder)
     events = list(events)
     earnings.require(
@@ -183,17 +183,32 @@ def build(folder, account, league, events):
     history = list(sr.csv_rows(wealth.ledger(folder)))
     observations, sessions, marks = [], [], []
     uri = (folder / "observations.sqlite3").resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
         db.row_factory = sqlite3.Row
-        db.execute("BEGIN")
-        for session in db.execute(
-            "SELECT * FROM gold_sessions WHERE ended IS NOT NULL ORDER BY start"
-        ):
+        db.execute("PRAGMA query_only=ON")
+        if selected is None:
+            db.execute("BEGIN")
+        for session in list(db.execute("SELECT * FROM gold_sessions ORDER BY start")):
             sid = session["id"]
+            if (selected is None and session["ended"] is None) or (
+                selected is not None and sid not in selected
+            ):
+                continue
             context = dict(v=1, account=account, league=league, session=sid)
             review = sr.review(db, folder, sid)
+            if review["end"] != session["seen"]:
+                session = dict(session, seen=review["end"])
             prices, receipts = timeline(folder, history, session, review)
-            observations.extend(wallet_intervals(context, session, receipts, assets))
+            wanted = assets
+            if selected is not None:
+                # A requested currency outside the wallet's coverage is not a zero.
+                known = set()
+                for _, counts, audit, _, _ in receipts:
+                    known.update(counts)
+                    known.update((audit or {}).get("stash", {}))
+                wanted = known & assets
+            intervals = list(wallet_intervals(context, session, receipts, wanted))
+            observations.extend(intervals)
             observations.extend(gold_intervals(db, context, session))
             marks.extend(prices)
             cash = (review["history"] or {}).get("cash") or {}
@@ -202,6 +217,9 @@ def build(folder, account, league, events):
                     id=sid,
                     start=session["start"],
                     end=session["seen"],
+                    ended=review["ended"],
+                    wallet_checks=len({w["t"] for w in intervals}),
+                    gold_reads=len(review["readings"]),
                     warnings=review["warnings"],
                     gold_open=review["opening"],
                     gold_close=review["closing"],
@@ -210,6 +228,11 @@ def build(folder, account, league, events):
                     },
                 )
             )
+    return dict(observations=observations, sessions=sessions, marks=marks)
+
+
+def assemble(events, observations, sessions, marks):
+    """Apply a new set of observations without rerunning the historical readers."""
     result = earnings.reconcile(events, observations)
     prices = {m["t"]: m for m in marks}
     for row in result["wallet"]:
@@ -217,7 +240,14 @@ def build(folder, account, league, events):
             continue
         rate = (prices.get(row["t"]) or {}).get("rates", {})
         row["residual_ex"] = value({row["asset"]: row["residual"]}, rate)
-    for mark in marks:
-        del mark["rates"]
-    result.update(sessions=sessions, marks=marks)
+    result.update(
+        sessions=sessions,
+        marks=[{k: v for k, v in mark.items() if k != "rates"} for mark in marks],
+    )
     return result
+
+
+def build(folder, account, league, events):
+    """Reconcile just one shared wallet across every completed session."""
+    events = list(events)
+    return assemble(events, **collect(folder, account, league, events))

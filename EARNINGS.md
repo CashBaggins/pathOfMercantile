@@ -1,8 +1,42 @@
 # Experimental earnings attribution
 
-The normal input is a private stream of small observations during play. The financial reader needs no video, OBS process, transcription, OCR model or screen access. Optional recording recovery runs separately. Keep evidence, decisions, locks and reports outside Git. This experiment has no live startup hook, writes no official balances and deploys no jobs.
+The normal input is a private stream of small observations during play. The financial reader needs no video, OBS process, transcription, OCR model or screen access. Optional recording recovery runs separately. Keep evidence, decisions, locks and reports outside Git. This consumer writes only private shadow data. Data Capture owns the startup hook.
 
-## Integration after validation
+## Runtime interface for Data Capture
+
+```python
+import earnings_runtime
+
+# Inside the capture owner, after producer.begin under exclusive ownership.
+# owner.path is the merchant SQLite file. PROFILE is the league folder.
+runtime = earnings_runtime.start(owner.path, owner.sid, PROFILE, exclusive=True)
+# No poll callback needed. Optional runtime.wake() just signals the worker.
+# At shutdown, stop the producer first and finish the gold session.
+# True only when the capture writer has stopped and its input queue drained.
+# OCR may still be pending. A join timeout by itself is insufficient.
+closed = owner.close(final=final)
+runtime.close(producer_closed=closed, timeout=5.0)
+```
+
+Exact signature is `start(archive, session, league_folder, *, account="desktop", output=None, exclusive=False, closed_sessions=())`. Use the same wallet and archive on every launch, including resume. The SQLite file can appear after startup. Default private output is `~/Documents/FlashBaggins/History/Earnings/<league-folder-name>/index.html`. An explicit output selects a different per-wallet directory. Isolate test fixtures and independent wallets in their own directories.
+
+**With merchant_capture.producer** call start after `producer.begin`, passing the returned producer ID (including any suffix). Call close after the final `producer.complete` or pause. The producer table is authoritative when present. Only `state='closed'` permits sealing, even with `exclusive=True` or a close signal. Open, paused and drained streams stay provisional. The consumer automatically follows the table and joins each stream to its `gold_session` for reporting. No additional callbacks required.
+
+`exclusive=True` attests that no **other** session's input writer for this archive can still append. It lets the consumer recover earlier streams after crashes under the existing single-recorder mutex. Without exclusivity, pass only producer-confirmed prior IDs in `closed_sessions` or signal `runtime.producer_closed(session_id)`. The active ID always starts open, including a resume. The consumer independently checks every pending fact. It never stops, polls or joins the producer.
+
+`runtime.close(*, producer_closed=False, timeout=5.0)` signals shutdown and returns whether the background worker stopped within the timeout. It does not certify a finalized report. If called before the writer drains or before the gold session ends, the report can remain provisional until catch-up. Prefer calling after both. The worker owns all database connections. No foreground callbacks, second launch, manual exports, or changes to balances are needed.
+
+## Reading and validating the private report
+
+The worker checks the capture store every three seconds using SQLite's change counter. It reads new metadata and facts without image blobs. Wallet and gold history refresh on a changed wealth log, about once a minute during play, and on completion or shutdown. Refresh an already open local page to see new results. The worker never opens a browser.
+
+Use the session selector for earlier statements. A complete phase describes processing. It does not guarantee that every sale was visible. Review lists ambiguous evidence and reconciliation exceptions. Sales are gross revenue. Collections are transfers into the wallet. An unlinked payout can settle an earlier sale. The outstanding list spans the account and should never be added to tracked wealth. An inferred settlement requires repeated clear empty panels, continuous notice coverage and the ledger's amount and inventory checks. A gap blocks this inference.
+
+The worker replaces `index.html` atomically. Completion and shutdown also retain a versioned snapshot under `runs/` with a pointer in `latest.json`. A shutdown snapshot may still be provisional. On the next startup, the producer recovers interrupted streams and the consumer retries deferred evidence. The original observations and earlier generations are retained. Review conflicting inputs before making any correction.
+
+For each fully recognized closed stream, `predictions/<digest>.json` freezes pre-review events, predicted amounts and a sample of quiet observations. Audit against independently checked evidence. Pass the parsed lock and a dictionary with `lock` (filename digest), `checked` (occurrence keys including negatives) and `truth` (rows with occurrence, currency and amount) to `earnings_summary.validate`. Include missed occurrences among checked keys. Unchecked events do not enter accuracy metrics. A wallet match alone cannot establish recognition recall.
+
+## Lower-level interfaces
 
 Use one private `earnings_shadow.Shadow(directory, account, league)` for the shared wallet. Run the following on a single background worker associated with the normal tracker session. No additional player action is intended.
 

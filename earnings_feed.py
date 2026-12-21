@@ -107,15 +107,24 @@ class LiveFeed:
         result.update(experimental=True, provisional=True, session=self.session)
         return result
 
-    def finish(self, *, producer_closed):
+    @property
+    def pending(self):
+        return sum(
+            s.get("reason") == "recognition pending" for s in self.samples.values()
+        )
+
+    def finish(self, *, producer_closed, coverage=None):
         """After the writer stops, defer incomplete work until recovery on the next launch."""
         require(producer_closed is True, "producer still active")
         self.refresh()
-        if not self.samples or any(
-            s.get("reason") == "recognition pending" for s in self.samples.values()
-        ):
+        if not self.samples or self.pending:
             return None
-        count = self.shadow.accept(self.events, seal=(self.session, self.stream))
+        count = self.shadow.accept(
+            self.events,
+            seal=(self.session, self.stream),
+            samples=list(self.samples.values()),
+            coverage=coverage,
+        )
         self.sealed = True
         return count
 

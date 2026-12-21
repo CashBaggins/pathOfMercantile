@@ -49,6 +49,10 @@ class Shadow:
                 session TEXT PRIMARY KEY, stream TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sealed (
                 session TEXT PRIMARY KEY, stream TEXT NOT NULL, sha TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS generations (
+                seq INTEGER PRIMARY KEY, session TEXT NOT NULL, samples INTEGER NOT NULL,
+                source TEXT NOT NULL, members TEXT NOT NULL, coverage TEXT NOT NULL,
+                UNIQUE(session,source));
         """
         )
         with self.db:
@@ -66,7 +70,16 @@ class Shadow:
     def close(self):
         self.db.close()
 
-    def accept(self, events, *, seal=None):
+    def generations(self):
+        """One active version per producer. Earlier observations remain auditable."""
+        return {
+            sid: dict(samples=n, source=source, coverage=json.loads(coverage))
+            for sid, n, source, coverage in self.db.execute(
+                "SELECT session,samples,source,coverage FROM generations ORDER BY seq"
+            )
+        }
+
+    def accept(self, events, *, seal=None, samples=None, coverage=None):
         """New observations only. Never mutate financial observations on retry."""
         rows = []
         streams = set()
@@ -107,6 +120,36 @@ class Shadow:
                 )
                 streams.add(seal)
                 signature = digest(canonical(sorted({sha for sha, _ in rows})))
+                if samples is not None:
+                    require(
+                        stream == "live/" + sid and samples, "invalid producer archive"
+                    )
+                    previous = self.db.execute(
+                        "SELECT samples,source FROM generations WHERE session=? ORDER BY seq DESC LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    if previous:
+                        n, source = previous
+                        require(
+                            len(samples) >= n
+                            and digest(canonical(samples[:n])) == source,
+                            "capture history changed before resume",
+                        )
+                        if len(samples) > n:
+                            self.db.execute(
+                                "UPDATE sealed SET sha=? WHERE session=? AND stream=?",
+                                (signature, sid, stream),
+                            )
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO generations(session,samples,source,members,coverage) VALUES(?,?,?,?,?)",
+                        (
+                            sid,
+                            len(samples),
+                            digest(canonical(samples)),
+                            canonical([sha for sha, _ in rows]),
+                            canonical(coverage or {}),
+                        ),
+                    )
                 self.db.execute(
                     "INSERT OR IGNORE INTO sealed VALUES(?,?,?)",
                     (sid, stream, signature),
@@ -208,15 +251,53 @@ class Shadow:
             )
         self.dirty = True
 
-    def inputs(self):
+    def inputs(self, previews=None):
         notes = [
             json.loads(x)
             for (x,) in self.db.execute("SELECT body FROM decisions ORDER BY seq")
         ]
         latest = {x["input"]: x for x in notes}
+        active = {
+            sid: set(json.loads(members))
+            for sid, members in self.db.execute(
+                "SELECT session,members FROM generations ORDER BY seq"
+            )
+        }
+        transient = []
+        for sid, rows in (previews or {}).items():
+            stream = self.db.execute(
+                "SELECT stream FROM streams WHERE session=?", (sid,)
+            ).fetchone()
+            require(
+                not stream or stream[0] == "live/" + sid, "different source for preview"
+            )
+            active[sid] = set()
+            for row in rows:
+                require(
+                    scope(row) == self.wallet
+                    and row["session"] == sid
+                    and row["evidence"]["stream"] == "live/" + sid,
+                    "invalid preview scope",
+                )
+                transient.append((digest(canonical(row)), row))
+
+        def eligible():
+            for sha, text in self.db.execute("SELECT sha,body FROM input ORDER BY seq"):
+                row = json.loads(text)
+                sid = row["session"]
+                meta = row.get("evidence")
+                if (
+                    sid in active
+                    and isinstance(meta, dict)
+                    and meta.get("stream") == "live/" + sid
+                    and sha not in active[sid]
+                ):
+                    continue
+                yield sha, row
+            yield from transient
+
         events = []
-        for sha, text in self.db.execute("SELECT sha,body FROM input ORDER BY seq"):
-            row = json.loads(text)
+        for sha, row in eligible():
             resolution = latest.get(sha, {}).get("decision")
             if resolution == "reject":
                 continue
@@ -248,6 +329,10 @@ class Shadow:
             result = build(Path(folder), *self.wallet, events)
         else:
             result = reconcile(events, observed or [])
+        return self.publish(result, events, notes)
+
+    def publish(self, result, events, notes, *, persist=True):
+        """Keep provisional pages replaceable. Immutable snapshots only on completion."""
         held_ids = {x["id"] for x in result["exceptions"]}
         result["held"] = [e for e in events if e["id"] in held_ids]
         result.update(
@@ -255,13 +340,16 @@ class Shadow:
             reviews=notes,
             review_seconds=sum(n["seconds"] for n in notes) if notes else None,
         )
-        data = canonical(result)
-        version = digest(data)
-        destination = self.directory / "runs" / (version + ".json")
-        if not destination.exists():
-            atomic(destination, data.encode("utf8"))
-        manifest = canonical(dict(version=version, report="runs/" + destination.name))
-        atomic(self.directory / "latest.json", manifest.encode("utf8"))
+        if persist:
+            data = canonical(result)
+            version = digest(data)
+            destination = self.directory / "runs" / (version + ".json")
+            if not destination.exists():
+                atomic(destination, data.encode("utf8"))
+            manifest = canonical(
+                dict(version=version, report="runs/" + destination.name)
+            )
+            atomic(self.directory / "latest.json", manifest.encode("utf8"))
         from earnings_view import render
 
         atomic(self.directory / "index.html", render(result).encode("utf8"))
