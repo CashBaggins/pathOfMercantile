@@ -10,6 +10,7 @@ import session_eligibility
 
 def report(db, folder):
     cohort = session_eligibility.assess(db, folder, detailed=True)
+    folder = Path(folder)
     wallets = {sid: (reads, net) for sid, reads, net in db.execute(
         "SELECT session, count(*), sum(net) FROM gold_events GROUP BY session"
     )}
@@ -28,6 +29,17 @@ def report(db, folder):
         if ended is None:
             open_sessions.append(row)
         elif eligibility["included"]:
+            # The full review checks the original evidence and the linked
+            # wallet IDs. Never use an unchecked cached total for the index.
+            if (folder / "live" / "reviews" / (sid + ".enrichment.json")).exists():
+                from session_review import review
+
+                detail = review(db, folder, sid)
+                if detail and detail.get("enrichment"):
+                    e = detail["enrichment"]
+                    row.update(gross=detail["history"]["cash"]["receipts"],
+                               gain=e.get("ex"), grind=e["pace"]["grind"]["seconds"],
+                               progress=e["pace"]["progress"])
             completed.append(row)
         else:
             excluded.append(row)
@@ -77,9 +89,19 @@ def render(data):
             return "—"
         return ('<details><summary>Coverage</summary>' + escape(" ".join(lines)) + '</details>')
 
+    def money(n):
+        return "—" if n is None else gold(n)
+
+    def estimate(n, scale):
+        if n is None:
+            return "—"
+        return f"({-n/scale:,.2f})" if n < 0 else f"{n/scale:,.2f}"
+
     rows = "".join(
         f'<tr><td>{link(r)}</td><td>{duration(r["elapsed"])}</td>'
-        f'<td>{duration(r["focus"])}</td><td>{r["reads"]}</td>'
+        f'<td>{duration(r["focus"])}</td><td>{duration(r.get("grind"))}</td>'
+        f'<td>{estimate(r.get("progress"), 1e6)}</td><td>{estimate(r.get("gain"), 1)}</td>'
+        f'<td>{r["reads"]}</td><td>{money(r.get("gross"))}</td>'
         f'<td>{gold(r["net"])}</td><td>{notes(r)}</td></tr>'
         for r in data["completed"]
     )
@@ -102,8 +124,9 @@ def render(data):
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf8")
     return template.format(
         updated=datetime.now().strftime("%b %d, %Y · %H:%M"),
+        replay=('<a href="replay.html">Replay coverage &amp; earlier progression ↗</a>' if data.get("replay") else ""),
         stats="".join(f'<div><small>{k}</small><b>{v}</b></div>' for k, v in stats),
-        rows=rows or '<tr><td colspan="6">No completed activity yet.</td></tr>',
+        rows=rows or '<tr><td colspan="10">No completed activity yet.</td></tr>',
         measured=data["measured"], count=data["count"], pending=pending,
         hidden="" if skipped else "hidden", excluded=len(data["excluded"]), skipped=skipped,
     ).encode("utf8")
@@ -111,5 +134,7 @@ def render(data):
 
 def publish(db, folder):
     path = folder / "live" / "performance.html"
-    atomic(path, render(report(db, folder)))
+    data = report(db, folder)
+    data["replay"] = (path.parent / "replay.html").is_file()
+    atomic(path, render(data))
     return path

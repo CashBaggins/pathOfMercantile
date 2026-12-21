@@ -574,7 +574,7 @@ def partition_receipts(receipts, movements, start, end, prices, *, between=None)
     return sorted(moves, key=lambda m: m["t"])
 
 
-def review(db, folder, session_id=None):
+def review(db, folder, session_id=None, *, enriched=True):
     cur = db.cursor()
     cur.row_factory = sqlite3.Row
     if not cur.execute(
@@ -688,7 +688,7 @@ def review(db, folder, session_id=None):
         history = None
         warnings.append("Check historical evidence or wallet continuity. Statement withheld.")
     eligibility = session_eligibility.assess(db, folder, only={session_id}, detailed=True)[session_id]
-    return dict(
+    data = dict(
         id=s["id"],
         eligibility=eligibility,
         history=history,
@@ -710,6 +710,23 @@ def review(db, folder, session_id=None):
         closing=closing,
         readings=[[epoch(r["observed_utc"]), r["balance"]] for r in rows],
     )
+    if enriched and data["ended"] and eligibility["included"]:
+        root = folder / "live" / "reviews"
+        path = root / (s["id"] + ".enrichment.json")
+        if path.exists():
+            from history_enrichment import apply
+
+            def project(notes):
+                return historical_analysis.project(
+                    root / (s["id"] + ".history.json"), s, state_rows, states,
+                    rows, changes, supplement=notes,
+                )
+
+            try:
+                return apply(json.loads(path.read_text("utf-8")), data, project)
+            except BAD_DATA:
+                warnings.append("Historical evidence is stale or invalid. Showing the original review.")
+    return data
 
 
 def render(data, template):

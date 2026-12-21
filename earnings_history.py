@@ -188,7 +188,7 @@ def gold_intervals(db, context, session):
         )
 
 
-def collect(folder, account, league, events, *, selected=None, measurement=None):
+def collect(folder, account, league, events, *, selected=None, measurement=None, enriched=True):
     """Read historical evidence once. A named runtime selection may include open sessions."""
     folder = Path(folder)
     events = list(events)
@@ -221,7 +221,7 @@ def collect(folder, account, league, events, *, selected=None, measurement=None)
             ):
                 continue
             context = dict(v=1, account=account, league=league, session=sid)
-            review = sr.review(db, folder, sid)
+            review = sr.review(db, folder, sid, enriched=enriched and selected is None)
             if review["end"] != session["seen"]:
                 session = dict(session, seen=review["end"])
             prices, receipts = timeline(folder, history, session, review)
@@ -310,13 +310,13 @@ def assemble(events, observations, sessions, marks):
     return result
 
 
-def build(folder, account, league, events, *, measurement=None):
+def build(folder, account, league, events, *, measurement=None, enriched=True):
     """Reconcile just one shared wallet across every completed session."""
     events = list(events)
     from earnings_summary import aggregate
 
     result = assemble(
-        events, **collect(folder, account, league, events, measurement=measurement)
+        events, **collect(folder, account, league, events, measurement=measurement, enriched=enriched)
     )
     result["historical"] = True
     for s in result["sessions"]:

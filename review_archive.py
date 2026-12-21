@@ -23,7 +23,7 @@ import session_review
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / "nas/inbox/automation"
 TEMPLATE = ROOT / "session_review.html"
-SUFFIXES = ("history.json", "evidence.json")
+SUFFIXES = ("history.json", "evidence.json", "enrichment.json")
 SESSION = re.compile(r"^[a-f0-9]{32}$")
 CHUNK = 60_000  # Base64 stays below the installed worker's CSV field limit.
 MAX_BYTES = 96 * 1024**2
@@ -130,7 +130,8 @@ def capture(db, profile, league, status, reconcile=False):
                     continue
                 if current["history"] is None or any(
                     w.startswith(
-                        ("Invalid recording", "Currency history incomplete", "Trade history incomplete")
+                        ("Invalid recording", "Currency history incomplete", "Trade history incomplete",
+                         "Historical evidence is stale")
                     )
                     for w in current["warnings"]
                 ):

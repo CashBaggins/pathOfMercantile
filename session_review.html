@@ -393,6 +393,16 @@
           gap: 4px;
         }
       }
+      #recovered a { color: var(--up) }
+      #recovered .recKeys { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); margin:16px 0; gap:14px }
+      #recovered b { display:block; color:var(--ink); font:500 25px/1.45 "Segoe UI",sans-serif }
+      #recovered .recKeys > :nth-child(3) b { color:var(--gold) }
+      #recovered .recKeys > :nth-child(4) b { color:#91dae3 }
+      #recovered small { display:block; overflow-wrap:anywhere }
+      #recovered table { white-space:nowrap; min-width:0; width:100% }
+      #recovered p { margin:8px 0; max-width:100ch }
+      #recovered details { margin-top:10px }
+      #recovered details summary { padding:6px 0; border-top:1px solid var(--edge) }
     </style>
   </head>
   <body>
@@ -406,6 +416,7 @@
       </header>
       <p id="warning"></p>
       <section class="stats" id="stats" aria-label="Full session totals"></section>
+      <section class="box" id="recovered" hidden></section>
       <section class="box" id="statement" hidden>
         <div class="bar">
           <h2>Gold before spending</h2>
@@ -588,7 +599,10 @@
         D.states.filter((s) => s.focus === "background"),
         length,
       );
-      const current = inv.length && last?.fixed != null ? last.fixed - inv[0].fixed : null;
+      const checkpoint = inv.length && last?.fixed != null && inv[0].fixed != null
+        ? last.fixed - inv[0].fixed : null;
+      const reviewed = D.enrichment && location.search !== "?original";
+      const current = reviewed ? D.enrichment.div : checkpoint;
       $("date").textContent =
         (D.ended ? "Closed" : "Snapshot") +
         "  ·  " +
@@ -615,14 +629,14 @@
       stat(
         "Net gold",
         measured ? signed(income + out) : "—",
-        measured ? num(income) + " in  /  " + num(-out) + " out" : "No measured interval",
+        measured ? "Raw · " + num(income) + " in  /  " + num(-out) + " out" : "No measured interval",
         tone(income + out),
       );
       stat("Time in focus", D.states.some(s=>s.focus !== "unobserved") ? dur(fg) : "—", dur(D.end - D.start) + " elapsed");
       stat(
-        "Holdings change · Div",
+        reviewed ? "Wallet change · Div" : "Check-to-check · Div",
         current == null ? "—" : (current > 0 ? "+" : "") + div(current),
-        current == null ? "No comparable marks" : "From " + time(inv[0].t) + " at closing prices",
+        current == null ? "No comparable marks" : reviewed ? "Excludes opening coverage" : "From " + time(inv[0].t) + " at closing prices",
         tone(current),
       );
       const colors = {
@@ -1057,15 +1071,17 @@
         },
         Timing: {
           hint: "≈ marks an inferred area. Stack sightings help locate a wallet change without moving its counted time. Exchange intervals indicate hub activity. They do not prove a fill. Opening differences stay under Currency. Div uses closing prices.",
-          headers: ["Counted", "Area credited", "Evidence", "Quantity", "Closing Div", "Confirmed"],
+          headers: ["Counted", reviewed ? "Assignment" : "Area credited", "Evidence", "Quantity", "Closing Div", "Confirmed"],
           list: D.earnings.map((m, i) => {
             const loc = D.locations?.[i];
-            const area = loc?.non_field ? "Exchange interval" : loc?.basis ? "≈ " + loc.scene : m.scene;
+            const match = reviewed && D.enrichment.groups.find(g => g.rows.includes(i));
+            const area = match ? (match.confidence === "estimated" ? "≈ " : "") + match.source :
+              loc?.non_field ? "Exchange interval" : loc?.basis ? "≈ " + loc.scene : m.scene;
             const source = loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
             return {
               t: m.t,
               group: m.confirmed == null ? "Estimated" : m.t === m.confirmed ? "At check" : "Earlier inventory",
-              columns: [area || "Unassigned", source || "Unknown", signed(m.delta) + " " + m.item,
+              columns: [area || "Unassigned", match ? (source || "Wallet") + " · " + match.confidence : source || "Unknown", signed(m.delta) + " " + m.item,
                         m.div == null ? "—" : m.div.toFixed(5),
                         m.confirmed == null ? "Estimated" : time(m.confirmed)],
             };
@@ -1145,6 +1161,7 @@
             .sort((a, b) => a.t - b.t),
         },
       };
+      if (D.enrichment && location.search === "?original") D.history = D.enrichment.original;
       const H = D.history;
       const fmt = (n) => n == null ? "—" : n < 0 ? "(" + num(-n) + ")" : num(n);
       const minutes = (n) => (n / 60).toFixed(1);
@@ -1160,6 +1177,101 @@
         button.dataset.mode = mode;
         views[mode] = {hint, headers, list, numeric};
       }
+      function recovered(e) {
+        const box = $("recovered"), p = e.pace, c = D.history.cash, old = e.original.cash;
+        box.hidden = false;
+        const head = el("div", null, "bar", box);
+        el("h2", (e.who.join(", ") || "Character unknown") + "  ·  Level " + e.level +
+          (p.milestones.length ? " → " + p.milestones.at(-1)[1] : ""), null, head);
+        const raw = location.search === "?original";
+        const link = el("a", raw ? "Return to reviewed figures" : "Inspect original figures", null, head);
+        link.href = raw ? location.pathname.split("/").pop() : "?original";
+        if (raw) {
+          el("p", "Original session projection · no replay corrections applied.", "note", box);
+          return;
+        }
+        const fixed = (x,n=1) => x == null ? "—" : x < 0 ? "(" + (-x).toFixed(n) + ")" : x.toFixed(n);
+        const m = s => s == null ? "—" : fixed(s/60);
+        const mil = x => x == null ? "—" : fixed(x/1e6,2);
+        const rate = (x,s) => x == null || !s ? "—" : fixed(x*3600/s,3);
+        const units = obj => Object.entries(obj || {}).filter(([k,n])=>n).map(([k,n])=>fmt(n)+" "+k).join(" · ") || "—";
+        const grid = (place, columns, rows) => {
+          const wrap = el("div", null, "scroll", place);
+          const tab = el("table", null, "flow", wrap);
+          for (const [i,values] of [columns,...rows].entries()) {
+            const tr = el("tr", null, null, tab);
+            values.forEach((v,j)=>el(i ? "td":"th",v,j ? "num" : null,tr));
+          }
+        };
+        const disclosure = title => {
+          const fold = el("details",null,null,box);
+          el("summary",title,null,fold);
+          return fold;
+        };
+        const sub = (area,msg) => el("p",msg,"note",area);
+        const keys = el("div",null,"recKeys",box);
+        for (const [k,x,y] of [
+          ["XP covered · M",mil(p.progress),m(p.progress_seconds)+" min supported"],
+          ["Grinding · min",m(p.grind.seconds),fixed(100*p.grind.seconds/e.period)+"% of elapsed"],
+          ["Receipts · gold",fmt(c.receipts),fmt(c.costs)+" spent after credits"],
+          ["Wallet change · Ex",fixed(e.ex,3),"Measured units at closing prices"]]) {
+          const tile = el("div",null,null,keys);
+          el("div",k,"label",tile);el("b",x,null,tile);el("small",y,null,tile);
+        }
+        if(e.timeline.length) {
+          grid(box,["Activity","Elapsed · min","Focus","Grind¹","Return¹","Gold","Net Div","DPH · focus","DPH · elapsed"],
+            e.timeline.flatMap(r=>{
+              const row=[r.name,m(r.elapsed),m(r.focus),m(r.grinding),m(r.turnaround),fmt(r.gold),fixed(r.value,4),
+                rate(r.value,r.focus),rate(r.value,r.elapsed)];
+              return r.value===r.ordinary ? [row] : [row,["Without exceptional drop","", "", "", "","",fixed(r.ordinary,4),
+                rate(r.ordinary,r.focus),rate(r.ordinary,r.elapsed)]];
+            }));
+          sub(box,"¹ Return includes time through the stash check. Grind includes the eligible portion of that visit. The hourly rates use time in the activity alone.");
+          for(const r of e.timeline.filter(x=>x.turnaround))
+            sub(box,r.name+" · "+rate(r.value,r.turnaround)+" Div/h through deposit · "+rate(r.ordinary,r.turnaround)+" without the exceptional drop. One run cannot establish a typical rate.");
+        }
+        if (e.exchange.charged || e.exchange.refunded)
+          sub(box,"Exchange gold   "+num(e.exchange.charged)+" charged  −  "+num(e.exchange.refunded)+" returned  =  "+fmt(e.exchange.net)+" net cost.");
+        for(const text of e.story) sub(box,text);
+        const pace = disclosure("Activity, time and experience");
+        grid(pace,["Clock","Min","Gold in","Gold / h","XP · M","XP / h · M"],
+          [["Elapsed",m(e.period),fmt(c.receipts),fmt(Math.round(c.receipts*3600/e.period)),mil(p.progress),mil(p.progress==null?null:p.progress*3600/e.period)],
+           ["Focused",m(fg),fmt(c.timed[0]),fmt(D.history.rates[0]),"—","—"],
+           ["Grinding",m(p.grind.seconds),fmt(p.grind.gold),fmt(p.grind.gph==null?null:Math.round(p.grind.gph)),mil(p.grind.xp),mil(p.grind.xph)]]);
+        sub(pace,"Elapsed XP includes "+p.elapsed_blocks.length+" complete level intervals and disjoint HUD changes. Focus gaps exclude "+(p.elapsed_blocks.length-p.thresholds.length)+" intervals from the grind calculation. XP rates use covered gains over the full clock. Mixed level windows can span interruptions.");
+        grid(pace,["Activity","Min","Share"],Object.entries(p.seconds_by_activity).sort((a,b)=>b[1]-a[1]).map(([k,s])=>[k,m(s),fixed(s/e.period*100)+"%"]));
+        if(p.milestones.length)grid(pace,["Level reached","Time","Full prior level · M"],p.milestones.map(([t,n])=>[n,time(t),mil(p.elapsed_blocks.find(x=>x[1]===t)?.[2])]));
+        const money = disclosure("Currency, sales and transfers");
+        if(e.groups.length) {
+          grid(money,["Wallet assignment","Positive · Div","Used or spent","Net"],e.groups.map(x=>[x.source,fixed(x.positive,5),fixed(x.spent,5),fixed(x.div,5)]));
+          for (const g of e.groups){
+            sub(money,g.source+"   ·   "+units(g.net)+". "+g.evidence);
+            for(const t of g.turnover)sub(money,fmt(t.units)+" "+t.item+(t.kind==="principal"?" returned as principal":" acquired and used within the same window")+". Net effect 0.");
+          }
+        }
+        if(e.unassigned.length) {
+          const other=e.unassigned.map(i=>D.earnings[i]);
+          sub(money,other.length+" wallet entries outside the individual assignments. These include mixed transactions. The account breakdown below can explain parts of the same checks.");
+          grid(money,["Observed","Currency","Units","Div"],other.map(r=>[time(r.t),r.item,fmt(r.delta),fixed(r.div,5)]));
+        }
+        if(e.breakdown.length)grid(money,["Ledger · overlapping evidence","Type","Amount"],e.breakdown.map(r=>[r.label,r.kind,units(r.amounts)]));
+        if(e.events.length)grid(money,["Time","Action","Item","Units","Settlement"],e.events.map(x=>[time(x.t),x.kind,x.item||"—",x.units??"—",x.kind==="sale"?num(x.n)+" "+x.currency:units(x.flow)]));
+        else sub(money,"No linked merchant events. Sale coverage is unknown.");
+        sub(money,"Ledger events explain wallet movements. Never add sales, collections, transfers or returned principal to the wallet total a second time.");
+        sub(money,"Outside the performance total, marked at the time of observation · "+fixed(e.outside,3)+" Ex across checks before the baseline · "+fixed(e.new,3)+" newly visible · "+fixed(e.revaluation,3)+" repricing. These use different marks from the closing-price column.");
+        const changes=disclosure("What changed and what remains uncertain");
+        grid(changes,["Measure","Original projection","Reviewed"],
+          [["Receipts",fmt(old.receipts),fmt(c.receipts)],["Spending after credits",fmt(old.costs),fmt(c.costs)],
+           ["Net gold",fmt(old.net),fmt(c.net)],["Unassigned costs",fmt(-(old.totals["Unassigned costs"]||0)),fmt(-(c.totals["Unassigned costs"]||0))],
+           ["Source unclear · gold",...[old,c].map(x=>fmt((x.totals["Other gains"]||0)+(x.totals["Field residual"]||0)))],
+           ["XP measured · M",mil(e.before.session.xp),mil(p.progress)],["Grinding · min",m(e.before.grind.seconds),m(p.grind.seconds)]]);
+        if(checkpoint != null && e.div != null && Math.abs(checkpoint-e.div) > .00001)
+          sub(changes,"The raw check difference of "+fixed(checkpoint,5)+" Div includes "+fixed(checkpoint-e.div,5)+" Div outside measured performance at closing prices.");
+        sub(changes,e.method+" The original projection uses the current reader on original records. Replay samples can miss actions. Missing data appears as a dash.");
+        sub(changes,m(e.media)+" min of recording overlap · "+m(e.focus_media)+" focused · "+num(e.clear)+" of "+num(e.foreground)+" foreground frame samples passed the XP rail test. "+num(p.native)+" native gauge points and "+num(p.frames)+" video points selected.");
+        for(const ref of e.sources) el("small",ref,null,changes);
+      }
+      if(D.enrichment) recovered(D.enrichment);
       function financials(c) {
         $("statement").hidden = false;
         $("coverage").textContent = num(H.review_count) + " of " + num(D.changes.length) +
@@ -1238,7 +1350,7 @@
           " · observed levels " + milestones.map(e => e.level).join(", ") : "No named level milestones";
         $("contextText").textContent = identity + " · Campaign pass " + (H.passes.join(", ") || "unknown") +
           " · Shared balances";
-        const detail = l => [l.basis, "Read in " + l.place, l.note, l.recording, l.seek, l.links.length ? "Linked to " + l.links.join(", ") : "",
+        const detail = l => [l.item, l.basis, "Read in " + l.place, l.note, l.recording, l.seek, l.links.length ? "Linked to " + l.links.join(", ") : "",
           l.measured ? (l.comparable ? "" : "Outside adjusted time") : "Outside rate"].filter(Boolean).join(" · ");
         addView("Statement", "Statement",
           "Each line is a component of one balance change. Linked sales and buybacks cancel. The campaign column applies only to spending and associated credits.",

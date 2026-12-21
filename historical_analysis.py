@@ -236,7 +236,7 @@ def statement(changes, annotations, states, exclusions):
                     amount=amount,
                     category=label,
                     basis=basis,
-                    reviewed=c["seq"] in annotations,
+                    reviewed=c["seq"] in annotations and not p.get("inferred"),
                     trade_match=c.get("label") == "Trade log match",
                     campaign=choice,
                     place=c["place"],
@@ -390,11 +390,13 @@ def instances(log, states, changes, start, end, lines):
     return sorted(groups.values(), key=lambda g: g["t"])
 
 
-def project(path, session, raw, states, rows, changes):
+def project(path, session, raw, states, rows, changes, *, supplement=()):
     sid, start, end = session["id"], session["start"], session["seen"]
     review = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"session_id": sid}
     if review["session_id"] != sid:
         raise ValueError("Wrong session")
+    if supplement:
+        review = dict(review, annotations=[*review.get("annotations", []), *supplement])
     annotations = checked_annotations(review, rows)
     notes = sorted(review.get("context", []), key=lambda r: r["a"])
     last = start
