@@ -36,9 +36,12 @@ MAX_BYTES = 16 * 1024
 
 def revision():
     """Identify the code and calibration together, even in an uncommitted checkout."""
+    from currency_tab import bag_controls
+
     h = hashlib.sha256()
     for name in INPUTS:
         h.update((ROOT / name).read_bytes())
+    h.update(bag_controls())
     return h.hexdigest()[:16]
 
 

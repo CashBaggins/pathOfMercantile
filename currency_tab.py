@@ -9,7 +9,8 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from hashlib import blake2b
+from hashlib import blake2b, sha256
+from io import BytesIO
 from pathlib import Path
 
 import cv2
@@ -21,7 +22,7 @@ import inventory_value
 import stack_marks
 import dedicated_tabs
 import stash_coverage
-from ascan_settings import read_json
+from ascan_settings import PROFILE, read_json
 
 
 SAMPLES = Path(__file__).with_name("currency_stack_samples.npz")
@@ -237,6 +238,18 @@ class StackArt:
                 and np.array_equal(tile[y:y+h, x-3:x+w], ref))
 
 
+def bag_controls(path=PROFILE / "live" / "bag-controls.npz"):
+    """Optional local, count-free artwork. Unknown revisions stay untrusted."""
+    try:
+        with path.open("rb") as source:
+            raw = source.read(8192)
+    except OSError:
+        return b""
+    if sha256(raw).hexdigest() == "97581c0a6cf1cf7231ae312b3a4114fe6bb66c423b7bcfe4d62144a9c2214aa4":
+        return raw
+    return b""
+
+
 def panel_art(path=PANEL_ART):
     """Read reviewed, count-free patches. A panel can have several pixel alignments."""
     variants = {}
@@ -330,6 +343,12 @@ class Reader:
         self.crystals = None
         self.dedicated_cache = {}
         self.panel_art = panel_art()
+        self.highlighted_scroll = None
+        if raw := bag_controls():
+            with np.load(BytesIO(raw), allow_pickle=False) as controls:
+                self.highlighted_scroll = controls["scroll"]
+                self.panel_art.setdefault(("bag", "Greater Inspiration Rune"), []).append(
+                    StackArt(controls["rune"], {}))
         self.base_art = {name: StackArt(tail, {}) for name, tail in self.backgrounds.items()}
         self.widths = sorted({mask.shape[1] for mask in self.digits.values()})
 
@@ -568,6 +587,14 @@ class Reader:
         region = tile[20:67, 2:67]
         tier = stack_marks.badge(tile) if not fixed or expected in stack_marks.FAMILIES else 1
         name, best, second = self._rank_icons(region, expected, tier, bag)
+        # Hover tint changes the background. Require both a distinct normal
+        # leader and every pixel of the reviewed icon below the count.
+        if (bag and name == "Scroll of Wisdom" and .80 <= best < .89
+                and best-second >= .018 and self.highlighted_scroll is not None
+                and np.array_equal(tile[30:65, 9:62], self.highlighted_scroll)):
+            # Retain the weak full-icon score. The highlighted stack is
+            # evidence only until the ordinary artwork is visible again.
+            return name, best
         # Correct horizontal rounding only for a plausible, distinct leader.
         # Both full comparisons must agree. Badge and count stay native.
         if (bag and position in WIDE_BAG_SLOTS and .72 < best < .89
@@ -598,11 +625,14 @@ class Reader:
 
     def read_bag(self, pack, *, evidence=None, at=None):
         """A clear bag may be empty. An uncertain bag is never a zero balance."""
-        result = self._scan(pack, evidence=evidence, at=at)
+        hints = Counter()
+        result = self._scan(pack, evidence=evidence, at=at, hints=hints)
         # Unambiguous positive cells survive an unrelated failure as lower
         # bounds. Never return those bounds as a complete bag or a balance.
         self.sightings = ({name: n for name, n in result.bag.items() if n}
                           if result is not None and result.warnings else {})
+        for name, n in hints.items():
+            self.sightings[name] = self.sightings.get(name, 0) + n
         if result is not None and not result.warnings:
             return {name: n for name, n in result.bag.items() if n}
 
@@ -643,12 +673,14 @@ class Reader:
         name, score = cached[1]
         count, reason = self.read_count(tile, name, panel="bag" if bag else "tab")
         if name and count:
+            if bag and name == "Scroll of Wisdom" and score < .89:
+                return name, count, "highlighted", score
             return name, count, None, score
         if fixed or name or count or score > .72 or not bag:
             return name or fixed, count, reason if name else "icon", score
         return None, None, None, score  # Unnumbered equipment in the inventory.
 
-    def _scan(self, pack, tab=None, *, evidence=None, at=None, paired=False):
+    def _scan(self, pack, tab=None, *, evidence=None, at=None, paired=False, hints=None):
         if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
             return None
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
@@ -666,6 +698,8 @@ class Reader:
             if issue == "obscured":
                 warnings.append(f"{location} obscured")
             elif issue:
+                if issue == "highlighted" and totals is bag and hints is not None:
+                    hints[name] += count
                 digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).hexdigest()
                 detail = f" · {issue}" if issue and issue not in ("digits", "icon") else ""
                 warnings.append(f"{location} ({fixed or name or 'unknown stack'}{detail})")

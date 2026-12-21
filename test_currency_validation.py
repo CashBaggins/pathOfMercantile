@@ -30,6 +30,47 @@ class ReplayTests(unittest.TestCase):
         self.ring = self.live / "capture-evidence" / "currency"
         self.enterContext(patch.dict(os.environ, POM_CAPTURE_EVIDENCE="1"))
 
+    def test_private_bag_art_needs_a_verified_pack_and_exact_pixels(self):
+        path = self.root / "bag-controls.npz"
+        self.assertEqual(ct.bag_controls(path), b"")
+        path.write_bytes(b"unreviewed")
+        self.assertEqual(ct.bag_controls(path), b"")
+        reader = self.reader
+        name = "Scroll of Wisdom"
+        tile = np.full((68, 68, 3), 28, np.uint8)
+        tile[33, 22] = 240
+        with patch.object(reader, "_rank_icons", return_value=(name, .83, .53)), patch.object(
+            reader, "highlighted_scroll", tile[30:65, 9:62].copy()
+        ):
+            self.assertEqual(reader.identify(tile, None, bag=True)[0], name)
+            self.assertIsNone(reader.identify(tile, None, bag=False)[0])
+            with patch.object(reader, "read_count", return_value=(3, None)):
+                self.assertEqual(reader.read_slot(tile, ct.BAG[0], None, bag=True)[:3],
+                                 (name, 3, "highlighted"))
+            tile[7, 7] = 255
+            self.assertEqual(reader.identify(tile, None, bag=True)[0], name)
+            tile[35, 34] = 255
+            self.assertIsNone(reader.identify(tile, None, bag=True)[0])
+
+    def test_highlighted_hint_cannot_confirm_inventory(self):
+        reader = ct.Reader()
+        item = "Scroll of Wisdom"
+        x, y, right, bottom = ct.PACK
+        pack = np.zeros((bottom-y, right-x, 3), np.uint8)
+        def slot(tile, position, fixed, *, bag):
+            if position == ct.BAG[0]:
+                return item, 3, "highlighted", .83
+            if position == ct.BAG[1]:
+                return item, 5, None, .98
+            return None, 0, None, None
+
+        with patch.object(reader, "read_slot", side_effect=slot), patch.object(reader, "matches", return_value=True):
+            self.assertIsNone(reader.read_bag(pack))
+            self.assertEqual(reader.sightings, {item: 8})
+            snapshot = reader._scan(pack, paired=True)
+            self.assertTrue(snapshot.warnings)
+            self.assertEqual(snapshot.bag[item], 5)
+
     def capture(self):
         tile = np.full((68, 68, 3), 28, np.uint8)
         tile[26:61, 8:61] = self.reader.icons["Divine Orb"]
