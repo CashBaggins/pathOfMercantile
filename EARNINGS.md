@@ -28,6 +28,8 @@ Exact signature is `start(archive, session, league_folder, *, account="desktop",
 
 ## Reading and validating the private report
 
+The picker follows the [shared performance policy](GOLD.md#reports). **Show excluded** reveals diagnostic records and their reasons. An explicit session link still opens its record. All records remain available to the consumer for catch-up, cross-session proceeds and recovery. A late posted transaction establishes activity even when earlier observation failed.
+
 The worker checks the capture store every three seconds using SQLite's change counter. It reads new metadata and facts without image blobs. Wallet and gold history refresh on a changed wealth log, about once a minute during play, and on completion or shutdown. Refresh an already open local page to see new results. The worker never opens a browser.
 
 Use the session selector for earlier statements. A complete phase describes processing. It does not guarantee that every sale was visible. Review lists ambiguous evidence and reconciliation exceptions. Sales are gross revenue. Collections are transfers into the wallet. An unlinked payout can settle an earlier sale. The outstanding list spans the account and should never be added to tracked wealth. An inferred settlement requires repeated clear empty panels, continuous notice coverage and the ledger's amount and inventory checks. A gap blocks this inference.

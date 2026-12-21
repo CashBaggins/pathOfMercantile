@@ -15,6 +15,8 @@ from gold_sessions import iso
 import wealth
 import inventory_value
 import historical_analysis
+import session_eligibility
+import session_performance
 
 
 HUBS = {"town", "hideout"}
@@ -591,10 +593,9 @@ def review(db, folder, session_id=None):
         "SELECT 1 FROM sqlite_master WHERE name='gold_sessions'"
     ).fetchone():
         return None
-    s = cur.execute(
-        "SELECT * FROM gold_sessions WHERE ? IS NULL OR id=? ORDER BY start DESC LIMIT 1",
-        (session_id, session_id),
-    ).fetchone()
+    if session_id is None:
+        session_id = session_eligibility.latest(session_eligibility.assess(db, folder))
+    s = cur.execute("SELECT * FROM gold_sessions WHERE id=?", (session_id,)).fetchone()
     if not s:
         return None
     if not re.fullmatch(r"[\w-]+", s["id"]):
@@ -681,8 +682,10 @@ def review(db, folder, session_id=None):
     except BAD_DATA:
         history = None
         warnings.append("Check historical evidence or wallet continuity. Statement withheld.")
+    eligibility = session_eligibility.assess(db, folder, only={session_id}, detailed=True)[session_id]
     return dict(
         id=s["id"],
+        eligibility=eligibility,
         history=history,
         start=start,
         end=end,
@@ -715,4 +718,6 @@ def write_review(db, folder, session_id=None):
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     path = folder / "live" / "reviews" / (data["id"] + ".html")
     atomic(path, render(data, template))
+    if data["ended"]:
+        session_performance.publish(db, folder)
     return path

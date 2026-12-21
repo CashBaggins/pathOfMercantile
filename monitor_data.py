@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import grind
+import session_eligibility
 import area_evidence
 import inventory_value
 import wealth
@@ -55,6 +56,7 @@ class Row:
     div_estimated: bool = False
     div_partial: bool = False
     current: bool = False
+    gold_seconds: tuple | None = None
 
     @property
     def span(self):
@@ -75,7 +77,8 @@ class Row:
     def rates(self, elapsed=False):
         t = self.span if elapsed else self.focus
         return (
-            hourly(self.gold if elapsed else self.timed, t),
+            hourly(self.gold if elapsed else self.timed,
+                   self.gold_seconds[int(elapsed)] if self.gold_seconds is not None else t),
             hourly(self.div, t),
             hourly(self.xp, self.xp_span if elapsed else self.xp_focus),
         )
@@ -253,14 +256,14 @@ def interval_rows(states, gold, moves, start, end, step, checks=()):
     return rows
 
 
-def xp_blocks(db, levels, end):
+def xp_blocks(db, levels, end, cohort=None):
     """Only completed consecutive thresholds in one uninterrupted recorded session."""
     blocks = []
     for (a, level), (b, next_level) in zip(levels, levels[1:]):
         if next_level != level + 1 or not a < b <= end:
             continue
         sid = db.execute("SELECT id FROM gold_sessions WHERE start<=? AND seen>=?", (a, b)).fetchone()
-        if not sid:
+        if not sid or (cohort is not None and not cohort[sid[0]]["included"]):
             continue
         times = list(
             db.execute(
@@ -295,12 +298,11 @@ def bar_points(source, board, fallback):
         if not isinstance(trace, dict) or "xp_bar" not in trace:
             continue
         board.recorded_bar = True
-        point = trace["xp_bar"]
-        if not isinstance(point, list) or len(point) != 2:
+        point = session_eligibility.xp_sample(trace, span["start"])
+        if point is None:
             continue
         t, pct = point
-        if (all(type(v) in (int, float) for v in point) and 0 <= pct <= 100
-                and 0 <= span["start"] - t <= 12 and (not points or t > points[-1][0])):
+        if not points or t > points[-1][0]:
             # The same sample can remain in successive inventory/panel states.
             points.append((span["start"], pct))
             board.sampled_at = t
@@ -512,6 +514,12 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
         ).fetchone()
         if not session:
             return board
+        cohort = session_eligibility.assess(db, until=end)
+        if cohort[session["id"]]["status"] in ("empty", "unknown"):
+            session = db.execute("SELECT * FROM gold_sessions WHERE id=?",
+                                 (session_eligibility.latest(cohort),)).fetchone()
+            if not session:
+                return board
         live = board.live = dict(session)
         start, seen = live["start"], min(end, live["seen"])
         live["seen"] = seen
@@ -545,13 +553,14 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
         levels = [(t, n) for t, n in levels if t <= end]
         if levels:
             board.level = levels[-1][1]
-        blocks = xp_blocks(db, levels, end)
+        blocks = xp_blocks(db, levels, end, cohort)
         points = bar_points(source, board, xp_points)
         current_progress(board, points, levels, states, start, seen, end)
         sampled = list(bar_blocks(states, levels, points))
-        for name, p in periods(db, now, sid).items():
+        for name, p in periods(db, now, sid, cohort=cohort).items():
             row = board.periods[name] = Row(name, p.foreground, p.background, p.unobserved)
-            if p.readings:
+            row.gold_seconds = p.gold_foreground, p.gold_elapsed
+            if p.intervals:
                 row.gold = p.net
                 if p.timed_changes or not p.untimed:
                     row.timed = p.net - p.untimed

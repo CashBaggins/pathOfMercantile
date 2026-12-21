@@ -399,7 +399,7 @@
     <main>
       <header>
         <div>
-          <div class="brand">Path of Mercantile &nbsp; / &nbsp; Session review</div>
+          <div class="brand"><a style="color:inherit" href="../performance.html">Session performance</a> &nbsp; / &nbsp; Session review</div>
           <h1 id="title">Gold &amp; activity</h1>
         </div>
         <div id="date"></div>
@@ -598,7 +598,11 @@
         " → " +
         (day(D.start) === day(D.end) ? "" : day(D.end) + "  ") +
         time(D.end);
-      $("warning").textContent = D.warnings.join(" ");
+      const measured = D.readings.length > 1;
+      const coverage = D.eligibility;
+      const note = coverage && !coverage.included ? "Outside performance totals. " + coverage.reason : "";
+      const gaps = coverage?.included ? coverage.issues.filter(s => s.startsWith("Merchant")) : [];
+      $("warning").textContent = [note, ...gaps, ...D.warnings].filter(Boolean).join(" ");
       $("foot").textContent =
         "Private local report  /  " + Intl.DateTimeFormat().resolvedOptions().timeZone + "  /  " + D.id;
       function stat(label, value, detail, cls = "") {
@@ -610,11 +614,11 @@
       stat("Gold reserve", num(D.closing), "Opened at " + num(D.opening));
       stat(
         "Net gold",
-        D.readings.length ? signed(income + out) : "—",
-        num(income) + " in  /  " + num(-out) + " out",
+        measured ? signed(income + out) : "—",
+        measured ? num(income) + " in  /  " + num(-out) + " out" : "No measured interval",
         tone(income + out),
       );
-      stat("Time in focus", dur(fg), dur(D.end - D.start) + " elapsed");
+      stat("Time in focus", D.states.some(s=>s.focus !== "unobserved") ? dur(fg) : "—", dur(D.end - D.start) + " elapsed");
       stat(
         "Holdings change · Div",
         current == null ? "—" : (current > 0 ? "+" : "") + div(current),
@@ -728,7 +732,7 @@
         action(el("td", null, null, row), key, () => show("Gold", key, false));
         for (const n of [up, down, up + down]) el("td", n ? signed(n) : "·", "num " + tone(n), row);
       }
-      if (!D.changes.length) el("td", "No gold changes recorded.", null, el("tr", null, null, $("flows")));
+      if (!D.changes.length) el("td", measured ? "No gold changes recorded." : "Gold movement unavailable.", null, el("tr", null, null, $("flows")));
 
       const linked = D.currency.find((m) => m.links?.length);
       if (linked) {
@@ -928,7 +932,7 @@
               " in focus  ·  " +
               sub.length +
               " gold changes  ·  " +
-              signed(sum(sub, (c) => c.net)) +
+              (measured ? signed(sum(sub, (c) => c.net)) : "—") +
               " net gold";
         pin = bound(pin, lo, hi);
         draw();
@@ -1295,7 +1299,7 @@
           " of " +
           v.list.length +
           " records" +
-          (["Gold", "Statement"].includes(mode) ? "  ·  " + fmt(sum(rows, (r) => r.n)) + " gold" : "");
+          (["Gold", "Statement"].includes(mode) && measured ? "  ·  " + fmt(sum(rows, (r) => r.n)) + " gold" : "");
         for (const item of rows) {
           const tr = el("tr", null, null, body);
           if (item.t == null) el("td", item.group, null, tr);

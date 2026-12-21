@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Session performance · Path of Mercantile</title>
+<style>
+:root{{color-scheme:dark;--line:#304144;--a:#90d6c5;--dim:#acbabc}}
+body{{margin:0;background:#10181b;color:#e8edeb;font:16px/1.5 "Source Sans 3","Segoe UI",sans-serif;font-variant-numeric:tabular-nums}}
+main{{max-width:975px;margin:5vh auto;padding:0 4vw 3rem}}
+header,.stats{{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding:14px 0}}
+header,small,th{{font-size:12px;text-transform:uppercase;font-weight:600;letter-spacing:.065em}}
+header,summary,a{{color:var(--a)}}span,p,small,th{{color:var(--dim)}}
+a{{text-decoration:none}}a:hover,a:focus-visible{{text-decoration:underline}}
+h1{{font:normal clamp(30px,5vw,44px)/1.1 Georgia,serif;letter-spacing:-.025em;margin:30px 0 20px}}
+.stats{{background:#172326;border-block:1px solid var(--line);display:grid;grid-template-columns:repeat(4,1fr);padding:16px 20px}}
+.stats div+div{{padding-left:10%;border-left:1px solid var(--line)}}b{{display:block;font-size:28px;font-weight:500}}
+.scroll{{overflow:auto;margin-top:18px}}table{{width:100%;border-collapse:collapse;min-width:715px}}
+td,th{{text-align:right;padding:13px 10px;border-bottom:1px solid var(--line);vertical-align:top}}
+td:first-child,th:first-child,td:last-child,th:last-child{{text-align:left;white-space:nowrap}}
+td:last-child,th:last-child{{padding-left:5%;width:21%;white-space:normal}}
+td:nth-child(5),.stats div:last-child b{{color:#e9ca91}}.loss{{color:#efaaaa}}
+summary{{cursor:pointer}}p,details{{font-size:14px}}section{{margin:16px 0;padding:14px 18px;background:#162124}}
+section p{{margin:5px 0}}section small{{overflow-wrap:anywhere;text-transform:none;letter-spacing:.02em}}
+aside{{border-top:1px solid var(--line);padding:18px 0;margin-top:28px}}
+@media(max-width:660px){{.stats{{grid-template-columns:1fr 1fr}}.stats div:nth-child(3){{border:0;padding:0}}}}
+</style>
+<main>
+<header>Path of Mercantile &nbsp; / &nbsp; History <span>Local snapshot &nbsp; {updated}</span></header>
+<h1>Session performance</h1>
+<div class="stats">{stats}</div>
+<div class="scroll"><table aria-label="Completed sessions"><thead><tr>
+<th>Started</th><th>Elapsed · min</th><th>Focus · min</th><th>Gold reads</th><th>Net gold</th><th>Capture</th>
+</tr></thead><tbody>{rows}</tbody></table></div>
+<p>Select a start time to review the session. Net gold includes spending. The mean uses {measured} of {count} completed sessions with measured gold changes. A dash means unavailable.</p>
+{pending}
+<aside {hidden}><details><summary>Excluded sessions ({excluded})</summary>
+<p>These records remain available for review. They contribute no time or weight to the figures above.</p>{skipped}</details></aside>
+</main></html>

@@ -1,0 +1,115 @@
+"""Private completed-session index. Always rebuild from the original evidence."""
+from html import escape
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
+
+from archive_wire import atomic
+import session_eligibility
+
+
+def report(db, folder):
+    cohort = session_eligibility.assess(db, folder, detailed=True)
+    wallets = {sid: (reads, net) for sid, reads, net in db.execute(
+        "SELECT session, count(*), sum(net) FROM gold_events GROUP BY session"
+    )}
+    clocks = dict(db.execute(
+        """SELECT session, sum(CASE focus WHEN 'foreground' THEN stop-start
+                   WHEN 'background' THEN 0 END) FROM gold_states GROUP BY session"""
+    ))
+    completed, excluded, open_sessions = [], [], []
+    for sid, start, seen, ended in db.execute(
+        "SELECT id,start,seen,ended FROM gold_sessions ORDER BY start DESC,id DESC"
+    ):
+        eligibility = cohort[sid]
+        reads, net = wallets.get(sid, (0, None))
+        row = dict(id=sid, start=start, elapsed=seen-start, focus=clocks.get(sid),
+                   reads=reads, net=net, **eligibility)
+        if ended is None:
+            open_sessions.append(row)
+        elif eligibility["included"]:
+            completed.append(row)
+        else:
+            excluded.append(row)
+
+    def values(key):
+        return [r[key] for r in completed if r[key] is not None]
+
+    def mean(key):
+        sample = values(key)
+        return sum(sample) / len(sample) if sample else None
+
+    return dict(completed=completed, excluded=excluded, open=open_sessions,
+                count=len(completed), elapsed=sum(values("elapsed")) if completed else None,
+                mean_elapsed=mean("elapsed"), mean_net=mean("net"), measured=len(values("net")))
+
+
+def render(data):
+    def duration(seconds):
+        if seconds is None:
+            return "—"
+        if 0 < seconds < 0.6:
+            return "&lt;0.01"
+        return f"{seconds / 60:,.2f}"
+
+    def focus_seconds(row):
+        return "Focus unknown" if row["focus"] is None else f'{row["focus"]:,.3f} s focused'
+
+    def gold(n):
+        if n is None:
+            return "—"
+        return f'<span class="loss">({-n:,.0f})</span>' if n < 0 else f"{n:,.0f}"
+
+    def date(row):
+        return datetime.fromtimestamp(row["start"]).strftime("%b %d · %H:%M:%S")
+
+    def link(row):
+        return f'<a href="reviews/{quote(row["id"], safe="")}.html">{date(row)}</a>'
+
+    def notes(row):
+        lines = list(row["issues"])
+        if row["missing"]:
+            labels = {"XP": "XP bar", "currency": "currency check", "gold": "gold reading"}
+            lines.append("Missing · " + ", ".join(labels[k] for k in row["missing"]) + ".")
+        if row["reads"] == 1:
+            lines.append("Opening balance only.")
+        if not lines:
+            return "—"
+        return ('<details><summary>Coverage</summary>' + escape(" ".join(lines)) + '</details>')
+
+    rows = "".join(
+        f'<tr><td>{link(r)}</td><td>{duration(r["elapsed"])}</td>'
+        f'<td>{duration(r["focus"])}</td><td>{r["reads"]}</td>'
+        f'<td>{gold(r["net"])}</td><td>{notes(r)}</td></tr>'
+        for r in data["completed"]
+    )
+    skipped = "".join(
+        f'<section><strong>{link(r)} · {r["status"].capitalize()}</strong>'
+        f'<p>{escape(r["reason"])}</p><small>{r["elapsed"]:,.3f} s elapsed · '
+        f'{focus_seconds(r)} · {escape(r["id"])}</small></section>'
+        for r in data["excluded"]
+    )
+    pending = "".join(
+        f'<p>Open at snapshot · {date(r)} · Outside completed totals. '
+        + escape(" ".join(r["issues"])) + '</p>' for r in data["open"]
+    )
+    stats = [
+        ("Sessions", data["count"]),
+        ("Elapsed · hrs", f'{data["elapsed"]/3600:,.2f}' if data["elapsed"] is not None else "—"),
+        ("Mean · min", duration(data["mean_elapsed"])),
+        ("Mean net gold", gold(data["mean_net"])),
+    ]
+    template = Path(__file__).with_suffix(".html").read_text(encoding="utf8")
+    return template.format(
+        updated=datetime.now().strftime("%b %d, %Y · %H:%M"),
+        stats="".join(f'<div><small>{k}</small><b>{v}</b></div>' for k, v in stats),
+        rows=rows or '<tr><td colspan="6">No completed activity yet.</td></tr>',
+        measured=data["measured"], count=data["count"], pending=pending,
+        hidden="" if skipped else "hidden", excluded=len(data["excluded"]), skipped=skipped,
+    ).encode("utf8")
+
+
+def publish(db, folder):
+    path = folder / "live" / "performance.html"
+    atomic(path, render(report(db, folder)))
+    return path

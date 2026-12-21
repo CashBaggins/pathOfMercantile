@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from gold_activities import activity
+import session_eligibility
 
 
 def iso(seconds):
@@ -139,6 +140,9 @@ class Period:
     gaps: int = 0
     changes: int = 0
     readings: int = 0
+    intervals: int = 0
+    gold_elapsed: float = 0
+    gold_foreground: float = 0
     mixed: int = 0
     interrupted: int = 0
     untimed: int = 0
@@ -154,8 +158,8 @@ class Period:
         return self.up + self.down
 
     def per_hour(self, elapsed=False):
-        seconds = self.elapsed if elapsed else self.foreground
-        if seconds <= 0 or not self.readings:
+        seconds = self.gold_elapsed if elapsed else self.gold_foreground
+        if seconds <= 0 or not self.intervals:
             return None
         if not elapsed and self.untimed and not self.timed_changes:
             return None
@@ -189,24 +193,33 @@ def period_starts(now):
     }
 
 
-def periods(db, now, session_id=None):
+def periods(db, now, session_id=None, *, cohort=None):
     """Clip time to window boundaries. Count a wallet interval at its confirmation time."""
     end = now.timestamp()
     starts = {"Session": 0, **period_starts(now)}
     result = {k: Period() for k in starts}
+    if cohort is None:
+        cohort = session_eligibility.assess(db, until=end)
     if not session_id:
-        row = db.execute("SELECT id FROM gold_sessions ORDER BY start DESC LIMIT 1").fetchone()
-        session_id = row[0] if row else None
+        session_id = session_eligibility.latest(cohort)
+    # A reading with no previous balance opens the wallet. It measures no gain.
+    last_interval = dict(db.execute(
+        """SELECT session, max(observed_utc) FROM gold_events
+           WHERE net IS NOT NULL AND observed_utc<=? GROUP BY session""", (iso(end),)
+    ))
+    cutoffs = {name: iso(max(0, t)) for name, t in starts.items()}
+    measured = {name: {sid for sid, last in last_interval.items() if last >= cutoff}
+                for name, cutoff in cutoffs.items()}
     for key, start in starts.items():
         p = result[key]
         where = "observed_utc >= ? AND observed_utc <= ?"
-        args = (iso(start), iso(end))
+        args = (cutoffs[key], iso(end))
         if key == "Session":
             where += " AND session=?"
             args += (session_id,)
-        (p.readings, p.changes, p.up, p.down, p.gaps, p.mixed, p.interrupted) = db.execute(
+        (p.readings, p.intervals, p.changes, p.up, p.down, p.gaps, p.mixed, p.interrupted) = db.execute(
             f"""
-            SELECT count(*), count(nullif(net,0)),coalesce(sum(max(net,0)),0),
+            SELECT count(*), count(net), count(nullif(net,0)),coalesce(sum(max(net,0)),0),
                    coalesce(sum(min(net,0)),0),count(CASE WHEN visibility IN ('gap','interrupted') THEN 1 END),
                    coalesce(sum(CASE WHEN context='mixed' THEN net END),0),
                    coalesce(sum(CASE WHEN visibility='interrupted' THEN net END),0)
@@ -226,6 +239,9 @@ def periods(db, now, session_id=None):
     # One wallet interval can span several missing stretches. Deduplicate by record.
     untimed = {}
     for sid, a, b, focus, area in db.execute("SELECT session,start,stop,focus,area FROM gold_states"):
+        decision = cohort.get(sid)
+        if not decision or not (decision["included"] or decision["status"] == "pending" and sid == session_id):
+            continue
         if focus == "unobserved" and b - a >= 1:
             for seq, stamp, net in db.execute(
                 """
@@ -238,11 +254,17 @@ def periods(db, now, session_id=None):
         for name, start in starts.items():
             if name == "Session" and sid != session_id:
                 continue
+            if name != "Session" and not decision["included"]:
+                continue
             duration = min(end, b) - max(a, start)
             if duration <= 0:
                 continue
             p = result[name]
             p.elapsed += duration
+            if sid in measured[name]:
+                p.gold_elapsed += duration
+                if focus == "foreground":
+                    p.gold_foreground += duration
             if focus == "foreground":
                 p.foreground += duration
                 kind = activity(area)
@@ -286,13 +308,16 @@ def show_summary(result):
             n = p.per_hour(elapsed)
             return f"{n:,.0f}" if n is not None else "-"
 
+        amounts = f"{p.up:6} {p.down:6} {p.net:+7}" if p.intervals else f"{'-':>6} {'-':>6} {'-':>7}"
         print(
-            f"{name:10} {str(p.opening):>9} {str(p.closing):>9} {p.up:6} {p.down:6} {p.net:+7} "
+            f"{name:10} {str(p.opening):>9} {str(p.closing):>9} {amounts} "
             f"{p.readings:6} {p.gaps:5} {p.foreground:6.0f}s {p.background:5.0f}s "
             f"{p.unobserved:6.0f}s {rate(False):>13} {rate(True):>15}"
         )
     session = result["Session"]
     print("Foreground seconds by location", {k: round(v) for k, v in session.areas.items()})
+    if not session.intervals:
+        return
     print(
         f"Session net includes {session.mixed:+,} across areas and {session.interrupted:+,} across interruptions. These can overlap."
     )

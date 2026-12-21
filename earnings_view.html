@@ -58,7 +58,7 @@ section{margin-bottom:14px}section:focus-visible{outline-offset:-2px}p{max-width
 .receipt{padding:6px 0}.receipt summary{color:var(--accent)}
 .bucket>summary:hover{color:var(--accent)}
 </style></head>
-<body><main><header>Historical analytics &nbsp; / &nbsp; Shadow ledger <select aria-label="Session" id="sessions"></select></header>
+<body><main><header>Historical analytics &nbsp; / &nbsp; Shadow ledger <label id="extra" hidden><input type="checkbox" id="showExcluded"> Show excluded (<span id="excluded"></span>)</label><select aria-label="Session" id="sessions"></select></header>
 <h1>Session earnings<span id="phase"></span></h1><p id="context"></p><div class="summary" id="summary"></div><nav id="views" aria-label="Report views"></nav><div id="work" aria-live="polite"></div>
 <footer>Private · Local time · A dash means the amount is unknown. Parentheses mark decreases. Original wallet records determine balances. Sales and collections must never be added together.</footer></main>
 <script>
@@ -75,17 +75,35 @@ const add=(rows,key)=>rows.reduce((n,r)=>n+(key(r)||0),0);
 const tabs=[...(d.runtime||d.historical?['Statement']:[]),'Review','Transactions','Wallet','Valuation','Stock'];
 const sessions=new Map((d.sessions||[]).map(s=>[s.id,s]));
 for(let r of [...d.ledger,...d.exceptions,...d.wallet])if(!sessions.has(r.session))sessions.set(r.session,{id:r.session,start:r.t});
-for(let [id,s]of sessions){let op=el(by('sessions'),'option',day(s.start)+'  '+clock(s.start)+'  ·  '+id.slice(0,7));op.value=id}
-const focus=[...d.ledger,...d.exceptions].sort((a,b)=>b.t-a.t)[0];
-if(focus)by('sessions').value=focus.session;
-if(d.session && sessions.has(d.session))by('sessions').value=d.session;
-const selected=new URLSearchParams(location.search).get('session');
-if(sessions.has(selected))by('sessions').value=selected;
-else if(location.hash && sessions.has(location.hash.slice(1)))by('sessions').value=location.hash.slice(1);
+const excluded=s=>s?.eligibility?.included===false && s.eligibility.status!=='pending';
+const hidden=[...sessions.values()].filter(excluded).length;
+by('extra').hidden=!hidden;
+by('excluded').textContent=hidden;
+const focus=[...d.ledger,...d.exceptions].sort((a,b)=>b.t-a.t).find(r=>!excluded(sessions.get(r.session)));
+function choose(requested){
+ const picker=by('sessions'),show=by('showExcluded');
+ if(excluded(sessions.get(requested)))show.checked=true;
+ picker.replaceChildren();
+ const visible=[...sessions.values()].filter(s=>show.checked||!excluded(s));
+ for(const s of visible){
+   const op=el(picker,'option',day(s.start)+'  '+clock(s.start)+'  ·  '+s.id.slice(0,7)+(excluded(s)?' · '+s.eligibility.status:''));
+   op.value=s.id;
+ }
+ const preferred=[requested,d.session,focus?.session,visible.at(-1)?.id];
+ picker.value=preferred.find(id=>visible.some(s=>s.id===id))||'';
+}
+choose(new URLSearchParams(location.search).get('session')||location.hash.slice(1));
+by('showExcluded').onchange=()=>{
+ const id=by('sessions').value;
+ choose(!by('showExcluded').checked&&excluded(sessions.get(id))?null:id);
+ asset=ex;
+ if(location.hash)location.hash=by('sessions').value;
+ draw()
+};
 let page=tabs[0],asset=ex;
 for(const tab of tabs){let b=el(by('views'),'button',tab);b.onclick=()=>{page=tab;draw()}}
 by('sessions').onchange=()=>{asset=ex; location.hash=by('sessions').value;draw()};
-window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(sessions.has(id)){by('sessions').value=id;asset=ex;draw()}});
+window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(sessions.has(id)){choose(id);asset=ex;draw()}});
 const work=by('work');
 function table(headers,left=[],parent=work){
  const scroll=el(parent,'section');scroll.tabIndex=0;scroll.setAttribute('aria-label',headers.join(', '));
@@ -261,9 +279,20 @@ function draw(){
  work.replaceChildren();by('summary').replaceChildren();
  for(let b of by('views').children)b.setAttribute('aria-pressed',b.textContent===page);
  let id=by('sessions').value,session=sessions.get(id)||{},inside=r=>r.session===id;
- if(!sessions.size){
-   by('views').hidden=true;by('views').style.display='none';by('sessions').hidden=true;by('summary').style.display='none';
-   by('context').textContent='Waiting for the first merchant session. This page will be replaced automatically when observation starts.';
+ const diagnostic=session.eligibility?.included===false;
+ by('phase').textContent='';
+ by('views').style.display=by('summary').style.display=(!id||diagnostic)?'none':'';
+ by('sessions').hidden=!id;
+ if(diagnostic){
+   by('phase').textContent=session.eligibility.status;
+   by('context').textContent=session.eligibility.reason;
+   el(work,'p',day(session.start)+' · '+clock(session.start)+' – '+clock(session.end)+' · '+id);
+   el(work,'p',!excluded(session)?'Observation continues. Refresh for the latest activity.':'Outside performance totals. Wallet history and captured evidence are retained.');
+   for(const warning of session.warnings||[])el(work,'p',warning,'uncertain');
+   return;
+ }
+ if(!id){
+   by('context').textContent=hidden?'No eligible sessions. Show excluded to inspect tracker or capture history.':'Waiting for the first merchant session. This page will be replaced automatically when observation starts.';
    return;
  }
  let events=d.ledger.filter(inside),issues=d.exceptions.filter(inside),wallet=d.wallet.filter(inside),marks=(d.marks||[]).filter(inside);
@@ -278,6 +307,8 @@ function draw(){
    const text={'Provisional':'Observation continues. Refresh this page to see new activity.','Deferred':'Waiting for capture or recognition to finish. Unresolved inputs will be checked on the next launch.','Paused':'The session can resume. These amounts may change.','Wallet incomplete':'Capture has finished. Some wallet history is still unavailable.','Complete':'Processing finished. Review shows uncertain events and coverage gaps.','Review capture':'A conflicting or unreadable stream needs review.','No usable samples':'No usable merchant observations. Earnings are unknown.'};
    by('context').textContent=(text[session.phase]||'')+'  '+day(session.start)+' · '+clock(session.start)+' – '+clock(session.end);
  }
+ const gaps=session.eligibility?.issues?.filter(s=>s.startsWith('Merchant'))||[];
+ if(gaps.length)by('context').textContent+='  '+gaps.join(' ');
  const cards=m?[['Merchant sales · Ex',fmt(m.assets[ex]?.sales)],['Collected · Ex',fmt(m.assets[ex]?.collected)],['Net gold',fmt(session.gold_statement?.net)],['Last priced net · Ex',fmt(m.net,2)]]:
  [['Sales · Ex',sales.some(r=>ex in r.revenue)?fmt(add(sales,r=>r.revenue[ex])):'—'],['Collections · Ex',collections.some(r=>ex in r.flows)?fmt(add(collections,r=>r.flows[ex])):'—'],['Unlinked · Ex',collections.some(r=>ex in r.flows)?fmt(add(collections,r=>r.unassigned[ex])):'—'],['Last priced net · Ex',fmt(last?.session_ex,2)]];
  for(let [name,v] of cards){

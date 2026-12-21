@@ -6,6 +6,7 @@ import sqlite3
 import math
 
 import earnings
+import session_eligibility
 import earnings_attribution as attribution
 import inventory_value
 import session_review as sr
@@ -238,6 +239,7 @@ def collect(folder, account, league, events, *, selected=None, measurement=None)
                     start=session["start"],
                     end=session["seen"],
                     ended=review["ended"],
+                    eligibility=review["eligibility"],
                     wallet_checks=len({w["t"] for w in intervals}),
                     gold_reads=len(review["readings"]),
                     warnings=review["warnings"],
@@ -270,10 +272,15 @@ def assemble(events, observations, sessions, marks):
         rate = (prices.get(row["t"]) or {}).get("rates", {})
         row["residual_ex"] = value({row["asset"]: row["residual"]}, rate)
     ledger = {e["id"]: e for e in result["ledger"]}
+    # Late recognition can prove activity after the session review was cached.
+    posted = {row["session"] for row in result["ledger"]}
     projected = []
     for s in sessions:
         cash = attribution.statement(s["gold_statement"], gold[s["id"]], ledger)
-        projected.append(dict(s, gold_statement=cash))
+        item = dict(s, gold_statement=cash)
+        if s["id"] in posted and not s.get("eligibility", {}).get("included"):
+            item["eligibility"] = session_eligibility.decision({"transaction"}, (), s.get("ended"))
+        projected.append(item)
     result.update(
         sessions=projected,
         marks=[{k: v for k, v in mark.items() if k != "rates"} for mark in marks],

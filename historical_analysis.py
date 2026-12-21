@@ -431,7 +431,7 @@ def project(path, session, raw, states, rows, changes):
         raise ValueError("Broken wallet chain")
     clocks = [focus, max(0, focus - removed)]
     rates = [
-        round(3600 * gold / secs) if rows and secs > 0 and (gold or not cash["receipts"]) else None
+        round(3600 * gold / secs) if len(rows) > 1 and secs > 0 and (gold or not cash["receipts"]) else None
         for gold, secs in zip(cash["timed"], clocks)
     ]
     return dict(
