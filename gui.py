@@ -156,6 +156,7 @@ class ArbitrageOverlay(tk.Toplevel):
         self.alert_record = {}
         self.desk = scan_desk.Desk() if scan_planner.planned(SETTINGS.session) else None
         self.desk_hits = []
+        self.editor = None
 
         # --- Window Configuration ---
         self.overrideredirect(False)
@@ -227,6 +228,17 @@ class ArbitrageOverlay(tk.Toplevel):
 
     def desk_action(self, target):
         self.desk.action(target)
+        if target == "markets" and self.desk.edit is not None and not self.editor:
+            from search_editor import Editor
+            def close(doc):
+                if doc is None:
+                    self.desk.action("cancel")
+                else:
+                    self.desk.use_search(doc)
+                self.update_actions()
+                self.update_display()
+            self.editor = Editor(self.canvas, self.desk, PROFILE, BASE_SHARED_DIR, close)
+            self.editor.place(x=0, y=0, relwidth=1, relheight=1)
         self.update_actions()
         self.update_display()
 
@@ -256,7 +268,17 @@ class ArbitrageOverlay(tk.Toplevel):
     def trigger_scan(self):
         self.quit_until = 0
         if self.scan_process is not None:
+            if isinstance(self.desk, scan_desk.Desk) and self.desk.pause:
+                from game_gui_navigator import game_is_focused
+                if game_is_focused():
+                    try:
+                        scan_desk.scan_pause.request_resume(*self.desk.pause)
+                    except (OSError, ValueError):
+                        self.desk.warn("Could not resume. Check capture status.")
+                return
             print("Capture already running. Ignoring repeat request.", flush=True)
+            return
+        if isinstance(self.desk, scan_desk.Desk) and self.editor:
             return
         # Keep the old prompt for the standalone launcher, which sends Alt+Tab.
         if not SETTINGS.profile and not messagebox.askyesno(
@@ -309,6 +331,9 @@ class ArbitrageOverlay(tk.Toplevel):
         if self.desk:
             self.mode_button.pack_forget()
             editing = self.desk.edit is not None
+            if self.editor and not editing:
+                self.editor.destroy()
+                self.editor = None
             self.markets_button.config(state=tk.DISABLED if editing or self.desk.progress else tk.NORMAL)
             if self.scan_process is None and not self.quit_until:
                 self.scan_status.config(text="Finish selection" if editing else
@@ -388,6 +413,9 @@ class ArbitrageOverlay(tk.Toplevel):
             self.update_display()
 
     def update_display(self):
+        if self.editor:
+            self.desk_hits = []
+            return
         self.canvas.delete("all")
         if self.desk:
             panel, self.desk_hits = scan_desk.render(self.desk)
@@ -659,6 +687,7 @@ class WealthTrackerWindow(tk.Toplevel):
     def poll_reader(self):
         previous_stamp = self.sync.last_read
         bag = None
+        sightings = None
         delay = 750
         try:
             paused = self.audit_window is not None and self.audit_window.winfo_exists()
@@ -667,6 +696,8 @@ class WealthTrackerWindow(tk.Toplevel):
             # A held pair must never reach the passive bag feed as a split.
             held = reading is not None and self.sync.pending
             bag = self.bag_tracker.observe(None if paused or held else self.source.bag)
+            if not paused and not held:
+                sightings = self.source.sightings
             if saved:
                 print(f"Updated wallet from {reading.panel} and inventory.", flush=True)
                 self.update_wealth_display()
@@ -694,6 +725,7 @@ class WealthTrackerWindow(tk.Toplevel):
             self.sync.observe(None)
             self.bag_tracker.observe(None)
             bag = None
+            sightings = None
             status = "Reader retrying"
             if self.reader_status != status:
                 print(f"Currency reader paused. {exc}", flush=True)
@@ -703,7 +735,12 @@ class WealthTrackerWindow(tk.Toplevel):
                 self.redraw()
         if self.currency_feed:
             try:
-                self.currency_feed.publish(self.report, status, self.sync.last_read, bag=bag)
+                coverage = self.sync.coverage
+                tabs = {k: v["at"] for k,v in coverage.get("views", {}).items() if v.get("at")}
+                if coverage.get("panel") and self.sync.last_read:
+                    tabs[coverage["panel"]] = self.sync.last_read
+                self.currency_feed.publish(self.report, status, self.sync.last_read, bag=bag,
+                                           sightings=sightings, tabs=tabs)
             except (OSError, ValueError, TypeError) as exc:
                 print(f"Currency status display paused. {exc}", flush=True)
         self.after(delay, self.poll_reader)

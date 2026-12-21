@@ -230,6 +230,7 @@ class Panel(tk.Toplevel):
 
     def start_drag(self, e):
         self.offset = e.x, e.y
+        self.press = e.x_root, e.y_root
 
     def drag(self, e):
         if self.offset:
@@ -329,6 +330,67 @@ def draw_wallet(p, board, now, error, elapsed):
     reading_footer(p, now, stamp, name, color)
 
 
+def short_age(now, stamp):
+    if stamp is None or stamp > now+2:
+        return "—"
+    seconds = max(0, int(now-stamp))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds//60}m"
+    if seconds < 86400:
+        return f"{seconds//3600}h"
+    return f"{seconds//86400}d"
+
+
+def currency_clocks(reading):
+    tabs = dict(reading.get("recorded_tab", {}))
+    for k, stamp in reading.get("tabs", {}).items():
+        try:
+            tabs[k] = max(tabs.get(k,0), datetime.fromisoformat(stamp).timestamp())
+        except (ValueError, TypeError):
+            continue
+    bag = max(reading.get("bag_at") or 0, reading.get("recorded_bag") or 0)
+    return bag or None, tabs
+
+
+def currency_footer(p, reading, now, state, color):
+    y = p.h-18
+    p.c.create_oval(13,y-3,19,y+3,fill=color,outline=color)
+    p.text(26,y,state,15,color,"w",LABEL,fit=125,limit=125)
+    bag, tabs = currency_clocks(reading)
+    source = "Replay" if reading.get("replay") else "Scan"
+    clocks = [(225,"Bag",bag,300), (312,"Stash",tabs.get("currency"),900),
+              (399,source,reading.get("scan_at"),120),(488,"Feed",reading.get("feed_at"),5400)]
+    for x,name,stamp,ttl in clocks:
+        stale = not stamp or stamp>now+2 or (ttl and now-stamp>=ttl)
+        p.text(x,y,f"{name} {short_age(now,stamp)}",15,AMBER if stale else SUB,
+               "e",LABEL,fit=70 if name=="Bag" else 80)
+
+
+def currency_reading(feed, board, last_full):
+    """Keep the last complete estimate on a pricing failure, within this session only."""
+    reading = dict(feed, **board.wallet)
+    session = (board.live or {}).get("id")
+    if not session:
+        return reading, None
+    if last_full and last_full.get("session") != session:
+        last_full = None
+    if reading.get("missing") or board.warning == "Check wallet":
+        if last_full:
+            for key in ("total", "total_ex", "change_ex", "session_ex", "session_div",
+                        "change_div", "changed_at", "estimated", "session"):
+                reading[key] = last_full.get(key)
+            # Keep any currently available source timestamp independent.
+            for key in ("feed_at", "scan_at", "scan_logged", "replay"):
+                if key not in reading:
+                    reading[key] = last_full.get(key)
+            reading["retained"] = True
+    elif not board.warning and board.wallet.get("total") is not None and reading.get("session")==session:
+        last_full = reading.copy()
+    return reading, last_full
+
+
 def draw_currency(p, reading, now, session=None):
     p.clear()
     state = reading.get("state", "ascan offline")
@@ -344,10 +406,8 @@ def draw_currency(p, reading, now, session=None):
     estimated = reading.get("estimated")
     if reading.get("held") is not None:
         held, priced = reading["held"], reading["priced"]
-        p.text(234, 54 if estimated else 62, f"{priced}/{held} priced", 14,
-               SUB if priced == held else AMBER, "e", LABEL, fit=96)
-    if estimated:
-        p.text(234, 70, "Bag estimate", 14, SUB, "e", LABEL, fit=96)
+        coverage = f"{priced}/{held} " + ("· Bag est." if estimated else "priced")
+        p.text(234, 62, coverage, 14, SUB if priced == held else AMBER, "e", LABEL, fit=96)
     match = session and session == reading.get("session")
     net = reading.get("session_div") if match else None
     change = reading.get("change_div") if match else None
@@ -366,7 +426,12 @@ def draw_currency(p, reading, now, session=None):
             reading.get("change_ex") if change is not None else None,
         ),
     )
-    reading_footer(p, now, reading.get("last_read"), state, color, currency=True)
+    if "recorded_tab" in reading or "bag_at" in reading:
+        if reading.get("missing") or reading.get("retained"):
+            state,color = ("Last full" if reading.get("retained") else "Partial value"),AMBER
+        currency_footer(p, reading, now.timestamp(), state, color)
+    else:
+        reading_footer(p, now, reading.get("last_read"), state, color, currency=True)
 
 
 def pace_rate(rate, estimated=False):
@@ -413,13 +478,22 @@ def draw_pace(p, pace):
     p.text(995, 16, "XPH", 13, MINS, "e", STRONG)
 
 
-def draw_xp(p, board, pct, *, error=False):
+def draw_xp(p, board, pct, *, error=False, now=None):
     p.clear()
     level = board.level
     p.text(13, 16, "LV", 13, HRS, font=STRONG)
     p.text(32, 16, str(level or "—"), 17, LIGHT, font=DEMI)
-    segments(p, 62, 10, 236, pct / 100 if pct is not None else None, "#98c8b8")
+    last = getattr(board, "last_progress", None)
+    now = time.time() if now is None else now
+    stale = last and (error or pct is None or now-last[0]>30)
+    if stale:
+        pct = last[1]
+    segments(p, 62, 10, 236, pct / 100 if pct is not None else None, "#617e79" if stale else "#98c8b8")
     draw_pace(p, None if error else board.pace)
+    if stale:
+        p.text(354,16,f"≈{pct:.0f}%",17,SUB,"e",DEMI,fit=52)
+        p.text(445,16,"LAST "+short_age(now,last[0]),14,AMBER,"e",STRONG,fit=83)
+        return
     if pct is None:
         away = (board.live or {}).get("focus") == "background"
         p.text(445, 16, "XP  ·  Away" if away else "Waiting for XP bar", 15, SUB, "e", LABEL, fit=143)
@@ -601,6 +675,11 @@ def draw_table(p, columns, rows, elapsed, summary=None):
             negative = value is not None and value < -1e-10
             ink = SUB if value is None else RED if negative else color
             label = number(value, precision, scale)
+            if columns is AREA and key in ("div","dph") and value is not None:
+                if row.div_estimated:
+                    label = "≈" + label
+                elif row.div_partial and value > 0 and "<" not in label:
+                    label = "≥" + label
             room = right - left - 4
             if key in ("xp", "xph") and row.xp_estimated and value is not None and "<" not in label:
                 label = "≈" + label
@@ -628,13 +707,55 @@ def draw_table(p, columns, rows, elapsed, summary=None):
         )
 
 
+def draw_evidence(p, board, reading):
+    p.clear()
+    detail = board.currency_evidence
+    bag, tabs = currency_clocks(reading)
+    def clock(t):
+        return datetime.fromtimestamp(t).strftime("%H:%M:%S") if t else "—"
+    def line(i, name, value, color=LIGHT):
+        y=13+i*20.5
+        p.text(13,y,name,14,SUB,font=STRONG,fit=150)
+        p.text(p.w-13,y,value,16,color,"e",LABEL,fit=p.w-190,limit=p.w-190)
+    line(0,"CURRENCY EVIDENCE","‹ Return to areas",DIV)
+    p.line(13,23,p.w-13,23)
+    line(1,"Movements", f"{detail.get('direct',0)} direct   ·   {detail.get('inferred',0)} inferred   ·   "
+         f"{detail.get('pending',0)} pending confirmation")
+    line(2,"Unassigned",f"{detail.get('wallet',0)} wallet only   ·   {detail.get('bag',0)} crossed a boundary"
+         f"   ·   {detail.get('unpriced',0)} unpriced gains",AMBER)
+    largest=detail.get("largest")
+    line(3,"Largest unassigned",f"{largest['delta']:,} {largest['item']}    {number(largest['div'],4)} Div"
+         if largest else "—",DIV)
+    line(4,"Last successful",f"Bag {clock(bag)}   ·   Currency stash {clock(tabs.get('currency'))}")
+    line(5,"Other tabs","    ".join(f"{k.title()} {clock(v)}" for k,v in tabs.items() if k!="currency") or "—")
+    quote = ("Oldest quote " + clock(reading["scan_at"]) if reading.get("scan_at") else
+             "Quote age unknown   ·   Logged " + clock(reading.get("scan_logged")))
+    line(6,"Prices",f"{quote}   ·   Feed {clock(reading.get('feed_at'))}")
+    missing=reading.get("missing",[])
+    line(7,"Missing prices" if missing else "Reader"," · ".join(missing) or reading.get("state","—"),
+         AMBER if missing else SUB)
+    line(8,"Area amounts","≈ Estimated    ≥ Observed minimum    — Missing evidence    0 Measured zero",MINS)
+    line(9,"Coverage","XP needs paired reads ≤12s apart or a level bracket. Mixed gold stays out.",SUB)
+
+
 def draw_detail(p, board, intervals, elapsed):
     rows = board.intervals if intervals else board.areas
     if intervals:
         label = f"Total · {sum(r.span for r in rows)/60:.0f} min"
     else:
         label = f"Total · {len(rows)} area" + ("s" if len(rows) != 1 else "")
+    detail = board.currency_evidence
+    show = not intervals and detail and (detail["increases"] or detail["decreases"])
+    if show and len(rows)>=7:
+        label = f"Total · {detail['increases']+detail['decreases']} unassigned ›"
     draw_table(p, INTERVAL if intervals else AREA, rows, elapsed, total(rows, label) if rows else None)
+    if show and len(rows)<7:
+        prefix = "≥" if detail["unpriced"] and detail["gross"] else ""
+        p.text(13,168,f"Unassigned gross   {prefix}{number(detail['gross'],3)} Div",16,AMBER,
+               font=STRONG,fit=230)
+        p.text(256,168,f"{detail['increases']} increases   ·   {detail['decreases']} decreases"
+               "   ·   No confirmed area",15,SUB,font=LABEL,fit=375)
+        p.text(p.w-13,168,"Details ›",16,DIV,"e",STRONG)
 
 
 def draw_periods(p, board, elapsed, view):
@@ -670,6 +791,10 @@ class Monitor:
         except OSError:
             self.currency_feed = None
         self.elapsed, self.intervals, self.step = False, False, 10
+        self.evidence = False
+        self.full_wallet = None
+        self.detail.c.bind("<ButtonRelease-1>", self.open_evidence)
+        self.currency.c.bind("<ButtonRelease-1>", self.open_evidence)
         self.view = SHORT
         self.data = Board()
         self.levels = Milestones()
@@ -686,14 +811,25 @@ class Monitor:
         draw_periods(self.performance, self.data, self.elapsed, self.view)
 
     def toggle_detail(self):
+        self.evidence = False
         self.intervals = not self.intervals
         draw_detail(self.detail, self.data, self.intervals, self.elapsed)
+
+    def open_evidence(self, event):
+        if event.widget == self.detail.c and not self.evidence and event.y < 156:
+            return
+        panel = self.detail if event.widget == self.detail.c else self.currency
+        if max(abs(event.x_root-panel.press[0]), abs(event.y_root-panel.press[1])) > 4:
+            return
+        self.evidence = not self.evidence
+        self.refresh()
 
     def reset(self):
         for panel in self.panels:
             panel.move(panel.left, panel.top)
 
     def choose_step(self, step):
+        self.evidence = False
         self.intervals, self.step = True, step
         self.refresh()
 
@@ -776,10 +912,12 @@ class Monitor:
             draw_periods(self.performance, self.data, self.elapsed, self.view)
         live = self.data.live or {}
         draw_wallet(self.wallet, self.data, now, self.error, self.elapsed)
-        reading = dict(feed, **self.data.wallet)
+        reading, self.full_wallet = currency_reading(feed, self.data, self.full_wallet)
         if self.data.warning or self.error:
             reading["state"] = "Retrying" if self.error else self.data.warning
         draw_currency(self.currency, reading, now, live.get("id"))
+        if self.evidence:
+            draw_evidence(self.detail, self.data, reading)
         # An already running recorder predating XP sampling can finish its
         # session without restarting. New recorders own the only HUD reader.
         if not self.data.recorded_bar:

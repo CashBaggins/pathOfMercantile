@@ -577,6 +577,10 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
                           if cash.get(k, 0) < n})
 
 
+class BalanceChanged(ValueError):
+    pass
+
+
 def live_portfolio(scan_id, state, checklist, league, oldest, request, books, paths, rates, fees,
                    wallet, ts):
     base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
@@ -612,7 +616,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
         raise ValueError("Exchange fees changed. Rescan.")
     if (wallet != read_json(MY_CURRENCY_FILE) or pending != outstanding or held != recheck or
             any(gold[k] != latest[k] for k in ("session", "balance"))):
-        raise ValueError("Wallet, gold or pending trades changed. Rescan.")
+        raise BalanceChanged("Balances changed during sizing.")
     result.update(scan_id=scan_id, timestamp=ts, session=SETTINGS.session,
                   oldest_utc=oldest, gold_read=latest)
     if winner := result["best_loop"]:
@@ -626,7 +630,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     print(f"[PORTFOLIO] {request['mode']} | {result['search']} | {gold['balance']:,} gold")
 
 
-def run_analysis(scan_id, *, replay_limits=None):
+def run_analysis(scan_id, *, replay_limits=None, balance_retry=0):
     """
     Loads data, runs finder and calculator, ranks all loops,
     and WRITES the BEST result to alert file.
@@ -682,7 +686,7 @@ def run_analysis(scan_id, *, replay_limits=None):
     ts = datetime.now(timezone.utc).isoformat()
     rates_header = ["timestamp", "scan_id", "currency", "value_in_benchmark", "benchmark_currency"]
     rates_logged = True
-    for currency, rate in robust_rates.items():
+    for currency, rate in (() if balance_retry else robust_rates.items()):
         if rate > 0: # Only log currencies we could value
             row = [ts, scan_id, currency, rate, BENCHMARK_CURRENCY]
             if not append_to_csv(ROBUST_RATES_LOG_FILE, rates_header, row):
@@ -705,7 +709,13 @@ def run_analysis(scan_id, *, replay_limits=None):
 
     # A complete price scan is useful even when it produces no trade. Replays
     # run with profile=None and cannot write the current league's wallet log.
-    if SETTINGS.profile and rates_logged and starting_investments:
+    if SETTINGS.profile and rates_logged and not balance_retry and starting_investments:
+        if portfolio_scan:
+            try:
+                base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
+                protocol.write(base.with_suffix(".prices.json"), dict(scan_id=scan_id, oldest_utc=oldest))
+            except OSError as error:
+                print(f" [WARN] Could not save capture age for scan {scan_id}: {error}")
         try:
             market = wealth.Market("Scan", scan_id, ts, robust_rates)
             wealth.record(PROFILE, starting_investments, "Scan", market=market)
@@ -717,6 +727,15 @@ def run_analysis(scan_id, *, replay_limits=None):
             return live_portfolio(scan_id, state, checklist, league, oldest, request, market_books,
                                   all_candidate_paths, robust_rates, gold_cost_lookup, starting_investments, ts)
         except (OSError, ValueError, TypeError, IndexError, KeyError, csv.Error) as error:
+            changed = isinstance(error, BalanceChanged)
+            if changed or str(error) in (trade_gold.REFRESH, trade_gold.OFFLINE):
+                if balance_retry >= 2:
+                    return reject_scan(scan_id, "Balances unstable. Books saved. Review and rescan.")
+                problem = ("Balances changed. Rechecking saved books." if changed else
+                           "Waiting for session gold. Show inventory in PoE or check the recorder.")
+                return publish_alert(dict(scan_id=scan_id, session=SETTINGS.session, timestamp=ts,
+                                          profitable=False, best_loop=None, oldest_utc=oldest,
+                                          problem=problem, waiting_balance=balance_retry+1))
             return reject_scan(scan_id, error)
 
     # Legacy replays retain the historic scales and principal recovery policy.
@@ -1001,6 +1020,28 @@ def run_analysis(scan_id, *, replay_limits=None):
     print("="*80 + "\n")
 
 
+def retry_balance(state, current):
+    """Only an unresolved, complete desk scan can be re-sized. Never initiate input."""
+    record = protocol.read(ARBITRAGE_ALERT_FILE, {})
+    attempt = record.get("waiting_balance")
+    if (type(attempt) is not int or not 1 <= attempt <= 2 or record.get("profitable")
+            or not matches_run(record, state, SETTINGS.session)):
+        return
+    try:
+        config, request = scan_planner.resolve(PROFILE, SHARED, state)
+        if not request or request.get("policy") != scan_planner.POLICY:
+            raise ValueError("Scan policy changed. Rescan.")
+        verify_live(state, config, state["league"], record["oldest_utc"], request)
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        return reject_scan(current, exc)
+    try:
+        trade_gold.confirmed(PROFILE, state["started"], manual_age=True)
+    except ValueError:
+        return
+    # The normal path checks original frames, service, fees and balances again.
+    run_analysis(current, balance_retry=attempt)
+
+
 def poll_scan():
     """Retire orphaned live requests once, even if the laptop never comes back."""
     previous = get_last_processed_scan()
@@ -1009,6 +1050,9 @@ def poll_scan():
         state = protocol.read(SHARED / "run_state.json", {})
         current = state.get("last_scan_id", -1)
         if current <= previous:
+            if (current == previous == done and state.get("phase") == "finished"
+                    and state.get("session") == SETTINGS.session and scan_planner.planned(SETTINGS.session)):
+                retry_balance(state, current)
             return
         # A stop between publishing the outcome and advancing the cursor
         # must not turn the same terminal request into a second alert.

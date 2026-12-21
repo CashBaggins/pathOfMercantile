@@ -14,6 +14,8 @@ import arbitrage_opportunity as arb
 import ocr_watchdog as ocr
 import replay_exchange
 import scan_desk
+import scan_pause
+import market_search
 import scan_planner as planner
 import scan_protocol as protocol
 from ascan_settings import PROFILE, PRESETS, expected_pairs, read_json
@@ -34,6 +36,22 @@ def loop(route, funding=False):
 
 
 class PlanTests(unittest.TestCase):
+    def test_crafting_crosses_and_focused_order(self):
+        x, y, z = "Perfect Chaos Orb", "Liquid Disgust", "Omen of Light"
+        draft = market_search.document("Craft", [(x,y),(y,x),(z,y)], [(z,y)])
+        request = planner.prepare(BASE, 9, [], draft=draft)
+        self.assertEqual(len(self.check_plan(request)), 5)
+        self.assertEqual(set(request["pairs"][3]), {z,y})
+        self.assertEqual(request["mode"], "discovery")
+        for route in permutations((x, y, z, D, E), 3):
+            selected = planner.summarize(loop(list(route)))
+            focus = planner.prepare(BASE, 9, [], selected)
+            self.check_plan(focus)
+            self.assertEqual(set(focus["pairs"][-1]), {route[-1],route[0]})
+        request["pairs"].pop()
+        with self.assertRaises(ValueError):
+            planner.effective(request, BASE)
+
     def check_plan(self, plan):
         config = planner.effective(plan, BASE)
         pairs = protocol.pairs(config)
@@ -219,6 +237,136 @@ class ManualScanTests(unittest.TestCase):
         self.assertEqual(read_json(self.config), BASE)
         self.assertEqual(read_json(self.wallet), {D: 2})
 
+    def test_no_second_capture_or_ledger_write_when_gold_recovers(self):
+        self.capture()
+        self.gold.side_effect = ValueError(arb.trade_gold.REFRESH)
+        pending = self.finish()
+        self.assertTrue(pending["waiting_balance"])
+        self.assertFalse(pending["profitable"])
+        self.assertEqual(scan_desk.render(self.desk)[0].size,(800,366))
+        raw = (self.root/"rates.csv").read_bytes()
+        self.assertEqual(self.finish(),pending)
+        self.gold.side_effect = None
+        resolved = self.finish()
+        self.assertNotIn("problem",resolved)
+        self.assertEqual(pending["oldest_utc"],resolved["oldest_utc"])
+        self.assertEqual(raw,(self.root/"rates.csv").read_bytes())
+        arb.wealth.record.assert_called_once()
+        self.assertEqual(self.finish(),resolved)
+
+    def test_waiting_result_cannot_survive_recovered_ocr(self):
+        self.capture()
+        self.gold.side_effect = ValueError(arb.trade_gold.OFFLINE)
+        self.assertTrue(self.finish()["waiting_balance"])
+        path = self.root/"ocr_complete.json"
+        protocol.write(path,dict(protocol.read(path),status="recovered"))
+        self.gold.side_effect = None
+        failed = self.finish()
+        self.assertIn("recovered",failed["problem"])
+        self.assertFalse(failed["profitable"])
+        self.assertNotIn("waiting_balance",failed)
+
+    def test_manual_resume_retains_checkpoint_and_close_loss_is_success(self):
+        request = self.desk.start()
+        config = planner.bind(self.root,self.root,SESSION,0,request)
+        nav = Mock()
+        nav._exchange_layout.return_value = None
+        pairs = request["pairs"]
+        seen = []
+
+        def cycle(scan,groups,checkpoint):
+            self.assertEqual(protocol.pairs(dict(trade_sessions=groups)),pairs[len(seen):])
+            for pair in protocol.pairs(dict(trade_sessions=groups)):
+                stem = f"scan_000000_{len(seen):03d}"
+                protocol.write(self.root/"pending"/(stem+".json"),dict(scan_id=0,session=SESSION,
+                               lot_id=stem,league="L",currency_have=pair[0],currency_want=pair[1]))
+                (self.root/"pending"/(stem+".png")).write_bytes(b"mock")
+                seen.append(pair)
+                checkpoint.append(pair)
+                if len(seen)==4:
+                    raise scan_pause.FocusLost()
+            raise scan_pause.FocusLost()  # lost focus before final Escape
+
+        with protocol.capture(self.root,0,SESSION,config,"L"):
+            with patch.object(scan_pause,"wait_for_request",return_value=time.time()+60) as resume:
+                scan_pause.run(self.root,self.root,SESSION,0,config,request,cycle,nav)
+                resume.assert_called_once()
+                self.assertEqual(resume.call_args.args[3],4)
+        self.assertEqual(seen,pairs)
+        self.assertEqual(protocol.read(self.root/"run_state.json")["phase"],"finished")
+
+    def test_resume_expires_and_ignores_unrelated_trigger(self):
+        request = self.desk.start()
+        config = planner.bind(self.root,self.root,SESSION,0,request)
+        with protocol.capture(self.root,0,SESSION,config,"L"):
+            state = protocol.read(self.root/"run_state.json")
+            scan_pause.revalidate(self.root,self.root,state,config,request,0)
+            marker = scan_pause.marker(self.root,SESSION,0)
+            protocol.write(marker,dict(token="one"))
+            scan_pause.request_resume(marker,"stale")
+            self.assertFalse(marker.with_suffix(".accept").exists())
+            marker.unlink()
+            with self.assertRaisesRegex(ValueError,"No time"):
+                scan_pause.wait_for_request(self.root,self.root,dict(state,started=0),0,
+                                            config["trade_sessions"],Mock())
+            with self.assertRaisesRegex(ValueError,"Capture mismatch"):
+                scan_pause.revalidate(self.root,self.root,state,config,request,1)
+            with self.assertRaisesRegex(ValueError,"changed"):
+                scan_pause.revalidate(self.root,self.root,dict(state,service="other"),config,request,0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows desktop navigator")
+    def test_focus_loss_during_screenshot_publishes_no_orphan_pair(self):
+        import game_gui_navigator as nav
+        desktop = Mock()
+        focused = Mock(return_value=True)
+        desktop.screenshot.side_effect = lambda **kwargs: setattr(focused,"return_value",False)
+        settings = SimpleNamespace(profile=self.root, active_share=self.root, session=SESSION)
+        with patch.multiple(nav,pyautogui=desktop,game_is_focused=focused,
+                            get_settings=Mock(return_value=settings),human_like_delay=Mock(),
+                            retry_action=Mock(return_value=SimpleNamespace(left=0,top=0))), \
+             patch("ascan.league_clock",return_value={}):
+            with self.assertRaises(scan_pause.FocusLost):
+                nav.capture_market_data(0,0,A,D)
+            with self.assertRaises(scan_pause.FocusLost):
+                nav.focused_tween(.5)
+        self.assertEqual(desktop.keyUp.call_count,2)
+        self.assertEqual(list((self.root/"pending").iterdir()),[])
+
+    def test_focus_return_does_not_accept_a_pause(self):
+        request = self.desk.start()
+        config = planner.bind(self.root,self.root,SESSION,0,request)
+        marker = scan_pause.marker(self.root,SESSION,0)
+        nav = Mock()
+        nav.game_is_focused.return_value=True
+        with protocol.capture(self.root,0,SESSION,config,"L"):
+            state = protocol.read(self.root/"run_state.json")
+            def press(_):
+                self.desk.poll(self.root,self.root,{},None,None,True)
+                self.assertIn("Paused",self.desk.progress)
+                self.assertIsNone(self.desk.start())
+                scan_pause.request_resume(*self.desk.pause)
+            with patch.object(scan_pause.time,"sleep",side_effect=press) as waited:
+                scan_pause.wait_for_request(self.root,self.root,state,0,config["trade_sessions"],nav)
+                waited.assert_called_once()
+        self.assertFalse(marker.exists())
+
+    def test_discovery_history_reopens_as_draft_without_ownership(self):
+        item = next(k for k in planner.supported() if k not in planner.SHORT)
+        doc = market_search.from_suggestion(dict(title="Idea",reason="Check",pairs=[[item,A]],
+                                                estimated_seconds=1))
+        self.desk.use_search(doc)
+        self.assertFalse((self.root/"run_state.json").exists())
+        request = self.desk.start()
+        self.assertEqual(len(request["pairs"]),3)
+        config = planner.bind(self.root,self.root,SESSION,0,request)
+        self.assertGreater(planner.estimate(config["trade_sessions"]),1)
+        history = market_search.history(self.root)
+        self.assertEqual(history[0]["pairs"],doc["pairs"])
+        self.assertNotIn("policy",history[0])
+        bad = planner.prepare(BASE,-1,[],draft=market_search.document("bad",[(A,"No selector")]))
+        with self.assertRaisesRegex(ValueError,"Missing selector or fee"):
+            planner.bind(self.root,self.root,SESSION,0,bad)
+
     def test_edited_target_changed_limits_and_missing_plan(self):
         self.capture()
         self.finish()
@@ -331,6 +479,32 @@ class ManualScanTests(unittest.TestCase):
             w.withdraw()
         with patch.object(gui.subprocess, "Popen") as launch:
             w.sync_desk()
+            w.markets_button.invoke()
+            editor = w.editor
+            self.assertIsNotNone(editor)
+            report = dict(suggestions=[dict(title="Candidate",reason="Liquidity",
+                                            pairs=[[C,A]],estimated_seconds=2)],notices=["Check coverage"])
+            with patch("market_discovery.suggest", return_value=report):
+                with patch.object(editor,"background",side_effect=lambda name,fn:
+                                  editor.answers.put((name,fn(),None))):
+                    editor.ideas()
+                    while not editor.answers.empty():
+                        editor.check()
+                    editor.menu.set("Ideas  /  Candidate")
+                    editor.open_doc(None)
+                    self.assertEqual(editor.chosen,{(C,A)})
+                    self.assertIn("3 markets",editor.time.cget("text"))
+                    self.assertNotIn("~2s",editor.time.cget("text"))
+                    self.assertEqual(editor.info.cget("text"),"Liquidity")
+                    launch.assert_not_called()
+            editor.load(market_search.document("Custom",[(C,A)]))
+            editor.first,editor.second = E,A
+            editor.change("add")
+            editor.change("pin")
+            editor.save()
+            editor.use()
+            self.assertIsNone(w.editor)
+            self.assertEqual(w.desk.request["draft"]["pinned"],[[E,A]])
             w.markets_button.invoke()
             w.trigger_scan()
             w.desk_action("shared")

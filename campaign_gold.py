@@ -356,7 +356,7 @@ def observe(db, session, stop=None):
                     ledger.interrupt()
                     if probe:
                         probe.reset()
-                bag = None
+                bag = partial = None
                 if visibility != "visible" or focus != "foreground":
                     visible_since = None
                 elif bag_feed is not None:
@@ -364,10 +364,14 @@ def observe(db, session, stop=None):
                         visible_since, visible_zone = time.monotonic(), context.revision
                     try:
                         bag = bag_feed.fresh_bag(visible_since)
+                        if bag is None and panel is None:
+                            partial = bag_feed.fresh_items(visible_since)
                     except Exception as exc:
                         print(f"Bag feed paused. Gold tracking continues. {exc}", flush=True)
                         bag_feed = None
                 trace = context.trace(probe is not None, resolution)
+                if partial and bag_feed:
+                    trace["bag_items"] = partial
                 key = context.revision if focus == "foreground" and resolution == (2560, 1440) else None
                 if play is not None:
                     valid = context.code and visibility in ("visible", "hidden", "unreadable")

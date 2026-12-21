@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import grind
+import area_evidence
+import inventory_value
 import wealth
 from gold_activities import map_scene
 from gold_sessions import iso, period_starts, periods
@@ -19,8 +21,7 @@ from session_review import differences, epoch, partition_receipts, timeline
 
 SHORT = ("Session", "15 min", "30 min", "1 hour", "2 hours")
 LONG = ("Today", "24 hours", "3 days", "7 days", "League")
-HUBS = {"town", "hideout", "temple hub", "abyss hub"}
-UNRESOLVED = {"unknown", "other area"}
+HUBS, UNRESOLVED = area_evidence.HUBS, area_evidence.UNRESOLVED
 LIMIT = 7
 MIN_RATE = 60
 
@@ -51,6 +52,8 @@ class Row:
     xp_focus: float = 0
     xp_span: float = 0
     xp_estimated: bool = False
+    div_estimated: bool = False
+    div_partial: bool = False
     current: bool = False
 
     @property
@@ -105,6 +108,9 @@ class Board:
     warning: str = ""
     recorded_bar: bool = False
     progress: float | None = None
+    last_progress: tuple | None = None
+    sampled_at: float | None = None
+    currency_evidence: dict = field(default_factory=dict)
     pace: grind.Pace | None = None
 
 
@@ -116,6 +122,11 @@ def total(rows, label):
     for key in ("gold", "timed", "div", "xp"):
         setattr(result, key, known(getattr(row, key) for row in rows))
     result.xp_estimated = any(row.xp_estimated for row in rows)
+    result.div_estimated = any(row.div_estimated for row in rows)
+    if result.div is None and any(row.div is not None and row.div > 0 for row in rows):
+        result.div = math.fsum(row.div or 0 for row in rows)
+        result.div_partial = True
+    result.div_partial |= any(row.div_partial for row in rows)
     return result
 
 
@@ -140,7 +151,7 @@ def gross(values):
     return known(max(0, n) if n is not None else None for n in values)
 
 
-def area_rows(states, changes, moves, blocks, active, samples=()):
+def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=True):
     """Group revisits by log ID. Charge only short, round-trip hideout visits."""
     visits = []
     for s in states:
@@ -173,6 +184,8 @@ def area_rows(states, changes, moves, blocks, active, samples=()):
         for s in spans:
             row.add_time(kind, s["focus"], s["b"] - s["a"])
     recent = list(rows.items())[::-1][:LIMIT]
+    compared = {code for code, equal in area_evidence.observations(states) if equal}
+    unplaced = any(not m["area"] and m.get("delta", 1) > 0 for m in moves)
     for code, row in recent:
         gold = [
             e["net"]
@@ -181,7 +194,15 @@ def area_rows(states, changes, moves, blocks, active, samples=()):
             and not (e["mixed"] or e["away"] or e["panels"] or e["label"] == "Interrupted")
         ]
         row.gold = row.timed = gross(gold)
-        row.div = gross(m["div"] for m in moves if m["area"] == code)
+        assigned = [m for m in moves if m["area"] == code]
+        row.div = gross(m["div"] for m in assigned if m["div"] is not None)
+        row.div_estimated = any(m.get("inferred") or ("confirmed" in m and m["confirmed"] is None)
+                                for m in assigned)
+        row.div_partial = unplaced or any(m["div"] is None for m in assigned)
+        if settled and not assigned and code in compared and not unplaced:
+            row.div = 0.0
+        if row.div == 0 and row.div_partial:
+            row.div = None
         observed = [b for b in samples if b[4] == code]
         exact = [b for b in blocks if b[4] == code]
         # One denominator for the three area pairs, including short hideout returns.
@@ -282,7 +303,26 @@ def bar_points(source, board, fallback):
                 and 0 <= span["start"] - t <= 12 and (not points or t > points[-1][0])):
             # The same sample can remain in successive inventory/panel states.
             points.append((span["start"], pct))
+            board.sampled_at = t
     return points if board.recorded_bar else fallback
+
+
+def current_progress(board, points, levels, states, start, seen, end):
+    """Retain a historical bar, but never project an ETA across a focus break."""
+    if not points:
+        return
+    t, pct = points[-1]
+    stamp = board.sampled_at if board.sampled_at is not None else t
+    if not start <= stamp <= end or (levels and stamp < levels[-1][0]):
+        return
+    since = [s for s in states if s["b"] > stamp]
+    if any(s.get("login") and s["a"] > stamp for s in since):
+        return
+    board.last_progress = stamp, pct
+    if (end-stamp <= 30 and end-seen <= 4 and not board.live["ended"]
+            and board.live.get("focus") == "foreground"
+            and all(s["focus"]=="foreground" for s in since)):
+        board.progress = pct
 
 
 def bar_blocks(states, levels, points):
@@ -333,6 +373,44 @@ def set_xp(row, blocks, samples=()):
         row.xp = sum(b[2] for b in blocks)
         row.xp_focus = sum(b[3] for b in blocks)
         row.xp_span = sum(b[1] - b[0] for b in blocks)
+
+
+def last_tabs(db, end):
+    """Use successful checkpoints, even if no ledger quantities changed."""
+    cols = {r[1] for r in db.execute("PRAGMA table_info(currency_checks)")}
+    if not cols:
+        return {}
+    field = "coverage" if "coverage" in cols else "NULL"
+    times = {}
+    for at, raw in db.execute(f"SELECT confirmed_utc,{field} FROM currency_checks "
+                              "WHERE confirmed_utc<=? ORDER BY confirmed_utc DESC", (iso(end),)):
+        try:
+            panel = json.loads(raw)["panel"] if raw else "currency"
+            times.setdefault(panel, epoch(at))
+        except (TypeError, KeyError, ValueError):
+            continue
+    return times
+
+
+def price_clocks(folder, view):
+    """Show actual quote age when available. Never reset it at revaluation or replay."""
+    market = view.market
+    clocks = dict(feed_at=epoch(view.reference_stamp) if view.reference_stamp else None,
+                  scan_at=None, missing=view.mark["missing"], scan_count=view.mark["ScanPriced"])
+    if market and market.source == "Scan":
+        for kind in ("prices", "result"):
+            for path in (folder/"live"/"plans").glob(f"desk-*-{market.scan_id}.{kind}.json"):
+                try:
+                    result = json.loads(path.read_text(encoding="utf-8-sig"))
+                    if result["scan_id"] == market.scan_id:
+                        clocks["scan_at"] = epoch(result["oldest_utc"])
+                        return clocks
+                except (OSError, TypeError, KeyError, ValueError):
+                    continue
+    if market:
+        clocks["scan_logged"] = epoch(market.stamp)
+        clocks["replay"] = market.source != "Scan"
+    return clocks
 
 
 def attach_wallet(board, view, feed, start, end):
@@ -469,8 +547,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
             board.level = levels[-1][1]
         blocks = xp_blocks(db, levels, end)
         points = bar_points(source, board, xp_points)
-        if points and 0 <= end - points[-1][0] <= 30 and (not levels or points[-1][0] >= levels[-1][0]):
-            board.progress = points[-1][1]
+        current_progress(board, points, levels, states, start, seen, end)
         sampled = list(bar_blocks(states, levels, points))
         for name, p in periods(db, now, sid).items():
             row = board.periods[name] = Row(name, p.foreground, p.background, p.unobserved)
@@ -491,6 +568,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
             raise ValueError("Session time does not balance")
         current.town, current.home, current.unknown = partition.town, partition.home, partition.unknown
         checks = []
+        area_moves = []
         try:
             view = wealth.report(path.parent, db=db, now=now)
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='currency_checks'").fetchone():
@@ -504,13 +582,23 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
                 if checks and (feed.get("session") != sid or (feed.get("last_read") or 0) < checks[-1]):
                     feed = dict(session=sid, last_read=checks[-1])
             moves = attach_wallet(board, view, feed, start, end)
+            if board.wallet and not board.warning:
+                _, anchors = inventory_value.anchors(db, view.receipts, start, end, states)
+                area_moves = area_evidence.classify(states, moves, anchors)
+                board.currency_evidence = area_evidence.summary(area_moves)
             if not board.wallet or board.warning:
                 checks = []
             else:
                 checks = [t for t in checks if t > view.receipts[0][0]]
+            board.wallet.update(price_clocks(path.parent, view))
         except (csv.Error, ValueError, KeyError, OSError, TypeError, sqlite3.Error) as exc:
             logging.warning("Wallet unavailable: %s", exc)
             board.warning, moves, checks = "Check wallet", [], []
+        # A price or valuation failure cannot erase observations of either panel.
+        samples = [s["a"] for s in states if s.get("bag")]
+        tabs = last_tabs(db, end)
+        board.wallet["recorded_bag"] = max(samples+list(tabs.values()), default=None)
+        board.wallet["recorded_tab"] = tabs
     changes = list(differences(gold, states))
     complete = [b for b in blocks if b[0] >= start and b[1] <= seen]
     status = "stopped" if live["ended"] is not None else "stale" if end - seen > 4 else None
@@ -522,10 +610,11 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
     board.areas = area_rows(
         states,
         changes,
-        moves,
+        area_moves,
         [b for b in blocks if b[0] >= start],
         live["ended"] is None and end - seen <= 4,
         sampled,
+        settled=bool(board.wallet and not board.warning and board.wallet.get("session_div") is not None),
     )
     board.intervals = interval_rows(states, gold, moves, start, end, step, checks)
     return board

@@ -68,7 +68,7 @@ def render(alert, row=None, *, now=None):
         text(36, 26, "!", 15, color, BOLD)
     else:
         draw.line((38, 21, 38, 27, 42, 29), fill=color, width=2)
-    title = TITLES.get(status, "Refresh confirmed" if alert.get("plan") else "Trade opportunity")
+    title = TITLES.get(status, "Execution review · Verified" if alert.get("plan") else "Trade opportunity")
     if row:
         clock = datetime.fromisoformat(row["UpdatedUTC"]).astimezone().strftime("%H:%M:%S")
         label = f"Scan {row['ScanID']}    ·    Saved {clock}"

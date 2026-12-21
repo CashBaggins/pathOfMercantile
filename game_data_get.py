@@ -1,5 +1,6 @@
 import scan_protocol as protocol
 import scan_planner
+import scan_pause
 import sys
 import os
 import json
@@ -26,9 +27,8 @@ def load_or_initialize_scan_id():
         print(f"[INFO] '{STATE_FILE}' not found. Initializing with scan_id -1.")
         return -1
 
-def capture_cycle(current_scan_id, trade_sessions):
-    # --- Initialize a counter for this scan cycle ---
-    screenshot_counter = 0
+def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
+    checkpoint = [] if checkpoint is None else checkpoint
 
     # --- Phase 1: Open Trade Window (Once per cycle) ---
     try:
@@ -60,11 +60,11 @@ def capture_cycle(current_scan_id, trade_sessions):
                 nav.human_like_delay(0.35, 0.50)
                 nav.capture_market_data(
                     scan_id=current_scan_id,
-                    screenshot_index=screenshot_counter,
+                    screenshot_index=len(checkpoint),
                     currency_want=target_currency,
                     currency_have=base_currency
                 )
-                screenshot_counter += 1
+                checkpoint.append((base_currency, target_currency))
                 print(f"[SUCCESS] Successfully captured data for {target_currency}.")
             except ActionFailedException as e:
                 sys.exit(f"Capture stopped at '{target_currency}' vs '{base_currency}': {e}")
@@ -135,7 +135,11 @@ if __name__ == '__main__':
                     config = scan_planner.bind(SETTINGS.profile, SHARED, SETTINGS.session,
                                                current_scan_id, request)
                 with protocol.capture(SHARED, current_scan_id, SETTINGS.session, config, league):
-                    capture_cycle(current_scan_id, config["trade_sessions"])
+                    if scan_planner.planned(SETTINGS.session):
+                        scan_pause.run(SETTINGS.profile, SHARED, SETTINGS.session, current_scan_id,
+                                       config, request, capture_cycle, nav)
+                    else:
+                        capture_cycle(current_scan_id, config["trade_sessions"])
             except (protocol.Offline, protocol.Pending) as exc:
                 print(f"Scan stopped: {exc}")
                 sys.exit(exc.exit_code)

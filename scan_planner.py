@@ -47,7 +47,8 @@ def book(a, b):
         for anchor in (EX, CHAOS):
             if anchor in (a, b):
                 return (anchor, b if a == anchor else a)
-        raise ValueError("Unsupported cross")
+        # One orientation for any crafting cross, independent of ownership.
+        return tuple(sorted((a, b)))
     return (a, b) if (a, b) in CROSSES else (b, a)
 
 
@@ -66,12 +67,61 @@ def dependencies(candidate):
     return legs | {(DIV, k) for pair in legs for k in pair if k != DIV}
 
 
+def ordered_groups(pairs, pinned=(), exit_pair=None):
+    """Group early picks first. Orient from the end so Want never blocks the next Have."""
+    pairs = set(pairs)
+    order = []
+    if exit_pair:
+        pairs.remove(exit_pair)
+    for batch in (pairs.intersection(pinned), pairs.difference(pinned)):
+        while batch:
+            # Deterministic even when draft pairs arrive in arbitrary order.
+            counts = {}
+            for a, b in batch:
+                counts[a] = counts.get(a, 0) + 1
+            base = min(counts, key=lambda c: (-counts[c], c))
+            group = sorted(p for p in batch if p[0] == base)
+            order.extend(group)
+            batch.difference_update(group)
+    # Rates require Divine in Have. Keep those books together and choose
+    # a safe last Want rather than reversing a benchmark to satisfy a pin.
+    marks = [p for p in order if p[0] == DIV]
+    order = [p for p in order if p[0] != DIV]
+    following = exit_pair[0] if exit_pair else None
+    oriented = [exit_pair] if exit_pair else []
+    for a, b in reversed(order):
+        if b == following:
+            a, b = b, a
+        oriented.append((a, b))
+        following = a
+    if marks:
+        if marks[-1][1] == following:
+            if len(marks) < 2:
+                # Divine triangle with a Divine exit. Reverse the single
+                # cross so its Have isn't the only opening benchmark's Want.
+                if len(order) != 1 or not exit_pair or exit_pair[0] != DIV:
+                    raise ValueError("No safe benchmark ordering")
+                oriented[-1] = oriented[-1][::-1]
+            else:
+                marks[-1], marks[-2] = marks[-2], marks[-1]
+        oriented.extend(reversed(marks))
+    groups = []
+    for a, b in reversed(oriented):
+        if not groups or groups[-1]["base_currency"] != a:
+            groups.append(dict(base_currency=a, target_currencies=[]))
+        groups[-1]["target_currencies"].append(b)
+    return groups
+
+
 def sessions(pairs, exit_pair=None):
     """Group by Have. Avoid selecting the previous Want as the next Have.
 
     For a refresh put the final order's market last, splitting its group
     only if needed. No swaps, reversed screenshots or extra game shortcuts.
     """
+    if any(a not in SHORT for a, _ in pairs):
+        return ordered_groups(pairs, exit_pair=exit_pair)
+
     def grouped(remaining, final):
         bases = [c for c in SHORT if any(a == c for a, _ in remaining)]
         # Prefer Divine first for discovery. Merge the last order into its
@@ -205,21 +255,59 @@ def decision(request, ranked):
     return winner, details
 
 
-def prepare(shared_config, previous, crosses, selected=None, *, source=None, target=None, legacy=False):
+def normalize(pairs):
+    result = set()
+    for pair in pairs:
+        if (not isinstance(pair, (list, tuple)) or len(pair) != 2 or
+                any(not isinstance(c, str) or not c.strip() or c.strip() != c for c in pair)):
+            raise ValueError("A market needs two full currency names.")
+        result.add(book(*pair))
+    return result
+
+
+def draft_pairs(draft):
+    chosen = normalize(draft["pairs"])
+    if not chosen:
+        raise ValueError("Add a market first.")
+    pinned = normalize(draft.get("pinned", []))
+    if not pinned <= chosen:
+        raise ValueError("A pinned market is missing.")
+    marks = {(DIV, c) for pair in chosen for c in pair if c != DIV}
+    return chosen, marks - chosen, pinned
+
+
+def prepare(shared_config, previous, crosses, selected=None, *, source=None, target=None, legacy=False,
+            draft=None):
     if target and (not source or target not in ANCHORS or target == source or selected):
         raise ValueError("Choose a different liquidation target")
-    if source and not selected:
+    if draft is not None:
+        if legacy or selected or target:
+            raise ValueError("A draft can only prepare discovery.")
+        chosen, marks, pinned = draft_pairs(draft)
+        pairs = chosen | marks
+        if source:
+            pairs |= {book(a, b) for a, b in permutations((*ANCHORS, source), 2) if a != b}
+    elif source and not selected:
         pairs = {book(a, b) for a, b in permutations((*ANCHORS, source), 2) if a != b}
         if not target:
             pairs |= markets(crosses)
     else:
         pairs = dependencies(selected) if selected else markets(crosses)
-    groups = sessions(pairs, book(*selected["legs"][-1]) if selected else None)
+    groups = (ordered_groups(pairs, pinned) if draft is not None else
+              sessions(pairs, book(*selected["legs"][-1]) if selected else None))
     request = dict(previous=previous, baseline=shared_config, selected=selected,
                    mode="consolidate" if target else "refresh" if selected else "discovery",
                    pairs=protocol.pairs({"trade_sessions": groups}))
     if not legacy:
         request.update(policy=POLICY, source=source, target=target)
+    if draft is not None:
+        request["draft"] = dict(pairs=[list(p) for p in sorted(chosen)],
+                                pinned=[list(p) for p in sorted(pinned)])
+        if "title" in draft:
+            title = draft["title"]
+            if not isinstance(title, str) or not 1 <= len(title.strip()) <= 96:
+                raise ValueError("Invalid search title.")
+            request["draft"]["title"] = title.strip()
     return request
 
 
@@ -231,11 +319,16 @@ def effective(request, baseline):
     selected = request["selected"]
     legacy = "policy" not in request
     if prepare(baseline, request["previous"], crosses, selected, source=request.get("source"),
-               target=request.get("target"), legacy=legacy) != request:
+               target=request.get("target"), legacy=legacy, draft=request.get("draft")) != request:
         raise ValueError("Scan plan changed. Prepare another scan.")
     pairs = set(map(tuple, request["pairs"]))
     exit_pair = book(*selected["legs"][-1]) if selected else None
-    config = dict(baseline, number_of_cycles=1, trade_sessions=sessions(pairs, exit_pair))
+    if "draft" in request:
+        groups = ordered_groups(normalize(request["pairs"]), normalize(request["draft"]["pinned"]))
+    else:
+        # General crafting refreshes may have reversed an edge to close the route.
+        groups = sessions(dependencies(selected) if selected else pairs, exit_pair)
+    config = dict(baseline, number_of_cycles=1, trade_sessions=groups)
     if not legacy:
         config.pop("trade_limits", None)
     if expected_pairs(config) != pairs:
@@ -265,6 +358,8 @@ def bind(profile, shared, session, scan, request):
     if request.get("policy") != POLICY:
         raise ValueError("Restart the desktop desk to use portfolio sizing")
     config = effective(request, baseline)
+    if estimate(config["trade_sessions"]) >= protocol.CAPTURE_TIMEOUT:
+        raise ValueError("Exceeds OCR window. Split the search.")
     previous = request["previous"]
     state = protocol.read(shared / "run_state.json", {})
     processed = protocol.read(profile / "live" / "last_processed.json", {})

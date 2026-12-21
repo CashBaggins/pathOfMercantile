@@ -122,6 +122,10 @@ def add_context(s, trace):
     if trace:
         try:
             data = json.loads(trace)
+            if data.get("bag_items"):
+                s["bag_items"] = counts(data["bag_items"])
+            if data.get("panels") is False or data.get("log") is False:
+                s["unreliable"] = True
             kinds = {e["kind"] for e in data.get("events", [])}
             s.update(seed=data.get("seed"), login="login" in kinds, entry="entry" in kinds)
         except (ValueError, TypeError, KeyError, AttributeError):

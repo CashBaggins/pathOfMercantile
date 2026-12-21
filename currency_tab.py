@@ -599,6 +599,10 @@ class Reader:
     def read_bag(self, pack, *, evidence=None, at=None):
         """A clear bag may be empty. An uncertain bag is never a zero balance."""
         result = self._scan(pack, evidence=evidence, at=at)
+        # Unambiguous positive cells survive an unrelated failure as lower
+        # bounds. Never return those bounds as a complete bag or a balance.
+        self.sightings = ({name: n for name, n in result.bag.items() if n}
+                          if result is not None and result.warnings else {})
         if result is not None and not result.warnings:
             return {name: n for name, n in result.bag.items() if n}
 
@@ -708,6 +712,7 @@ class ScreenSource:
         import win32api
         import win32gui as win
         self.bag = None
+        self.sightings = {}
         hwnd = win.GetForegroundWindow()
         if not hwnd or win.GetWindowText(hwnd) != "Path of Exile 2":
             self.status = "Away"
@@ -759,6 +764,7 @@ class ScreenSource:
             if (clear(boxes) and self.reader.matches(grab(ANCHORS[3]), 3)
                     and self.reader.matches(grab(ANCHORS[0]), 0) == stash):
                 counts = self.reader.read_bag(pack, evidence=self.evidence, at=at)
+                self.sightings = self.reader.sightings
                 if counts is not None:
                     self.bag = dict(counts=counts, stash=False)
                     self.status = "Bag"

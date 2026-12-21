@@ -1,4 +1,5 @@
 import pyautogui
+from scan_pause import FocusLost
 from PIL import Image, ImageStat
 from typing import NamedTuple
 import json
@@ -39,9 +40,17 @@ def game_is_focused():
             and (not pid or win32process.GetWindowThreadProcessId(hwnd)[1] == int(pid)))
 
 
+focus_lost = None
+
+
 def require_game_focus():
-    if get_settings().profile and not game_is_focused():
-        raise SystemExit("Scan cancelled. Path of Exile 2 lost focus.")
+    if get_settings().profile and ((focus_lost and focus_lost.is_set()) or not game_is_focused()):
+        raise FocusLost("Scan interrupted. Path of Exile 2 lost focus.")
+
+
+def focused_tween(progress):
+    require_game_focus()
+    return pyautogui.easeOutQuad(progress)
 
 def _find_and_click(config_key, action='click', search_region=None, confidence=0.8):
     """Internal function to find a template and perform a mouse action."""
@@ -71,7 +80,8 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
         target_x, target_y = gaussian_random_point_in_rect(zone_x, zone_y, zone_w, zone_h)
 
         print(f"  [ACTION] Clicking '{config_key}' at ({target_x}, {target_y})")
-        pyautogui.moveTo(target_x, target_y, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
+        require_game_focus()
+        pyautogui.moveTo(target_x, target_y, duration=get_mouse_speed(), tween=focused_tween)
         human_like_delay(0.25, 0.35)
 
         # --- Preserving the special case for the NPC ---
@@ -81,8 +91,10 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
             random_x_movement_return = random_x_movement - random_int(0,3)
             random_y_movement = random_int(-3,3)
             random_y_movement_return = random_y_movement - random_int(-1,1)
-            pyautogui.moveRel(random_x_movement, random_y_movement, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
-            pyautogui.moveRel(-random_x_movement_return, -random_y_movement_return, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
+            require_game_focus()
+            pyautogui.moveRel(random_x_movement, random_y_movement, duration=get_mouse_speed(), tween=focused_tween)
+            require_game_focus()
+            pyautogui.moveRel(-random_x_movement_return, -random_y_movement_return, duration=get_mouse_speed(), tween=focused_tween)
             require_game_focus()
             pyautogui.click()  # Second click for the actual interaction
             print("  [INFO] Performed special double-click for trader NPC.")
@@ -100,7 +112,8 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
         target_x, target_y = gaussian_random_point_in_rect(zone_x, zone_y, zone_w, zone_h)
 
         print(f"  [ACTION] Hovering '{config_key}' in zone at ({target_x}, {target_y})")
-        pyautogui.moveTo(target_x, target_y, duration=get_mouse_speed())
+        require_game_focus()
+        pyautogui.moveTo(target_x, target_y, duration=get_mouse_speed(), tween=focused_tween)
 
     return location
 
@@ -216,7 +229,8 @@ def _find_and_click_currency(currency_name, picker=None):
         center = pyautogui.center(location)
         require_game_focus()
         print(f"  [SUCCESS] Found currency '{currency_name}' at {location}.")
-        pyautogui.moveTo(center, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
+        require_game_focus()
+        pyautogui.moveTo(center, duration=get_mouse_speed(), tween=focused_tween)
         require_game_focus()
         pyautogui.mouseDown()
         human_like_delay(0.05, 0.12)
@@ -276,8 +290,10 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
         random_x_movement_return = random_x_movement - random_int(0,3)
         random_y_movement = random_int(-3,3)
         random_y_movement_return = random_y_movement - random_int(-1,1)
-        pyautogui.moveRel(random_x_movement, random_y_movement, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
-        pyautogui.moveRel(-random_x_movement_return, -random_y_movement_return, duration=get_mouse_speed(), tween=pyautogui.easeOutQuad)
+        require_game_focus()
+        pyautogui.moveRel(random_x_movement, random_y_movement, duration=get_mouse_speed(), tween=focused_tween)
+        require_game_focus()
+        pyautogui.moveRel(-random_x_movement_return, -random_y_movement_return, duration=get_mouse_speed(), tween=focused_tween)
         
         require_game_focus()
         pyautogui.keyDown('alt')
@@ -326,14 +342,16 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
             with (get_settings().profile / "league.json").open(encoding="utf-8") as src:
                 league = json.load(src)
             metadata.update(session=get_settings().session, league=league["league"], **league_clock(league, datetime.now(timezone.utc)))
+        require_game_focus()
+        image = pyautogui.screenshot(region=capture_region)
+        require_game_focus()
         metadata_path = os.path.join(screenshots_dir, f'{file_basename}.json')
         with open(metadata_path, 'x') as f:
             json.dump(metadata, f, indent=4)
         print(f"  [SUCCESS] Metadata saved for Lot ID: {file_basename}")
-        require_game_focus()
         # Publish only a closed PNG. Leave a partial file for diagnosis on interruption.
         with open(screenshot_path + ".part", "xb") as frame:
-            pyautogui.screenshot(region=capture_region).save(frame, format="PNG")
+            image.save(frame, format="PNG")
         os.rename(screenshot_path + ".part", screenshot_path)
         print(f"  [SUCCESS] Screenshot saved to {screenshot_path}")
 
