@@ -191,7 +191,7 @@ class Ledger:
         return True
 
 
-def observe(db, session, stop=None):
+def observe(db, session, stop=None, merchant=None):
     import ctypes
     import mss
     import win32api
@@ -259,6 +259,8 @@ def observe(db, session, stop=None):
 
         while stop is None or win32event.WaitForSingleObject(stop, 0) != 0:
             if desktop is not None and signaled(desktop):
+                if merchant is not None:
+                    merchant.game_ended = bool(game and signaled(game))
                 return
             now = time.time()
             if now - last_tick > 3:
@@ -266,10 +268,13 @@ def observe(db, session, stop=None):
                 visible_since = None
             last_tick = now
             if game and win32event.WaitForSingleObject(game, 0) == 0:
+                if merchant is not None:
+                    merchant.game_ended = True
                 print("PoE closed. Ending session.")
                 return
             focus, visibility, confirmed = "unobserved", "unknown", False
             panel = map_gold = None
+            hwnd = None
             resolution = None
             delay = 0.25
             try:
@@ -393,6 +398,14 @@ def observe(db, session, stop=None):
                 session.update(time.time(), focus, visibility, context, confirmed,
                                panel=panel, map_gold=map_gold, bag=bag,
                                trace=trace)
+                if merchant is not None:
+                    try:
+                        merchant.poll(hwnd, game_pid,
+                                      key is not None and visibility in ("visible","hidden","unreadable"),
+                                      panel or ("inventory" if visibility == "visible" else None))
+                    except Exception as exc:
+                        print(f"Merchant evidence paused. Gold continues. {exc}",flush=True)
+                        merchant = None
                 time.sleep(delay)
 
 
@@ -471,14 +484,27 @@ def main():
         with closing(win32event.CreateEvent(None, True, False, STOP_EVENT)) as stop, closing(sqlite3.connect(DB)) as db:
             initialize(db)
             session = Session(db, time.time(), args.resume_session)
+            merchant = None
             try:
+                try:
+                    from merchant_capture.bridge import Bridge
+                    # Derive all sidecar paths from this ledger. A disposable
+                    # session must never send evidence to the default profile.
+                    merchant = Bridge(DB.parent, session.id).start()
+                except Exception as exc:
+                    print(f"Merchant startup unavailable. Gold continues. {exc}",flush=True)
                 if not args.no_overlay:
                     launch_overlay()
-                observe(db, session, stop)
+                observe(db, session, stop, merchant)
             except KeyboardInterrupt:
                 print("Stopped.")
             finally:
                 session.finish()
+                if merchant is not None:
+                    try:
+                        merchant.close()
+                    except Exception as exc:
+                        print(f"Merchant shutdown deferred. {exc}",flush=True)
                 try:
                     save_review(db, session.id)
                 except Exception as exc:

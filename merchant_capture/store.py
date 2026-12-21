@@ -11,7 +11,6 @@ import cv2 as cv
 import numpy as np
 
 from .events import derive, digest
-from .balances import Reader
 from .vision import read_notice
 
 
@@ -35,14 +34,28 @@ class Archive:
             CREATE TABLE IF NOT EXISTS fact(id TEXT PRIMARY KEY, body TEXT);
             CREATE TABLE IF NOT EXISTS errors(id TEXT, reason TEXT, at_time REAL);
             CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS pending(seq INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS enqueue_input AFTER INSERT ON input
+                BEGIN INSERT INTO pending(id) VALUES(new.id); END;
+            CREATE TRIGGER IF NOT EXISTS recognized_input AFTER INSERT ON fact
+                BEGIN DELETE FROM pending WHERE id=new.id; END;
+            CREATE TABLE IF NOT EXISTS capture_schema(version INTEGER PRIMARY KEY);
         """
         )
+        # Upgrade an earlier interrupted archive once. Idle work then depends
+        # on queue size rather than every observation since league start.
+        if not db.execute("SELECT 1 FROM capture_schema WHERE version=1").fetchone():
+            with db:
+                db.execute(
+                    """INSERT OR IGNORE INTO pending(id) SELECT i.id FROM input i
+                    LEFT JOIN fact f ON f.id=i.id WHERE f.id IS NULL ORDER BY i.rowid"""
+                )
+                db.execute("INSERT OR IGNORE INTO capture_schema VALUES (1)")
         self.budget = budget
         self.reference = None
         self.decoded = None
-        self.used = dict(
-            db.execute("SELECT stream,sum(length(image)) FROM input GROUP BY stream")
-        )
+        self.used = {}
+        self.omitted = self.recognition_errors = 0
 
     def add(self, stream, t, kind, image=None, **meta):
         row = dict(stream=stream, t=t, kind=kind, version=1, **meta)
@@ -79,7 +92,13 @@ class Archive:
                 ].tobytes()
                 anchor = meta.get("native")
             row["sha256"] = sha256(blob).hexdigest()
-        if self.used.get(stream, 0) + len(blob) > self.budget:
+        if stream not in self.used:
+            self.used[stream] = self.db.execute(
+                "SELECT coalesce(sum(length(image)),0) FROM input WHERE stream=?",
+                (stream,),
+            ).fetchone()[0]
+        if self.used[stream] + len(blob) > self.budget:
+            self.omitted += 1
             row.update(kind="gap", reason="pixel budget reached", omitted=kind)
             blob = b""
         self.db.execute(
@@ -114,8 +133,8 @@ class Archive:
     def recognize(self, reader, tess, limit=1):
         pending = self.db.execute(
             """
-          SELECT i.id,i.meta,i.image FROM input i LEFT JOIN fact f ON f.id=i.id
-          WHERE f.id IS NULL ORDER BY i.rowid LIMIT ?""",
+          SELECT i.id,i.meta,i.image FROM pending p JOIN input i ON i.id=p.id
+          ORDER BY p.seq LIMIT ?""",
             (limit,),
         ).fetchall()
         for key, meta, blob in pending:
@@ -135,6 +154,7 @@ class Archive:
                     row["rows"] = []
             except Exception as exc:
                 # No exception text containing private paths or OCR content.
+                self.recognition_errors += 1
                 row.update(
                     kind="gap", reason="recognition failed: " + type(exc).__name__
                 )
@@ -184,16 +204,3 @@ class Archive:
 
     def close(self):
         self.db.close()
-
-
-def process_pending(path, refs, tess, done, notify):
-    """Low duty cycle, off the polling thread. Drain on the next launch too."""
-    store = Archive(path)
-    try:
-        reader = Reader(refs)
-        while not done.is_set():
-            if not store.recognize(reader, tess):
-                notify.wait(2)
-                notify.clear()
-    finally:
-        store.close()

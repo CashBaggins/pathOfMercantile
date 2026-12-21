@@ -1,0 +1,196 @@
+"""Isolated child of campaign_gold. Read window metadata, never supply game input."""
+from contextlib import closing
+import ctypes
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import sys
+import time
+
+import cv2 as cv
+
+from .live import Session, ocr_binary
+from .producer import ownership
+
+LOG = logging.getLogger(__name__)
+
+
+class Desktop:
+    """Recheck consent, foreground process and coverage for every rectangle."""
+
+    def __init__(self):
+        import win32gui
+        import win32process
+
+        # Match the recorder's native client coordinates before the first
+        # geometry check, including desktops with mixed display scaling.
+        ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        self.win = win32gui
+        self.process = win32process
+        self.grabber = None
+        self.pid = int(os.environ.get("POM_DESKTOP_GAME", "0"))
+
+    def close(self):
+        if self.grabber:
+            self.grabber.close()
+
+    def tick(self, owner, msg):
+        now = time.time()
+        hwnd, pid = msg["hwnd"], msg["pid"]
+        age = time.monotonic() - msg["t"]
+        if (
+            not msg["eligible"]
+            or not 0 <= age <= 0.75
+            or not hwnd
+            or not pid
+            or (self.pid and self.pid != pid)
+        ):
+            owner.poll(now, False, None, None)
+            return
+        self.pid = pid
+
+        def capture(x, y, w, h):
+            win = self.win
+            if (
+                win.GetForegroundWindow() != hwnd
+                or self.process.GetWindowThreadProcessId(hwnd)[1] != pid
+                or win.GetWindowText(hwnd) != "Path of Exile 2"
+                or win.GetClientRect(hwnd) != (0, 0, 2560, 1440)
+                or x < 0
+                or y < 0
+                or x + w > 2560
+                or y + h > 1440
+            ):
+                return None
+            if self.grabber is None:
+                import mss
+
+                self.grabber = mss.mss()
+            left, top = win.ClientToScreen(hwnd, (x, y))
+            if any(
+                win.WindowFromPoint((left + dx, top + dy)) != hwnd
+                for dx in (0, w // 2, w - 1)
+                for dy in (0, h // 2, h - 1)
+            ):
+                return None
+            image = self.grabber.grab((left, top, left + w, top + h))
+            if win.GetForegroundWindow() == hwnd and win.ClientToScreen(
+                hwnd, (x, y)
+            ) == (left, top):
+                return image
+            return None
+
+        owner.poll(now, True, msg["panel"], capture)
+
+
+def status(owner, state, consumer=None):
+    """Small private diagnostics. Never put OCR text or balances here."""
+    info = dict(
+        session=owner.sid,
+        gold=owner.gold,
+        t=time.time(),
+        state=state,
+        high_water=owner.high_water,
+        drops=owner.drops,
+        pixel_bytes=owner.pixel_bytes,
+        over_budget=owner.omitted,
+        recognition_errors=owner.recognition_errors,
+        ocr=owner.ocr_mode,
+        fault=owner.failure,
+        calibration=owner.calibration,
+        timings=owner.metrics.snapshot(),
+        consumer=consumer is not None,
+        earnings=getattr(consumer, "status", None),
+        earnings_error=getattr(consumer, "last_error", None),
+    )
+    path = owner.folder / "health.json"
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(info), encoding="utf8")
+        os.replace(tmp, path)
+    except OSError:
+        LOG.warning("Cannot publish merchant diagnostics")
+
+
+def attach(profile, owner):
+    # The financial reader is optional, and owns its own background connection.
+    import earnings_runtime
+    from ascan_settings import PROFILE
+
+    # Alternate profiles are isolated replay fixtures. Never let a fixture
+    # fall back to the user's normal reporting directory.
+    overrides = (
+        {} if profile.resolve() == PROFILE.resolve() else {"output": profile / "shadow"}
+    )
+    return earnings_runtime.start(
+        owner.path, owner.sid, profile, exclusive=True, **overrides
+    )
+
+
+def serve(profile, sid, lines, desktop):
+    folder = profile / "live" / "merchant"
+    with ownership(folder):
+        owner = Session(folder, sid, ocr_binary())
+        owner.start()
+        consumer = None
+        final = False
+        stopped = False
+        try:
+            try:
+                consumer = attach(profile, owner)
+            except Exception:
+                LOG.exception("Earnings consumer unavailable. Preserving inputs")
+            status(owner, "open", consumer)
+            next_check = time.monotonic() + 15
+            for line in lines:
+                msg = json.loads(line)
+                if msg.get("stop"):
+                    final = bool(msg["final"])
+                    stopped = True
+                    break
+                desktop.tick(owner, msg)
+                if time.monotonic() >= next_check:
+                    status(owner, "open", consumer)
+                    next_check = time.monotonic() + 15
+        finally:
+            if not stopped:
+                owner.probe.emit(time.time(), "gap", reason="recorder disconnected")
+            closed = owner.close(final=final)
+            state = "closed" if closed else "paused" if not final else "pending"
+            if consumer is not None:
+                try:
+                    if not consumer.close(producer_closed=closed, timeout=5.0):
+                        LOG.warning("Consumer shutdown deferred")
+                except Exception:
+                    LOG.exception("Consumer shutdown deferred")
+            status(owner, state if owner.written.is_set() else "interrupted", consumer)
+
+
+def main():
+    profile = Path(sys.argv[1])
+    folder = profile / "live" / "merchant"
+    folder.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=[
+            RotatingFileHandler(
+                folder / "capture.log",
+                maxBytes=128 * 1024,
+                backupCount=1,
+                encoding="utf8",
+            )
+        ],
+    )
+    cv.setNumThreads(1)
+    try:
+        with closing(Desktop()) as desktop:
+            serve(profile, sys.argv[2], sys.stdin.buffer, desktop)
+    except Exception:
+        LOG.exception("Merchant companion failed")
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -160,6 +160,7 @@ sys.exit(17)
         import ascan
         with (tempfile.TemporaryDirectory() as temp,
               patch.object(gold, "DB", Path(temp) / "observations.sqlite3"),
+              patch("merchant_capture.bridge.Bridge") as bridge,
               patch.object(gold, "STOP_EVENT", self.prefix + "-gold"),
               patch.object(sys, "argv", ["campaign_gold.py", "--watch", "--no-overlay"]),
               patch.object(gold, "get_settings", return_value=SimpleNamespace(client_log=Path(temp) / "missing")),
@@ -174,6 +175,9 @@ sys.exit(17)
             with closing(sqlite3.connect(gold.DB)) as db:
                 rows = db.execute("SELECT id,start,ended FROM gold_sessions").fetchall()
             self.assertEqual(len(rows), 2)
+            self.assertEqual({call.args for call in bridge.call_args_list},
+                             {(Path(temp), row[0]) for row in rows})
+            self.assertEqual(bridge.return_value.start.return_value.close.call_count, 2)
             self.assertNotEqual(rows[0][0], rows[1][0])
             self.assertTrue(all(end is not None and end >= start for _, start, end in rows))
 

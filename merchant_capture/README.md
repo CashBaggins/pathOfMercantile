@@ -1,16 +1,24 @@
 # Passive merchant observations
 
-This package stages a companion for the existing session recorder. Importing the package has no side effects. Neither startup hook is enabled by this change. The wallet, trade scanner and earnings ledger remain separate consumers or producers.
+The normal `python .\session.py start` workflow enables private merchant observation and the experimental [earnings consumer](../EARNINGS.md). Capture runs with the gold recorder, including when its overlay is hidden. No OBS, recording worker, new hotkey or second launch is required. This path has no authority to update the wallet, place trades or feed spendable balances.
 
 ## Live capture
 
-Enter `merchant_capture.live.companion(private_folder, session.id)` with the existing capture context. Pass the existing guarded rectangle capture function to `poll(time.time(), eligible, panel, capture)` on the recorder tick. Eligibility requires the expected foreground game and 2560 × 1440 client. Pass the recognized panel or the inventory visibility flag as `"inventory"` when the panel is unclassified. Keep polling when ineligible to record unavailable periods. No recording, microphone, keyboard, network request or second launch is involved.
+`campaign_gold.py --watch` starts a below-normal-priority child via `bridge.Bridge`. On each tick the recorder offers window, process, visibility, panel and monotonic time to a one-slot queue. A separate sender writes to the child's stdin. The child rejects stale ticks and rechecks foreground, process, title, 2560 × 1440 client and obstruction before capture. Unsupported or inactive time is a gap. All image processing, storage and reporting run outside the gold process. The injected `live.companion` context remains available for offline testing.
 
 Two 39 × 548 reference strips, scaled to native resolution, trigger a second check of the notification buttons within the text crop. The idle target is two checks per second. Detection temporarily increases the requested cadence. The recorder's actual tick and the game determine the effective rate. A merchant page landmark gates a single desktop copy containing both grids. Only the two panel crops enter the queue. A worker saves lossless pixels and a separate local worker recognizes them. Tesseract runs with one OpenMP thread and lower priority on Windows. Its English TSV output supplies lines with positions. A missing OCR engine produces a gap.
 
-Provision the private control pack with `vision.calibrate` once before integration. This version assumes the tested English UI geometry. It uses the shared currency stack catalog, native glyphs and item art. Keep the pack, observations, exports and recordings outside source control. Confirm the landmarks with actual native samples before promoting a new UI scale or language. Screens can contain unrelated private text even in cropped areas.
+On a new desktop, provision the reviewed private control pack at `<league>/live/merchant/refs.npz` using `vision.calibrate`. It must contain the six English UI landmarks checked by `Session.start`. The worker uses the same Python, MSS, OpenCV, NumPy and Windows bindings as the recorder, plus local Tesseract 5 and English language data. It reuses the installed Tesseract DLL on its recognition thread when available, falling back to the command-line engine. No downloads occur during startup. The shared currency reader also accepts an optional checksum-verified `<league>/live/bag-controls.npz` for two reviewed bag icon variants. Keep cropped images, packs, exports and recordings outside source control. Crops may include unrelated private text.
 
 The queue holds at most 12 work items. The pixel allowance is 64 MiB per live session, excluding facts, indexes and database overhead. Paired native images use lossless differences against a full reference for up to 15 seconds. Overflow, unsupported foreground, recognition errors and exhausted pixel allowance are evidence gaps. Inputs committed before shutdown remain eligible on startup. An abrupt stop can lose pending in-memory work and the last unflushed quiet interval. The allowance does not delete prior sessions.
+
+## Lifecycle and diagnostics
+
+The child owns a single-writer lock under `<league>/live/merchant/`. The SQLite `producer` table maps a stream to its gold session. A recorder reload or disconnect leaves a paused stream. Resuming the same session appends a gap and continues it. A new session recovers prior unclean writers under the lock. A confirmed game exit requests finalization. If a previously ended stream is explicitly resumed, a suffixed stream keeps the same gold session without modifying prior inputs.
+
+The writer drains before the producer can enter `drained`. Committed inputs awaiting recognition survive in `pending` and are retried on startup. Only a drained stream with every fact present can become `closed`. The consumer starts after producer registration and receives its completion signal after the final check. A timeout leaves work for recovery. A closed stream can still contain unreadable evidence or require financial review.
+
+Inspect `health.json` for the session, producer state, calibration fingerprint, OCR mode, recent timings, queue high-water mark, drops, pixel usage, omitted images, worker errors and earnings status. It refreshes on startup, roughly every 15 seconds during polling and on exit. Check the rotating `capture.log` for startup or shutdown failures. A report is provisional until the [earnings runtime](../EARNINGS.md) finishes its own checks.
 
 ## Evidence contract
 
@@ -34,4 +42,4 @@ Use `worker.Recovery` from the existing low-priority recording worker. Call `ste
 
 An existing sparse index can be supplied with `indexed(stream, rows)` using relative seconds and merchant and notification flags. Otherwise read the MP4 sample table and decode at most 12 keyframes per step. A unique four-second block key combines overlapping triggers. Sample notifications at 2 Hz and paired panels at 6 Hz. Jobs and their observations commit together. A retry resumes recognition or the next missing block. The scout table preserves negative checks and media_clock describes the recording. A sparse pass may miss a short notification or a brief panel between keys.
 
-Run `python -B -m unittest test_merchant_capture -q` for the portable checks. Validate private pixels separately. No test should operate game windows or use a real wallet.
+Run `python -B -m unittest test_merchant_capture test_merchant_runtime -q` for isolated checks. Validate private pixels separately. Tests must use disposable profiles and must never operate game windows or use a real wallet.

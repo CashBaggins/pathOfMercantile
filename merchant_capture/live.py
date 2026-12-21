@@ -1,17 +1,23 @@
 """Passive session companion. No OBS, input hooks, overlay or separate launcher."""
-from contextlib import contextmanager
+from collections import deque
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import logging
+import math
 from pathlib import Path
 import queue
 import shutil
+import statistics
 import threading
 import time
 
 import cv2 as cv
 import numpy as np
 
-from .store import Archive, process_pending
+from .balances import Reader
+from .ocr import LocalOCR
+from .producer import begin, closed_sessions, complete, drained, ownership
+from .store import Archive
 from .vision import buttons, gray, similarity
 
 LOG = logging.getLogger(__name__)
@@ -153,77 +159,199 @@ class Probe:
 
 class Session:
     def __init__(self, folder, session, tess):
-        self.folder, self.stream, self.tess = Path(folder), "live/" + str(session), tess
+        self.folder, self.gold, self.tess = Path(folder), str(session), tess
+        self.path = self.folder / "observations.sqlite3"
         self.queue = queue.Queue(12)
         self.finish = threading.Event()
         self.wake = threading.Event()
-        self.threads = []
+        self.written = threading.Event()
+        self.abort = threading.Event()
+        self.failure = None
         self.probe = None
+        self.metrics = Timings()
+        self.high_water = self.drops = 0
+        self.pixel_bytes = self.omitted = self.recognition_errors = 0
+        self.ocr_mode = "idle"
+        self.sid = self.gold
+        self.threads = []
 
-    def enqueue(self, *args, **kwargs):
+    def enqueue(self, t, kind, *args, **kwargs):
+        # Focus loss, capture failure and a pipe disconnect can share the
+        # same system clock tick. They carry different evidence.
+        if kind == "gap":
+            kwargs.setdefault("role", kwargs.get("reason"))
         try:
-            self.queue.put_nowait((args, kwargs))
+            self.queue.put_nowait(((t, kind, *args), kwargs))
+            self.high_water = max(self.high_water, self.queue.qsize())
             return True
         except queue.Full:
+            self.drops += 1
             return False
 
-    def writer(self):
-        store = Archive(self.path)
+    def guard(self, fn):
         try:
+            fn()
+        except Exception as exc:
+            self.failure = fn.__name__ + ": " + type(exc).__name__
+            LOG.exception("Merchant worker stopped")
+            self.abort.set()
+            self.wake.set()
+
+    def writer(self):
+        with closing(Archive(self.path)) as store:
             while not self.finish.is_set() or not self.queue.empty():
                 try:
-                    args, kw = self.queue.get(timeout=0.25)
+                    args, kw = self.queue.get(timeout=0.1)
                 except queue.Empty:
                     continue
+                tick = time.perf_counter()
                 with store.db:
                     store.add(self.stream, *args, pack_id=self.calibration, **kw)
+                self.pixel_bytes = store.used.get(self.stream, 0)
+                self.omitted = store.omitted
+                self.metrics.record("store", tick)
                 self.wake.set()
-        finally:
-            store.close()
+            if self.probe.dropped is not None:
+                with store.db:
+                    store.add(
+                        self.stream,
+                        self.probe.dropped,
+                        "gap",
+                        through=time.time(),
+                        reason="queue full",
+                        role="final",
+                    )
+        self.written.set()
+        self.wake.set()
+
+    def recognize(self):
+        with closing(Archive(self.path)) as store, closing(LocalOCR(self.tess)) as ocr:
+            reader = Reader(self.refs)
+            while not self.abort.is_set():
+                # Recheck after seeing the writer's fence to avoid a last-insert race.
+                finished = self.written.is_set()
+                self.wake.clear()
+                tick = time.perf_counter()
+                if store.recognize(reader, ocr):
+                    self.recognition_errors = store.recognition_errors
+                    if ocr.disabled or ocr.handle:
+                        self.ocr_mode = "command" if ocr.disabled else "library"
+                    self.metrics.record("recognize", tick)
+                    continue
+                complete(store.db)
+                if finished:
+                    break
+                self.wake.wait(2)
 
     def start(self):
         config = self.folder / "refs.npz"
         self.calibration = sha256(config.read_bytes()).hexdigest()
-        refs = dict(np.load(config, allow_pickle=False))
-        self.path = self.folder / "observations.sqlite3"
-        # Initialize WAL and tables before the two connections can race.
-        Archive(self.path).close()
-        self.probe = Probe(refs, self.enqueue)
-        for fn, args in [
-            (self.writer, ()),
-            (process_pending, (self.path, refs, self.tess, self.finish, self.wake)),
-        ]:
-            thread = threading.Thread(target=fn, args=args, daemon=True)
+        with np.load(config, allow_pickle=False) as source:
+            self.refs = dict(source)
+        expected = {
+            "close": (22, 23),
+            "merchant": (26, 116),
+            "earnings": (20, 197),
+            "page": (37, 71),
+            "ex": (23, 34),
+            "empty": (38, 38),
+        }
+        for k, shape in expected.items():
+            v = self.refs[k]
+            if v.shape != shape or v.dtype != np.uint8 or not np.ptp(v):
+                raise ValueError("invalid private control: " + k)
+        with closing(Archive(self.path)) as store:
+            self.sid = begin(store, self.gold, time.time())
+        self.stream = "live/" + self.sid
+        self.probe = Probe(self.refs, self.enqueue)
+        for fn in [self.writer, self.recognize]:
+            thread = threading.Thread(
+                target=self.guard,
+                args=(fn,),
+                name="merchant-" + fn.__name__,
+                daemon=True,
+            )
             thread.start()
             self.threads.append(thread)
 
-    def poll(self, *args):
-        if self.probe and self.threads[0].is_alive():
-            self.probe.poll(*args)
+    def poll(self, t, eligible, panel, capture):
+        if not self.probe or not self.threads[0].is_alive():
+            return
+        tick = time.perf_counter()
+        grabs = 0
 
-    def close(self):
-        if self.probe:
-            self.probe.flush(time.time())
+        def measured(*args):
+            nonlocal grabs
+            grabs += 1
+            start = time.perf_counter()
+            try:
+                return capture(*args)
+            finally:
+                self.metrics.record(
+                    "paired_grab" if args[2] == 2560 else "strip_grab", start
+                )
+
+        self.probe.poll(t, eligible, panel, measured)
+        if grabs:
+            self.metrics.record("trigger" if grabs > 2 else "idle", tick)
+
+    def close(self, final=True, timeout=3.5):
+        if not self.probe or self.finish.is_set():
+            return False
+        now = time.time()
+        self.probe.flush(now)
         self.finish.set()
         self.wake.set()
-        for thread in self.threads:
-            thread.join(timeout=1)
+        deadline = time.monotonic() + timeout
+        for worker in self.threads:
+            worker.join(max(0, deadline - time.monotonic()))
+        if not self.written.is_set():
+            return False
+        with closing(Archive(self.path)) as store:
+            drained(store, self.sid, now, final=final)
+            return self.sid in closed_sessions(self.path)
+
+
+class Timings:
+    """Bounded per-stage samples for local diagnostics, in milliseconds."""
+
+    def __init__(self):
+        self.times = {}
+        self.counts = {}
+        self.lock = threading.Lock()
+
+    def record(self, name, start):
+        elapsed = (time.perf_counter() - start) * 1000
+        with self.lock:
+            if name not in self.times:
+                self.times[name] = deque(maxlen=256)
+            self.times[name].append(elapsed)
+            self.counts[name] = self.counts.get(name, 0) + 1
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                k: dict(
+                    count=self.counts[k],
+                    median_ms=round(statistics.median(v), 3),
+                    p95_ms=round(sorted(v)[math.ceil(0.95 * len(v)) - 1], 3),
+                )
+                for k, v in self.times.items()
+            }
 
 
 @contextmanager
 def companion(folder, session, tess=None):
-    instance = Session(
-        folder,
-        session,
-        tess
-        or shutil.which("tesseract")
-        or r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-    )
-    try:
+    """Injected capture entry point used by the private offline replay."""
+    instance = Session(folder, session, tess or ocr_binary())
+    with ownership(folder):
         instance.start()
-    except Exception:
-        LOG.exception("Merchant capture unavailable")
-    try:
-        yield instance
-    finally:
-        instance.close()
+        try:
+            yield instance
+        finally:
+            instance.close()
+
+
+def ocr_binary():
+    local = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+    return str(local) if local.is_file() else shutil.which("tesseract") or "tesseract"

@@ -68,11 +68,16 @@ def buttons(area, refs, start=278):
 
 def ocr(image, tess):
     """Keep line positions, so an unreadable row cannot shift the remaining prices."""
-    raw = run(
-        [tess, "stdin", "stdout", "--psm", "6", "tsv"],
-        cv.imencode(".png", image)[1].tobytes(),
-        12,
-    )
+    from .ocr import LocalOCR
+
+    raw = tess.read(image) if isinstance(tess, LocalOCR) else None
+    if raw is None:
+        exe = tess.exe if isinstance(tess, LocalOCR) else tess
+        raw = run(
+            [exe, "stdin", "stdout", "--psm", "6", "tsv"],
+            cv.imencode(".png", image)[1].tobytes(),
+            12,
+        )
     lines = {}
     for line in raw.decode("utf-8", "replace").splitlines():
         cells = line.split("\t", 11)
