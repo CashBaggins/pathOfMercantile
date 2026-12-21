@@ -1,14 +1,15 @@
 #!/bin/sh
 # Offline checks only. Only explicitly reviewed slot crops can be reference answers.
 set -eu
-set -- currency_stack_samples.npz currency_extra_samples.npz currency_panel_art.npz \
+set -- hooks/pre-commit currency_stack_samples.npz currency_extra_samples.npz currency_panel_art.npz \
        currency_slot_samples.npz currency_catalog_exceptions.json currency_extras.json \
        currency_catalog.py currency_gold_lookup.json ascan_settings.py \
        currency_stack_limits.json currency_tab.py stack_marks.py test_currency_tab.py \
+       dedicated_tabs.py dedicated_layout.json stash_coverage.py test_dedicated_tabs.py \
        currency_vacancies.json capture_evidence.py currency_validation.py test_currency_validation.py
 if git diff --cached --quiet -- "$@"; then
     exit 0
 fi
 echo "Checking currency artwork and inventory reads..."
-python -B -m unittest -q -b test_currency_tab.CurrencyTabTests test_capture_evidence test_currency_validation
+python -B -m unittest -q -b test_currency_tab.CurrencyTabTests test_capture_evidence test_currency_validation test_dedicated_tabs
 python -B currency_validation.py --check-reviewed
