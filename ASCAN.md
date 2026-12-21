@@ -181,7 +181,9 @@ python ascan.py --history "Exalted Orb" --legacy-2025
 
 **Profit** includes intermediate leftovers and charges every asset consumed. Net mark is the signed change in the whole wallet at the scan's rates. Trading profit is the lower of that change after removing a direct-sale premium and the cycle's own surplus after funding losses. The premium compares selling depleted units directly into a gained currency wherever that book exists. This keeps favorable conversion marks out of trading income. There is no compulsory repurchase. A mixed ending balance still carries price risk. Trade history records actual signed quantities and their mark separately.
 
-Actual order costs can differ from the model. In scan 5, collecting a completed order with unused input credited some gold. Canceling the unfilled listing forfeited its posting fee. Keep that charge separate from any replacement order.
+**Execution comparisons.** New portfolio scans include a [read-only limit and recovery analysis](EXECUTION_OPTIONS.md) in the saved result. The desk still displays the original forecast. A sweep across several prices can exceed the stock available at one posted ratio. Check the live terms, stock and fee before each manual posting.
+
+Actual order costs can differ from the model. In scan 5, collecting a completed order with unused input credited some gold. No credit was observed for the unfilled cancellation. Budget every posting at its gross fee, including replacements. Count only observed credits and collected returns.
 
 The live watcher uses a single scan ID from the active ascan session. Divine Orb is worth 1. For each direct Divine pair it weights the reciprocal of each competing ratio by offered Divine stock across rows 1 through 5. Starter pairs cover Divine, Chaos and Exalted. The wallet's website prices, historical replays and archive never supply missing prices to the live trading model.
 

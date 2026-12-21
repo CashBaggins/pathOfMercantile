@@ -4,6 +4,7 @@ import scan_protocol as protocol
 import scan_planner
 import trade_gold
 import portfolio
+import execution_options
 import stash_coverage
 import trade_log
 from ascan_settings import get_settings, read_json, verify_league, expected_pairs, matches_run
@@ -612,11 +613,16 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
                     raise ValueError(f"Missing refresh depth for {x} / {y}")
         ranked = market.search(paths, progress, selected=selected)
         winner, plan = scan_planner.decision(request, ranked, compare_sales=current)
-    return dict(policy=request["policy"], best_loop=winner, profitable=bool(winner),
+    result = dict(policy=request["policy"], best_loop=winner, profitable=bool(winner),
                 plan=plan, rates=rates, search=market.stats, gold_cap=market.gold,
                 gold_read=inputs["gold"], over_budget=market.stats["over_budget"],
                 reserved={k: n-cash.get(k, 0) for k,n in inputs["wallet"].items()
                           if cash.get(k, 0) < n})
+    # Older portfolio snapshots replay without the advisory comparison.
+    if inputs.get("execution_review_version") == 1 and request["mode"] != "consolidate":
+        limits = execution_options.LimitExchange(books, rates, fees, cash, market.gold)
+        result["execution_review"] = execution_options.review(limits, paths, plan, winner)
+    return result
 
 
 class BalanceChanged(ValueError):
@@ -648,7 +654,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     if not wallet or any(type(n) is not int or n < 0 for n in wallet.values()):
         raise ValueError("Check wallet quantities before sizing")
     inputs = dict(wallet=wallet, gold=gold, pending=pending, held=held, request=request,
-                  search_version=SEARCH_VERSION,
+                  search_version=SEARCH_VERSION, execution_review_version=1,
                   fees={k: fees.get(k) for k in rates})
     protocol.write(base.with_suffix(".input.json"), inputs)
     result = portfolio_result(books, rates, fees, paths, inputs, report)

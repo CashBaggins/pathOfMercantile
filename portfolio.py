@@ -58,21 +58,30 @@ def mark(delta, rates):
     return fsum(n * rates[k] for k, n in delta.items() if n)
 
 
+def external(orders):
+    """Peak outside inputs if preceding orders are filled and collected."""
+    flow, reserved = Counter(), Counter()
+    for order in orders:
+        x, y = order["give"], order["take"]
+        flow[x] -= order["offered"]
+        reserved[x] = max(reserved[x], -flow[x])
+        flow[y] += order["requested"]
+    return dict(+reserved)
+
+
 def available(wallet, pending):
     """Reserve peak external inputs of saved attempts. Never count their future proceeds."""
     cash = Counter(wallet)
     for orders in pending:
-        flow, reserved = Counter(), Counter()
-        for order in orders:
-            x, y = order["give"], order["take"]
-            flow[x] -= order["offered"]
-            reserved[x] = max(reserved[x], -flow[x])
-            flow[y] += order["requested"]
-        cash.subtract(reserved)
+        cash.subtract(external(orders))
     return dict(+cash)
 
 
 class Exchange:
+    # Alternative sizing models share wallet, funding and fee accounting. Keep
+    # the original sweep for historical forecasts and the direct-sale benchmark.
+    fill = staticmethod(fill)
+
     def __init__(self, books, rates, fees, wallet, gold):
         if type(gold) is not int or gold < 0 or any(type(n) is not int or n < 0 for n in wallet.values()):
             raise ValueError("Check gold and wallet quantities")
@@ -106,16 +115,16 @@ class Exchange:
         """Work backwards from desired output so a bridge doesn't consume excess inventory."""
         x, y = route[:2]
         a = (x, y)
-        first = fill(self.depth[a], amount, used.get(a, 0), target if len(route) == 2 else None)
+        first = self.fill(self.depth[a], amount, used.get(a, 0), target if len(route) == 2 else None)
         if not first[1]:
             return []
         if len(route) == 2:
             return [self.order(x, y, first)]
         z = route[2]
-        second = fill(self.depth[y, z], first[1], used.get((y, z), 0), target)
+        second = self.fill(self.depth[y, z], first[1], used.get((y, z), 0), target)
         if not second[1]:
             return []
-        first = fill(self.depth[a], amount, used.get(a, 0), second[0])
+        first = self.fill(self.depth[a], amount, used.get(a, 0), second[0])
         return [self.order(x, y, first), self.order(y, z, second)]
 
     def _sources(self, start):
@@ -143,7 +152,7 @@ class Exchange:
             if not suppliers or not own and len(suppliers) == 1:
                 continue
             maximum = own + sum(s[1] for s in suppliers)
-            limit = fill(self.depth[mid, start], maximum)[1]
+            limit = self.fill(self.depth[mid, start], maximum)[1]
             if limit:
                 groups.append((mid, maximum, limit, suppliers))
         return groups
@@ -152,7 +161,7 @@ class Exchange:
         for mid, maximum, limit, suppliers in self.bridges(start):
             if missing > limit:
                 continue
-            pay = fill(self.depth[mid, start], maximum, target=missing)
+            pay = self.fill(self.depth[mid, start], maximum, target=missing)
             gap = pay[0] - self.wallet.get(mid, 0)
             if gap <= 0:
                 continue
@@ -274,21 +283,21 @@ class Exchange:
         )
         upper = held + min(self.gold // self.fees[start], capacity)
         depth = self.depth[start, second]
-        max_cost, quantity = fill(depth, upper)
+        max_cost, quantity = self.fill(depth, upper)
         fee_units = self.gold // self.fees[second]
         if quantity > fee_units:
             self.stats["over_budget"] = True
         if not quantity or not fee_units:
             return
-        max_cost = min(max_cost, fill(depth, upper, 0, fee_units)[0])
+        max_cost = min(max_cost, self.fill(depth, upper, 0, fee_units)[0])
         prev = 0
         distinct_outputs = min(quantity, fee_units)
         for n in range(1, min(max_cost, distinct_outputs) + 1):
             # On a sub-unit first book, step by output quantity instead of inputs.
             if max_cost > distinct_outputs:
-                paid, _ = fill(depth, upper, 0, n)
+                paid, _ = self.fill(depth, upper, 0, n)
             else:
-                paid, _ = fill(depth, n)
+                paid, _ = self.fill(depth, n)
             if paid > prev:
                 prev = paid
                 yield paid
@@ -302,7 +311,7 @@ class Exchange:
                 target = stake - closing_credit
                 if not target:
                     break
-            out = fill(self.depth[x, y], money, used.get((x, y), 0), target)
+            out = self.fill(self.depth[x, y], money, used.get((x, y), 0), target)
             if not out[1] or (not i and out[0] != stake):
                 return []
             orders.append(self.order(x, y, out))
@@ -378,9 +387,8 @@ class Exchange:
             return others
         return [chosen, *others]
 
-    def search(self, paths, progress=lambda *_: None, *, selected=None):
-        """Keep both efficient and absolute-profit alternatives per directed order shape."""
-        best = {}
+    def candidates(self, paths, progress=lambda *_: None, *, selected=None):
+        """Yield sized, funded plans before reducing them to per-shape leaders."""
         if selected:
             paths = self._refresh_paths(paths, selected["route"])
         for i, path in enumerate(paths, 1):
@@ -414,16 +422,21 @@ class Exchange:
                         if not loop:
                             continue
                         result = self.evaluate(path, edges, q, funding, loop, gross)
-                        if not result:
-                            continue
-                        shape = (
-                            tuple(edges),
-                            len(funding),
-                            tuple((o["give"], o["take"]) for o in result["orders"]),
-                        )
-                        for key in ("efficiency", "profit_benchmark"):
-                            old = best.get((shape, key))
-                            if not old or (result[key], -result["gold_cost"]) > (old[key], -old["gold_cost"]):
-                                best[shape, key] = result
+                        if result:
+                            yield result
+
+    def search(self, paths, progress=lambda *_: None, *, selected=None):
+        """Keep both efficient and absolute-profit alternatives per directed order shape."""
+        best = {}
+        for result in self.candidates(paths, progress, selected=selected):
+            shape = (
+                tuple((e["have"], e["want"]) for e in result["path"]),
+                result["funding_orders"],
+                tuple((o["give"], o["take"]) for o in result["orders"]),
+            )
+            for key in ("efficiency", "profit_benchmark"):
+                old = best.get((shape, key))
+                if not old or (result[key], -result["gold_cost"]) > (old[key], -old["gold_cost"]):
+                    best[shape, key] = result
         unique = {id(loop): loop for loop in best.values()}
         return sorted(unique.values(), key=lambda d: (-d["efficiency"], len(d["orders"]), d["gold_cost"]))
