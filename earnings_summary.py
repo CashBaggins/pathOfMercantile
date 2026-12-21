@@ -171,6 +171,7 @@ def aggregate(result, sid):
         net=priced["session_ex"] if priced else None,
         repricing=total("revaluation_ex"),
         quantities=total("quantity_ex"),
+        unobserved=total("unobserved_ex"),
         newly_visible=total("opening_ex"),
         last_mark=marks[-1]["t"] if marks else None,
     )

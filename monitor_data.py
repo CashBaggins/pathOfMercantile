@@ -439,7 +439,8 @@ def attach_wallet(board, view, feed, start, end):
         cutoff = start if name == "Session" else m["PeriodStarts"][name]
         if value is not None and through and through >= cutoff:
             row.div = value * factor
-    events = partition_receipts(view.receipts, view.movements, start, end, m["rates"])
+    events = partition_receipts(view.receipts, view.movements, start, end, m["rates"],
+                                between=getattr(view, "between", {}))
     net = board.periods["Session"].div
     if net is not None and not math.isclose(
         net, math.fsum(e["div"] for e in events if e["div"] is not None), abs_tol=1e-8

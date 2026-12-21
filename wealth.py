@@ -4,9 +4,9 @@ import json
 import math
 import os
 import sqlite3
-from collections import deque
+from collections import Counter, deque
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -119,80 +119,47 @@ def _counts(row):
 
 
 class _Changes:
-    """Keep one quantity baseline per window and the last two different holdings."""
+    """Collect receipts once and value the same timed units as the session review."""
     def __init__(self, session, now=None):
         self.session = session
-        self.opening = self.previous = self.current = self.changed_at = None
+        self.current = None
         self.starts = period_starts(now or datetime.now())
-        self.bases = {}
         self.receipts = []
+        self.between = {}  # Signed quantities at first confirmation, never a balance edit.
 
     def observe(self, row):
         entry = inventory_value.receipt(row, self.current, _counts)
         if entry is None:
             return
         stamp, counts, _ = entry
-        if self.session:
-            _, start, end = self.session
-            if end is not None and stamp > end:
-                return
-            if stamp < start or self.opening is None:
-                self.opening = counts
+        if self.session and self.session[2] is not None and stamp > self.session[2]:
+            return
         self.receipts.append(entry)
-        # An event exactly at the cutoff belongs to this period, like a gold read.
-        # For windows older than the ledger, the first wallet is the baseline.
-        for name, start in self.starts.items():
-            if stamp < start or name not in self.bases:
-                self.bases[name] = counts
-        if counts != self.current:
-            self.previous, self.current = self.current, counts
-            self.changed_at = stamp if self.previous is not None else None
+        self.current = counts
 
     def totals(self, wallet, rates, moves=()):
-        # Price differences in quantities at one set of rates. Unchanged unpriced
-        # items cancel out. A changed unpriced item makes that comparison unknown.
         if self.current != {k: n for k, n in wallet.items() if n}:
             return {}
-        current = inventory_value.adjusted(self.current, moves)
-        discoveries = []
-        for t, _, audit in self.receipts[1:]:
-            if audit and audit.get("opening"):
-                matched = {k: sum(m["delta"] for m in moves
-                                  if m["confirmed"] == t and m["item"] == k)
-                           for k in audit["opening"]}
-                discoveries.append((t, inventory_value.opening_credit(audit, matched)))
+        events = inventory_value.performance(self.receipts, moves, self.between)
+        stamp = max((m["t"] for m in events), default=None)
 
-        def change(base, cutoff):
-            if base is None or EX not in rates:
+        def change(cutoff):
+            if cutoff is None or EX not in rates:
                 return None
-            diff = {k: current.get(k, 0) - base.get(k, 0) for k in current.keys() | base.keys()}
-            for t, opening in discoveries:
-                if cutoff is not None and t >= cutoff:
-                    for k, n in opening.items():
-                        diff[k] = diff.get(k, 0) - n
+            diff = Counter()
+            for m in events:
+                if m["t"] >= cutoff:
+                    diff[m["item"]] += m["delta"]
+            # Unchanged unpriced quantities cancel before valuation.
             if any(n and k not in rates for k, n in diff.items()):
                 return None
             return math.fsum(n * rates[k] for k, n in diff.items() if n) / rates[EX]
-        pending = [m for m in moves if m["confirmed"] is None]
-        stamp, previous = self.changed_at, self.previous
-        if pending:
-            stamp = pending[-1]["t"]
-            previous = inventory_value.adjusted(self.current, pending, stamp)
-        elif previous is not None and stamp is not None:
-            matched = [m for m in moves if m["confirmed"] == stamp]
-            if matched:
-                # Only the residual is new at sync. A pure deposit keeps its sighting time.
-                previous = inventory_value.adjusted(previous, matched, stamp)
-                if previous == current:
-                    stamp = max(m["t"] for m in matched)
-                    previous = inventory_value.adjusted(self.previous, matched, stamp)
-        return dict(SessionID=self.session[0] if self.session else None,
-                    SessionStart=self.session[1] if self.session else None,
-                    SessionEx=change(self.opening, self.session[1] if self.session else None),
-                    ChangeEx=change(previous, stamp),
-                    ChangedAt=stamp, PeriodStarts=self.starts,
-                    PeriodEx={name: change(inventory_value.adjusted(base, moves, self.starts[name]), self.starts[name])
-                              for name, base in self.bases.items()})
+
+        start = self.session[1] if self.session else None
+        return dict(SessionID=self.session[0] if self.session else None, SessionStart=start,
+                    SessionEx=change(start), ChangeEx=change(stamp), ChangedAt=stamp,
+                    PeriodStarts=self.starts, PeriodEx={k: change(v) for k, v in self.starts.items()})
+
 
 
 def recent(folder, *, changes=None):
@@ -370,6 +337,7 @@ class WalletReport:
     history: tuple[HistoryEntry, ...]
     receipts: tuple = ()
     movements: tuple = ()
+    between: dict = field(default_factory=dict)
 
     def sources(self):
         """Partition the total exactly once. Divine is the unit before the first scan."""
@@ -402,6 +370,7 @@ def report(folder, *, db=None, now=None):
     reference, stamp = latest_reference(folder, now.astimezone(timezone.utc))
     rates = market.rates if market else {}
     moves = []
+    timing_available = True
     if changes.current == {k: n for k, n in wallet.items() if n}:
         if db is not None:
             moves = inventory_value.recent_in_snapshot(db, changes)
@@ -409,13 +378,16 @@ def report(folder, *, db=None, now=None):
             try:
                 moves = inventory_value.recent(folder, changes)
             except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, OSError):
-                pass  # Keep the confirmed wallet if the recorder is unavailable.
+                # An unavailable recorder cannot establish which changes cross
+                # session boundaries. Keep wealth visible and withhold performance.
+                timing_available = False
     projected = inventory_value.adjusted(wallet, moves)
     mark = value_wallet(projected or {DIV: 0}, reference, rates)
     if any(m["confirmed"] is None for m in moves):
         mark["BagEstimate"] = True
         mark["Projected"] = projected
-    mark.update(changes.totals(wallet, mark["rates"], moves))
+    if timing_available:
+        mark.update(changes.totals(wallet, mark["rates"], moves))
     entries = []
     for row in reversed(history):
         event = row.get("Event") or "Edit"
@@ -431,7 +403,7 @@ def report(folder, *, db=None, now=None):
             float(row["TotalEx"]) if row.get("TotalEx") else None,
             repriced["TotalDiv"], repriced["TotalEx"], row.get("Priced") != row.get("Held"), bool(repriced["missing"])))
     return WalletReport(wallet, saved, mark, market, stamp, gold, observed, tuple(entries),
-                        tuple(changes.receipts), tuple(moves))
+                        tuple(changes.receipts), tuple(moves), changes.between)
 
 
 def display_lines(folder, *, details=False):

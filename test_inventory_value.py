@@ -133,6 +133,10 @@ class Projections(unittest.TestCase):
         c.observe(dict(Event="Reference", Timestamp=stamp(50), **{E: 10}))
         states = [state(2198, 0), state(2199, 2), state(2200, 3)]
         with sqlite3.connect(":memory:") as db:
+            # Establish unchanged holdings before the pickups. Only then is
+            # the extra unit at 3500 known to belong to this session.
+            db.execute("CREATE TABLE currency_checks(first_utc,bag)")
+            db.execute("INSERT INTO currency_checks VALUES (?, '{}')", (stamp(150),))
             for synced in (False, True):
                 wallet = {E: 14 if synced else 10}
                 if synced:

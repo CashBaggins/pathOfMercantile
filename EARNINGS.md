@@ -40,6 +40,12 @@ For each fully recognized closed stream, `predictions/<digest>.json` freezes pre
 
 ## Cash attribution and historical reports
 
+The [session wallet rules](ASCAN.md#wallet-estimate) also govern historical performance. Session review exposes signed `between_sessions` quantities by confirmation time separately from `earnings`. These are changes of unknown timing. They provide no evidence of a specific purchase, sale, area or date.
+
+At each valuation, session quantities, unobserved differences, newly visible stock and repricing reconcile to the change in wealth. Historical session net values cumulative confirmed performance at that row's prices. A provisional live pickup can enter the historical valuation only after confirmation. It retains its original sighting time in the session breakdown.
+
+Merchant reconciliation still compares the full observed interval after the existing new-stock adjustment, including intervals crossing session start. The optional signed `unobserved` amount explains the portion excluded from performance. Never subtract it again from the wallet interval, add it as a transaction or edit the recorded balances.
+
 The gold statement starts from the session review's signed components. The history reader keeps the stable wallet ID beside the reading sequence. An accepted transaction can name a component when the wallet, session, reading ID, time interval and signed amount agree. Supply `wallet_id` when a transaction ID differs from the gold reading ID. Use `confidence="inferred"` for an estimated purpose. Amount-only matches never promote an unknown category. A reviewed split retains both its receipts and its expenses even if another source describes the net.
 
 Each transaction should have one ID and all its currency legs. A separate fee can reference its purchase ID in `fee_for`. Stock displays that fee alongside the original cost when the fee matches a gold debit and the purchase has no gold leg. The association creates no new payment. Equal charges with distinct wallet IDs remain separate. Equivalent claims on the same gold reading count once. Conflicting claims are held. For currency-only events keep the same occurrence ID across sources and reuse evidence references to flag duplicate claims. No grouping by similar amount or proximity.

@@ -18,10 +18,12 @@ def receipt(row, current, unpack):
     wallet = unpack(row)
     if kind == "Reference" and wallet == current:
         return None
-    audit = None
+    # A legacy Inventory row can establish quantities without a usable bag split.
+    # Keep it distinct from an intentional manual edit.
+    audit = {} if kind == "Inventory" else None
     if kind == "Inventory" and row.get("BalanceRead"):
         try:
-            audit = json.loads(row["BalanceRead"])
+            audit = json.loads(row["BalanceRead"]) or {}
         except ValueError:
             pass  # A damaged audit still resets the bag baseline.
     return datetime.fromisoformat(row["Timestamp"]).timestamp(), wallet, audit
@@ -98,7 +100,51 @@ def opening_credit(audit, matched):
             for k, n in counts(audit["opening"]).items()}
 
 
-def settled(movements, before, after, stamp):
+def covered(names, scope):
+    """Which balances could this check establish, including unchanged zeroes?"""
+    if not scope:
+        return names
+    names = names.difference(*(scope.get(k, ()) for k in ("held", "overlap", "manual", "deferred")))
+    if scope["panel"] != "currency":
+        return names.intersection(scope["confirmed"])
+    if "paired_items" in scope and names:
+        from stash_coverage import dedicated_page
+        paired_items = set(scope["paired_items"])
+        return {n for n in names if n in paired_items or not dedicated_page(n)}
+    return names
+
+
+def first_checks(initial, events, audits):
+    """Each name needs its own session baseline. A price mark cannot supply one."""
+    if initial is None:
+        return {}  # The first recorded wallet is already the opening balance.
+    remaining = set(initial)
+    for _, wallet, bag, _ in events:
+        remaining.update(wallet or {})
+        remaining.update(bag or {})
+    first = {}
+    prior = initial
+    for t, wallet, _, scope in events:
+        if wallet is not None and t not in audits:
+            # Explicit edits already enter performance at their own time. Don't
+            # rebase untouched currencies when only one balance was edited.
+            remaining.difference_update(k for k in prior.keys() | wallet.keys()
+                                        if prior.get(k, 0) != wallet.get(k, 0))
+        else:
+            names = covered(remaining, scope)
+            if scope and t in audits:
+                names = names.intersection(audits[t].get("stash", {}))
+            if names:
+                first[t] = set(names)
+                remaining.difference_update(names)
+        if wallet is not None:
+            prior = wallet
+        if not remaining:
+            break
+    return first
+
+
+def settled(movements, before, after, stamp, first=(), bag=None):
     """Move supported units to first sight. Leave the unexplained remainder at sync."""
     by_item = defaultdict(list)
     for m in movements:
@@ -106,13 +152,19 @@ def settled(movements, before, after, stamp):
     for item, group in by_item.items():
         actual = after.get(item, 0) - before.get(item, 0)
         total = sum(m["delta"] for m in group)
-        # No guessing which observation survived a reversal or a partial mismatch.
-        if actual and (
+        # A previous session's total cannot contradict a change between two
+        # comparable bag reads today. Earlier spending can mask a pickup.
+        # Reject impossible opening stock and unsupported reversals.
+        observed = (item in first and after.get(item, 0) >= total
+                    and all(m["delta"] * total > 0 for m in group)
+                    and (actual or (total > 0 and (bag or {}).get(item, 0) >= total)))
+        supported = actual and (
             total == actual
             or (
                 abs(total) < abs(actual) and all(m["delta"] * actual > 0 for m in group)
             )
-        ):
+        )
+        if observed or supported:
             for m in group:
                 yield dict(m, confirmed=stamp)
 
@@ -134,7 +186,7 @@ def add_context(s, trace):
     return s
 
 
-def replay(states, initial, events, *, live):
+def replay(states, initial, events, *, live, first=None):
     """Walk a single session. A panel or recording gap breaks the bag comparison."""
     wallet = initial
     previous = zone = None
@@ -153,21 +205,11 @@ def replay(states, initial, events, *, live):
                 updated = wallet
             keep = []
             if wallet is not None and updated is not None and bag is not None:
-                if scope:
-                    # A dedicated tab confirms its own items only. Do not lose
-                    # an unrelated pickup awaiting its own paired check.
-                    if scope["panel"] == "currency":
-                        deferred = set(scope["deferred"])
-                        if "paired_items" in scope and moves:
-                            from stash_coverage import dedicated_page
-                            confirmed = set(scope["paired_items"])
-                            deferred.update(m["item"] for m in moves
-                                            if m["item"] not in confirmed and dedicated_page(m["item"]))
-                    else:
-                        deferred = {m["item"] for m in moves} - set(scope["confirmed"])
-                    keep = [m for m in moves if m["item"] in deferred]
-                    moves = [m for m in moves if m["item"] not in deferred]
-                yield from settled(moves, wallet, updated, stamp)
+                if scope and moves:
+                    confirmed = covered({m["item"] for m in moves}, scope)
+                    keep = [m for m in moves if m["item"] not in confirmed]
+                    moves = [m for m in moves if m["item"] in confirmed]
+                yield from settled(moves, wallet, updated, stamp, (first or {}).get(stamp, ()), bag)
             moves = keep
             pending.clear()
             for m in moves:
@@ -246,9 +288,42 @@ def replay(states, initial, events, *, live):
         yield from moves
 
 
-def for_session(db, receipts, states, start, end, live):
+def matched_units(moves):
+    by_time = defaultdict(Counter)
+    for m in moves:
+        by_time[m["confirmed"]][m["item"]] += m["delta"]
+    return by_time
+
+
+def residual(before, after, audit, matched, names):
+    """Units left after first sightings and previously unseen stored stock."""
+    opening = opening_credit(audit, matched)
+    for name in sorted(names):
+        n = after.get(name, 0) - before.get(name, 0) - matched[name] - opening.get(name, 0)
+        if n:
+            yield name, n
+
+
+def for_session(db, receipts, states, start, end, live, *, between=None):
+    """Reconcile each first check in units. Never invent a transaction time in a gap."""
     initial, events = anchors(db, receipts, start, end, states)
-    return list(replay(states, initial, events, live=live))
+    audits = {t: a for t, _, a in receipts if a is not None and start <= t <= end}
+    first = first_checks(initial, events, audits)
+    # Even with no older ledger, two comparable bag observations can establish
+    # an increase before the very first paired inventory row.
+    base = {} if initial is None and events and events[0][2] is not None else initial
+    moves = list(replay(states, base, events, live=live, first=first))
+    if between is not None and first:
+        matched = matched_units(moves)
+        previous = initial
+        for t, wallet, _, _ in events:
+            current = previous if wallet is None else wallet
+            if t in first:
+                gap = dict(residual(previous, current, audits.get(t), matched[t], first[t]))
+                if gap:
+                    between[t] = gap
+            previous = current
+    return moves
 
 
 def recent(folder, changes):
@@ -267,15 +342,20 @@ def recent_in_snapshot(db, changes):
     if not changes.session or not changes.receipts:
         return []
     columns = {r[1] for r in db.execute("PRAGMA table_info(gold_states)")}
-    if "bag" not in columns:
-        return []
     trace = "trace" if "trace" in columns else "NULL"
-    moves = []
-    sessions = db.execute(
-        """SELECT * FROM gold_sessions WHERE seen>=? OR id=? ORDER BY start""",
-        (changes.starts["7 days"], changes.session[0]),
-    )
-    for row in sessions:
+    moves, between = [], {}
+    # League performance also excludes older gaps. For older sessions only
+    # replay through the last balance receipt, never the rest of that session.
+    for row in db.execute("SELECT * FROM gold_sessions ORDER BY start"):
+        live = row["ended"] is None and row["id"] == changes.session[0]
+        seen = row["seen"] if "seen" in row.keys() else row["ended"]
+        end = max(seen or row["start"], changes.receipts[-1][0]) if live else seen
+        if end is None:
+            continue
+        if end < changes.starts["7 days"] and row["id"] != changes.session[0]:
+            end = max((t for t, _, _ in changes.receipts if row["start"] <= t <= end), default=None)
+            if end is None:
+                continue
         # Preserve boundaries and panel evidence without decoding screenshots.
         states = list(
             map(
@@ -283,17 +363,29 @@ def recent_in_snapshot(db, changes):
                 db.execute(
                     f"""
             SELECT start AS a, stop AS b, focus, wallet_state AS wallet, area AS code,
-                   scene, panel, bag, {trace} AS trace FROM gold_states WHERE session=? ORDER BY start""",
-                    (row["id"],),
+                   scene, panel, bag, {trace} AS trace FROM gold_states WHERE session=? AND start<=? ORDER BY start""",
+                    (row["id"], end),
                 ),
             )
-        )
-        if any(s["bag"] for s in states):
-            live = row["ended"] is None and row["id"] == changes.session[0]
-            end = max(row["seen"], changes.receipts[-1][0]) if live else row["seen"]
-            moves.extend(
-                for_session(db, changes.receipts, states, row["start"], end, live)
-            )
+        ) if "bag" in columns else []
+        moves.extend(for_session(db, changes.receipts, states, row["start"], end, live, between=between))
+    changes.between = between
+    return moves
+
+
+def performance(receipts, movements, between, *, start=-float("inf"), end=float("inf")):
+    """One signed flow per observation plus only the in-session residual at sync."""
+    moves = [dict(m) for m in movements if start <= m["t"] <= end
+             and (m["confirmed"] is None or m["confirmed"] <= end)]
+    matched = matched_units(moves)
+    previous = None
+    for t, wallet, audit in receipts:
+        if start <= t <= end and previous is not None:
+            names = (previous.keys() | wallet.keys()) - between.get(t, {}).keys()
+            for name, n in residual(previous, wallet, audit, matched[t], names):
+                moves.append(dict(t=t, item=name, delta=n, seen="Wallet check" if audit is not None else "Edit",
+                                  area=None, scene=None, confirmed=t))
+        previous = wallet
     return moves
 
 

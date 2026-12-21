@@ -26,15 +26,17 @@ def value(counts, rates):
     return math.fsum(n * rates[a] / rates[wealth.EX] for a, n in counts.items() if n)
 
 
-def bridge(before, current, old_rates, rates, opening):
-    """At end marks, isolate changed quantities and newly covered stock from repricing."""
+def bridge(before, current, old_rates, rates, opening, between=None):
+    """Reconcile performance, unobserved units, new coverage and repricing to wealth."""
     delta = Counter(current)
     delta.subtract(before)
     delta.subtract(opening)
+    delta.subtract(between or {})
     old = value(before, old_rates)
     repriced = value(before, rates)
     return dict(
         quantity_ex=value(delta, rates),
+        unobserved_ex=value(between or {}, rates),
         opening_ex=value(opening, rates),
         revaluation_ex=None if old is None or repriced is None else repriced - old,
         balance_ex=value(current, rates),
@@ -48,12 +50,18 @@ def timeline(folder, history, session, review):
     marks, receipts = [], []
     before, previous_rates = None, None
     evidence = defaultdict(Counter)
+    confirmed = defaultdict(Counter)
+    performance = Counter()
+    gaps = iter(review.get("between_sessions", ()))
+    gap = next(gaps, None)
     for move in review["earnings"]:
-        if move["confirmed"] is not None and move["seen"] not in {
-            "Wallet check",
-            "Edit",
-        }:
+        if move["confirmed"] is None:
+            continue
+        confirmed[move["confirmed"]][move["item"]] += move["delta"]
+        if move["seen"] not in {"Wallet check", "Edit"}:
             evidence[move["confirmed"]][move["item"]] += move["delta"]
+    confirmations = iter(sorted(confirmed))
+    due = next(confirmations, None)
     records = [r for r in history if sr.epoch(r["Timestamp"]) <= end]
     baseline = max(
         (j for j, r in enumerate(records) if sr.epoch(r["Timestamp"]) < start),
@@ -77,20 +85,29 @@ def timeline(folder, history, session, review):
         except sr.BAD_DATA:
             rates = {}
         if t >= start:
-            totals = state.totals(current, rates)
+            unobserved = Counter()
+            while gap and gap["t"] <= t:
+                unobserved.update(gap["items"])
+                gap = next(gaps, None)
+            # Use the review's timed movements, but don't show a confirmation
+            # in a historical valuation before the evidence became available.
+            while due is not None and due <= t:
+                performance.update(confirmed[due])
+                due = next(confirmations, None)
+            priced = wealth.EX in rates and review.get("timing_available", True)
             mark = dict(
                 t=t,
                 session=session["id"],
                 scan=row["ScanID"],
                 reference=row["ReferenceUTC"],
                 event=row["Event"],
-                session_ex=totals.get("SessionEx"),
+                session_ex=value(performance, rates) if priced else None,
                 recorded_ex=float(row["TotalEx"]) if row["TotalEx"] else None,
                 complete=bool(rates),
                 rates=rates,
             )
             if before is not None:
-                mark.update(bridge(before, current, previous_rates, rates, opening))
+                mark.update(bridge(before, current, previous_rates, rates, opening, unobserved))
             marks.append(mark)
         before, previous_rates = current, rates
     return marks, receipts
@@ -217,6 +234,9 @@ def collect(folder, account, league, events, *, selected=None, measurement=None)
                     known.update((audit or {}).get("stash", {}))
                 wanted = known & assets
             intervals = list(wallet_intervals(context, session, receipts, wanted))
+            # Keep the complete interval for cross-session merchant matching.
+            # This breakdown describes performance, not the cause of a transaction.
+            gaps = {g["t"]: g["items"] for g in review.get("between_sessions", ())}
             seen = defaultdict(list)
             for m in review["earnings"]:
                 if m.get("confirmed") and m.get("seen") not in ("Wallet check", "Edit"):
@@ -224,6 +244,8 @@ def collect(folder, account, league, events, *, selected=None, measurement=None)
                         dict(t=m["t"], place=m["seen"], delta=m["delta"])
                     )
             for obs in intervals:
+                if n := gaps.get(obs["t"], {}).get(obs["asset"]):
+                    obs["unobserved"] = n
                 if hints := seen.get((obs["t"], obs["asset"])):
                     obs["sightings"] = hints
             observations.extend(intervals)

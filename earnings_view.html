@@ -251,7 +251,8 @@ function statement(session){
     note(work,'Inferred · '+(e.category||e.item)+' · '+amounts(e.flows)+' · '+(e.reviewed||'See Transactions for evidence.'));
  }
  const lower=el(work,'div',null,'pair'), wealth=section(lower,'Wealth at recorded prices'), evidence=section(lower,'Evidence coverage');
- line(wealth,'Quantity changes · Ex',fmt(s.quantities,2));
+ line(wealth,'Session quantities · Ex',fmt(s.quantities,2));
+ line(wealth,'Unobserved at opening · Ex',fmt(s.unobserved,2));
  line(wealth,'Opening stock added · Ex',fmt(s.newly_visible,2));
  line(wealth,'Repricing · Ex',fmt(s.repricing,2));
  line(wealth,'Session net at last prices · Ex',fmt(s.net,2),true);
@@ -377,6 +378,7 @@ function draw(){
  }
  const row=table(['Time','Balance','Opening stock','Change','Expected','Residual','Residual Ex']);
  const list=wallet.filter(r=>r.asset===asset);
+ for(const x of list.filter(x=>x.unobserved))note(work,clock(x.t)+' · '+fmt(x.unobserved)+' unobserved at opening. Included in the wallet change and excluded from session net.');
  if(asset==='Gold')note(work,'Gold statement unavailable. Only explicit ledger entries can be compared.');
  if(!list.length)note(work,'No measured movement in this asset is available for comparison.');
  for(let x of list)row([clock(x.t),fmt(x.balance),fmt(x.opening),fmt(x.delta),fmt(x.expected),fmt(x.residual),fmt(x.residual_ex,2)]);
@@ -386,9 +388,9 @@ function draw(){
  }
  }else if(page==='Valuation'){
  el(work,'h2','What changed the value?');
- el(work,'p','All values in Ex. Each interval uses its ending prices for the quantity change. Repricing applies to prior holdings. Session net values the cumulative change at each row’s prices.');
- const row=table(['Time','Event','Quantity','Opening stock','Repricing','Balance','Session net'],[1]);
- for(let m of marks)row([clock(m.t),m.event,...['quantity_ex','opening_ex','revaluation_ex','balance_ex','session_ex'].map(k=>fmt(m[k],2))])
+ el(work,'p','All values in Ex at each row’s prices. Session net excludes repricing, newly covered stock and changes with no evidence since tracking began. Unobserved amounts appear when first confirmed.');
+ const row=table(['Time','Event','Session units','Unobserved','Opening stock','Repricing','Balance','Session net'],[1]);
+ for(let m of marks)row([clock(m.t),m.event,...['quantity_ex','unobserved_ex','opening_ex','revaluation_ex','balance_ex','session_ex'].map(k=>fmt(m[k],2))])
  }else{
  el(work,'h2','Inventory activity');
  el(work,'p','Counts cover recorded events only. Net listed shows the implied change in listings. Costs include explicitly linked purchase fees in the original currency.');

@@ -557,30 +557,17 @@ def link_bag_changes(markers, movements):
                 m.setdefault("bag_seen", []).append(candidates[0])
 
 
-def earning_times(db, receipts, states, start, end, live, prices):
+def earning_times(db, receipts, states, start, end, live, prices, *, between=None):
     """Partition each receipt into earlier observations and a residual at confirmation."""
-    moves = inventory_value.for_session(db, receipts, states, start, end, live)
-    return partition_receipts(receipts, moves, start, end, prices)
+    if between is None:
+        between = {}
+    moves = inventory_value.for_session(db, receipts, states, start, end, live, between=between)
+    return partition_receipts(receipts, moves, start, end, prices, between=between)
 
 
-def partition_receipts(receipts, movements, start, end, prices):
+def partition_receipts(receipts, movements, start, end, prices, *, between=None):
     """Use the same sightings in the live breakdown and the final review."""
-    moves = [dict(m) for m in movements if start <= m["t"] <= end
-             and (m["confirmed"] is None or m["confirmed"] <= end)]
-    matched = Counter()
-    for m in moves:
-        matched[m["confirmed"], m["item"]] += m["delta"]
-    previous = None
-    for t, wallet, audit in receipts:
-        if start <= t <= end and previous is not None:
-            opening = inventory_value.opening_credit(
-                audit, {k: matched[t, k] for k in (audit or {}).get("opening", {})})
-            for name in sorted(previous.keys() | wallet.keys()):
-                n = wallet.get(name, 0) - previous.get(name, 0) - matched[t, name] - opening.get(name, 0)
-                if n:
-                    moves.append(dict(t=t, item=name, delta=n, seen="Wallet check" if audit else "Edit",
-                                      area=None, scene=None, confirmed=t))
-        previous = wallet
+    moves = inventory_value.performance(receipts, movements, between or {}, start=start, end=end)
     for m in moves:
         m["div"] = m["delta"] * prices[m["item"]] if m["item"] in prices else None
     return sorted(moves, key=lambda m: m["t"])
@@ -618,6 +605,8 @@ def review(db, folder, session_id=None):
         evidence = []
         warnings.append("Invalid recording annotations. No sightings linked.")
     earnings = []
+    between = {}
+    timing_available = False
     receipts, prices = [], {}
     try:
         markers = currency(folder, start, end, warnings, states, evidence,
@@ -629,7 +618,9 @@ def review(db, folder, session_id=None):
         )
     else:
         try:
-            earnings = earning_times(db, receipts, states, start, end, s["ended"] is None, prices)
+            earnings = earning_times(db, receipts, states, start, end, s["ended"] is None,
+                                     prices, between=between)
+            timing_available = True
         except BAD_DATA:
             warnings.append("Inventory timing unavailable. Confirmed wallet entries are unchanged.")
     if len(evidence) != sum(len(m.get("links", [])) for m in markers):
@@ -695,6 +686,8 @@ def review(db, folder, session_id=None):
         changes=changes,
         currency=markers,
         earnings=earnings,
+        timing_available=timing_available,
+        between_sessions=[dict(t=t, items=items) for t, items in between.items()],
         bag=movements,
         checks=checks,
         warnings=warnings,

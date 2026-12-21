@@ -159,6 +159,9 @@ class WealthTests(unittest.TestCase):
             db.execute("CREATE TABLE wallet(balance,observed_utc)")
             db.execute("CREATE TABLE gold_sessions(id,start,ended)")
             db.execute("INSERT INTO gold_sessions VALUES ('session1',?,NULL)", (start.timestamp(),))
+            # An unchanged check starts measurement before the two increases.
+            db.execute("CREATE TABLE currency_checks(first_utc,bag)")
+            db.execute("INSERT INTO currency_checks VALUES (?, '{}')", (start.isoformat(),))
         db.close()
         wealth.record(self.root, self.wallet, "Reference", when=start.replace(hour=18))
         moved = dict(self.wallet, **{E:9})

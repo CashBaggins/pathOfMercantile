@@ -1056,7 +1056,7 @@
           })),
         },
         Timing: {
-          hint: "A clear bag change counts at first sight. Only uninterrupted observations within one area receive area credit. Unmatched amounts stay at confirmation. Div uses closing prices where available.",
+          hint: "Clear bag changes count at first sight. Unobserved opening differences appear under Currency and stay out of earnings. Later unmatched amounts count at confirmation. Div uses closing prices where available.",
           headers: ["Counted", "Area credited", "First seen in", "Quantity", "Closing Div", "Confirmed"],
           list: D.earnings.map((m) => ({
             t: m.t,
@@ -1067,7 +1067,7 @@
           })),
         },
         Currency: {
-          hint: "Recorded Div uses prices at the time. Closing Div uses a single set of rates. Currency timing shows the earlier inventory observations credited to each period.",
+          hint: "Recorded Div uses prices at the time. Closing Div uses a single set of rates. Unobserved changes affect wealth only. Their timestamps show when they were discovered.",
           headers: ["Logged", "Event", "Recorded Div", "Closing Div", "Quantities", "Observation window"],
           list: D.currency
             .map((m, i) => {
@@ -1075,6 +1075,11 @@
               const links = m.links || [],
                 details = [];
               const prev = D.currency[i - 1];
+              for (const gap of D.between_sessions || []) {
+                if (gap.t <= m.t && (!prev || gap.t > prev.t))
+                  details.push("Unobserved at opening · " + Object.entries(gap.items)
+                    .map(([name, n]) => signed(n) + " " + name).join(", "));
+              }
               if (m.recorded != null && prev?.recorded != null && !m.partial && !prev.partial) {
                 const diff = m.recorded - prev.recorded;
                 details.push("Recorded change " + (diff > 0 ? "+" : "") + div(diff) + " Div");
