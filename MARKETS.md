@@ -30,6 +30,25 @@ Qualitative uses are dated hypotheses. Examples include [Battle](https://poe2db.
 
 ### Measuring discovery
 
+Two optional research commands print JSON to the console. Both leave the saved search, watch list, live scanner and ledger alone. Keep exported results private.
+
+~~~powershell
+python .\market_validation.py --rotate "Vaal Orb"
+python .\market_validation.py --audit
+~~~
+
+**Rotate a material.** Choose a supported currency outside Divine, Exalted and Chaos as a control. Keep the six books among those four currencies. Compare adding one material against Divine and Exalted. Each supported alternative has an editable eight-book draft, estimated additional seconds and the cost of including its Chaos book too. The player decides what to keep and when to scan. Use the existing editor for other crosses, pins or substitutions.
+
+The comparison requires a current hourly board. It lists single-identity materials with a qualifying Divine/Exalted signal record, including rows with zero persistence. Unsupported rows stay visible without drafts. Use the independent selector audit for other anchor combinations and inactive items. Fewer recent observations come first for exploration, then more sized examples, more common hours, higher weaker-market flow and name. Recent evidence covers at most four accepted desk results. An empty observation list means untested in that window. Unit marks and sized examples do not establish available capital, gold, a live price or profit.
+
+**Audit decision history.** This view includes manual plans and pending or incomplete decisions, even outside the prospective forecast cohort below. It checks accepted captures and retains candidates, missing draft books, exact skip evidence and matching journal statuses. A draft preceding a scan does not establish that it caused the choice. No journal match leaves execution unknown. Plans without saved previews cannot be tested at their original quantities. A uniquely selected preview from the immediately preceding discovery in the same desk session can be compared to the refresh using unchanged quantities in `original_at_refresh`. Inspect revised orders separately. A profitable revised route can have different terms on every leg.
+
+The [quote check](market_reliability.py) reports each book's age at the saved result timestamp. Add the observed interval to posting separately. Levels are normalized to take units per give unit. `qualifying_shown` brackets displayed stock in take units at the requested limit, allowing half a display tick on the larger ratio before inversion. `cheaper_shown` counts strictly better competing supply in give units. `sweep` reuses the portfolio fill model. `sweep_without_best` removes every tie at the best price. These are independent leg diagnostics. Repeated uses of one direction remain unknown. The execution engine owns whole-route feasibility, shared depth and funding.
+
+`inspect_first` contains zero-based leg indices. It prioritizes missing evidence, short sweeps, dependence on prices below the requested limit, then reliance on the best level. Within each group the smallest stock cushion and oldest observation come first. Treat this as a hypothesis for manual review. It provides neither a probability of filling nor an expiry time. Preserve the focused refresh and all required comparisons.
+
+For prospective comparisons retain the considered alternatives, their observation coverage and the reason for selection, including overrides. Measure discoveries per additional capture second, unchanged terms versus revised surplus, and actual attempts separately. Use [execution evidence](EXECUTION_EVIDENCE.md) for matching delay, unresolved bounds, terminal status, pickup lag, replacements, credits and settlement. A completed listing may return unsold input. Count each actual conversion once. Keep collection delay out of liquidity estimates and classify missing follow-up separately from a measured zero.
+
 [Prospective validation](market_validation.py) uses the last intact same-league recommendation generated before the next plan and its first capture, within two hours of the data boundary. It only scores portfolio-policy discoveries with saved inputs. It separately replays the captured markets, controls and each fully observed suggestion with just that subset's funding books. It uses the saved wallet, exclusions, outstanding commitments, fees and gold. Missing books stay unobserved. A measured zero is a distinct result.
 
 Use **--json** for modeled opportunity counts, stake and funding orders, best Divine surplus and efficiency, incremental value per estimated second and linked refresh and trade-journal outcomes. The engine timestamp measures arrival at analysis. Plan-to-result time also includes sizing and depends on original filesystem timestamps. Disregard that duration on restored copies. A surviving refresh still requires execution evidence. Search bounds and different funding options can change the winner. These conditional comparisons cannot establish the value of never-scanned markets. Deliberately rotate controls and exploration before making claims about performance.
