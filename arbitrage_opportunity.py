@@ -258,8 +258,40 @@ def find_candidate_paths_with_bellman_ford(graph, currencies, start_node):
                     seen_cycles.add(cycle_key)
     return negative_cycles
 
-def candidate_paths(graph, currencies, *, portfolio_scan=False):
-    """Try every simple triangle and four-leg route for the small scan presets."""
+SEARCH_VERSION = 2
+
+
+def _short_paths(graph, currencies):
+    """Walk actual neighbors only. Each starting balance needs its own rotation."""
+    neighbors = {x: sorted(graph.get(x, {})) for x in currencies}
+    paths = []
+
+    def walk(nodes, steps):
+        x, start = nodes[-1], nodes[0]
+        if len(nodes) >= 3 and start in graph.get(x, {}):
+            cycle = steps + [graph[x][start]]
+            if math.fsum(edge["weight"] for edge in cycle) < -1e-12:
+                paths.append(cycle)
+        if len(nodes) < 4:
+            for y in neighbors[x]:
+                if y in neighbors and y not in nodes:
+                    walk(nodes + [y], steps + [graph[x][y]])
+
+    for x in sorted(neighbors):
+        walk([x], [])
+    return sorted(paths, key=len)
+
+
+def candidate_paths(graph, currencies, *, portfolio_scan=False, search_version=SEARCH_VERSION):
+    """Complete short-cycle coverage plus bounded longer cycles on large desk scans."""
+    if portfolio_scan and search_version == SEARCH_VERSION:
+        paths = _short_paths(graph, currencies)
+        if len(currencies) > 6:
+            paths.extend(p for p in _bounded_paths(graph, currencies)
+                         if len(p) > 4 and math.fsum(e["weight"] for e in p) < -1e-12)
+        return paths
+
+    # Preserve the search boundary in earlier saved replays.
     if len(currencies) <= (6 if portfolio_scan else 5):
         paths = []
         for length in range(3, min(len(currencies), 4) + 1):
@@ -269,7 +301,10 @@ def candidate_paths(graph, currencies, *, portfolio_scan=False):
                     paths.append(edges)
         return paths
 
-    # Keep the bounded finder for larger custom lists.
+    return _bounded_paths(graph, currencies)
+
+
+def _bounded_paths(graph, currencies):
     source = "SUPER_SOURCE_NODE"
     augmented = collections.defaultdict(dict, graph)
     for node in currencies:
@@ -569,7 +604,14 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
         winner, plan = scan_planner.decision(request, [])
         plan.update(sales=sales, source=request["source"], target=request["target"])
     else:
-        winner, plan = scan_planner.decision(request, market.search(paths, progress))
+        current = inputs.get("search_version", SEARCH_VERSION) == SEARCH_VERSION
+        selected = request.get("selected") if current and request["mode"] == "refresh" else None
+        if selected:
+            for x, y in scan_planner.dependencies(selected):
+                if (x, y) not in market.depth or (y, x) not in market.depth:
+                    raise ValueError(f"Missing refresh depth for {x} / {y}")
+        ranked = market.search(paths, progress, selected=selected)
+        winner, plan = scan_planner.decision(request, ranked, compare_sales=current)
     return dict(policy=request["policy"], best_loop=winner, profitable=bool(winner),
                 plan=plan, rates=rates, search=market.stats, gold_cap=market.gold,
                 gold_read=inputs["gold"], over_budget=market.stats["over_budget"],
@@ -582,7 +624,7 @@ class BalanceChanged(ValueError):
 
 
 def live_portfolio(scan_id, state, checklist, league, oldest, request, books, paths, rates, fees,
-                   wallet, ts):
+                   wallet, scan_timestamp):
     base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
     last_update = 0
 
@@ -606,6 +648,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     if not wallet or any(type(n) is not int or n < 0 for n in wallet.values()):
         raise ValueError("Check wallet quantities before sizing")
     inputs = dict(wallet=wallet, gold=gold, pending=pending, held=held, request=request,
+                  search_version=SEARCH_VERSION,
                   fees={k: fees.get(k) for k in rates})
     protocol.write(base.with_suffix(".input.json"), inputs)
     result = portfolio_result(books, rates, fees, paths, inputs, report)
@@ -617,9 +660,12 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     if (wallet != read_json(MY_CURRENCY_FILE) or pending != outstanding or held != recheck or
             any(gold[k] != latest[k] for k in ("session", "balance"))):
         raise BalanceChanged("Balances changed during sizing.")
-    result.update(scan_id=scan_id, timestamp=ts, session=SETTINGS.session,
+    # Only the ledger join uses the original scan time. Posting can start now.
+    ts = datetime.now(timezone.utc).isoformat()
+    result.update(scan_id=scan_id, timestamp=ts, session=SETTINGS.session, scan_timestamp=scan_timestamp,
                   oldest_utc=oldest, gold_read=latest)
     if winner := result["best_loop"]:
+        result["sizing_wallet_id"] = trade_log.wallet_id(wallet)
         append_to_csv(OPPORTUNITY_LOG_FILE,
                       ["timestamp", "scan_id", "path_string", "start_currency", "investment_raw_units",
                        "investment_benchmark", "profit_benchmark", "gold_cost", "efficiency", "scale"],
@@ -630,7 +676,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     print(f"[PORTFOLIO] {request['mode']} | {result['search']} | {gold['balance']:,} gold")
 
 
-def run_analysis(scan_id, *, replay_limits=None, balance_retry=0):
+def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp=None):
     """
     Loads data, runs finder and calculator, ranks all loops,
     and WRITES the BEST result to alert file.
@@ -723,9 +769,11 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0):
             print(f" [WARN] Could not log wallet for scan {scan_id}: {error}")
     
     if portfolio_scan:
+        scan_timestamp = scan_timestamp or ts
         try:
             return live_portfolio(scan_id, state, checklist, league, oldest, request, market_books,
-                                  all_candidate_paths, robust_rates, gold_cost_lookup, starting_investments, ts)
+                                  all_candidate_paths, robust_rates, gold_cost_lookup, starting_investments,
+                                  scan_timestamp)
         except (OSError, ValueError, TypeError, IndexError, KeyError, csv.Error) as error:
             changed = isinstance(error, BalanceChanged)
             if changed or str(error) in (trade_gold.REFRESH, trade_gold.OFFLINE):
@@ -735,7 +783,8 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0):
                            "Waiting for session gold. Show inventory in PoE or check the recorder.")
                 return publish_alert(dict(scan_id=scan_id, session=SETTINGS.session, timestamp=ts,
                                           profitable=False, best_loop=None, oldest_utc=oldest,
-                                          problem=problem, waiting_balance=balance_retry+1))
+                                          scan_timestamp=scan_timestamp, problem=problem,
+                                          waiting_balance=balance_retry+1))
             return reject_scan(scan_id, error)
 
     # Legacy replays retain the historic scales and principal recovery policy.
@@ -1039,7 +1088,7 @@ def retry_balance(state, current):
     except ValueError:
         return
     # The normal path checks original frames, service, fees and balances again.
-    run_analysis(current, balance_retry=attempt)
+    run_analysis(current, balance_retry=attempt, scan_timestamp=record.get("scan_timestamp") or record["timestamp"])
 
 
 def poll_scan():

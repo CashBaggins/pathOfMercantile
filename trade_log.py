@@ -1,5 +1,6 @@
 """Log the displayed prediction once. Only evidence or an explicit review supplies actuals."""
 import csv
+import hashlib
 import json
 import math
 import sqlite3
@@ -20,6 +21,12 @@ MAX_FOCUS_GAP = timedelta(minutes=5)
 
 def pack(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def wallet_id(wallet):
+    """Compare sizing quantities to a ledger row without copying holdings into the alert."""
+    quantities = sorted((name, count) for name, count in wallet.items() if count)
+    return hashlib.sha256(pack(quantities).encode("utf-8")).hexdigest()
 
 
 def now():
@@ -221,6 +228,10 @@ def observation(folder, row):
     """Use only the first clean inventory change after this exact live scan."""
     stamp = row["AlertUTC"]
     start = datetime.fromisoformat(stamp)
+    alert = json.loads(row["Prediction"])
+    scan_stamp = alert.get("scan_timestamp", stamp)
+    if datetime.fromisoformat(scan_stamp) > start:
+        return
     path = wealth.ledger(folder)
     if not path.exists():
         return
@@ -231,8 +242,10 @@ def observation(folder, row):
             if baseline is None:
                 if event in ("Inventory", "Edit"):
                     prior = json.loads(entry["BalanceRead"] or "null")
-                if event == "Scan" and entry["ScanID"] == row["ScanID"] and entry["Timestamp"] == stamp:
+                if event == "Scan" and entry["ScanID"] == row["ScanID"] and entry["Timestamp"] == scan_stamp:
                     baseline = {k: int(v or 0) for k, v in entry.items() if k not in wealth.FIELDS}
+                    if "scan_timestamp" in alert and alert.get("sizing_wallet_id") != wallet_id(baseline):
+                        return
                 continue
             if event in ("Scan", "Edit"):
                 return
@@ -257,10 +270,14 @@ def observation(folder, row):
     if not any(net.values()) or any(
             after.get(k, 0) != audit["bag"][k] + audit["stash"][k] for k in predicted):
         return
-    events = gold_events(folder, stamp, audit["at"])
+    events = gold_events(folder, scan_stamp, audit["at"])
+    if scan_stamp != stamp:
+        if any(e["net"] for e in events if e["observed_utc"] < stamp):
+            return
+        events = [e for e in events if e["observed_utc"] >= stamp]
     changes_in_gold = [e for e in events if e["net"]]
     fees = [e["net"] for e in changes_in_gold]
-    plan = json.loads(row["Prediction"])["best_loop"]["orders"]
+    plan = alert["best_loop"]["orders"]
     expected = [-o["fee"] for o in plan]
     # Bound the start, not the wait for another player to fill the order.
     # A stale alert must not claim an unrelated later transaction.

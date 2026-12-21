@@ -2,7 +2,7 @@
 from collections import Counter
 from fractions import Fraction
 from functools import lru_cache
-from math import fsum, isfinite
+from math import fsum, isfinite, log
 
 
 def levels(books):
@@ -77,6 +77,7 @@ class Exchange:
         if type(gold) is not int or gold < 0 or any(type(n) is not int or n < 0 for n in wallet.values()):
             raise ValueError("Check gold and wallet quantities")
         self.depth = levels(books)
+        self.buy_edges = {(x, y) for x, markets in books.items() for y in markets}
         self.currencies = sorted({k for edge in self.depth for k in edge})
         for k in self.currencies:
             if type(fees.get(k)) is not int or fees[k] <= 0:
@@ -147,7 +148,7 @@ class Exchange:
                 groups.append((mid, maximum, limit, suppliers))
         return groups
 
-    def pooled(self, start, missing):
+    def pooled(self, start, missing, preferred=()):
         for mid, maximum, limit, suppliers in self.bridges(start):
             if missing > limit:
                 continue
@@ -155,9 +156,15 @@ class Exchange:
             gap = pay[0] - self.wallet.get(mid, 0)
             if gap <= 0:
                 continue
-            for first in suppliers:
+            sequences = [[first] + [s for s in suppliers if s != first] for first in suppliers]
+            if preferred and preferred[-1] == (mid, start):
+                by_edge = {s[0]: s for s in suppliers}
+                prefix = preferred[:-1]
+                if len(set(prefix)) == len(prefix) and all(edge in by_edge for edge in prefix):
+                    sequences.append([by_edge[edge] for edge in prefix])
+            for sequence in sequences:
                 need, used, orders = gap, Counter(), []
-                for route, *_ in [first] + [s for s in suppliers if s != first]:
+                for route, *_ in sequence:
                     step = self.convert(route, self.wallet[route[0]], used, need)[0]
                     orders.append(step)
                     used[route] += step["requested"]
@@ -169,7 +176,23 @@ class Exchange:
                     used[mid, start] += pay[1]
                     yield orders, used
 
-    def _funding(self, start, missing):
+    @staticmethod
+    def _selected_sources(sources, start, preferred):
+        """Rebuild the requested direct and bridged sales from today's supply curves."""
+        by_route = {s[0]: s for s in sources}
+        sequence, route = [], ()
+        for x, y in preferred:
+            if route and route[-1] != x:
+                return []
+            route = (*route, y) if route else (x, y)
+            if y == start:
+                if route not in by_route:
+                    return []
+                sequence.append(by_route[route])
+                route = ()
+        return [] if route else sequence
+
+    def _funding(self, start, missing, preferred=()):
         """Compare each source first, then combine by cost, fees or fewest steps."""
         if missing <= 0:
             return [([], {})]
@@ -182,6 +205,8 @@ class Exchange:
         sequences.extend(
             [sorted(sources, key=lambda p: p[3]), sorted(sources, key=lambda p: (len(p[0]), -p[1]))]
         )
+        if preferred:
+            sequences.append(self._selected_sources(sources, start, preferred))
         for seq in sequences:
             need, gold = missing, self.gold
             cash, used, orders = self.wallet.copy(), Counter(), []
@@ -206,7 +231,7 @@ class Exchange:
                     key = tuple((o["give"], o["take"], o["requested"]) for o in orders)
                     solutions[key] = orders, used
                     break
-        for orders, used in self.pooled(start, missing):
+        for orders, used in self.pooled(start, missing, preferred):
             key = tuple((o["give"], o["take"], o["requested"]) for o in orders)
             solutions[key] = orders, used
         return list(solutions.values())
@@ -336,13 +361,35 @@ class Exchange:
             scale=None,
         )
 
-    def search(self, paths, progress=lambda *_: None):
+    def _refresh_paths(self, paths, route):
+        """Test the chosen rotation even when the focused basket has a different finder."""
+        if len(route) < 3 or len(set(route)) != len(route):
+            raise ValueError("Invalid refresh route")
+        edges = list(zip(route, route[1:] + route[:1]))
+        others = [path for path in paths if [(e["have"], e["want"]) for e in path] != edges]
+        chosen = []
+        for x, y in edges:
+            if (x, y) not in self.depth:
+                return others
+            num, den, _ = self.depth[x, y][0]
+            side = "buy" if (x, y) in self.buy_edges else "sell"
+            chosen.append(dict(have=x, want=y, type=side, weight=log(den / num)))
+        if fsum(e["weight"] for e in chosen) >= -1e-12:
+            return others
+        return [chosen, *others]
+
+    def search(self, paths, progress=lambda *_: None, *, selected=None):
         """Keep both efficient and absolute-profit alternatives per directed order shape."""
         best = {}
+        if selected:
+            paths = self._refresh_paths(paths, selected["route"])
         for i, path in enumerate(paths, 1):
             self.stats["routes"] = i
             edges = [(e["have"], e["want"]) for e in path]
             start, second = edges[0]
+            preferred = ()
+            if selected and [x for x, _ in edges] == selected["route"]:
+                preferred = tuple(map(tuple, selected["legs"][:selected.get("funding", 0)]))
             held = self.wallet.get(start, 0)
             progress(i, len(paths), self.stats["sizes"])
             for q in self.stakes(start, second):
@@ -355,7 +402,7 @@ class Exchange:
                 gross = mark(net(clean), self.rates)
                 if gross <= 1e-12:
                     continue
-                for funding, used in self.funding(start, max(0, q - held)):
+                for funding, used in self.funding(start, max(0, q - held), preferred):
                     if funding:
                         self.stats["funded"] += 1
                     # When the exit also funded the start, compare netting it against

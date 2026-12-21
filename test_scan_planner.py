@@ -1,5 +1,5 @@
 """Offline manual scan lifecycle. No game capture, real hotkey or live writes."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import combinations, permutations
 import json
 from pathlib import Path
@@ -18,6 +18,8 @@ import scan_pause
 import market_search
 import scan_planner as planner
 import scan_protocol as protocol
+import trade_log
+from wealth import record as record_wealth
 from ascan_settings import PROFILE, PRESETS, expected_pairs, read_json
 
 
@@ -253,6 +255,52 @@ class ManualScanTests(unittest.TestCase):
         self.assertEqual(raw,(self.root/"rates.csv").read_bytes())
         arb.wealth.record.assert_called_once()
         self.assertEqual(self.finish(),resolved)
+
+    def test_refresh_after_both_retries_matches_against_original_ledger_once(self):
+        self.enterContext(patch.object(arb, "ROBUST_RATES_LOG_FILE", self.root/"live/robust_rates_log.csv"))
+        self.enterContext(patch.object(arb.wealth, "latest_reference", return_value=({}, None)))
+        arb.wealth.record.side_effect = record_wealth
+        self.capture()
+        self.finish()
+        self.capture()
+        self.gold.side_effect = ValueError(arb.trade_gold.REFRESH)
+        waiting = self.finish()
+        stamp = waiting["scan_timestamp"]
+        self.assertEqual(waiting["waiting_balance"], 1)
+        # Gold recovers but changes during the first retry.
+        self.gold.side_effect = [dict(balance=n, session="gold") for n in (61000, 61000, 60000)]
+        again = self.finish()
+        self.assertEqual((again["waiting_balance"], again["scan_timestamp"]), (2, stamp))
+        self.gold.side_effect = None
+        # A valid posting can begin more than five minutes after the original scan.
+        start = datetime.fromisoformat(stamp) + timedelta(minutes=6)
+        with patch.object(arb, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            alert = self.finish()
+        self.assertTrue(alert["profitable"])
+        self.assertEqual(alert["timestamp"], start.isoformat())
+        self.assertEqual(alert["scan_timestamp"], stamp)
+        self.assertEqual(arb.wealth.record.call_count, 2)  # discovery and refresh
+        self.assertEqual(trade_log.reconcile(self.root, alert, requested=True)["Status"], "Pending")
+
+        after = {D: 2, C: 0, A: 61}
+        end = start + timedelta(minutes=8)
+        audit = dict(at=end.isoformat(), before={D: 2}, beforeAt=stamp,
+                     stash=after, bag=dict.fromkeys(after, 0), warnings=[])
+        record_wealth(self.root, after, "Inventory", audit=audit, when=end)
+        events, balance = [], 60000
+        for order, delay in zip(alert["best_loop"]["orders"], (10, 20, 400)):
+            posted = start + timedelta(seconds=delay)
+            balance -= order["fee"]
+            events.append(dict(visibility="visible", net=-order["fee"], balance=balance, segment=1,
+                               area="Hideout", context="hideout", observed_utc=posted.isoformat(),
+                               previous_utc=(posted-timedelta(seconds=1)).isoformat()))
+        with patch.object(trade_log, "gold_events", return_value=events):
+            self.assertEqual(trade_log.automatic_candidate(self.root, alert)["Status"], "Matched")
+            saved = trade_log.resume_pending(self.root)
+            self.assertEqual(saved["Status"], "Matched")
+            self.assertEqual(saved["AlertUTC"], start.isoformat())
+            self.assertEqual(trade_log.history(self.root), [saved])
 
     def test_waiting_result_cannot_survive_recovered_ocr(self):
         self.capture()

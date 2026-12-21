@@ -330,7 +330,7 @@ class Editor(tk.Frame):
                 raise ValueError("Exceeds OCR window · Split the search before scanning.")
             if len({c for p in self.items for c in p}) > 6:
                 self.note.config(
-                    text="More than six currencies · Bounded route search may miss loops", fg=AMBER
+                    text="All 3–4 leg cycles checked · Longer cycles have partial coverage", fg=MUTED
                 )
             else:
                 self.note.config(

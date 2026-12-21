@@ -64,7 +64,19 @@ def dependencies(candidate):
     legs = {book(*edge) for edge in candidate["legs"]}
     route = candidate["route"]
     legs.update(book(a, b) for a, b in zip(route, route[1:] + route[:1]))
+    legs.update(book(*pair) for pair in candidate.get("comparisons", ()))
     return legs | {(DIV, k) for pair in legs for k in pair if k != DIV}
+
+
+def _keep_comparisons(candidate, scanned):
+    """Keep direct-sale alternatives even when a different size changes the residuals."""
+    prep = candidate["legs"][:candidate["funding"]]
+    sources = {candidate["route"][0]} | {x for x, _ in prep}
+    outputs = set(candidate["route"]) | {y for _, y in prep}
+    comparisons = {book(x, y) for x in sources for y in outputs if x != y}
+    extra = (comparisons & scanned) - dependencies(candidate)
+    if extra:
+        candidate["comparisons"] = [list(pair) for pair in sorted(extra)]
 
 
 def ordered_groups(pairs, pinned=(), exit_pair=None):
@@ -188,7 +200,7 @@ def marginal(ideas, index):
     return i, extra, (current["profit"] - profit)*1e6/extra
 
 
-def decision(request, ranked):
+def decision(request, ranked, *, compare_sales=True):
     """Only the selected directed route and funding legs can clear refresh."""
     selected = request.get("selected")
     distinct = {}
@@ -248,6 +260,10 @@ def decision(request, ranked):
             winner = dict(winner, preference="profit")
     if winner:
         ideas = [summarize(winner)]
+    if compare_sales and ideas and ranked and "portfolio_change" in ranked[0]:
+        scanned = normalize(request["pairs"])
+        for candidate in ideas:
+            _keep_comparisons(candidate, scanned)
     details = dict(mode=request["mode"], count=len(request["pairs"]), candidates=ideas,
                    previous=request["previous"], selected=selected)
     if not winner and previews:

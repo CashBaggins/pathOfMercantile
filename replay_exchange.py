@@ -119,8 +119,13 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
                         arb.append_to_csv(scratch / "rates.csv",
                             ["timestamp","scan_id","currency","value_in_benchmark","benchmark_currency"],
                             [oldest, scan_id, name, rate, arb.BENCHMARK_CURRENCY])
-                    result = arb.portfolio_result(books, rates, model["fees"],
-                        arb.candidate_paths(graph, currencies, portfolio_scan=True), model)
+                    # Unversioned portfolio captures used bounded discovery above six.
+                    version = model.get("search_version", 1)
+                    if version not in (1, arb.SEARCH_VERSION):
+                        raise ValueError("Unsupported saved portfolio search version")
+                    paths = arb.candidate_paths(graph, currencies, portfolio_scan=True, search_version=version)
+                    result = arb.portfolio_result(books, rates, model["fees"], paths,
+                                                  dict(model, search_version=version))
                     result.update(scan_id=scan_id, timestamp=oldest)
                     print(result["search"])
                 else:

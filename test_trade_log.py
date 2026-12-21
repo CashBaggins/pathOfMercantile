@@ -101,6 +101,20 @@ class Trades(unittest.TestCase):
         self.assertEqual(row["GoldVariance"], "0")
         self.assertFalse(row["ActualOrders"])
 
+    def test_delayed_alert_requires_unchanged_baseline_and_no_prior_spend(self):
+        self.events()
+        self.inventory()
+        delayed = dict(ALERT, scan_timestamp=at(0), timestamp=at(5),
+                       sizing_wallet_id=t.wallet_id({**BEFORE, "Unused": 0}))
+        self.assertEqual(t.automatic_candidate(self.root, delayed)["Status"], "Matched")
+        for change in (dict(scan_timestamp=at(1)), dict(scan_timestamp=at(8)),
+                       dict(sizing_wallet_id=t.wallet_id({**BEFORE, A: 17}))):
+            self.assertIsNone(t.automatic_candidate(self.root, dict(delayed, **change)))
+        with self.db:
+            self.db.execute("INSERT INTO wallet VALUES (?,?,?,?,?,?,?,?)",
+                            (at(2), at(1), "s", "HideoutShoreline", "hideout", "visible", -160, 188943))
+        self.assertIsNone(t.automatic_candidate(self.root, delayed))
+
     def test_scan6_unattended_after_two_unchanged_focus_returns(self):
         div = wealth.DIV
         before = {div: 1, C: 3, A: 14}
