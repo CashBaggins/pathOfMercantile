@@ -39,7 +39,8 @@ class PlanTests(unittest.TestCase):
         pairs = protocol.pairs(config)
         self.assertEqual(pairs, plan["pairs"])
         self.assertEqual(config["number_of_cycles"], 1)
-        self.assertEqual(config["trade_limits"], BASE["trade_limits"])
+        self.assertNotIn("trade_limits", config)
+        self.assertEqual(plan["baseline"]["trade_limits"], BASE["trade_limits"])
         self.assertEqual(len(pairs), len(expected_pairs(config)))
         for (_, last), (current, _) in zip(pairs, pairs[1:]):
             self.assertNotEqual(current, last)
@@ -55,6 +56,42 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(len(planner.markets(crosses)), count)
             if label != "Broad":
                 self.assertEqual(planner.markets(crosses), expected_pairs(read_json(PROFILE / PRESETS[label.lower()])))
+
+    def test_historical_plan_keeps_caps(self):
+        old = planner.prepare(BASE, 18, planner.CROSSES, legacy=True)
+        self.assertEqual(planner.effective(old, BASE)["trade_limits"], BASE["trade_limits"])
+
+    def test_consolidation_and_expanded_discovery(self):
+        for source in planner.supported():
+            for target in planner.ANCHORS:
+                if target != source:
+                    pairs = self.check_plan(planner.prepare(BASE, 18, (), source=source, target=target))
+                    self.assertIn(planner.book(source, target), pairs)
+            pairs = self.check_plan(planner.prepare(BASE, 18, planner.CROSSES, source=source))
+            self.assertTrue(planner.markets(planner.CROSSES) <= pairs)
+
+    def test_extra_holding_can_be_rendered_and_added_without_starting_capture(self):
+        desk = scan_desk.Desk()
+        extra = "Orb of Chance"
+        desk.baseline, desk.previous, desk.wallet = BASE, 1, {extra: 1}
+        desk.action("portfolio")
+        desk.action(("asset", extra))
+        self.assertIn(("convert", None), [action for _, action in scan_desk.render(desk)[1]])
+        desk.action(("convert", None))
+        self.assertEqual(len(desk.request["pairs"]), 13)
+        self.assertIn("portfolio", [action for _, action in scan_desk.render(desk)[1]])
+        self.assertIsNone(desk.active)
+
+    def test_missing_exchange_coverage_is_visible_and_never_stages_a_quote(self):
+        desk = scan_desk.Desk()
+        desk.baseline, desk.previous = BASE, 1
+        desk.wallet = {f"Unknown {i}": 1 for i in range(12)}
+        desk.action("portfolio")
+        desk.action("gaps")
+        self.assertIn("more", [action for _, action in scan_desk.render(desk)[1]])
+        desk.action("more")
+        self.assertEqual([action for _, action in scan_desk.render(desk)[1]], ["gaps","back","cancel"])
+        self.assertIsNone(desk.start())
 
     def test_all_directed_cycles_with_exit_last_and_no_unrelated_crosses(self):
         for size in range(3, 6):
@@ -109,7 +146,8 @@ class ManualScanTests(unittest.TestCase):
             OPPORTUNITY_LOG_FILE=root / "opportunities.csv", ROBUST_RATES_LOG_FILE=root / "rates.csv"))
         self.enterContext(patch.object(ocr, "wait_for_file_stable", return_value=True))
         self.enterContext(patch.object(arb.wealth, "record"))
-        self.enterContext(patch.object(arb.trade_gold, "confirmed", return_value=dict(balance=60000, session="gold")))
+        self.gold = self.enterContext(patch.object(arb.trade_gold, "confirmed",
+                              return_value=dict(balance=60000, session="gold")))
         self.prices = {(D, C): (18, 19), (C, A): (12, 13), (D, A): (150, 155),
                        (D, E): (250, 260), (D, V): (200, 220)}
 
@@ -171,7 +209,7 @@ class ManualScanTests(unittest.TestCase):
             scan_desk.render(self.desk)
             render.assert_called_once()
             scan_desk.render(self.desk, now=time.time()+protocol.QUOTE_TTL)
-            render.assert_called_once()
+            self.assertEqual(render.call_count, 2)
         self.prices[(C, A)] = (8, 10)
         self.capture()
         lost = self.finish()
@@ -189,6 +227,7 @@ class ManualScanTests(unittest.TestCase):
             planner.bind(self.root, self.root, SESSION, 1, planner.prepare(BASE, 0, (), bad))
         with self.assertRaises(ValueError):
             planner.bind(self.root, self.root, SESSION, 1, dict(self.desk.request, pairs=[]))
+
         self.capture()
         protocol.write(self.config, dict(BASE, trade_limits=dict(max_gold=1, max_divines=0)))
         self.assertIn("limits changed", self.finish()["problem"])
@@ -216,11 +255,68 @@ class ManualScanTests(unittest.TestCase):
         self.desk.action((A, V))
         self.desk.action("apply")
         self.capture()
+        first = self.finish()
+        protocol.write(self.wallet, {D: 12})
         with patch.object(replay_exchange, "DigitReader", return_value=self.reader):
             result = replay_exchange.replay(0, self.root / "completed", self.root)
-        self.assertEqual(result["trade_limits"], BASE["trade_limits"])
+        self.assertIsNone(result["trade_limits"])
+        self.assertEqual(result["plan"], first["plan"])
+        self.assertEqual(read_json(self.root / "replays/scan_000000/my_currency.json"), {D: 2})
         self.assertEqual(set(map(tuple, result["pairs"])), planner.markets([(C, E), (A, V)]))
-        self.assertFalse(self.alert.exists())
+        self.assertEqual(read_json(self.alert), first)
+
+    def test_consolidation_is_not_a_trade_or_alert(self):
+        self.desk.action("portfolio")
+        self.desk.action(("asset", D))
+        self.desk.action(("convert", C))
+        self.capture()
+        result = self.finish()
+        self.assertEqual(result["plan"]["sales"][0]["received"], 36)
+        self.assertFalse(result["profitable"])
+        self.assertFalse(arb.OPPORTUNITY_LOG_FILE.exists())
+        self.assertTrue(scan_desk.render(self.desk)[1])
+        self.desk.action("discover")
+        self.assertEqual(self.desk.request["mode"], "discovery")
+
+    def test_explicit_skip_is_separate_from_saved_quote(self):
+        self.capture()
+        discovery = self.finish()
+        file = planner.path(self.root, SESSION, 0).with_suffix(".decision.json")
+        planner.record_skip(self.root, discovery)
+        self.assertFalse(file.exists())
+        self.capture()
+        quote = self.finish()
+        planner.record_skip(self.root, quote)
+        file = planner.path(self.root, SESSION, 1)
+        self.assertEqual(read_json(file.with_suffix(".decision.json"))["alert"], quote["timestamp"])
+        self.assertEqual(read_json(file.with_suffix(".result.json")), quote)
+
+    def test_portfolio_budgets_and_old_discovery(self):
+        self.gold.return_value = dict(balance=163555, session="gold")
+        self.prices.update({(D,E):(324,326),(D,C):(23.55,23.67),(C,E):(14.24,14.25)})
+        self.desk.action("markets")
+        self.desk.action("Starter")
+        self.desk.action("apply")
+        self.capture()
+        with patch("time.time", return_value=time.time()+252):
+            protocol.write(self.root/"ocr_status.json", dict(league="L",version=protocol.PROTOCOL,
+                           service="ocr",at=time.time(),ready=True))
+            result = self.finish()
+        self.assertEqual(result["gold_cap"], 163555)
+        self.assertEqual(result["plan"]["candidates"][0]["investment"], 2)
+        self.assertGreater(result["plan"]["candidates"][0]["gold"], 50000)
+        self.assertFalse(result["profitable"])
+        self.assertTrue(self.gold.call_args.kwargs["manual_age"])
+        self.desk.action("detail")
+        self.assertIn("detail",[h for _,h in scan_desk.render(self.desk)[1]])
+
+    def test_fee_and_balance_checks_are_independent_of_legacy_limits(self):
+        self.capture()
+        with patch.object(arb, "load_gold_costs", return_value={}):
+            self.assertIn("Missing exchange fee", self.finish()["problem"])
+        self.gold.side_effect = [dict(balance=160000,session="gold"),dict(balance=155000,session="gold")]
+        arb.run_analysis(0)
+        self.assertIn("changed",read_json(self.alert)["problem"])
 
     @unittest.skipUnless(sys.platform == "win32", "Windows desktop overlay")
     def test_only_hotkey_passes_displayed_plan_to_capture(self):

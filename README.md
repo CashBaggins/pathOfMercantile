@@ -7,8 +7,8 @@ From desktop PowerShell in this checkout, run `python .\session.py start` once f
 
 | Task | Where to start |
 | --- | --- |
-| Check the next scan | **Arbitrage Alert** previews the actual markets, limits and time estimate. **Markets** changes discovery coverage. Desktop `python .\ascan.py --check` checks the [saved configuration](ASCAN.md#active-checklist-and-available-presets), laptop heartbeat and queue. |
-| Capture exchange books | Follow the [scan procedure](ASCAN.md#run-a-scan). Ctrl+Shift+F8 runs one discovery. Select a route and press the shortcut again for a focused refresh. Only a successful refresh shows orders. Trading is manual. |
+| Check the next scan | **Arbitrage Alert** previews the markets and timing. **Markets** changes coverage. **Portfolio** stages a conversion or includes a holding in discovery. [Sizing](ASCAN.md#which-prices-drive-a-trade) uses owned balances and current session gold. Desktop `python .\ascan.py --check` checks the [saved configuration](ASCAN.md#active-checklist-and-available-presets), laptop heartbeat and queue. |
+| Capture exchange books | Follow the [scan procedure](ASCAN.md#run-a-scan). Ctrl+Shift+F8 runs the displayed scan once. Select a discovery estimate and press the shortcut again for a focused refresh. Only a successful refresh enables trade logging. Trading is manual. |
 | Check holdings or reconcile trades | Desktop `python .\ascan.py --wealth` and `python .\ascan.py --trades` read the [wallet](ASCAN.md#wallet-estimate) and [trade history](ASCAN.md#trade-history) offline. |
 | Interpret a session | [Measurement guide](GOLD.md#reading-the-numbers) and [session reports](GOLD.md#reports) explain rates, coverage and missing measurements. |
 | Research exchange markets | Desktop `python .\automation.py market-report` shows [hourly market research and archive coverage](MARKETS.md). `python .\market_study.py` evaluates forecasts against later manual scans. |

@@ -3,6 +3,8 @@ import wealth
 import scan_protocol as protocol
 import scan_planner
 import trade_gold
+import portfolio
+import trade_log
 from ascan_settings import get_settings, read_json, verify_league, expected_pairs, matches_run
 import math
 from fractions import Fraction
@@ -255,9 +257,9 @@ def find_candidate_paths_with_bellman_ford(graph, currencies, start_node):
                     seen_cycles.add(cycle_key)
     return negative_cycles
 
-def candidate_paths(graph, currencies):
+def candidate_paths(graph, currencies, *, portfolio_scan=False):
     """Try every simple triangle and four-leg route for the small scan presets."""
-    if len(currencies) <= 5:
+    if len(currencies) <= (6 if portfolio_scan else 5):
         paths = []
         for length in range(3, min(len(currencies), 4) + 1):
             for route in permutations(sorted(currencies), length):
@@ -549,8 +551,74 @@ def verify_live(state, checklist, league, oldest, request=None):
         raise ValueError("Checklist changed during analysis. Run a new scan.")
     protocol.verify_result(SHARED, state, checklist, league)
     first = datetime.fromisoformat(oldest).timestamp()
-    if not int(state["started"]) <= first <= time.time() < first + protocol.QUOTE_TTL:
+    if not int(state["started"]) <= first <= time.time():
+        raise ValueError("Capture time outside this scan.")
+    if (request or {}).get("policy") != scan_planner.POLICY and time.time() >= first + protocol.QUOTE_TTL:
         raise ValueError("Quotes expired. Run a new scan.")
+
+
+def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None):
+    """Run the same pure decision for a desktop scan and its offline replay."""
+    request = inputs["request"]
+    cash = portfolio.available(inputs["wallet"], inputs["pending"])
+    market = portfolio.Exchange(books, rates, fees, cash, inputs["gold"]["balance"])
+    if request["mode"] == "consolidate":
+        sales = market.consolidation(request["source"], request["target"])
+        winner, plan = scan_planner.decision(request, [])
+        plan.update(sales=sales, source=request["source"], target=request["target"])
+    else:
+        winner, plan = scan_planner.decision(request, market.search(paths, progress))
+    return dict(policy=request["policy"], best_loop=winner, profitable=bool(winner),
+                plan=plan, rates=rates, search=market.stats, gold_cap=market.gold,
+                gold_read=inputs["gold"], over_budget=market.stats["over_budget"],
+                reserved={k: n-cash.get(k, 0) for k,n in inputs["wallet"].items()
+                          if cash.get(k, 0) < n})
+
+
+def live_portfolio(scan_id, state, checklist, league, oldest, request, books, paths, rates, fees,
+                   wallet, ts):
+    base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
+    last_update = 0
+
+    def report(i, total, count):
+        nonlocal last_update
+        if not last_update or time.monotonic() - last_update >= .15:
+            last_update = time.monotonic()
+            protocol.write(base.with_suffix(".progress.json"),
+                           dict(route=i, total=total, sizes=count))
+
+    def balances():
+        gold = trade_gold.confirmed(PROFILE, state["started"], manual_age=True)
+        pending = [json.loads(r["Prediction"])["best_loop"]["orders"]
+                   for r in trade_log.history(PROFILE) if r.get("Status") == "Pending"]
+        return gold, pending
+
+    gold, pending = balances()
+    if not wallet or any(type(n) is not int or n < 0 for n in wallet.values()):
+        raise ValueError("Check wallet quantities before sizing")
+    inputs = dict(wallet=wallet, gold=gold, pending=pending, request=request,
+                  fees={k: fees.get(k) for k in rates})
+    protocol.write(base.with_suffix(".input.json"), inputs)
+    result = portfolio_result(books, rates, fees, paths, inputs, report)
+    verify_live(state, checklist, league, oldest, request)
+    latest, outstanding = balances()
+    current_fees = load_gold_costs(CURRENCY_GOLD_LOOKUP_FILE)
+    if any(current_fees.get(k) != v for k, v in inputs["fees"].items()):
+        raise ValueError("Exchange fees changed. Rescan.")
+    if (wallet != read_json(MY_CURRENCY_FILE) or pending != outstanding or
+            any(gold[k] != latest[k] for k in ("session", "balance"))):
+        raise ValueError("Wallet, gold or pending trades changed. Rescan.")
+    result.update(scan_id=scan_id, timestamp=ts, session=SETTINGS.session,
+                  oldest_utc=oldest, gold_read=latest)
+    if winner := result["best_loop"]:
+        append_to_csv(OPPORTUNITY_LOG_FILE,
+                      ["timestamp", "scan_id", "path_string", "start_currency", "investment_raw_units",
+                       "investment_benchmark", "profit_benchmark", "gold_cost", "efficiency", "scale"],
+                      [ts, scan_id, winner["path_string"], winner["start_currency"], winner["investment"],
+                       winner["investment_benchmark"], winner["profit_benchmark"],
+                       winner["gold_cost"], winner["efficiency"], winner["scale"]])
+    publish_alert(result)
+    print(f"[PORTFOLIO] {request['mode']} | {result['search']} | {gold['balance']:,} gold")
 
 
 def run_analysis(scan_id, *, replay_limits=None):
@@ -617,7 +685,8 @@ def run_analysis(scan_id, *, replay_limits=None):
 
     # --- 3. Find Candidate Paths ---
     print("\n[PHASE 2: FIND CANDIDATE LOOPS]")
-    all_candidate_paths = candidate_paths(graph, currencies)
+    portfolio_scan = (request or {}).get("policy") == scan_planner.POLICY
+    all_candidate_paths = candidate_paths(graph, currencies, portfolio_scan=portfolio_scan)
     print(f" [INFO] Testing {len(all_candidate_paths)} distinct starting paths.")
 
     # --- 4. Simulate All Paths ---
@@ -638,7 +707,14 @@ def run_analysis(scan_id, *, replay_limits=None):
         except (OSError, ValueError, KeyError, csv.Error) as error:
             print(f" [WARN] Could not log wallet for scan {scan_id}: {error}")
     
-    # Apply limits only to the simulation, never to the recorded holdings.
+    if portfolio_scan:
+        try:
+            return live_portfolio(scan_id, state, checklist, league, oldest, request, market_books,
+                                  all_candidate_paths, robust_rates, gold_cost_lookup, starting_investments, ts)
+        except (OSError, ValueError, TypeError, IndexError, KeyError, csv.Error) as error:
+            return reject_scan(scan_id, error)
+
+    # Legacy replays retain the historic scales and principal recovery policy.
     gold_cap = math.inf
     if limits:
         if any(type(gold_cost_lookup.get(c)) is not int or gold_cost_lookup[c] <= 0 for c in currencies):

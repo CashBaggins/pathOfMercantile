@@ -185,9 +185,9 @@ def check_live(profile=PROFILE, shared=SHARED):
     print(f"{config['league']} | Day {clock['league_day']} | {shared.resolve()}")
     print("Staged OCR files match desktop.")
     print(f"Shared checklist: {len(pairs)} pairs | {trade['number_of_cycles']} cycle(s)")
-    print("Arbitrage Alert shows the next manual scan. Each request uses one cycle and the shared limits.")
-    if limits := trade.get("trade_limits"):
-        print(f"Fee ceiling {limits['max_gold']:,} gold | Up to {limits['max_divines']} Divine from wallet")
+    print("Arbitrage Alert uses one cycle, owned balances and current session gold.")
+    if trade.get("trade_limits"):
+        print("Legacy preset limits are retained for replay only. No live preset ceilings.")
     for base, target in sorted(pairs):
         print(f"  {base} / {target}")
 

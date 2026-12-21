@@ -7,7 +7,6 @@ from PIL import Image, ImageDraw
 import alert_panel
 import scan_planner as planner
 import scan_protocol as protocol
-import trade_gold
 from ascan_settings import expected_pairs, read_json
 from wallet_panel import WIDTH, BG, HEADER, TEXT, MUTED, RULE, TEAL, AMBER, GOLD, BLUE, SANS, BOLD, SERIF, font
 
@@ -16,11 +15,11 @@ HEIGHT = 366
 
 
 def names(items):
-    return " → ".join(planner.SHORT[c] for c in items)
+    return " → ".join(planner.label(c) for c in items)
 
 
 def compact(pairs):
-    return "   ".join(" / ".join(planner.SHORT[c] for c in p) for p in pairs)
+    return "   ".join(" / ".join(planner.label(c) for c in p) for p in pairs)
 
 
 def scope(crosses):
@@ -48,6 +47,13 @@ class Desk:
         self.baseline = {}
         self.previous = -1
         self.wallet = {}
+        self.source = self.target = self.picker = None
+        self.page = 0
+        self.selectors, self.fees = planner.coverage()
+        self.supported = self.selectors & self.fees
+        self.gaps = False
+        self.sale = 0
+        self.detail = False
         self.note = self.progress = self.gold = ""
         self.block = "Checking laptop OCR"
         self.notice = ""
@@ -65,6 +71,9 @@ class Desk:
         if key != self.result:
             self.result = key
             self.edit = None
+            self.picker = None
+            self.sale = 0
+            self.detail = False
             self.choice = 0 if self.ideas else None
         if not self.ideas:
             self.choice = None
@@ -106,7 +115,13 @@ class Desk:
                     self.progress = (f"Scan {self.previous}    ·    Captured {min(captured, size)}/{size}"
                                      f"    ·    OCR {processed}/{size}")
                 elif last != self.previous:
-                    self.progress = f"Scan {self.previous}    ·    Checking books and ranking routes"
+                    self.progress = f"Scan {self.previous}    ·    Verifying captures and market depth"
+                    if planner.planned(state.get("session")):
+                        file = planner.path(profile, state["session"], self.previous)
+                        step = protocol.read(file.with_suffix(".progress.json"), {})
+                        if step:
+                            self.progress = (f"Funding and sizing   ·   Route {step['route']}/{step['total']}"
+                                             f"   ·   {step['sizes']:,} sizes tested")
                 return
             self.active = None
             if self.record and self.record.get("scan_id") != self.previous:
@@ -114,12 +129,11 @@ class Desk:
                 self.block = "Updating scan result"
             if saved and saved.get("Status") == "Pending" and not dismissed:
                 self.block = "Review the pending trade or press Done"
-            if self.baseline.get("trade_limits"):
-                try:
-                    balance = trade_gold.confirmed(profile, time.time())["balance"]
-                    self.gold = f"{balance:,} gold confirmed"
-                except ValueError:
-                    self.gold = "Show inventory in hideout for fresh gold"
+            if self.record.get("reserved"):
+                self.gold = "Pending trade inputs reserved"
+            elif self.record.get("search") and self.record["plan"]["mode"] != "consolidate":
+                stats = self.record["search"]
+                self.gold = f"{stats['routes']} routes   ·   {stats['sizes']:,} sizes   ·   {stats['funded']:,} prep plans"
             self.prepare()
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
             self.block = "Check shared files  ·  Run ascan --check"
@@ -130,19 +144,50 @@ class Desk:
         if self.progress or not self.baseline or self.edit is not None:
             return
         selected = self.ideas[self.choice] if self.choice is not None else None
-        self.request = planner.prepare(self.baseline, self.previous, self.crosses, selected)
+        self.request = planner.prepare(self.baseline, self.previous, self.crosses, selected,
+                                       source=None if selected else self.source,
+                                       target=None if selected else self.target)
+
+    def holdings(self):
+        return sorted(k for k in self.supported if self.wallet.get(k, 0))
+
+    def offer_refresh(self):
+        return self.ideas and self.choice is None and not self.target
 
     def action(self, target):
         if self.progress:
             return
         if target == "markets":
             self.edit = self.crosses.copy()
+        elif target == "portfolio":
+            self.edit = self.crosses.copy()
+            self.page = 0
+            self.gaps = False
+            self.picker = self.source or ""
+        elif target == "gaps":
+            self.page = 0
+            self.gaps = not self.gaps
+        elif target in ("back", "more"):
+            self.page += 1 if target == "more" else -1
+        elif isinstance(target, tuple) and target[0] == "asset":
+            self.picker = target[1]
+        elif isinstance(target, tuple) and target[0] == "convert":
+            self.source, self.target = self.picker, target[1]
+            self.edit = self.picker = self.choice = None
+            self.detail = False
+        elif isinstance(target, tuple) and target[0] == "sale":
+            self.sale = target[1]
+        elif target == "detail":
+            self.detail = not self.detail
         elif target == "cancel":
-            self.edit = None
+            self.edit = self.picker = None
         elif target == "apply" and self.edit:
             self.crosses, self.edit, self.choice = self.edit, None, None
+            self.target = self.source = None
+            self.detail = False
         elif target == "discover":
-            self.choice = None
+            self.choice = self.target = self.source = None
+            self.detail = False
         elif target == "shared" and self.edit is not None:
             self.edit = saved_crosses(self.baseline) or self.edit
         elif target in planner.OPTIONS:
@@ -151,6 +196,7 @@ class Desk:
             self.edit.symmetric_difference_update([target])
         elif type(target) is int and target < len(self.ideas):
             self.choice = target
+            self.target = None
         self.prepare()
 
     def start(self):
@@ -181,7 +227,10 @@ def render(desk, now=None):
         box = (x, y, x+w, y+32)
         draw.rounded_rectangle(box, radius=4, fill="#343023" if active else HEADER,
                                outline=GOLD if active else RULE)
-        draw.text((x+w/2, y+15), title, font=font(BOLD, 14),
+        size = 14
+        while size > 10 and draw.textlength(title, font=font(BOLD, size)) > w-8:
+            size -= 1
+        draw.text((x+w/2, y+15), title, font=font(BOLD, size),
                   fill=GOLD if active else TEXT if action is not None else MUTED, anchor="mm")
         if action is not None:
             hits.append((box, action))
@@ -193,6 +242,47 @@ def render(desk, now=None):
         n = len(protocol.pairs(dict(trade_sessions=groups)))
         return f"{n} markets   ·   ~{planner.estimate(groups)}s"
 
+    if desk.picker is not None:
+        items = desk.holdings()
+        missing = sorted(k for k,n in desk.wallet.items() if n and k not in desk.supported)
+        text(26, 26, "Portfolio", 23, GOLD, SERIF)
+        text(609, 26, f"{len(items)} selectable   ·   {len(missing)} unavailable", 15, MUTED, right=True)
+        if missing or desk.gaps:
+            button(638, 10, 136, "Show holdings" if desk.gaps else "Show gaps", "gaps")
+        if desk.gaps:
+            items = missing
+            text(26,60,"MISSING EXCHANGE DATA     /     EXCLUDED FROM FUNDING",13,AMBER,BOLD)
+        else:
+            text(26, 60, "CHOOSE A HOLDING     /     QUOTE A SALE OR INCLUDE IT IN DISCOVERY", 13, MUTED, BOLD)
+        start = desk.page * 9
+        for i, k in enumerate(items[start:start+9]):
+            if desk.gaps:
+                reason = " + ".join(key for key, table in (("Selector",desk.selectors),("Fee",desk.fees))
+                                    if k not in table)
+                x, y = 26+251*(i%3), 84+40*(i//3)
+                text(x,y,k,15,TEXT,BOLD,limit=238)
+                text(x,y+17,reason,13,MUTED)
+                continue
+            caption = f"{desk.wallet[k]:,}   {planner.label(k)}"
+            button(26+251*(i%3), 78+40*(i//3), 240, caption, ("asset", k), k==desk.picker)
+        if start:
+            button(26, 200, 80, "Previous", "back")
+        if start+9 < len(items):
+            button(688, 200, 80, "Next", "more")
+        rule(244)
+        if desk.gaps:
+            text(26,271,"A wallet price alone cannot verify a currency in the exchange or its posting cost.",15,MUTED)
+            button(667, 287, 104, "Cancel", "cancel")
+            return image, hits
+        ready = desk.picker in items
+        text(26, 266, "CONSOLIDATE INTO", 13, MUTED, BOLD)
+        for i, target in enumerate(planner.ANCHORS):
+            button(26+100*i, 287, 90, planner.label(target),
+                   ("convert", target) if ready and desk.picker != target else None)
+        button(342, 287, 210, "Include in discovery", ("convert", None) if ready else None)
+        button(667, 287, 104, "Cancel", "cancel")
+        text(26, 344, "Stages the next manual scan. Check the quoted orders and place them yourself.", 15, MUTED)
+        return image, hits
     if desk.edit is not None:
         text(26, 27, "Discovery markets", 23, GOLD, SERIF)
         if desk.edit:
@@ -214,13 +304,14 @@ def render(desk, now=None):
         text(26, 250, "DIVINE BENCHMARKS    /    INCLUDED AUTOMATICALLY", 13, MUTED, BOLD)
         marks = [c for c in planner.SHORT if any(c in edge for edge in desk.edit)]
         text(26, 277, "     ".join(planner.SHORT[c] for c in marks) or "Select a cross market.", 18)
-        text(26, 332, "Applies to this session. Keeps your trading limits.", 15, MUTED)
+        text(26, 332, "Use the selected markets without a portfolio add-on.", 15, MUTED)
         button(525, 317, 94, "Cancel", "cancel")
         button(632, 317, 142, "Use selection", "apply" if desk.edit else None, bool(desk.edit))
         return image, hits
 
     plan = desk.active if desk.progress else desk.request
-    title = "Focused refresh" if plan and plan["selected"] else scope(desk.crosses)+" discovery"
+    title = ("Consolidation" if plan and plan.get("target") else
+             "Focused refresh" if plan and plan["selected"] else scope(desk.crosses)+" discovery")
     draw.rectangle((0, 0, WIDTH, 72), fill=HEADER)
     text(26, 24, title if desk.progress else "Next  ·  " + title, 22, GOLD, SERIF, limit=248)
     if plan:
@@ -228,47 +319,105 @@ def render(desk, now=None):
              16, TEXT, BOLD)
     status = desk.block or ("Scanning" if desk.progress else "OCR ready")
     text(774, 25, status, 15, AMBER if desk.block else TEAL, BOLD, right=True, limit=318)
-    limits = desk.baseline.get("trade_limits")
-    caps = (f"Limits    {limits['max_gold']:,} gold    ·    {limits['max_divines']} Div"
-            if limits else "No preset caps" if desk.baseline else "Limits unavailable")
-    text(26, 55, caps, 15, MUTED)
+    scope_label = "Owned holdings   ·   Full session gold"
+    if plan and plan.get("source"):
+        scope_label = (names([plan["source"], plan["target"]]) if plan["target"] else
+                       "Including " + planner.label(plan["source"]))
+    text(26, 55, scope_label, 15, MUTED, limit=290)
+    if not desk.progress:
+        button(327, 37, 104, "Portfolio", "portfolio")
     warning = time.monotonic() < desk.notice_until
     text(774, 55, desk.notice if warning else desk.gold, 14, AMBER if warning else MUTED,
-         right=True, limit=433)
+         right=True, limit=326)
     record = desk.record
     result = record.get("plan", {})
     selected = result.get("selected")
     number = record.get("scan_id")
     if desk.progress:
         text(26, 128, desk.progress, 22, TEXT, BOLD)
-        text(26, 173, "Keep PoE 2 focused and the controls clear until capture ends.", 17, MUTED)
+        computing = "sizing" in desk.progress or "Verifying" in desk.progress
+        text(26, 173, "Checking whole quantities, exchange fees and remaining liquidity." if computing else
+             "Keep PoE 2 focused and the controls clear until capture ends.", 17, MUTED)
         if plan:
             text(26, 223, compact(plan["pairs"]), 16, BLUE)
-        text(26, 323, "Waiting for a complete, validated set of order books.", 16, MUTED)
+        text(26, 323, "Ranking by Divine profit per million gold." if computing else
+             "Waiting for a complete, validated set of order books.", 16, MUTED)
         return image, hits
 
-    expired = False
+    expired, age = False, ""
     if record.get("oldest_utc"):
         oldest = datetime.fromisoformat(record["oldest_utc"]).timestamp()
-        expired = (now if now is not None else time.time()) - oldest >= protocol.QUOTE_TTL
-    if desk.saved or (record.get("profitable") and not expired and desk.choice is not None):
-        image.paste(alert_panel.render(record, desk.saved), (0, 76))
+        seconds = max(0, int((now if now is not None else time.time()) - oldest))
+        expired = seconds >= protocol.QUOTE_TTL
+        age = f"Oldest quote {seconds:,}s ago"
+    if desk.saved or (record.get("profitable") and desk.choice is not None):
+        image.paste(alert_panel.render(record, desk.saved, now=datetime.fromtimestamp(now).astimezone()
+                                       if now is not None else None), (0, 76))
         if selected and not desk.saved:
             fresh = desk.ideas[0]
             text(26, 343, f"Scan {result['previous']} → {number}     "
-                 f"{selected['investment']:,} → {fresh['investment']:,} {planner.SHORT[fresh['route'][0]]}     "
+                 f"{selected['investment']:,} → {fresh['investment']:,} {planner.label(fresh['route'][0])}     "
                  f"{selected['profit']:.4f} → {fresh['profit']:.4f} Div     "
                  f"{selected['gold']:,} → {fresh['gold']:,} gold", 16, TEAL, BOLD)
         elif desk.saved:
             text(26, 343, "Trade history keeps the forecast and observed changes.", 15, MUTED)
         return image, hits
 
+    if desk.target:
+        text(26, 99, "Consolidate   ·   "+names([desk.source, desk.target]), 19, GOLD, BOLD, limit=500)
+        if (result.get("source"), result.get("target")) != (desk.source, desk.target):
+            text(26, 147, record.get("problem") or "Scan for direct and intermediate conversions.", 17, MUTED)
+        else:
+            text(774, 99, age, 15, AMBER if expired else MUTED, right=True)
+            sales = result["sales"]
+            if not sales:
+                text(26, 160, "No whole-unit conversion fits the available depth, gold and balance.", 17, AMBER)
+            for i, sale in enumerate(sales):
+                y = 134+35*i
+                hits.append(((20,y-15,780,y+15), ("sale", i)))
+                draw.rectangle((20,y-15,780,y+15), fill="#20312e" if desk.sale==i else HEADER)
+                text(29,y,names(sale["route"]),16,TEAL if desk.sale==i else TEXT,BOLD,limit=320)
+                text(770,y,f"Give {sale['spent']:,}     Get {sale['received']:,}     "
+                     f"{sale['remaining']:,} left     {sale['gold']:,} gold",16,GOLD,BOLD,right=True,limit=395)
+            if sales:
+                sale = sales[desk.sale]
+                for i, order in enumerate(sale["orders"]):
+                    text(26, 243+26*i, f"{i+1}     {order['offered']:,} {planner.label(order['give'])}   →   "
+                         f"{order['requested']:,} {planner.label(order['take'])}      {order['fee']:,} gold",17)
+                text(26, 304, f"Portfolio mark change {sale['mark_change']:.4f} Div   ·   Alternatives, choose one.",
+                     15,MUTED)
+        text(26,343,"Verify prices manually. Conversion proceeds stay out of trade income.",15,MUTED)
+        return image,hits
+    if desk.ideas and desk.choice is not None and desk.detail:
+        c = desk.ideas[desk.choice]
+        text(26,104,"Verify manually   ·   Discovery estimate",19,AMBER,BOLD)
+        text(774,104,age,15,AMBER if expired else MUTED,right=True)
+        preview = result["previews"][desk.choice]
+        spacing = min(32, 166/len(preview))
+        size = min(16, int(spacing*.78))
+        for i, order in enumerate(preview):
+            y = 135 + spacing*i
+            prep = i < c["funding"]
+            if i % 2 == 0:
+                draw.rectangle((20,y-spacing/2,780,y+spacing/2-1),fill=HEADER)
+            text(29,y,f"{i+1}    "+("Prep" if prep else "Trade"),size,AMBER if prep else MUTED,BOLD)
+            text(116,y,f"{order['offered']:,} {planner.label(order['give'])}",size,TEXT,BOLD,limit=219)
+            text(345,y,"→",size,MUTED)
+            text(391,y,f"{order['requested']:,} {planner.label(order['take'])}",size,TEXT,BOLD,limit=238)
+            text(770,y,f"{order['fee']:,} gold",size,GOLD,right=True,limit=130)
+        if "portfolio_change" in c:
+            text(26,304, f"Net mark {c['portfolio_change']:.4f} Div    ·    Trading {c['profit']:.4f} Div"
+                 f"    ·    Prep {c['funding_gold']:,} gold",15,BLUE,limit=610)
+        text(26,334,"Refresh for a new quote and automatic trade matching.",15,MUTED)
+        button(660,316,113,"Back","detail")
+        return image,hits
     if desk.ideas:
         label = ("Discovery next    ·    Select a route to switch back to refresh" if desk.choice is None else
-                 "Quotes expired    ·    Refresh before trading" if expired else
+                 "Older quotes    ·    Check prices" if expired else
                  "Selected route lost    ·    Refresh an alternative" if selected else
                  "Discovery only    ·    Select a route to refresh")
-        text(26, 98, f"Scan {number}    /    {label}", 17, AMBER if expired or selected else TEAL, BOLD)
+        text(26, 98, f"Scan {number}    /    {label}", 17, AMBER if expired or selected else TEAL, BOLD,limit=530)
+        text(774,98,age,15,AMBER if expired else MUTED,right=True)
         for x, label in ((26, "ROUTE"), (456, "START"), (563, "PROFIT (DIV)"), (666, "GOLD"), (770, "DIV / 1M")):
             text(x, 136, label, 13, MUTED, BOLD, right=x > 26)
         rule(151)
@@ -279,23 +428,32 @@ def render(desk, now=None):
             draw.rectangle(box, fill="#20312e" if active else HEADER)
             hits.append((box, i))
             route = c["route"]
-            text(29, y, ("●    " if active else "○    ")+names(route + route[:1]), 17,
+            funding = f"   ·   {c['funding']} prep" if c.get("funding") else ""
+            text(29, y, ("●    " if active else "○    ")+names(route + route[:1])+funding, 17,
                  TEAL if active else TEXT, BOLD, limit=325)
-            for x, v, color in ((456, f"{c['investment']:,} {planner.SHORT[route[0]]}", TEXT),
+            for x, v, color in ((456, f"{c['investment']:,} {planner.label(route[0])}", TEXT),
                                 (563, f"{c['profit']:.4f}", BLUE), (666, f"{c['gold']:,.0f}", GOLD),
                                 (770, f"{c['efficiency']:.3f}", TEXT)):
                 text(x, y, v, 16, color, BOLD, right=True, limit=93)
         rule(290)
-        text(26, 311, "NEXT    /    " + ("ROUTE, FUNDING AND DIVINE MARKS" if desk.choice is not None
-                                       else "DISCOVERY MARKETS"), 13, MUTED, BOLD)
+        comparison = planner.marginal(desk.ideas, desk.choice)
+        if comparison:
+            i, extra, rate = comparison
+            text(26, 309, f"Vs row {i+1}    ·    {extra:,} more gold    ·    {rate:.3f} Div/M on the extra gold",
+                 15, BLUE, BOLD, limit=595)
+        else:
+            text(26, 309, "NEXT    /    " + ("ROUTE, FUNDING AND DIVINE MARKS" if desk.choice is not None
+                                           else "DISCOVERY MARKETS"), 13, MUTED, BOLD)
         if plan:
-            text(26, 340, compact(plan["pairs"]), 16)
+            text(26, 340, compact(plan["pairs"]), 16,limit=592)
+            if plan["selected"] and result.get("previews"):
+                button(645,314,129,"Review legs","detail")
     elif plan:
         if record.get("problem") and "History only" not in desk.note:
             note = f"Scan {number} skipped    ·    {record['problem']}"
         elif result:
             note = f"Scan {number}    ·    " + ("Selected route no longer pays" if selected else
-                    "No profitable route within limits" if record.get("over_budget") else "No profitable route")
+                    "No profitable route within available gold" if record.get("over_budget") else "No profitable route")
         else:
             note = desk.note or "Ready for your first discovery"
         text(26, 99, note, 17, AMBER if record.get("problem") or result else TEXT, BOLD)
@@ -307,7 +465,7 @@ def render(desk, now=None):
             y = 172 + i*33
             text(26, y, have, 16, TEXT, BOLD)
             text(255, y, f"{desk.wallet.get(have, 0):,}", 16, BLUE, BOLD, right=True)
-            text(300, y, "      ".join(planner.SHORT[t] for t in targets), 16)
+            text(300, y, "      ".join(planner.label(t) for t in targets), 16, limit=420)
             text(771, y, str(len(targets)), 16, MUTED, right=True)
         rule(297)
         text(26, 319, "Each market covers both directions. Rank by Divine profit per million gold.", 15, MUTED)

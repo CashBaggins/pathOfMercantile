@@ -202,7 +202,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.markets_button = action("Markets", lambda: self.desk_action("markets"))
             self.markets_button.pack(side=tk.LEFT, padx=(8, 0))
             self.mode_button = action("Discovery", lambda: self.desk_action(
-                "discover" if self.desk.choice is not None else 0))
+                0 if self.desk.offer_refresh() else "discover"))
         self.dismiss_button = action("Skip trade", self.on_dismiss)
 
         self.scan_process = None
@@ -316,8 +316,8 @@ class ArbitrageOverlay(tk.Toplevel):
                                         "Scan unavailable" if self.desk.block else "Ctrl+Shift+F8 to scan")
             if editing or self.desk.progress:
                 return
-            if self.desk.ideas:
-                self.mode_button.config(text="Discovery" if self.desk.choice is not None else "Refresh")
+            if self.desk.target or self.desk.source or self.desk.ideas:
+                self.mode_button.config(text="Refresh" if self.desk.offer_refresh() else "Discovery")
                 self.mode_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
         if SETTINGS.profile:
             label = "Trade history"
@@ -328,7 +328,7 @@ class ArbitrageOverlay(tk.Toplevel):
             return
         if saved:
             self.dismiss_button.config(text="Done", bg=wallet_panel.GOLD, fg=BACKGROUND_COLOR)
-        elif self.current_alert_data:
+        elif self.current_alert_data and (not self.desk or self.desk.choice is not None):
             self.log_trade_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
             self.dismiss_button.config(text="Skip trade" if SETTINGS.profile else "Dismiss",
                                        bg=wallet_panel.RULE, fg=TEXT_COLOR)
@@ -342,7 +342,8 @@ class ArbitrageOverlay(tk.Toplevel):
             if self.desk:
                 self.sync_desk()
         finally:
-            self.after(POLL_INTERVAL_MS, self.update_loop)
+            sizing = self.desk and self.desk.progress.startswith(("Funding", "Verifying")) and self.scan_process is None
+            self.after(175 if sizing else POLL_INTERVAL_MS, self.update_loop)
 
     def read_alert_file_and_update(self):
         try:
@@ -467,6 +468,11 @@ class ArbitrageOverlay(tk.Toplevel):
             self.dismissed_timestamp = self.saved_trade["AlertUTC"]
         else:
             print("Alert dismissed.", flush=True)
+            if self.desk:
+                try:
+                    scan_planner.record_skip(PROFILE, self.alert_record)
+                except OSError as error:
+                    print(f"Could not save skip decision: {error}", flush=True)
             self.dismissed_timestamp = self.last_alert_timestamp
         self.current_alert_data = None
         if self.desk:

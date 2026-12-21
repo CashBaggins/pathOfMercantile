@@ -10,7 +10,7 @@ REFRESH = "Show inventory with PoE focused until Gold Reserve updates, then resc
 OFFLINE = "Gold tracker unavailable. Check the desktop session, then rescan."
 
 
-def confirmed(folder, scan_started, *, now=None):
+def confirmed(folder, scan_started, *, now=None, manual_age=False):
     """Read one consistent recorder checkpoint, including unchanged confirmations."""
     uri = (folder / "observations.sqlite3").resolve().as_uri() + "?mode=ro"
     try:
@@ -24,7 +24,7 @@ def confirmed(folder, scan_started, *, now=None):
             session, start, seen, _, read = row
             if not (start <= scan_started <= now and 0 <= now - seen <= HEARTBEAT_TTL):
                 raise ValueError(OFFLINE)
-            if read is None or not (start <= read <= seen and now - read <= READ_TTL):
+            if read is None or not start <= read <= seen or (not manual_age and now-read > READ_TTL):
                 raise ValueError(REFRESH)
             event = db.execute("""SELECT balance,observed_utc FROM gold_events
                                   WHERE session=? ORDER BY seq DESC LIMIT 1""", (session,)).fetchone()
@@ -38,6 +38,11 @@ def confirmed(folder, scan_started, *, now=None):
             confirmed_at = datetime.fromtimestamp(read, timezone.utc)
             if observed.tzinfo is None or not datetime.fromtimestamp(start, timezone.utc) <= observed <= confirmed_at:
                 raise ValueError(REFRESH)
+            if manual_age:
+                # The desk shows the recorded balance and the teleprompter owns its age.
+                # Session identity, recorder health and evidence validity still matter.
+                return dict(balance=event[0], session=session, confirmed_utc=confirmed_at.isoformat(),
+                            age_seconds=int(now-read))
             # The exchange normally closes inventory. Hidden is fine after a
             # confirmed reading. Other interruptions require a new confirmation.
             states = db.execute("""SELECT start,stop,focus,wallet_state,area FROM gold_states

@@ -28,11 +28,20 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
     template = profile / PRESETS[preset or "starter"]
     inputs = baseline if saved.exists() else profile
     session = read_json(captures[0].with_suffix(".json")).get("session")
-    if not saved.exists() and not preset and scan_planner.planned(session):
+    evidence = baseline / "portfolio.json"
+    model = read_json(evidence) if evidence.exists() else None
+    if not saved.exists() and scan_planner.planned(session) and (
+            not preset or scan_planner.path(profile, session, scan_id).with_suffix(".input.json").exists()):
         # Custom baskets may not have a named preset. Never infer missing
         # books from the set of files that happened to survive.
         plan = scan_planner.snapshot(profile, session, scan_id)
         config = scan_planner.effective(plan, plan["baseline"])
+        if plan.get("policy") == scan_planner.POLICY:
+            if preset:
+                raise ValueError("Replay without --preset first to preserve the original portfolio inputs")
+            model = read_json(scan_planner.path(profile, session, scan_id).with_suffix(".input.json"))
+            if model["request"] != plan:
+                raise ValueError("Replay portfolio does not match the captured plan")
     else:
         config = read_json(saved if saved.exists() else template)
     checklist = expected_pairs(config)
@@ -40,11 +49,11 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
         requested = read_json(template)
         if expected_pairs(requested) != checklist:
             raise ValueError("Preset differs from the saved replay checklist")
-        if requested.get("trade_limits") != config.get("trade_limits"):
-            # Keep the original run and wealth history reproducible. Only the
-            # simulation limits change. The wallet still comes from that run.
+        if model or requested.get("trade_limits") != config.get("trade_limits"):
+            # An explicit preset compares the historical policy using the same wallet.
             folder = baseline / "comparisons" / preset
             config = requested
+            model = None
 
     league = read_json(inputs / "league.json")["league"]
     captured = set()
@@ -58,9 +67,20 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
     if captured != checklist or len(captures) != len(checklist):
         raise ValueError("Captures do not match the checklist. Check the source and --preset.")
     folder.mkdir(parents=True, exist_ok=True)
+    if model:
+        if scan_planner.effective(model["request"], model["request"]["baseline"]) != config:
+            raise ValueError("Saved portfolio checklist changed")
+        if not evidence.exists():
+            evidence.write_text(json.dumps(model, indent=2), encoding="utf-8")
     for filename in ("my_currency.json", "league.json"):
         source_file = inputs / filename
         destination = folder / filename
+        if model and filename == "my_currency.json":
+            if not destination.exists():
+                destination.write_text(json.dumps(model["wallet"]), encoding="utf-8")
+            if read_json(destination) != model["wallet"]:
+                raise ValueError("Saved replay wallet differs from scan-time wallet")
+            continue
         if not source_file.is_file():
             raise ValueError(f"Missing replay input {source_file}")
         if not destination.exists():
@@ -83,7 +103,7 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
             book = reader.read(image)
             timings[image.stem] = round((time.perf_counter() - tic) * 1000, 2)
             transform_and_save_data(book, image.name, meta, csv)
-        arb.validated_books(arb.load_and_filter_data(csv, scan_id), checklist)
+        frame, oldest = arb.validated_books(arb.load_and_filter_data(csv, scan_id), checklist)
         # Only override this Python process. No live marker, log or wallet writes.
         with patch.multiple(arb, SETTINGS=SimpleNamespace(profile=None), DATA_FILE=csv,
                             MY_CURRENCY_FILE=folder / "my_currency.json",
@@ -92,8 +112,20 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
                             ROBUST_RATES_LOG_FILE=scratch / "rates.csv",
                             OPPORTUNITY_LOG_FILE=scratch / "opportunities.csv"):
             with contextlib.redirect_stdout(io.StringIO()) as log:
-                arb.run_analysis(scan_id, replay_limits=config.get("trade_limits"))
-        result = read_json(scratch / "result.json")
+                if model:
+                    graph, books, currencies = arb.build_market_and_graph(frame)
+                    rates = arb.build_robust_benchmark_rates(books, currencies, arb.BENCHMARK_CURRENCY)
+                    for name, rate in rates.items():
+                        arb.append_to_csv(scratch / "rates.csv",
+                            ["timestamp","scan_id","currency","value_in_benchmark","benchmark_currency"],
+                            [oldest, scan_id, name, rate, arb.BENCHMARK_CURRENCY])
+                    result = arb.portfolio_result(books, rates, model["fees"],
+                        arb.candidate_paths(graph, currencies, portfolio_scan=True), model)
+                    result.update(scan_id=scan_id, timestamp=oldest)
+                    print(result["search"])
+                else:
+                    arb.run_analysis(scan_id, replay_limits=config.get("trade_limits"))
+                    result = read_json(scratch / "result.json")
         result.update(replay=True, reader="digits", read_ms=timings,
                       wallet_source="saved replay balances", execution="modeled only",
                       requested_preset=preset, comparison=folder != baseline,

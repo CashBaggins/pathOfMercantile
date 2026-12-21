@@ -79,7 +79,7 @@ def render(alert, row=None, *, now=None):
             age = max(0, int(((now or datetime.now(oldest.tzinfo)) - oldest).total_seconds()))
             label += f"    ·    Oldest quote {age:,}s ago"
             if age >= QUOTE_TTL:
-                title, color = "Quotes expired · Rescan before trading", AMBER
+                title, color = "Older quotes · Check prices", AMBER
     text(60, 26, title, 22, color, SERIF, limit=432)
     text(772, 27, label, 15, MUTED, BOLD, right=True, limit=270)
 
@@ -105,7 +105,7 @@ def render(alert, row=None, *, now=None):
 
     loop = alert["best_loop"]
     projected = amounts(loop["surplus"]) if loop.get("surplus") else f"{loop['profit_benchmark']:+.4f} Div"
-    text(28, 75, "Projected    " + projected, 19, TEXT, BOLD, limit=325)
+    text(28, 75, "Net    " + projected, 19, TEXT, BOLD, limit=325)
     text(772, 75, f"{loop['gold_cost']:,.0f} gold    ·    {loop['profit_benchmark']:+.4f} Div"
          f"    ·    {loop['efficiency']:.2f} Div/M gold", 16, GOLD, BOLD, right=True, limit=399)
     orders = loop["orders"]
@@ -115,11 +115,14 @@ def render(alert, row=None, *, now=None):
         if i % 2 == 0:
             draw.rectangle((20, y-step/2, 780, y+step/2-1), fill=HEADER)
         size = min(17, int(step*.74))
-        text(30, y, str(i+1), 14, GOLD, BOLD)
+        funding = i < loop.get("funding_orders", 0)
+        text(30, y, "Prep" if funding else str(i+1), min(size,14), AMBER if funding else GOLD, BOLD)
         text(65, y, f"Give   {order['offered']:,} {currency(order['give'])}", size, TEXT, BOLD, limit=234)
         text(307, y, "→", size, MUTED)
         text(355, y, f"Get   {order['requested']:,} {currency(order['take'])}", size, TEXT, BOLD, limit=258)
         text(772, y, f"{order['fee']:,} gold", size, MUTED, right=True, limit=144)
-    text(28, 231, "Recheck prices. After collecting, open your currency tab and inventory for automatic logging.",
-         15, MUTED)
+    note = ("Check the remaining prices after funding. Collect and show the wallet for matching."
+            if loop.get("funding_orders") else
+            "Recheck prices. After collecting, open your currency tab and inventory for automatic logging.")
+    text(28, 231, note, 15, MUTED)
     return image

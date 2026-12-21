@@ -56,6 +56,18 @@ class GoldTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             trade_gold.confirmed(self.root, 100, now=180)
 
+    def test_manual_age_keeps_session_identity_and_valid_read_requirement(self):
+        with self.assertRaises(ValueError):
+            trade_gold.confirmed(self.root, 100, now=100, manual_age=True)
+        self.observe(101, 200001)
+        self.tick(102, 380, focus="background")
+        self.tick(381, 382)
+        reading = trade_gold.confirmed(self.root, 380, now=382, manual_age=True)
+        self.assertEqual((reading["balance"], reading["age_seconds"]), (200001, 281))
+        for start, now in [(99,382), (380,399)]:
+            with self.assertRaises(ValueError):
+                trade_gold.confirmed(self.root, start, now=now, manual_age=True)
+
     def test_confirmed_unchanged_gold_can_outlive_the_event(self):
         for t in range(101, 260):
             self.observe(t, 1200)
