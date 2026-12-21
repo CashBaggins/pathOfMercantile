@@ -1,0 +1,330 @@
+"""Derive observation candidates from one private stream. No posting or allocation."""
+from collections import Counter
+from hashlib import sha256
+import json
+
+
+def digest(*parts):
+    return sha256(
+        json.dumps(parts, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()[:32]
+
+
+def event(scope, kind, t, proof, reason, evidence, **fields):
+    return dict(
+        v=1,
+        **scope,
+        kind=kind,
+        t=t,
+        proof=proof,
+        status="review" if reason else "clear",
+        id=digest(scope, kind, proof[0]),
+        evidence=dict(reason=reason, **evidence),
+        **fields,
+    )
+
+
+def signature(read):
+    if read:
+        return tuple(read[k] for k in ("item", "quantity", "price", "currency"))
+
+
+def sales(scope, frames, cadence):
+    """Oldest rows scroll off the top. A row with a covered label can persist.
+
+    Positive multiplicity must come from simultaneous buttons, a clear break,
+    or an observed change in the ordered text. Never count OCR calls.
+    """
+    active = []
+    tracks = []
+    last = blank = prev = None
+    gap = False
+    notifications = [f for f in frames if f["kind"] in ("gap", "notice")]
+    for idx, f in enumerate(notifications):
+        t = f["t"]
+        if f["kind"] == "gap":
+            gap = True
+            for a in active:
+                a["issue"] = "interrupted visibility"
+            continue
+        rows = f["rows"]
+        if last is not None and t - last > max(1.6, cadence * 1.6):
+            gap = True
+        last = f.get("through", t)
+        if not rows:
+            if blank is None:
+                blank = t
+            if last - blank >= 0.42 or cadence >= 2:
+                active = []
+                gap = False
+            prev = last
+            continue
+        if len({r["side"] for r in rows}) > 1:
+            gap = True
+        if gap:
+            for a in active:
+                a["issue"] = "unobserved boundary"
+            active = []
+        # A single blocked button must not create a second copy on its return.
+        # Keep the proof in raw observations, rather than assigning it twice.
+        if len(rows) < len(active) and idx + 1 < len(notifications):
+            following = notifications[idx + 1]
+            if (
+                len(following.get("rows", [])) == len(active)
+                and following["t"] - t < 0.7
+            ):
+                for a in active:
+                    a["issue"] = "temporary row loss"
+                continue
+        n = min(len(rows), len(active))
+        keys = [signature(r.get("read")) for r in rows]
+        while n and any(
+            a["key"] and k and a["key"] != k for a, k in zip(active[-n:], keys)
+        ):
+            n -= 1
+        # OCR flicker in a stationary row is not proof of replacement.
+        conflict = bool(active and n < min(len(active), len(rows)))
+        if conflict and len(rows) == len(active) and not n:
+            later = notifications[idx + 1] if idx + 1 < len(notifications) else {}
+            if [signature(r["read"]) for r in later.get("rows", [])] != keys:
+                n = len(rows)
+        if conflict:
+            for a in active:
+                a["issue"] = "ambiguous replacement"
+        visible = active[-n:] if n else []
+        for j, (key, row) in enumerate(zip(keys, rows)):
+            if j >= n:
+                track = dict(
+                    key=key,
+                    obs=[],
+                    start=t,
+                    earliest=prev,
+                    issue=(
+                        "coverage gap"
+                        if gap
+                        else "ambiguous replacement"
+                        if conflict
+                        else None
+                    ),
+                )
+                tracks.append(track)
+                visible.append(track)
+            track = visible[j]
+            track["key"] = track["key"] or key
+            track["obs"].append((t, f["id"] + f"/row/{j}", row))
+        prev, active, blank, gap = last, visible, None, False
+
+    for a in tracks:
+        obs = a["obs"]
+        if not a["key"]:
+            # Preserve unrelated / unreadable notifications without minting a sale.
+            yield event(
+                scope,
+                "gap",
+                a["start"],
+                [r[1] for r in obs],
+                "unresolved notification",
+                dict(last=obs[-1][0]),
+            )
+            continue
+        item, units, price, currency = a["key"]
+        reads = [o for o in obs if signature(o[2]["read"]) == a["key"]]
+        reason = a["issue"]
+        if len({o[0] for o in reads}) < 2 or reads[-1][0] - reads[0][0] < 0.1:
+            reason = reason or "single legible observation"
+        yield event(
+            scope,
+            "sale",
+            a["start"],
+            [o[1] for o in obs],
+            reason,
+            dict(
+                earliest=a["earliest"],
+                last=obs[-1][0],
+                legible=len(reads),
+                row=int(obs[0][1].split("/")[-1]),
+                samples=len(obs),
+                quantity_printed=reads[0][2]["read"]["quantity_printed"],
+            ),
+            item=item,
+            units=units,
+            amount=price,
+            currency=currency,
+        )
+
+
+def summarize(f):
+    counts = [Counter(), Counter()]
+    issues = set()
+    for x in f["items"]:
+        if x.get("name"):
+            counts[x["side"] == "bag"][x["name"]] += x.get("n", 0)
+            if x["reason"]:
+                issues.add(x["name"])
+    return counts, issues
+
+
+def collections(scope, frames):
+    """A stable opening and stable closing are required for a clean observation.
+    Preserve intermediate frames even when collecting several stacks quickly.
+    """
+    group = []
+    for f in frames + [dict(kind="gap")]:
+        if f["kind"] not in ("balance", "gap"):
+            continue
+        if group and (f["kind"] == "gap" or f["t"] - group[-1]["t"] > 2.5):
+            yield from _visit(scope, group)
+            group = []
+        if f.get("visible"):
+            group.append(f)
+
+
+def _obscured(pair):
+    # A moving cursor can cover an otherwise empty cell. Require an independent
+    # view of that exact cell as empty while every identified stack stays put.
+    layouts, blocked, occupied = [], [], []
+    for f, _, _ in pair:
+        if any("merchant " not in p for p in f["problems"]):
+            return True
+        layouts.append(
+            {
+                (x["side"], x["slot"], x["name"], x.get("n"))
+                for x in f["items"]
+                if x.get("name")
+            }
+        )
+        blocked.append(
+            {
+                x["slot"]
+                for x in f["items"]
+                if x["side"] == "merchant" and not x.get("name")
+            }
+        )
+        occupied.append({x["slot"] for x in f["items"] if x["side"] == "merchant"})
+    return bool(
+        layouts[0] != layouts[1]
+        or blocked[0] & occupied[1]
+        or blocked[1] & occupied[0]
+        or max(map(len, blocked)) > 3
+    )
+
+
+def _visit(scope, group):
+    if not group:
+        return
+    states = [(f, *summarize(f)) for f in group]
+    anchors = []
+    for left, right in zip(states, states[1:]):
+        a, b = left[0], right[0]
+        if 0.06 <= b["t"] - a["t"] <= 0.55 and left[1] == right[1]:
+            if min(a["controls"]["bag"], b["controls"]["bag"]) < 0.70:
+                continue
+            anchors.append((left, right))
+    if not anchors:
+        yield event(
+            scope,
+            "gap",
+            group[0]["t"],
+            [group[0]["id"]],
+            "no stable merchant pair",
+            dict(last=group[-1]["t"]),
+        )
+        return
+    start = anchors[0]
+    moved = False
+    for finish in anchors[1:]:
+        (a, before, _), (b, _, _) = start
+        (c, after, _), (d, _, _) = finish
+        if before == after:
+            # Keep the most recent clean pair preceding the change.
+            if not any(r["problems"] for r in (c, d)):
+                start = finish
+            continue
+        currencies = sorted(
+            k
+            for k in set().union(*before, *after)
+            if any(old[k] != new[k] for old, new in zip(before, after))
+        )
+        withdrawals = [k for k in currencies if before[0][k] > after[0][k]]
+        if not withdrawals:
+            continue
+        reason = None
+        if any(
+            before[0][k] - after[0][k] != after[1][k] - before[1][k]
+            or before[0][k] <= after[0][k]
+            for k in currencies
+        ):
+            reason = "inconsistent panel changes"
+        if any(set(currencies) & bad for _, _, bad in (*start, *finish)):
+            reason = "uncertain digits or artwork"
+        if any("inventory landmark" in p for r in (a, b, c, d) for p in r["problems"]):
+            reason = "inventory not verified"
+        if _obscured(start) or _obscured(finish):
+            reason = reason or "obstruction or unknown slot"
+        for f, values, _ in (*start, *finish):
+            if f.get("native") and (
+                f.get("native_bag") is None
+                or any(f["native_bag"].get(k, 0) != values[1][k] for k in currencies)
+            ):
+                reason = "native bag incomplete or disagrees"
+        if a.get("native_bag") is not None and d.get("native_bag") is not None:
+            if any(
+                a["native_bag"].get(k, 0) != d["native_bag"].get(k, 0)
+                for k in set(a["native_bag"]).union(d["native_bag"]) - set(currencies)
+            ):
+                reason = "other inventory changed"
+        if c["t"] - b["t"] > 5:
+            reason = "long observation gap"
+        if reason and finish is not anchors[-1]:
+            continue
+        keys = ("merchant_before", "bag_before", "merchant_after", "bag_after")
+        fields = {
+            key: {k: values[k] for k in currencies}
+            for key, values in zip(keys, before + after)
+        }
+        proof = [
+            r["id"] + "/" + leg
+            for r, leg in ((a, "open"), (b, "open"), (c, "close"), (d, "close"))
+        ]
+        yield event(
+            scope,
+            "collection",
+            c["t"],
+            proof,
+            reason,
+            dict(earliest=b["t"], confirmed=d["t"]),
+            **fields,
+        )
+        moved = True
+        start = finish
+    if not moved and any(x[1] != states[0][1] for x in states):
+        yield event(
+            scope,
+            "gap",
+            group[0]["t"],
+            [group[0]["id"]],
+            "no confirmed withdrawal",
+            dict(last=group[-1]["t"]),
+        )
+
+
+def derive(scope, samples, *, cadence=0.5):
+    unique = {}
+    for f in samples:
+        if unique.setdefault(f["id"], f) != f:
+            raise ValueError("conflicting raw observation")
+    frames = sorted(unique.values(), key=lambda r: (r["t"], r["id"]))
+    result = list(sales(scope, frames, cadence)) + list(collections(scope, frames))
+    result.extend(
+        event(
+            scope,
+            "gap",
+            r["t"],
+            [r["id"]],
+            r["reason"],
+            dict(last=r.get("through", r["t"])),
+        )
+        for r in frames
+        if r["kind"] == "gap"
+    )
+    return sorted(result, key=lambda r: (r["t"], r["evidence"].get("row", 0), r["id"]))
