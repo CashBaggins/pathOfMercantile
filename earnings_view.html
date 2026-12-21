@@ -49,6 +49,14 @@ section{margin-bottom:14px}section:focus-visible{outline-offset:-2px}p{max-width
  .compact td:not(:first-child){display:flex;justify-content:space-between;gap:10px}
  .compact td:not(:first-child)::before{content:attr(data-field);color:var(--dim);text-align:left}
 }
+.bucket>summary{display:flex;align-items:baseline;gap:8px;line-height:1.25;color:var(--ink)}
+.bucket>summary::before{content:"›";color:var(--gold);font-weight:700}
+.bucket[open]>summary::before{content:"⌄"}
+.bucket>summary span:last-child{margin-left:auto;text-align:right}
+.bucket{padding:6px 0}.bucket[open]{padding:8px;background:#142126}
+.bucket .note,.receipt summary{font-size:14px;overflow-wrap:anywhere}
+.receipt{padding:6px 0}.receipt summary{color:var(--accent)}
+.bucket>summary:hover{color:var(--accent)}
 </style></head>
 <body><main><header>Historical analytics &nbsp; / &nbsp; Shadow ledger <select aria-label="Session" id="sessions"></select></header>
 <h1>Session earnings<span id="phase"></span></h1><p id="context"></p><div class="summary" id="summary"></div><nav id="views" aria-label="Report views"></nav><div id="work" aria-live="polite"></div>
@@ -64,7 +72,7 @@ const fmt=(n,s=0)=>n==null?'—':(n<0?'(':'')+Math.abs(n).toLocaleString('en-US'
 const ex='Exalted Orb',unit=a=>a===ex?'Ex':a==='Chaos Orb'?'Chaos':a;
 const amounts=o=>Object.entries(o||{}).map(([a,n])=>fmt(n)+' '+unit(a)).join(' · ')||'—';
 const add=(rows,key)=>rows.reduce((n,r)=>n+(key(r)||0),0);
-const tabs=[...(d.runtime?['Statement']:[]),'Review','Transactions','Wallet','Valuation','Stock'];
+const tabs=[...(d.runtime||d.historical?['Statement']:[]),'Review','Transactions','Wallet','Valuation','Stock'];
 const sessions=new Map((d.sessions||[]).map(s=>[s.id,s]));
 for(let r of [...d.ledger,...d.exceptions,...d.wallet])if(!sessions.has(r.session))sessions.set(r.session,{id:r.session,start:r.t});
 for(let [id,s]of sessions){let op=el(by('sessions'),'option',day(s.start)+'  '+clock(s.start)+'  ·  '+id.slice(0,7));op.value=id}
@@ -95,14 +103,90 @@ function section(pair,title,cls){
  const box=el(pair,'article',null,cls);el(box,'h2',title);return box;
 }
 function note(box,text){el(box,'p',text,'note')}
+function breakdown(box,label,total,negative=false){
+ const item=el(box,'details',null,'bucket');
+ const head=el(item,'summary');
+ el(head,'span',label);el(head,'span',total,negative?'negative':'');
+ return item;
+}
+function goldEntries(parent,rows){
+ for(const r of rows){
+   const card=el(parent,'details',null,'receipt');
+   const label=[clock(r.t),r.item,r.units?fmt(r.units)+(r.units===1?' unit':' units'):null,r.place].filter(Boolean).join(' · ');
+   el(card,'summary',label+'   '+fmt(r.amount));
+   note(card,r.status[0].toUpperCase()+r.status.slice(1)+' · '+r.basis);
+   for(let [name,n] of r.items||[])line(card,name,fmt(n));
+   if(r.note)note(card,r.note);
+   if(r.links?.length)note(card,'Related reading '+r.links.join(', '));
+   note(card,'Balance '+fmt(r.balance)+' · Reading '+r.seq+' · Wallet ID '+r.wallet_id);
+   if(r.event){
+     const e=d.ledger.find(e=>e.id===r.event&&e.session===by('sessions').value);
+     if(e&&e.proof.some(x=>x!==r.wallet_id))note(card,'Ledger · '+e.proof.join(' · '));
+   }
+ }
+}
+function goldGroups(box,rows){
+ const groups=new Map();
+ for(let r of rows){
+   const label=({'Other gains':'Other receipts · unknown source','Field residual':'In the field · unknown source','Unassigned costs':'Unexplained spending'})[r.category]||r.category;
+   if(!groups.has(label))groups.set(label,[]);
+   groups.get(label).push(r)
+ }
+ const sum=xs=>add(xs,r=>r.amount);
+ for(let [label,xs] of [...groups].sort((a,b)=>Math.abs(sum(b[1]))-Math.abs(sum(a[1])))){
+   const item=breakdown(box,label,fmt(sum(xs)),sum(xs)<0);
+   const parts=['confirmed','inferred','unknown'].map(k=>{
+     const subset=xs.filter(x=>x.status===k);
+     return subset.length?fmt(Math.abs(sum(subset)))+' '+k:'';
+   }).filter(Boolean);
+   note(item,xs.length+' '+(xs.length===1?'entry':'entries')+' · '+parts.join(' / '));
+   goldEntries(item,xs)
+ }
+}
+function cashDetail(cash){
+ const rows=cash.lines, incoming=rows.filter(r=>r.amount>0), outgoing=rows.filter(r=>r.amount<0);
+ const pair=el(work,'div',null,'pair');
+ for(let [title,group,total,unknown] of [['Gold received',incoming,cash.credits,cash.unknown_in],['Gold paid',outgoing,-cash.debits,cash.unknown_out]]){
+   const box=section(pair,title,'gold');
+   goldGroups(box,group);
+   line(box,'Cash total',fmt(total),true);
+   const inferred=add(group,r=>r.status==='inferred'?Math.abs(r.amount):0);
+   note(box,fmt(Math.abs(total)-inferred-unknown)+' confirmed · '+fmt(inferred)+' inferred · '+fmt(unknown)+' unexplained')
+ }
+ const reversed=add(incoming,r=>r.bucket==='reversal'?r.amount:0), returns=add(incoming,r=>r.bucket==='return'?r.amount:0);
+ if(reversed||returns)note(work,[reversed?'Matched buybacks reverse '+fmt(reversed)+' on both sides.':'',returns?'Exchange returns reduce costs by '+fmt(returns)+'.':'','Both are included in the cash totals above.'].filter(Boolean).join(' '));
+}
+function movementDetail(rows){
+ if(!rows.length)return;
+ const box=el(work,'details');
+ el(box,'summary','Currency purchases, income, exchanges and transfers · '+fmt(rows.length)+' categories');
+ note(box,'Transfers only change where funds are held. Exchange rows show the currencies given and received. Gold is reconciled separately.');
+ for(const source of rows){
+   const amountsOnly=Object.fromEntries(Object.entries(source.amounts).filter(([k])=>k!=='Gold'));
+   const type=({transfers:'Transfer',income:'Income',exchange:'Exchange',spent:'Spent'})[source.kind];
+   const group=breakdown(box,type+' · '+source.label,amounts(amountsOnly),source.kind==='spent');
+   for(const e of source.events.map(id=>d.ledger.find(e=>e.id===id)).filter(Boolean)){
+     const what=e.item?fmt(e.units)+' × '+e.item:e.category||e.currency;
+     const cash=e.kind==='transfer'?'Neutral':amounts(e.flows);
+     line(group,clock(e.t)+' · '+what,cash);
+     note(group,(e.confidence==='inferred'?'Inferred · ':'')+(e.reviewed||e.proof.join(' · ')));
+   }
+ }
+}
 function statement(session){
  const s=session.summary, flows=Object.entries(s.assets).filter(([a])=>a!=='Gold');
  const streams=Object.values(session.streams||{});
  const total=k=>add(streams,r=>r.counts?.[k]);
  const labels=k=>amounts(Object.fromEntries(flows.filter(([,v])=>v[k]!=null).map(([a,v])=>[a,v[k]])));
  const currency=el(work,'div',null,'status');
- el(currency,'b',s.balance,s.balance==='Observed changes agree'?'':'uncertain');
- el(currency,'span',session.historical?'Reviewed reconstruction · separate from live results':s.posted+s.held?fmt(s.automatic)+' of '+fmt(s.posted+s.held)+' sale or payout events posted automatically':'No sale or payout candidates');
+ const cash=session.gold_statement;
+ if(cash?.net!=null){
+   const paid=cash.lines.filter(x=>x.amount<0);
+   const explained=paid.filter(x=>x.status!=='unknown');
+   el(currency,'b',paid.length?'Gold · '+fmt(explained.length)+' of '+fmt(paid.length)+' debits assigned':'Gold · no observed debits',cash.unknown_out?'uncertain':'');
+ }
+ el(currency,'b','Currency · '+s.balance.toLowerCase(),s.balance==='Observed changes agree'?'':'uncertain');
+ el(currency,'span',session.historical?'Historical reconstruction':s.posted+s.held?fmt(s.automatic)+' of '+fmt(s.posted+s.held)+' sale or payout events posted automatically':'No sale or payout candidates');
  if(streams.some(r=>r.counts))el(currency,'span',fmt(s.held)+' held  ·  '+fmt(total('pending'))+' awaiting recognition');
  const pair=el(work,'div',null,'pair'), activity=section(pair,'Merchant proceeds'), gold=section(pair,'Gold account','gold');
  const sales=s.sources.filter(r=>r.kind==='sales');
@@ -115,32 +199,27 @@ function statement(session){
  line(activity,'Linked to sales',labels('linked'));
  line(activity,'Source unresolved',labels('unlinked'));
  note(activity,'Sales count when observed. A payout moves the money into the wallet and can settle an earlier session.');
- const cash=session.gold_statement;
  if(cash?.net!=null){
-   for(let [label,n] of Object.entries(cash.totals||{}).filter(([,n])=>n).sort((a,b)=>b[1]-a[1]))line(gold,label,fmt(n));
-   line(gold,'Gross receipts',fmt(cash.receipts),true);
-   line(gold,'Costs after returns',fmt(cash.costs==null?null:-cash.costs));
-   line(gold,'Gold change',fmt(cash.net),true);
-   note(gold,'Source estimates come from the existing gold statement. A single reading can combine income and expenses.');
+   line(gold,'Opening balance',fmt(session.gold_open));
+   line(gold,'Gross income',fmt(cash.receipts));
+   line(gold,'Spending after returns',fmt(-cash.costs));
+   line(gold,'Net gold',fmt(cash.net),true);
+   line(gold,'Closing balance',fmt(session.gold_close));
+   note(gold,'After reversals. Select a category below for individual readings and supporting evidence.');
+   cashDetail(cash);
  }else note(gold,'A continuous series of gold readings is needed to separate receipts and expenses.');
- const other=s.sources.filter(r=>r.kind!=='sales');
- if(other.length){
-   const more=el(work,'details');
-   el(more,'summary','Income, spending and transfer detail · '+fmt(other.length)+' sources');
-   note(more,'Any gold entries describe the same wallet as the gold account above. They are never added to it.');
-   const rows=table(['Source','Movement','Amount'],[1],more);
-   for(const v of other)rows([v.label,({transfer:'Internal movement',transfers:'Internal transfer · neutral',income:'Income',exchange:'Exchange',spent:'Expense'})[v.kind],amounts(v.amounts)]);
- }else note(work,'No separate purchase, income or internal transfer records were supplied. Unexplained changes stay unclassified.');
+ const other=s.sources.filter(r=>r.kind!=='sales'&&Object.keys(r.amounts).some(a=>a!=='Gold'));
  el(work,'h2','What reached the wallet');
- note(work,'Amounts stay in their original currency. Explained includes collections and signed spending. Change excludes newly observed opening stock. Transfers between bag and stash have no impact.');
+ note(work,'Explained includes collections, income, spending and net exchange movements. New opening stock and internal transfers do not count as gains.');
  const show=flows.filter(([,v])=>'change' in v||'collected' in v||'pending' in v||'income' in v||'spent' in v||'exchange' in v);
  if(show.length){
-   const headers=['Currency','Collected','Spending','Explained','Change','Unexplained','Pending'];
+   const fields=[['collected','Collected'],['income','Income'],['spent','Spent'],['exchange','Exchange'],['explained','Explained'],['change','Change'],['residual','Unexplained'],['pending','Pending']].filter(([key])=>show.some(([,v])=>key in v));
+   const headers=['Currency',...fields.map(x=>x[1])];
    const primary=([a,v])=>a===ex||['collected','spent','income','exchange','pending'].some(k=>k in v);
    const core=show.filter(primary), rest=show.filter(r=>!primary(r));
    function movements(parent,items){
       const row=table(headers,[],parent);
-      for(let [a,v] of items)row([unit(a),...['collected','spent','explained','change','residual','pending'].map(k=>fmt(v[k]))]);
+      for(let [a,v] of items)row([unit(a),...fields.map(([k])=>fmt(v[k]))]);
    }
    if(core.length)movements(work,core);
    if(rest.length){
@@ -149,6 +228,10 @@ function statement(session){
    }
    if(show.some(([,v])=>v.unexplained_up&&v.unexplained_down))note(work,'Offsetting unexplained changes are present. Inspect the individual reads in Wallet.');
  }else note(work,'No comparable currency observations or known wallet movements yet.');
+ movementDetail(other);
+ for(const e of d.ledger.filter(r=>r.session===session.id&&r.confidence==='inferred'&&Object.keys(r.flows).some(a=>a!=='Gold'))){
+    note(work,'Inferred · '+(e.category||e.item)+' · '+amounts(e.flows)+' · '+(e.reviewed||'See Transactions for evidence.'));
+ }
  const lower=el(work,'div',null,'pair'), wealth=section(lower,'Wealth at recorded prices'), evidence=section(lower,'Evidence coverage');
  line(wealth,'Quantity changes · Ex',fmt(s.quantities,2));
  line(wealth,'Opening stock added · Ex',fmt(s.newly_visible,2));
@@ -226,6 +309,13 @@ function draw(){
  }
  if(!issues.length&&!pending.length&&!outstanding.length&&events.length)el(work,'p','No outstanding exceptions in the supplied events.');
  if(m&&!session.historical)details('Evidence coverage and validation references',session.streams);
+ const costs=wallet.filter(r=>r.asset!==ex&&r.asset!=='Gold'&&r.residual<0);
+ if(costs.length){
+   const box=el(work,'details');
+   el(box,'summary','Other unexplained currency decreases · '+fmt(costs.length)+' readings');
+   const row=table(['Wallet read','Asset','Change','Explained','Unexplained'],[1],box);
+   for(const r of costs)row([clock(r.t),unit(r.asset),fmt(r.delta),fmt(r.expected),fmt(r.residual)]);
+ }
  for(let warning of session.warnings||[])el(work,'p',warning,'uncertain');
  el(work,'h2','Exalted Orb movements');
  el(work,'p','Residuals are observed changes after the signed transactions below. A negative residual can indicate missed spending or a timing difference.');
@@ -234,23 +324,35 @@ function draw(){
  for(let x of list)row([clock(x.t),fmt(x.balance),fmt(x.delta),fmt(x.expected),fmt(x.residual),Object.entries(x.links).map(([k,n])=>{const e=lookup(k);return e.kind==='collection'?'Collected '+fmt(n):e.category||e.kind||'Other'}).join(' · ')||'—']);
  if(list.length)row(['Total',fmt(list.at(-1).balance),fmt(add(list,r=>r.delta)),fmt(add(list,r=>r.expected)),fmt(add(list,r=>r.residual)),''],true)
  if(list.some(r=>r.residual))el(work,'p','Unexplained increases '+fmt(add(list,r=>Math.max(0,r.residual)))+' Ex · decreases '+fmt(add(list,r=>Math.max(0,-r.residual)))+' Ex. The net can hide offsetting changes.');
+ for(const x of list.filter(x=>x.residual&&(x.context_note||x.sightings?.length)))note(work,clock(x.t)+' · '+(x.context_note||'Seen in inventory at '+x.sightings.map(r=>r.place).join(', '))+'. No additional income posted.');
  }else if(page==='Transactions'){
  el(work,'h2','Economic events');
- el(work,'p','Original currency units. The sale and collection columns must never be added. Select any event to see its evidence.');
+ el(work,'p','Original currency units. Count sales once. Collection changes custody. Select any event to see its evidence.');
  for(let r of events.filter(r=>r.kind!=='merchant_empty'))details([clock(r.t),r.kind,r.item?fmt(r.units)+' × '+r.item:r.kind==='transfer'?r.from+' → '+r.to+' · '+fmt(r.amount)+' '+unit(r.currency):r.category,amounts(r.kind==='sale'?r.revenue:r.flows)].filter(v=>v&&v!=='—').join('  ·  '),r)
  }else if(page==='Wallet'){
  el(work,'h2','Wallet reconciliation');
- el(work,'p','Amounts are in the chosen asset. New coverage is opening stock. Residuals are differences against this experimental transaction ledger. Gold categories in the original statement remain separate.');
+ el(work,'p','Amounts are in the chosen asset. New coverage is opening stock. Residuals are differences against this experimental transaction ledger. The gold view uses the same categories as the statement.');
  const a=el(work,'select');a.setAttribute('aria-label','Asset');
  for(let k of new Set([ex,'Gold',...wallet.map(r=>r.asset)]))el(a,'option',k).value=k;
  if(!Array.from(a.options).some(o=>o.value===asset))asset=ex;
  a.value=asset;a.onchange=()=>{asset=a.value;draw()};
+ if(asset==='Gold'&&session.gold_statement?.lines){
+   const cash=session.gold_statement;
+   note(work,'Each component belongs to one wallet reading. A reading may include several actions. Expand a category in Statement for supporting evidence.');
+   const row=table(['Time','Reading','Category','Status','Change','Balance'],[2,3]);
+   for(const x of cash.lines)row([clock(x.t),x.seq,x.category,x.status,fmt(x.amount),fmt(x.balance)]);
+   row(['Total','','','',fmt(cash.net),fmt(session.gold_close)],true);
+   return
+ }
  const row=table(['Time','Balance','Opening stock','Change','Expected','Residual','Residual Ex']);
  const list=wallet.filter(r=>r.asset===asset);
- if(asset==='Gold')note(work,'This table compares raw gold changes with explicit ledger entries only. The existing gold statement classifies sources and costs separately.');
+ if(asset==='Gold')note(work,'Gold statement unavailable. Only explicit ledger entries can be compared.');
  if(!list.length)note(work,'No measured movement in this asset is available for comparison.');
  for(let x of list)row([clock(x.t),fmt(x.balance),fmt(x.opening),fmt(x.delta),fmt(x.expected),fmt(x.residual),fmt(x.residual_ex,2)]);
  if(list.length)row(['Total',fmt(list.at(-1).balance),fmt(add(list,r=>r.opening)),fmt(add(list,r=>r.delta)),fmt(add(list,r=>r.expected)),fmt(add(list,r=>r.residual)),''],true)
+ for(const r of list){
+   if(r.sightings?.length||r.context_note)note(work,clock(r.t)+' · '+(r.context_note||'Inventory seen · '+r.sightings.map(x=>x.place+' '+fmt(x.delta)).join(' / '))+' · Context only');
+ }
  }else if(page==='Valuation'){
  el(work,'h2','What changed the value?');
  el(work,'p','All values in Ex. Each interval uses its ending prices for the quantity change. Repricing applies to prior holdings. Session net values the cumulative change at each row’s prices.');
@@ -258,11 +360,16 @@ function draw(){
  for(let m of marks)row([clock(m.t),m.event,...['quantity_ex','opening_ex','revaluation_ex','balance_ex','session_ex'].map(k=>fmt(m[k],2))])
  }else{
  el(work,'h2','Inventory activity');
- el(work,'p','Net listed is the change implied by these events. Starting stock, missing listings and purchases outside the recorded period can affect the ending count. Actual costs stay in the currency paid.');
+ el(work,'p','Counts cover recorded events only. Net listed shows the implied change in listings. Costs include explicitly linked purchase fees in the original currency.');
  const row=table(['Item','Acquired','Listed','Withdrawn','Sold','Net listed','Actual costs'],[6]);
- for(let item of new Set(events.filter(x=>x.item).map(x=>x.item))){
+ for(let item of new Set(events.map(x=>x.kind==='withdraw'?d.ledger.find(y=>y.id===x.listing)?.item:['sale','listing','acquisition'].includes(x.kind)?x.item:null).filter(Boolean))){
  const xs=events.filter(x=>x.item===item||(x.kind==='withdraw'&&d.ledger.find(y=>y.id===x.listing)?.item===item)), count=k=>add(xs,r=>r.kind===k?r.units:0);
- const costs={};for(let r of xs)for(let [a,n] of Object.entries(r.costs||{}))costs[a]=(costs[a]||0)+n;
+ const costs={};
+ for(let r of xs.filter(x=>x.kind==='acquisition')){
+    for(let [a,n] of Object.entries(r.costs||{}))costs[a]=(costs[a]||0)+n;
+    const fee=m?.acquisition_fees?.[r.id];
+    if(fee)costs.Gold=(costs.Gold||0)+fee;
+ }
  row([item,count('acquisition'),count('listing'),count('withdraw'),count('sale'),count('listing')-count('withdraw')-count('sale'),amounts(costs)])}
  }
 }

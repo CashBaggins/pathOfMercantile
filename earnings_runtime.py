@@ -227,7 +227,11 @@ class _Consumer:
         self.last_pricing = stamp
         try:
             data = collect(
-                self.run.folder, *self.shadow.wallet, events, selected=targets
+                self.run.folder,
+                *self.shadow.wallet,
+                events,
+                selected=targets,
+                measurement=self.run.measurement,
             )
             found = {s["id"] for s in data["sessions"]}
             for sid in found:
@@ -382,6 +386,9 @@ class EarningsRuntime:
         self.folder = Path(league_folder)
         self.output = (
             Path(output) if output is not None else report_directory(self.folder)
+        )
+        self.measurement = (
+            self.output.parent.parent / "Measurement" if output is None else None
         )
         self.account = account
         self.exclusive = exclusive

@@ -10,12 +10,42 @@ def aggregate(result, sid):
     indexed = {r["id"]: r for r in result["ledger"]}
     book = defaultdict(Counter)
     lines = defaultdict(Counter)
+    references = defaultdict(list)
+    # Show a separate payment next to its purchase without posting a new flow.
+    # Only verified wallet debits with explicit purchase links are eligible.
+    fees = defaultdict(int)
+    for row in result["wallet"]:
+        if (
+            row["session"] != sid
+            or row["asset"] != "Gold"
+            or row["delta"] >= 0
+            or row["residual"]
+            or len(row["links"]) != 1
+        ):
+            continue
+        fee = indexed[next(iter(row["links"]))]
+        key = fee.get("fee_for")
+        if not isinstance(key, str):
+            continue
+        purchase = indexed.get(key)
+        if (
+            fee["kind"] == "spend"
+            and fee["session"] == sid
+            and row.get("wallet_id") == fee.get("wallet_id", fee["id"])
+            and purchase
+            and purchase["kind"] == "acquisition"
+            and purchase["session"] == sid
+            and "Gold" not in purchase["costs"]
+        ):
+            fees[key] -= row["delta"]
     compared = Counter()
 
-    def add(asset, field, n, label=None):
+    def add(asset, field, n, label=None, event=None):
         book[asset][field] += n
         if label is not None:
             lines[field, label][asset] += n
+            if event["id"] not in references[field, label]:
+                references[field, label].append(event["id"])
 
     for event in events:
         kind = event["kind"]
@@ -26,6 +56,7 @@ def aggregate(result, sid):
                 "sales" if kind == "sale" else "income",
                 n,
                 "Merchant · " + str(category) if kind == "sale" else category,
+                event,
             )
         if kind == "transfer":
             add(
@@ -33,6 +64,7 @@ def aggregate(result, sid):
                 "transfers",
                 event["amount"],
                 event["from"] + " → " + event["to"],
+                event,
             )
         for a, n in event["flows"].items():
             if kind == "collection":
@@ -40,9 +72,12 @@ def aggregate(result, sid):
                 add(a, "linked", n - event["unassigned"].get(a, 0))
                 add(a, "unlinked", event["unassigned"].get(a, 0))
             elif kind == "exchange":
-                add(a, "exchange", n, category)
+                add(a, "exchange", n, category, event)
+                add(a, "exchange_in" if n > 0 else "exchange_out", n)
             elif n < 0:
-                add(a, "spent", n, category)
+                add(a, "spent", n, category, event)
+                if kind == "acquisition":
+                    add(a, "purchases", n)
     for row in result["wallet"]:
         if row["session"] != sid:
             continue
@@ -96,6 +131,23 @@ def aggregate(result, sid):
     else:
         balance = "Insufficient evidence"
     marks = [r for r in result.get("marks", []) if r["session"] == sid]
+    cash = next(
+        (s.get("gold_statement") for s in result.get("sessions", []) if s["id"] == sid),
+        None,
+    )
+    if cash and cash.get("net") is not None:
+        # The native ledger alone can omit every receipt classified by session review.
+        # Keep its interval residuals in wallet for audit, not as the cash statement.
+        gold = book["Gold"]
+        unknown = cash["unknown_in"] - cash["unknown_out"]
+        gold["change"] = cash["net"]
+        gold["residual"] = unknown
+        gold["explained"] = cash["net"] - unknown
+        gold["unexplained_up"] = cash["unknown_in"]
+        gold["unexplained_down"] = -cash["unknown_out"]
+        gold["discrepancies"] = sum(x["status"] == "unknown" for x in cash["lines"])
+        gold["income"] = cash["receipts"]
+        gold["spent"] = -cash["costs"]
 
     def total(key):
         if marks and all(r.get(key) is not None for r in marks):
@@ -104,8 +156,9 @@ def aggregate(result, sid):
     priced = next((r for r in reversed(marks) if r.get("session_ex") is not None), None)
     return dict(
         assets=dict(book),
+        acquisition_fees=dict(fees),
         sources=[
-            dict(kind=k, label=label, amounts=dict(counts))
+            dict(kind=k, label=label, amounts=dict(counts), events=references[k, label])
             for (k, label), counts in lines.items()
         ],
         outstanding=outstanding,

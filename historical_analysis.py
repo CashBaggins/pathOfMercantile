@@ -236,6 +236,8 @@ def statement(changes, annotations, states, exclusions):
                     amount=amount,
                     category=label,
                     basis=basis,
+                    reviewed=c["seq"] in annotations,
+                    trade_match=c.get("label") == "Trade log match",
                     campaign=choice,
                     place=c["place"],
                     links=p.get("link_seq", []),

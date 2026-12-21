@@ -322,8 +322,41 @@ class Sandbox(unittest.TestCase):
         result = self.stop(self.start())
         s = result["sessions"][0]
         self.assertEqual(s["gold_statement"]["net"], 1100)
+        self.assertEqual(s["gold_statement"]["unknown_out"], 400)
         self.assertEqual(s["summary"]["net"], None)
         self.assertNotIn(EX, s["summary"]["assets"])
+
+        # A later reviewed debit refines the cached session on startup. It must
+        # never become a second charge or require a fresh merchant observation.
+        with closing(Shadow(self.output, "desktop", self.league.name)) as shadow:
+            shadow.accept(
+                [
+                    dict(
+                        v=1,
+                        account="desktop",
+                        league=self.league.name,
+                        session="a",
+                        kind="spend",
+                        id="other-id",
+                        wallet_id="2",
+                        t=7,
+                        proof=["receipt"],
+                        category="Purchase fee",
+                        flows={"Gold": -400},
+                        status="clear",
+                    )
+                ]
+            )
+        final = self.stop(self.start())
+        self.assertEqual(final["sessions"][0]["gold_statement"]["unknown_out"], 0)
+        self.assertEqual(final["sessions"][0]["gold_statement"]["net"], 1100)
+        self.assertEqual(
+            final["sessions"][0]["gold_statement"]["totals"]["Purchase fee"], -400
+        )
+        self.assertEqual(
+            final["sessions"][0]["summary"]["assets"]["Gold"]["spent"], -400
+        )
+        self.assertEqual(len(final["ledger"]), 1)
 
     def test_generated_stream_predictions_lock_before_scoring(self):
         rng = random.Random(3081)

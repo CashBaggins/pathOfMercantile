@@ -6,6 +6,7 @@ import sqlite3
 import math
 
 import earnings
+import earnings_attribution as attribution
 import inventory_value
 import session_review as sr
 import wealth
@@ -158,6 +159,8 @@ def gold_intervals(db, context, session):
         yield dict(
             context,
             id=f'gold/{row["seq"]}',
+            seq=row["seq"],
+            wallet_id=row["id"],
             asset="Gold",
             start=start,
             t=t,
@@ -167,7 +170,7 @@ def gold_intervals(db, context, session):
         )
 
 
-def collect(folder, account, league, events, *, selected=None):
+def collect(folder, account, league, events, *, selected=None, measurement=None):
     """Read historical evidence once. A named runtime selection may include open sessions."""
     folder = Path(folder)
     events = list(events)
@@ -188,7 +191,12 @@ def collect(folder, account, league, events, *, selected=None):
         db.execute("PRAGMA query_only=ON")
         if selected is None:
             db.execute("BEGIN")
-        for session in list(db.execute("SELECT * FROM gold_sessions ORDER BY start")):
+        available = list(db.execute("SELECT * FROM gold_sessions ORDER BY start"))
+        vendors = attribution.vendor_evidence(
+            measurement,
+            selected if selected is not None else {r["id"] for r in available},
+        )
+        for session in available:
             sid = session["id"]
             if (selected is None and session["ended"] is None) or (
                 selected is not None and sid not in selected
@@ -208,8 +216,20 @@ def collect(folder, account, league, events, *, selected=None):
                     known.update((audit or {}).get("stash", {}))
                 wanted = known & assets
             intervals = list(wallet_intervals(context, session, receipts, wanted))
+            seen = defaultdict(list)
+            for m in review["earnings"]:
+                if m.get("confirmed") and m.get("seen") not in ("Wallet check", "Edit"):
+                    seen[m["confirmed"], m["item"]].append(
+                        dict(t=m["t"], place=m["seen"], delta=m["delta"])
+                    )
+            for obs in intervals:
+                if hints := seen.get((obs["t"], obs["asset"])):
+                    obs["sightings"] = hints
             observations.extend(intervals)
-            observations.extend(gold_intervals(db, context, session))
+            for obs in gold_intervals(db, context, session):
+                if vendor := vendors.get((sid, obs["wallet_id"])):
+                    obs["vendor"] = vendor
+                observations.append(obs)
             marks.extend(prices)
             cash = (review["history"] or {}).get("cash") or {}
             sessions.append(
@@ -224,30 +244,56 @@ def collect(folder, account, league, events, *, selected=None):
                     gold_open=review["opening"],
                     gold_close=review["closing"],
                     gold_statement={
-                        k: cash.get(k) for k in ("receipts", "costs", "net", "totals")
+                        k: cash.get(k)
+                        for k in ("receipts", "costs", "net", "totals", "lines")
                     },
                 )
             )
+    attribution.attach_stock(measurement, observations)
     return dict(observations=observations, sessions=sessions, marks=marks)
 
 
 def assemble(events, observations, sessions, marks):
     """Apply a new set of observations without rerunning the historical readers."""
-    result = earnings.reconcile(events, observations)
+    observations = list(observations)
+    events = list(events)
+    events += list(attribution.stock_events(events, observations))
+    result = earnings.reconcile(
+        attribution.checked_events(events, observations), observations
+    )
     prices = {m["t"]: m for m in marks}
+    gold = defaultdict(list)
     for row in result["wallet"]:
         if row["asset"] == "Gold":
+            gold[row["session"]].append(row)
             continue
         rate = (prices.get(row["t"]) or {}).get("rates", {})
         row["residual_ex"] = value({row["asset"]: row["residual"]}, rate)
+    ledger = {e["id"]: e for e in result["ledger"]}
+    projected = []
+    for s in sessions:
+        cash = attribution.statement(s["gold_statement"], gold[s["id"]], ledger)
+        projected.append(dict(s, gold_statement=cash))
     result.update(
-        sessions=sessions,
+        sessions=projected,
         marks=[{k: v for k, v in mark.items() if k != "rates"} for mark in marks],
     )
     return result
 
 
-def build(folder, account, league, events):
+def build(folder, account, league, events, *, measurement=None):
     """Reconcile just one shared wallet across every completed session."""
     events = list(events)
-    return assemble(events, **collect(folder, account, league, events))
+    from earnings_summary import aggregate
+
+    result = assemble(
+        events, **collect(folder, account, league, events, measurement=measurement)
+    )
+    result["historical"] = True
+    for s in result["sessions"]:
+        s.update(
+            summary=aggregate(result, s["id"]),
+            historical=True,
+            phase="Historical report",
+        )
+    return result
