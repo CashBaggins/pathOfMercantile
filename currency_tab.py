@@ -19,6 +19,8 @@ from PIL import Image
 import wealth
 import inventory_value
 import stack_marks
+import dedicated_tabs
+import stash_coverage
 from ascan_settings import read_json
 
 
@@ -169,11 +171,12 @@ class Reading:
     bag: dict
     warnings: tuple
     diagnostics: tuple = ()
+    panel: str = "currency"
+    unknown: tuple = ()
 
     def combined(self, saved):
-        # Entries outside the calibrated set belong to the manual editor.
-        return {**saved, **{key: self.stash[key] + self.bag[key] for key in self.stash
-                            if key in saved or self.stash[key] or self.bag[key]}}
+        """One-frame preview without assuming anything about hidden tabs."""
+        return stash_coverage.reconcile(self, saved, {}, None)[0]
 
 
 @dataclass
@@ -324,6 +327,8 @@ class Reader:
             raise ValueError("Currency catalog and inventory limits disagree")
         self._matches = {}
         self._vacant = {}
+        self.crystals = None
+        self.dedicated_cache = {}
         self.panel_art = panel_art()
         self.base_art = {name: StackArt(tail, {}) for name, tail in self.backgrounds.items()}
         self.widths = sorted({mask.shape[1] for mask in self.digits.values()})
@@ -584,8 +589,11 @@ class Reader:
         return name, best
 
     def read(self, tab, pack, *, evidence=None, at=None):
-        if not all(self.matches(crop(tab, box, TAB), i) for i, box in enumerate(ANCHORS[:3])):
+        if not self.matches(crop(tab, ANCHORS[0], TAB), 0):
             return None
+        if not all(self.matches(crop(tab, ANCHORS[i], TAB), i) for i in (1, 2)):
+            panel = dedicated_tabs.detect(tab)
+            return dedicated_tabs.scan(self, panel, tab, pack, evidence, at) if panel else None
         return self._scan(pack, tab, evidence=evidence, at=at)
 
     def read_bag(self, pack, *, evidence=None, at=None):
@@ -636,7 +644,7 @@ class Reader:
             return name or fixed, count, reason if name else "icon", score
         return None, None, None, score  # Unnumbered equipment in the inventory.
 
-    def _scan(self, pack, tab=None, *, evidence=None, at=None):
+    def _scan(self, pack, tab=None, *, evidence=None, at=None, paired=False):
         if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
             return None
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
@@ -649,7 +657,7 @@ class Reader:
             signature = blake2b(np.ascontiguousarray(tile), digest_size=12).digest() if issue else None
             if evidence is not None and (issue or count is not None):
                 evidence.record("bag" if totals is bag else "tab", position, tile.tobytes,
-                                count, at=at, item=name, reason=issue, match=score, paired=tab is not None,
+                                count, at=at, item=name, reason=issue, match=score, paired=paired or tab is not None,
                                 signature=signature)
             if issue == "obscured":
                 warnings.append(f"{location} obscured")
@@ -720,7 +728,10 @@ class ScreenSource:
                 return False
             x, y = win32api.GetCursorPos()
             for l, t, r, b in boxes:
-                if l <= x-left <= r and t <= y-top <= b:
+                # The pointer may rest on the tab selector while browsing.
+                # Still require the entire item grid and the bag to be clear.
+                over_names = (l, t, r, b) == TAB and 126 <= y-top < 157
+                if l <= x-left <= r and t <= y-top <= b and not over_names:
                     self.status = "Move cursor"
                     return False
                 for px in (l, (l+r)//2, r-1):
@@ -741,17 +752,16 @@ class ScreenSource:
         boxes = (TAB, PACK) if stash else (PACK,)
         if not clear(boxes):
             return None
-        if not stash or not self.reader.matches(grab(ANCHORS[1]), 1):
-            self.status = "Check tab" if stash else "Bag unclear"
+        if not stash:
+            self.status = "Bag unclear"
             pack = grab(PACK)
             at = datetime.now(timezone.utc).isoformat()
             if (clear(boxes) and self.reader.matches(grab(ANCHORS[3]), 3)
                     and self.reader.matches(grab(ANCHORS[0]), 0) == stash):
                 counts = self.reader.read_bag(pack, evidence=self.evidence, at=at)
                 if counts is not None:
-                    self.bag = dict(counts=counts, stash=stash)
-                    if not stash:
-                        self.status = "Bag"
+                    self.bag = dict(counts=counts, stash=False)
+                    self.status = "Bag"
             return None
         # A deposit between two separate grabs could omit or duplicate a stack.
         # One desktop copy, only while both panels are open. Convert just the two
@@ -770,8 +780,17 @@ class ScreenSource:
             return None
         tab, pack = panel(TAB), panel(PACK)
         del frame
+        if not self.reader.matches(crop(tab, ANCHORS[0], TAB), 0):
+            self.status = "Check panels"
+            return None
         reading = self.reader.read(tab, pack, evidence=self.evidence, at=at)
-        self.status = "Reading" if reading else "Check panels"
+        if reading is None:
+            self.status = "Check tab"
+            counts = self.reader.read_bag(pack, evidence=self.evidence, at=at)
+            if counts is not None:
+                self.bag = dict(counts=counts, stash=True)
+            return None
+        self.status = "Reading"
         if reading is not None and not reading.warnings:
             self.bag = dict(counts={k: n for k, n in reading.bag.items() if n}, stash=True)
         return reading
@@ -824,6 +843,7 @@ class BalanceSync:
         self.folder = folder
         self.automatic = True
         self.audit = wealth.last_read(folder)
+        self.coverage = (self.audit or {}).get("coverage", {})
         self.pending = False
         self.status = "Auto-save on"
         self.previous = self.handled = None
@@ -836,7 +856,9 @@ class BalanceSync:
         # An older paired audit lists zeroes too. A saved holding absent from
         # that catalog was manually maintained and may live in another tab.
         self.prior_manual = {k for k, v in saved.items()
-                             if v and self.audit and k not in self.audit["stash"]}
+                             if v and self.audit and k not in self.audit["stash"]
+                             and not self.coverage}
+        self.prior_manual.update(self.coverage.get("manual", ()))
         if self.last_read:
             try:
                 carry = inventory_value.paired(self.audit, saved)
@@ -848,22 +870,18 @@ class BalanceSync:
         self.db_path = folder / "observations.sqlite3"
         if self.db_path.exists():
             try:
-                with closing(sqlite3.connect(self.db_path.resolve().as_uri()+"?mode=ro", uri=True,
-                                             timeout=.1)) as db:
-                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='currency_checks'").fetchone():
-                        cols = {r[1] for r in db.execute("PRAGMA table_info(currency_checks)")}
-                        field = "bag" if "bag" in cols else "NULL"
-                        row = db.execute(f"SELECT confirmed_utc,{field} FROM currency_checks "
-                                         "ORDER BY confirmed_utc DESC LIMIT 1").fetchone()
-                        last = row[0] if row else None
-                        if last and (not self.last_read or datetime.fromisoformat(last) >
-                                     datetime.fromisoformat(self.last_read)):
-                            self.last_read = last
-                            self.baseline = None
-                            if row[1]:
-                                carry = inventory_value.counts(json.loads(row[1]))
-                                if all(saved.get(k, 0) >= n for k, n in carry.items()):
-                                    self.baseline = saved, carry
+                row = stash_coverage.latest_check(self.db_path)
+                if row and (not self.last_read or datetime.fromisoformat(row[0]) >
+                            datetime.fromisoformat(self.last_read)):
+                    self.last_read = row[0]
+                    if row[2]:
+                        self.coverage = json.loads(row[2])
+                        self.prior_manual = set(self.coverage.get("manual", ()))
+                    self.baseline = None
+                    if row[1]:
+                        carry = inventory_value.counts(json.loads(row[1]))
+                        if all(saved.get(k, 0) >= n for k, n in carry.items()):
+                            self.baseline = saved, carry
             except (sqlite3.Error, ValueError) as error:
                 print(f"Could not load last currency check: {error}", flush=True)
         self.matches = 0
@@ -876,11 +894,14 @@ class BalanceSync:
             with closing(sqlite3.connect(self.db_path.resolve().as_uri()+"?mode=rw", uri=True, timeout=.1)) as db, db:
                 db.execute("""CREATE TABLE IF NOT EXISTS currency_checks(
                     first_utc TEXT PRIMARY KEY, confirmed_utc TEXT NOT NULL, bag TEXT)""")
-                if "bag" not in {r[1] for r in db.execute("PRAGMA table_info(currency_checks)")}:
-                    db.execute("ALTER TABLE currency_checks ADD COLUMN bag TEXT")
-                db.execute("""INSERT INTO currency_checks(first_utc,confirmed_utc,bag) VALUES (?,?,?)
+                cols = {r[1] for r in db.execute("PRAGMA table_info(currency_checks)")}
+                for col in ("bag", "coverage"):
+                    if col not in cols:
+                        db.execute(f"ALTER TABLE currency_checks ADD COLUMN {col} TEXT")
+                db.execute("""INSERT INTO currency_checks(first_utc,confirmed_utc,bag,coverage) VALUES (?,?,?,?)
                               ON CONFLICT(first_utc) DO UPDATE SET confirmed_utc=excluded.confirmed_utc""",
-                           (self.visit, self.last_read, self.visit_bag))
+                           (self.visit, self.last_read, self.visit_bag,
+                            json.dumps(self.coverage, separators=(",", ":"))))
         except sqlite3.Error as error:
             print(f"Could not record currency check: {error}", flush=True)
 
@@ -889,17 +910,19 @@ class BalanceSync:
         self.checked = (self.last_read, balances)
         if self.visit is None:
             self.visit = self.last_read
+            panel = self.previous.panel
+            self.coverage["views"][panel]["at"] = self.visit
             self.baseline = balances, self.previous.bag
             self.visit_bag = json.dumps({k:n for k,n in self.previous.bag.items() if n},
                                         sort_keys=True, separators=(",", ":"))
             self._checkpoint()
 
-    def _transfer_warnings(self, reading, saved, updated):
+    def _transfer_warnings(self, reading, saved, updated, confirmed):
         """Guard either direction without forcing conservation across gameplay."""
         if not self.baseline or self.baseline[0] != saved:
             return
         previous_bag = self.baseline[1]
-        for item, stash in reading.stash.items():
+        for item, stash in confirmed.items():
             total = saved.get(item, 0)
             # A prior manual total has no measured stash/bag split to compare.
             # A change to it already requires explicit review.
@@ -943,6 +966,10 @@ class BalanceSync:
                 return "Check " + place
             return "Check reading"
         if source_status == "Reading":
+            if self.previous and self.previous.unknown:
+                return f"Check {len(self.previous.unknown)} {self.previous.panel} slots"
+            if self.previous and self.previous.panel != "currency":
+                return self.previous.panel.title() + " checked"
             return self.status.split(" ", 1)[0] if self.status.startswith(("Saved", "Checked")) else "Checked"
         return source_status
 
@@ -972,22 +999,34 @@ class BalanceSync:
         now = datetime.now(timezone.utc)
         if reading == self.handled:
             # Recheck the timestamp without reapplying a view the user already corrected.
-            if not self.pending and self.checked and reading.combined(self.checked[1]) == self.checked[1]:
+            if not self.pending and self.checked:
                 self._confirm(now, self.checked[1])
                 if self.matches == 3:
                     self.status = "Checked " + now.astimezone().strftime("%H:%M")
             return False
         saved = read_json(self.folder / "my_currency.json")
-        updated = reading.combined(saved)
+        updated, stash, bag, coverage, opening = stash_coverage.reconcile(
+            reading, saved, self.coverage, now.isoformat())
+        if self.prior_manual:
+            coverage["manual"] = sorted(self.prior_manual)
+            for name in self.prior_manual.intersection(reading.stash):
+                if name not in stash and not self.coverage.get("views"):
+                    stash[name], bag[name] = reading.stash[name], reading.bag[name]
+                    updated[name] = stash[name] + bag[name]
         warnings = list(reading.warnings)
         if not warnings:
-            warnings.extend(self._transfer_warnings(reading, saved, updated))
+            warnings.extend(self._transfer_warnings(reading, saved, updated, stash))
         removed = [k for k, n in saved.items() if n and not updated[k]]
         if len(removed) >= 3 or not any(updated.values()):
             warnings.append("Several stacks disappeared or the wallet is empty")
-        self.audit = dict(at=now.isoformat(), before=saved, stash=reading.stash,
-                          bag=reading.bag, warnings=warnings)
-        if self.checked and self.checked[1] == saved:
+        self.audit = dict(at=now.isoformat(), before=saved, stash=stash, bag=bag,
+                          carried={k: n for k, n in reading.bag.items() if n},
+                          coverage=coverage, warnings=warnings)
+        if reading.panel != "currency":
+            self.audit["source"] = reading.panel
+        if opening:
+            self.audit["opening"] = opening
+        if self.checked and self.checked[1] == saved and self.coverage.get("panel") == reading.panel:
             self.audit["beforeAt"] = self.checked[0]
         manual_change = any(saved.get(k) != updated.get(k) for k in self.prior_manual)
         self.pending = bool(warnings) or manual_change or (not self.automatic and updated != saved)
@@ -998,15 +1037,39 @@ class BalanceSync:
                 self._log_hold(self.audit["at"], warnings, reading.diagnostics)
         else:
             changed = wealth.save_balances(self.folder, saved, updated, audit=self.audit)
+            self.coverage = coverage
+            if reading.unknown:
+                self._log_hold(self.audit["at"], reading.unknown, reading.diagnostics)
             self._confirm(now, updated)
             self.status = "Saved" if changed else "Checked"
         self.status += now.astimezone().strftime(" %H:%M")
         self.handled = reading
         return changed
 
+    def reviewed_audit(self, values):
+        """Corrections to a proposed total are edits, never OCR confirmations."""
+        if not self.pending or not self.audit or self.audit["warnings"]:
+            return None
+        audit = self.audit
+        proposal = dict(audit["before"])
+        for name, n in audit["stash"].items():
+            proposal[name] = n + audit["bag"][name]
+        if inventory_value.counts(values) != inventory_value.counts(proposal):
+            return None
+        coverage = dict(audit["coverage"])
+        approved = audit["stash"].keys()
+        coverage["manual"] = sorted(self.prior_manual - approved)
+        coverage["held"] = sorted(set(coverage["held"]) - approved)
+        return dict(audit, coverage=coverage)
+
     def accept_review(self, values):
         """Only take over manual names whose visible totals were approved."""
-        if self.pending and self.audit and not self.audit["warnings"]:
+        self.checked = self.baseline = None
+        if audit := self.reviewed_audit(values):
+            self.audit = audit
+            self.coverage = audit["coverage"]
+            self.prior_manual = set(self.coverage["manual"])
+        elif self.pending and self.audit and not self.audit["warnings"]:
             for name, count in self.audit["stash"].items():
                 if values.get(name) == count + self.audit["bag"][name]:
                     self.prior_manual.discard(name)

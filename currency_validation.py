@@ -16,6 +16,9 @@ from archive_wire import atomic, digest, now, read, save
 ROOT = Path(__file__).resolve().parent
 INPUTS = (
     "currency_tab.py",
+    "dedicated_tabs.py",
+    "dedicated_layout.json",
+    "stash_coverage.py",
     "stack_marks.py",
     "currency_slot_samples.npz",
     "currency_stack_samples.npz",
@@ -69,6 +72,8 @@ def _replay(reader, meta, tile):
     import currency_tab as ct
 
     xy = tuple(meta["origin"])
+    if meta["source"] in ct.dedicated_tabs.SLOTS:
+        return ct.dedicated_tabs.read_slot(reader, meta["source"], xy, tile)[:3]
     bag = meta["source"] == "bag"
     fixed = None
     if meta["source"] == "tab":
@@ -177,6 +182,8 @@ def _diagnosis(reader, meta, tile, issue):
     import stack_marks
 
     xy = tuple(meta["origin"])
+    if meta["source"] in ct.dedicated_tabs.SLOTS:
+        return "dedicated tab artwork or tier mismatch"
     if meta["source"] == "tab" and xy not in ct.FLEX:
         return "fixed artwork or tier mismatch"
     # Inspect both contenders without relaxing the live score or margin.
@@ -292,6 +299,8 @@ def _coverage(target, reader, cases, rows, failed):
             "Ring sightings",
             "Fixed empty reference",
             "Vacancy checks",
+            "Reviewed dedicated",
+            "Essence empty reference",
         ]
     )
     fixed = {**ct.FIXED, **ct.TIER_SLOTS}
@@ -319,6 +328,9 @@ def _coverage(target, reader, cases, rows, failed):
                 sightings[name],
                 ("ready" if name in empty else "needed") if name in fixed else "",
                 checks[fixed[name]] if name in fixed else "",
+                sum(reviewed[name, group] for group in ct.dedicated_tabs.SLOTS),
+                ("ready" if name in ct.dedicated_tabs.LAYOUT["essence"]["vacant"] else "needed")
+                if name in ct.dedicated_tabs.GROUPS["essence"] else "",
             ]
         )
     atomic(target, output.getvalue().encode("utf-8"))

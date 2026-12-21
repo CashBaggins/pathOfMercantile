@@ -4,6 +4,7 @@ import scan_protocol as protocol
 import scan_planner
 import trade_gold
 import portfolio
+import stash_coverage
 import trade_log
 from ascan_settings import get_settings, read_json, verify_league, expected_pairs, matches_run
 import math
@@ -560,7 +561,8 @@ def verify_live(state, checklist, league, oldest, request=None):
 def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None):
     """Run the same pure decision for a desktop scan and its offline replay."""
     request = inputs["request"]
-    cash = portfolio.available(inputs["wallet"], inputs["pending"])
+    eligible = stash_coverage.funding_counts(inputs["wallet"], inputs)
+    cash = portfolio.available(eligible, inputs["pending"])
     market = portfolio.Exchange(books, rates, fees, cash, inputs["gold"]["balance"])
     if request["mode"] == "consolidate":
         sales = market.consolidation(request["source"], request["target"])
@@ -591,21 +593,24 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
         gold = trade_gold.confirmed(PROFILE, state["started"], manual_age=True)
         pending = [json.loads(r["Prediction"])["best_loop"]["orders"]
                    for r in trade_log.history(PROFILE) if r.get("Status") == "Pending"]
-        return gold, pending
+        coverage = stash_coverage.latest(PROFILE)
+        eligible = stash_coverage.funding_counts(wallet, coverage)
+        held = sorted(k for k, n in wallet.items() if n and k not in eligible)
+        return gold, pending, held
 
-    gold, pending = balances()
+    gold, pending, held = balances()
     if not wallet or any(type(n) is not int or n < 0 for n in wallet.values()):
         raise ValueError("Check wallet quantities before sizing")
-    inputs = dict(wallet=wallet, gold=gold, pending=pending, request=request,
+    inputs = dict(wallet=wallet, gold=gold, pending=pending, held=held, request=request,
                   fees={k: fees.get(k) for k in rates})
     protocol.write(base.with_suffix(".input.json"), inputs)
     result = portfolio_result(books, rates, fees, paths, inputs, report)
     verify_live(state, checklist, league, oldest, request)
-    latest, outstanding = balances()
+    latest, outstanding, recheck = balances()
     current_fees = load_gold_costs(CURRENCY_GOLD_LOOKUP_FILE)
     if any(current_fees.get(k) != v for k, v in inputs["fees"].items()):
         raise ValueError("Exchange fees changed. Rescan.")
-    if (wallet != read_json(MY_CURRENCY_FILE) or pending != outstanding or
+    if (wallet != read_json(MY_CURRENCY_FILE) or pending != outstanding or held != recheck or
             any(gold[k] != latest[k] for k in ("session", "balance"))):
         raise ValueError("Wallet, gold or pending trades changed. Rescan.")
     result.update(scan_id=scan_id, timestamp=ts, session=SETTINGS.session,

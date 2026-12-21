@@ -154,10 +154,22 @@ class _Changes:
         if self.current != {k: n for k, n in wallet.items() if n}:
             return {}
         current = inventory_value.adjusted(self.current, moves)
-        def change(base):
+        discoveries = []
+        for t, _, audit in self.receipts[1:]:
+            if audit and audit.get("opening"):
+                matched = {k: sum(m["delta"] for m in moves
+                                  if m["confirmed"] == t and m["item"] == k)
+                           for k in audit["opening"]}
+                discoveries.append((t, inventory_value.opening_credit(audit, matched)))
+
+        def change(base, cutoff):
             if base is None or EX not in rates:
                 return None
             diff = {k: current.get(k, 0) - base.get(k, 0) for k in current.keys() | base.keys()}
+            for t, opening in discoveries:
+                if cutoff is not None and t >= cutoff:
+                    for k, n in opening.items():
+                        diff[k] = diff.get(k, 0) - n
             if any(n and k not in rates for k, n in diff.items()):
                 return None
             return math.fsum(n * rates[k] for k, n in diff.items() if n) / rates[EX]
@@ -176,9 +188,10 @@ class _Changes:
                     previous = inventory_value.adjusted(self.previous, matched, stamp)
         return dict(SessionID=self.session[0] if self.session else None,
                     SessionStart=self.session[1] if self.session else None,
-                    SessionEx=change(self.opening), ChangeEx=change(previous),
+                    SessionEx=change(self.opening, self.session[1] if self.session else None),
+                    ChangeEx=change(previous, stamp),
                     ChangedAt=stamp, PeriodStarts=self.starts,
-                    PeriodEx={name: change(inventory_value.adjusted(base, moves, self.starts[name]))
+                    PeriodEx={name: change(inventory_value.adjusted(base, moves, self.starts[name]), self.starts[name])
                               for name, base in self.bases.items()})
 
 

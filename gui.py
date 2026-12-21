@@ -668,7 +668,7 @@ class WealthTrackerWindow(tk.Toplevel):
             held = reading is not None and self.sync.pending
             bag = self.bag_tracker.observe(None if paused or held else self.source.bag)
             if saved:
-                print("Updated wallet from currency tab and inventory.", flush=True)
+                print(f"Updated wallet from {reading.panel} and inventory.", flush=True)
                 self.update_wealth_display()
                 if self.on_balance_change:
                     self.after(400, self.on_balance_change)
@@ -684,8 +684,11 @@ class WealthTrackerWindow(tk.Toplevel):
                 delay = 350 if bag is not None else 110
             elif not paused and self.source.status in ("Watching", "Bag unclear"):
                 delay = 250
+            elif reading is not None and self.sync.matches < 3:
+                # Confirm a brief tab visit, then return to the idle cadence.
+                delay = 110
             if self.sync.matches == 3 and (self.sync.pending or not saved):
-                print(f"Currency tab {status} {datetime.now():%H:%M:%S}."
+                print(f"{reading.panel.title()} tab {status} {datetime.now():%H:%M:%S}."
                       f" {', '.join(self.sync.audit['warnings'][:4])}", flush=True)
         except Exception as exc:
             self.sync.observe(None)

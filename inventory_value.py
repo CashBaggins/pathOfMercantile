@@ -47,7 +47,12 @@ def paired(audit, wallet):
         for k in audit["stash"].keys() | audit["bag"].keys()
     ):
         return None
-    return bag
+    # A dedicated page confirms only its own names. Preserve other bag
+    # stacks as a comparison baseline without claiming their stash amounts.
+    carried = counts(audit.get("carried", bag))
+    if any(carried.get(k, 0) != n for k, n in audit["bag"].items()):
+        return None
+    return carried
 
 
 def anchors(db, receipts, start, end, states):
@@ -59,7 +64,7 @@ def anchors(db, receipts, start, end, states):
         if t < start:
             initial = wallet
         elif t <= end:
-            events.append((t, wallet, paired(audit, wallet)))
+            events.append((t, wallet, paired(audit, wallet), (audit or {}).get("coverage")))
             if audit:
                 audited.add(audit.get("at"))
     if db.execute(
@@ -67,7 +72,8 @@ def anchors(db, receipts, start, end, states):
     ).fetchone():
         columns = {r[1] for r in db.execute("PRAGMA table_info(currency_checks)")}
         split = "bag" if "bag" in columns else "NULL"
-        for at, raw in db.execute(f"SELECT first_utc,{split} FROM currency_checks"):
+        field = "coverage" if "coverage" in columns else "NULL"
+        for at, raw, coverage in db.execute(f"SELECT first_utc,{split},{field} FROM currency_checks"):
             t = datetime.fromisoformat(at).timestamp()
             if at in audited or not start <= t <= end:
                 continue
@@ -80,8 +86,16 @@ def anchors(db, receipts, start, end, states):
                         if view["stash"]:
                             bag = counts(view["counts"])
                         break
-            events.append((t, None, bag))
+            events.append((t, None, bag, json.loads(coverage) if coverage else None))
     return initial, sorted(events, key=lambda e: e[0])
+
+
+def opening_credit(audit, matched):
+    """First sight of stored items isn't income. Keep independently seen gains."""
+    if not audit or audit.get("warnings") or not audit.get("opening"):
+        return {}
+    return {k: max(0, n - max(0, matched.get(k, 0)))
+            for k, n in counts(audit["opening"]).items()}
 
 
 def settled(movements, before, after, stamp):
@@ -129,19 +143,37 @@ def replay(states, initial, events, *, live):
     last_end = None
     for s in [*states, None]:
         while event and (s is None or event[0] <= s["a"]):
-            stamp, updated, bag = event
+            stamp, updated, bag = event[:3]
+            scope = event[3] if len(event) > 3 else None
             if updated is None:  # unchanged paired check
                 updated = wallet
+            keep = []
             if wallet is not None and updated is not None and bag is not None:
+                if scope:
+                    # A dedicated tab confirms its own items only. Do not lose
+                    # an unrelated pickup awaiting its own paired check.
+                    if scope["panel"] == "currency":
+                        deferred = set(scope["deferred"])
+                        if "paired_items" in scope and moves:
+                            from stash_coverage import dedicated_page
+                            confirmed = set(scope["paired_items"])
+                            deferred.update(m["item"] for m in moves
+                                            if m["item"] not in confirmed and dedicated_page(m["item"]))
+                    else:
+                        deferred = {m["item"] for m in moves} - set(scope["confirmed"])
+                    keep = [m for m in moves if m["item"] in deferred]
+                    moves = [m for m in moves if m["item"] not in deferred]
                 yield from settled(moves, wallet, updated, stamp)
-            moves.clear()
+            moves = keep
             pending.clear()
+            for m in moves:
+                pending[m["item"]] += m["delta"]
             wallet = updated
             previous = (
                 bag
                 if wallet is not None
                 and bag is not None
-                and all(n <= wallet.get(k, 0) for k, n in bag.items())
+                and all(n <= wallet.get(k, 0) + pending[k] for k, n in bag.items())
                 else None
             )
             from_check = previous is not None

@@ -13,7 +13,8 @@ from PIL import Image, PngImagePlugin
 # Each producer owns one independent ring. Fixed filenames bound storage across
 # restarts, including after a crash during a write.
 LIMITS = {"currency": (1024, 16 * 1024), "gold": (512, 32 * 1024)}
-SIZES = {"bag": (68, 68), "tab": (68, 68), "wallet": (150, 60), "map": (136, 40)}
+CURRENCY_SOURCES = ("bag", "tab", "essence", "ritual", "runes")
+SIZES = {**dict.fromkeys(CURRENCY_SOURCES, (68, 68)), "wallet": (150, 60), "map": (136, 40)}
 VERSION = "native-1"
 
 
@@ -94,7 +95,7 @@ class Evidence:
                 if (
                     reason
                     or now < self.next_sample
-                    or (not item and source in ("tab", "bag"))
+                    or (not item and source in CURRENCY_SOURCES)
                 ):
                     return
                 if self.writer == "currency" and random.randrange(12):
@@ -105,7 +106,7 @@ class Evidence:
                 and value == 0
                 and item is None
                 and reason is None
-                and source in ("tab", "bag")
+                and source in CURRENCY_SOURCES
             ):
                 return
             else:
@@ -115,7 +116,7 @@ class Evidence:
             if self.tokens < 1 or self.queue.full():
                 self.skipped += 1
                 return
-            if (source in ("bag", "tab")) != (self.writer == "currency"):
+            if (source in CURRENCY_SOURCES) != (self.writer == "currency"):
                 raise ValueError("Wrong evidence writer")
             size = SIZES[source]
             data = rgb()

@@ -1,0 +1,271 @@
+"""No personal screenshots, inputs, network access or real balances."""
+import csv
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+import currency_tab as ct
+import currency_validation
+import dedicated_tabs as tabs
+import inventory_value
+import session_review
+import stash_coverage as scope
+import wealth
+
+
+ICE = "Lesser Essence of Ice"
+FIRE = "Greater Essence of Flames"
+OMEN = "Omen of Bartering"
+RUNE = "Ancient Rune of Animosity"
+DIV = "Divine Orb"
+
+
+class Recognition(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.reader = ct.Reader()
+        cls.reader.crystals = tabs.Crystals(cls.reader.icons)
+
+    def tile(self, name, amount):
+        tile = np.full((68, 68, 3), 28, dtype=np.uint8)
+        if name in tabs.GROUPS["essence"]:
+            tile[26:58, 10:58] = self.reader.crystals.ref[name]
+        else:
+            tile[26:61, 8:61] = self.reader.icons[name]
+        left = 7
+        for digit in str(amount):
+            mask = self.reader.digits[digit]
+            h, w = mask.shape
+            tile[6:6+h, left:left+w][mask] = 255
+            left += w + 2
+        return tile
+
+    def test_all_tiers_and_special_essences(self):
+        self.assertEqual(len(tabs.GROUPS["essence"]), 82)
+        self.assertEqual({n for n in self.reader.tracked if "Essence of " in n},
+                         tabs.GROUPS["essence"])
+        for pos, name in tabs.ESSENCE.items():
+            for n in (1, 112, 5000):
+                meta = dict(source="essence", origin=pos)
+                self.assertEqual(currency_validation._replay(self.reader, meta, self.tile(name, n)),
+                                 (name, n, None), (name, n))
+
+    def test_bad_tier_missing_digits_and_oversize_do_not_prove_a_quantity(self):
+        pos = next(xy for xy, k in tabs.ESSENCE.items() if k == ICE)
+        for tile in (self.tile("Essence of Ice", 2), self.tile(ICE, ""),
+                     self.tile(ICE, 5001), np.zeros((68, 68, 3), np.uint8)):
+            _, n, issue, _ = tabs.read_slot(self.reader, "essence", pos, tile)
+            self.assertIsNone(n)
+            self.assertTrue(issue)
+
+    def test_only_positive_omens_and_runes_on_their_own_pages(self):
+        for panel, name, other in (("ritual", OMEN, RUNE), ("runes", RUNE, OMEN)):
+            pos = next(iter(tabs.SLOTS[panel]))
+            read = lambda t: tabs.read_slot(self.reader, panel, pos, t)[:3]
+            self.assertEqual(read(self.tile(name, 3)), (name, 3, None))
+            self.assertTrue(read(self.tile(other, 1))[2])
+            dark = np.full((68, 68, 3), 28, np.uint8)
+            dark[:20, :20] = 255
+            self.assertIsNone(read(dark)[1])
+
+    def test_personal_tab_and_same_frame_inventory_with_unknown_and_auxiliary(self):
+        frame = np.full((1440, 2560, 3), 28, dtype=np.uint8)
+        for i in (0, 3, 4):
+            l, t, r, b = ct.ANCHORS[i]
+            frame[t:b, l:r] = self.reader.anchors[i]
+        blank = tabs._stamp(frame[:60, :60])
+        refs = {k or f"{x},{y}": blank for (x,y), k in tabs.SLOTS["essence"].items()}
+        marks = [(box, tabs._stamp(ct.crop(frame, box))) for box,_ in tabs.LAYOUT["essence"]["marks"]]
+        self.enterContext(patch.dict(ct.VACANCIES, bag=[blank]))
+        self.enterContext(patch.dict(tabs.LAYOUT["essence"], marks=marks, vacant=refs))
+        x, y = next(p for p, k in tabs.ESSENCE.items() if k == ICE)
+        frame[y:y+68, x:x+68] = self.tile(ICE, 2)
+        u, v = next(iter(tabs.OVERFLOW))
+        frame[v:v+68, u:u+68] = self.tile(ICE, 1)
+        a, b = ct.BAG[3]
+        frame[b:b+68, a:a+68] = self.tile(OMEN, 1)
+        read = lambda: self.reader.from_image(frame)
+        view = read()
+        self.assertEqual((view.panel, view.stash[ICE], view.bag[OMEN]), ("essence", 3, 1))
+        self.assertFalse(view.warnings)
+        self.assertEqual(view.stash[FIRE], 0)
+        frame[y:y+68, x:x+68] = 35
+        view = read()
+        self.assertIn(ICE, view.unknown)
+        self.assertNotIn(ICE, view.stash)
+        frame[marks[0][0][1], marks[0][0][0]] = 255
+        self.assertIsNone(read())
+
+
+def view(panel, stash, bag=None, unknown=()):
+    return ct.Reading(stash, {**dict.fromkeys(stash, 0), **(bag or {})}, (),
+                      panel=panel, unknown=unknown)
+
+
+class Balances(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "league.json").write_text('{"league":"Test","start_utc":"2025-01-01T00:00:00Z"}')
+        self.wallet = self.root / "my_currency.json"
+        self.wallet.write_text(json.dumps({DIV: 1}))
+        self.db = self.root / "observations.sqlite3"
+        self.db.touch()
+        self.sync = ct.BalanceSync(self.root)
+
+    def check(self, reading):
+        self.assertFalse(self.sync.observe(reading))
+        self.assertFalse(self.sync.observe(reading))
+        self.sync.observe(reading)
+        self.assertFalse(self.sync.pending, self.sync.audit)
+        self.sync.observe(None)
+        return json.loads(self.wallet.read_text())
+
+    def test_unseen_zero_and_withdrawal_redeposit_across_restart(self):
+        normal = view("currency", {ICE:0, DIV:1})
+        self.check(normal)
+        self.assertIsNone(scope.observed(scope.latest(self.root)["views"], "essence", ICE))
+        self.assertEqual(self.check(view("essence", {ICE:5, FIRE:0})), {DIV:1, ICE:5})
+        self.assertEqual(self.sync.audit["opening"], {ICE:5})
+        self.assertEqual(self.check(normal)[ICE], 5)
+        self.sync = ct.BalanceSync(self.root)
+        self.assertEqual(scope.observed(self.sync.coverage["views"], "essence", FIRE), 0)
+        self.assertEqual(self.check(view("currency", {ICE:0, DIV:1}, {ICE:2}))[ICE], 5)
+        self.assertNotIn(ICE, scope.funding_counts({ICE:5}, scope.latest(self.root)))
+        self.assertEqual(self.check(view("essence", {ICE:3}, {ICE:2}))[ICE], 5)
+        self.assertEqual(self.check(view("essence", {ICE:5}))[ICE], 5)
+        self.assertEqual(scope.funding_counts({ICE:5}, scope.latest(self.root)), {ICE:5})
+        with wealth.ledger(self.root).open(encoding="utf-8-sig") as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 1)
+        self.assertEqual(self.check(view("essence", {ICE:0}))[ICE], 0)
+
+    def test_deposit_affinity_and_unknown_do_not_erase(self):
+        self.check(view("currency", {ICE:0, DIV:1}, {ICE:4}))
+        self.assertEqual(self.check(view("currency", {ICE:0, DIV:1}))[ICE], 4)
+        self.assertEqual(self.check(view("essence", {FIRE:0}, unknown=(ICE,)))[ICE], 4)
+        self.assertIsNone(scope.observed(self.sync.coverage["views"], "essence", ICE))
+        self.assertEqual(self.check(view("essence", {ICE:4}))[ICE], 4)
+        self.assertNotIn("opening", self.sync.audit)
+
+    def test_positive_only_tabs_and_other_bag_items(self):
+        self.check(view("ritual", {OMEN:3}, {DIV:2}))
+        self.check(view("runes", {RUNE:2}, {DIV:2}))
+        self.check(view("essence", {ICE:1}, {DIV:2}))
+        saved = self.check(view("currency", {OMEN:0, RUNE:0, DIV:1, ICE:0}, {DIV:2}))
+        self.assertEqual(saved, {OMEN:3, RUNE:2, DIV:3, ICE:1})
+        self.assertEqual(inventory_value.paired(self.sync.audit, saved), {DIV:2})
+        saved = self.check(view("ritual", {OMEN:1}))
+        self.assertEqual(saved[OMEN], 3)
+        self.assertNotIn(OMEN, scope.funding_counts(saved, scope.latest(self.root)))
+
+    def test_affinity_to_uncalibrated_pages_stays_unobserved(self):
+        names = ["Cat Idol", "Breach Splinter", "Soul Core of Vizoma", "Liquid Envy"]
+        before = {DIV:1, **dict.fromkeys(names, 3)}
+        self.check(view("currency", before))
+        after = self.check(view("currency", {DIV:1, **dict.fromkeys(names, 0)}))
+        self.assertEqual(before, after)
+        coverage = scope.latest(self.root)
+        self.assertEqual(scope.funding_counts(after, coverage), {DIV:1})
+        for name in names:
+            self.assertIsNone(scope.observed(coverage["views"], scope.dedicated_page(name), name))
+
+    def test_even_repeated_tab_switches_cannot_prove_two_distinct_stacks(self):
+        a = view("essence", {ICE:5})
+        b = view("currency", {DIV:1, ICE:2})
+        self.check(a)
+        self.assertEqual(self.check(b)[ICE], 5)
+        self.sync = ct.BalanceSync(self.root)
+        self.assertEqual(self.check(a)[ICE], 5)
+        self.assertEqual(self.check(b)[ICE], 5)
+        self.assertEqual(self.check(a)[ICE], 5)
+        self.assertEqual(self.check(b)[ICE], 5)
+        self.assertEqual(self.check(a)[ICE], 5)
+        self.assertEqual(self.sync.coverage["overlap"], [ICE])
+        self.assertEqual(self.check(view("currency", {DIV:1, ICE:0}))[ICE], 5)
+        self.assertEqual(self.check(view("essence", {ICE:7}))[ICE], 7)
+        self.assertFalse(self.sync.coverage["overlap"])
+
+    def test_legacy_checks_migrate_without_zeroes(self):
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as db:
+            db.execute("CREATE TABLE currency_checks(first_utc TEXT PRIMARY KEY, confirmed_utc TEXT)")
+            db.execute("INSERT INTO currency_checks VALUES ('2024-01-01T00:00:00Z','2024-01-01T00:00:00Z')")
+            self.check(view("essence", {ICE:0}))
+            self.assertEqual(db.execute("SELECT COUNT(coverage) FROM currency_checks").fetchone()[0], 1)
+            _, events = inventory_value.anchors(db, [], 0, 1e11, [])
+            self.assertIsNone(events[0][3])
+            self.assertEqual(events[1][3]["panel"], "essence")
+
+    def test_archive_keeps_scope_for_both_a_change_and_an_unchanged_check(self):
+        import archive_export
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as db:
+            db.execute("CREATE TABLE wallet(id INTEGER, observed_utc TEXT)")
+        self.check(view("essence", {ICE:3, FIRE:0}))
+        self.check(view("currency", {DIV:1, ICE:0}))
+        history = list(archive_export.wallet_records(self.root, "Test"))
+        self.assertEqual(len(history), 1)
+        audit = json.loads(history[0][-1])["BalanceRead"]
+        self.assertEqual(audit["opening"], {ICE:3})
+        self.assertEqual(audit["coverage"]["panel"], "essence")
+        checks = [json.loads(json.loads(r[-1])["coverage"]) for r in
+                  archive_export.records(self.root, "Test") if r[1] == "check"]
+        self.assertEqual([c["panel"] for c in checks], ["essence", "currency"])
+        self.assertEqual(scope.observed(checks[-1]["views"], "essence", FIRE), 0)
+        self.assertEqual(scope.observed(checks[-1]["views"], "essence", ICE), 3)
+        self.assertIsNone(scope.observed(checks[-1]["views"], "ritual", OMEN))
+
+    def test_discovery_lifts_value_but_only_observed_pickup_earns_income(self):
+        changes = wealth._Changes((1, 1, None))
+        audit = {"opening": {ICE:5}}
+        for t, n in ((0,0),(4,5)):
+            changes.observe({"Timestamp":datetime.fromtimestamp(t,timezone.utc).isoformat(),
+                             "Event":"Inventory", DIV:1, ICE:n,
+                             "BalanceRead":json.dumps(audit) if n else ""})
+        rates = {wealth.EX:1, ICE:2}
+        now = {DIV:1, ICE:5}
+        self.assertEqual(changes.totals(now, rates)["SessionEx"], 0)
+        self.assertFalse(session_review.partition_receipts(changes.receipts, [], 1, 6, rates))
+        moves = [dict(t=2, item=ICE, delta=1, confirmed=4)]
+        self.assertEqual(changes.totals(now, rates, moves)["SessionEx"], 2)
+        self.assertEqual([m["delta"] for m in session_review.partition_receipts(
+            changes.receipts, moves, 1, 6, rates)], [1])
+
+    def test_unrelated_pickup_waits_for_its_own_tab(self):
+        def state(t, n):
+            return dict(a=t, b=t+1, code="A", scene="Campaign", focus="foreground",
+                        panel=None, wallet="visible", bag=json.dumps(dict(stash=False, counts={ICE:n})))
+        self.check(view("currency", {ICE:0, DIV:1}))
+        events = [(3, {DIV:1, OMEN:2}, {ICE:1}, {"panel":"ritual", "confirmed":[OMEN]}),
+                  (4, None, {}, self.sync.coverage),
+                  (5, {DIV:1, OMEN:2, ICE:1}, {}, {"panel":"essence", "confirmed":[ICE]})]
+        got = list(inventory_value.replay([state(1,0),state(2,1)], {DIV:1}, events, live=True))
+        self.assertEqual([(m["t"], m["confirmed"], m["delta"]) for m in got], [(2,5,1)])
+
+    def test_saved_replay_excludes_uncertain_capital_even_when_wallet_is_unchanged(self):
+        import arbitrage_opportunity as engine
+        ex = wealth.EX
+        books = {ex: {ICE: {"available_trades": [], "competing_trades": [(0.5, 30)]}}}
+        request = dict(mode="consolidate", source=ICE, target=ex, policy="test",
+                       pairs=[[ex, ICE]], previous=None)
+        wallet = self.check(view("essence", {ICE:5}))
+        args = dict(wallet=wallet, request=request, pending=[], gold={"balance":2000})
+
+        def replay(params):
+            return engine.portfolio_result(books, {ex:1, ICE:2}, {ex:120, ICE:100},
+                                           [], json.loads(json.dumps(params)))
+
+        self.assertTrue(replay(args)["plan"]["sales"])
+        self.assertEqual(self.check(view("currency", {ICE:0,DIV:1}, {ICE:2})), wallet)
+        snapshot = dict(args, held=scope.latest(self.root)["held"])
+        self.check(view("essence", {ICE:3}, {ICE:2}))
+        self.assertFalse(scope.latest(self.root)["held"])
+        self.assertEqual(replay(snapshot)["reserved"], {ICE:5})
+        self.assertFalse(replay(snapshot)["plan"]["sales"])
+        self.assertTrue(replay(args)["plan"]["sales"])

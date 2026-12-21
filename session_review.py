@@ -476,6 +476,8 @@ def currency(folder, start, end, warnings, states, evidence, *, receipts=None, p
         )
         if r["Event"] == "Inventory":
             audit = json.loads(r.get("BalanceRead") or "{}")
+            if audit.get("opening"):
+                markers[-1]["opening"] = audit["opening"]
             before = {k: n for k, n in audit.get("before", {}).items() if n}
             if (
                 previous_read is not None
@@ -569,8 +571,10 @@ def partition_receipts(receipts, movements, start, end, prices):
     previous = None
     for t, wallet, audit in receipts:
         if start <= t <= end and previous is not None:
+            opening = inventory_value.opening_credit(
+                audit, {k: matched[t, k] for k in (audit or {}).get("opening", {})})
             for name in sorted(previous.keys() | wallet.keys()):
-                n = wallet.get(name, 0) - previous.get(name, 0) - matched[t, name]
+                n = wallet.get(name, 0) - previous.get(name, 0) - matched[t, name] - opening.get(name, 0)
                 if n:
                     moves.append(dict(t=t, item=name, delta=n, seen="Wallet check" if audit else "Edit",
                                       area=None, scene=None, confirmed=t))

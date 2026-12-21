@@ -49,9 +49,26 @@ class AuditWindow(tk.Toplevel):
             stamp = datetime.fromisoformat(audit["at"]).astimezone().strftime("%m/%d %H:%M:%S")
             checked = (datetime.fromisoformat(sync.last_read).astimezone().strftime("%m/%d %H:%M:%S")
                        if sync.last_read else "—")
-            line(f"Last clear read   {checked}     ·     Stash and bag breakdown   {stamp}")
+            panel = audit.get("source", "currency").title()
+            line(f"Last clear read   {checked}     ·     {panel} and bag   {stamp}")
+            coverage = sync.coverage
+            if coverage:
+                visits = coverage.get("views", {})
+                def checked_at(name):
+                    stamp = visits.get(name, {}).get("at")
+                    return (datetime.fromisoformat(stamp).astimezone().strftime("%m/%d %H:%M")
+                            if stamp else "unseen")
+                line("    ·    ".join(f"{name.title()}  {checked_at(name)}"
+                                       for name in ("currency", "essence", "ritual", "runes")))
+                line("— means unobserved. Saved keeps the previous amount for hidden stacks.")
+                uncertain = coverage.get("held", [])
+                if uncertain:
+                    line("Recheck before funding   " + ", ".join(uncertain[:4]), AMBER)
+                if coverage.get("overlap"):
+                    line("Seen on two tabs. Verify the total for " +
+                         ", ".join(coverage["overlap"][:3]), AMBER)
         else:
-            line("Open the currency tab and inventory together for a few seconds to get the first reading.")
+            line("Open a supported stash tab and inventory together for a few seconds.")
         if warnings:
             line("Incomplete reading. Saved balances kept. Check " + ", ".join(warnings[:3]) +
                  (" and other slots." if len(warnings) > 3 else "."), AMBER)
@@ -77,7 +94,8 @@ class AuditWindow(tk.Toplevel):
         header = tk.Frame(body, bg=RULE, width=sum(widths), height=28)
         header.pack(anchor="w")
         cells(header, 0, ("Currency", "Stash", "Bag", "Total", "Before", "Saved", "Set to"), GOLD, RULE, True)
-        height = min(len(rows)*28, max(120, bottom-top-295))
+        self.update_idletasks()
+        height = min(len(rows)*28, max(120, bottom-top-self.winfo_reqheight()-135))
         view = tk.Canvas(body, width=sum(widths), height=height, bg=BG, highlightthickness=0)
         view.pack(side="left")
         grid = tk.Frame(view, bg=BG, width=sum(widths), height=28*len(rows))
@@ -99,7 +117,7 @@ class AuditWindow(tk.Toplevel):
         def save():
             try:
                 values = {k: int(e.get()) for k, e in entries.items()}
-                evidence = audit if pending else None
+                evidence = sync.reviewed_audit(values) if pending else None
                 wealth.save_balances(sync.folder, saved, values, audit=evidence)
             except (ValueError, OSError, csv.Error, KeyError) as exc:
                 messagebox.showerror("Balances unchanged", str(exc), parent=self)
