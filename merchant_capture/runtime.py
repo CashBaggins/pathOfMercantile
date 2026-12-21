@@ -53,6 +53,7 @@ class Desktop:
 
         def capture(x, y, w, h):
             win = self.win
+            capture.rejection = "foreground or layout changed"
             if (
                 win.GetForegroundWindow() != hwnd
                 or self.process.GetWindowThreadProcessId(hwnd)[1] != pid
@@ -74,12 +75,14 @@ class Desktop:
                 for dx in (0, w // 2, w - 1)
                 for dy in (0, h // 2, h - 1)
             ):
+                capture.rejection = "covered"
                 return None
             image = self.grabber.grab((left, top, left + w, top + h))
             if win.GetForegroundWindow() == hwnd and win.ClientToScreen(
                 hwnd, (x, y)
             ) == (left, top):
                 return image
+            capture.rejection = "focus or origin changed"
             return None
 
         owner.poll(now, True, msg["panel"], capture)
@@ -87,11 +90,23 @@ class Desktop:
 
 def status(owner, state, consumer=None):
     """Small private diagnostics. Never put OCR text or balances here."""
+    stored = owner.stored.copy()
+    if stored["notice"] or stored["balance"]:
+        evidence = "pixels"
+    elif stored["quiet"]:
+        evidence = "quiet_only"
+    elif stored["gap"]:
+        evidence = "gaps_only"
+    else:
+        evidence = "waiting"
     info = dict(
         session=owner.sid,
         gold=owner.gold,
         t=time.time(),
         state=state,
+        capture=owner.probe.health(),
+        stored=stored,
+        evidence=evidence,
         high_water=owner.high_water,
         drops=owner.drops,
         pixel_bytes=owner.pixel_bytes,

@@ -687,7 +687,7 @@ class WealthTrackerWindow(tk.Toplevel):
     def poll_reader(self):
         previous_stamp = self.sync.last_read
         bag = None
-        sightings = None
+        sightings = cells = None
         delay = 750
         try:
             paused = self.audit_window is not None and self.audit_window.winfo_exists()
@@ -698,6 +698,7 @@ class WealthTrackerWindow(tk.Toplevel):
             bag = self.bag_tracker.observe(None if paused or held else self.source.bag)
             if not paused and not held:
                 sightings = self.source.sightings
+                cells = self.source.cells
             if saved:
                 print(f"Updated wallet from {reading.panel} and inventory.", flush=True)
                 self.update_wealth_display()
@@ -725,7 +726,7 @@ class WealthTrackerWindow(tk.Toplevel):
             self.sync.observe(None)
             self.bag_tracker.observe(None)
             bag = None
-            sightings = None
+            sightings = cells = None
             status = "Reader retrying"
             if self.reader_status != status:
                 print(f"Currency reader paused. {exc}", flush=True)
@@ -740,7 +741,7 @@ class WealthTrackerWindow(tk.Toplevel):
                 if coverage.get("panel") and self.sync.last_read:
                     tabs[coverage["panel"]] = self.sync.last_read
                 self.currency_feed.publish(self.report, status, self.sync.last_read, bag=bag,
-                                           sightings=sightings, tabs=tabs)
+                                           sightings=sightings, tabs=tabs, cells=cells)
             except (OSError, ValueError, TypeError) as exc:
                 print(f"Currency status display paused. {exc}", flush=True)
         self.after(delay, self.poll_reader)

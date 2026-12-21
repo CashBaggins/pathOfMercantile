@@ -57,11 +57,16 @@ def locate(frame, refs, *, cropped=False):
     return score, groups
 
 
-def buttons(area, refs, start=278):
-    z = cv.matchTemplate(area, refs["close"], cv.TM_CCOEFF_NORMED).max(axis=1)
+def buttons(area, refs, start=278, *, inset=False):
+    # The native right-hand probe ends inside the client. Only match the
+    # visible part of the control, at its calibrated horizontal position.
+    ref = refs["close"]
+    if inset:
+        area, ref = area[:, 12:], ref[:, :16]
+    z = cv.matchTemplate(area, ref, cv.TM_CCOEFF_NORMED).max(axis=1)
     return [
         int(i) + start + 11
-        for i in np.flatnonzero(z > 0.67)
+        for i in np.flatnonzero(z > (0.80 if inset else 0.67))
         if z[i] == z[max(0, i - 10) : i + 11].max()
     ]
 

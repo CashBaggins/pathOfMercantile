@@ -2,21 +2,64 @@
 import json
 import mmap
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+
+
+def _valid_cells(frame):
+    """Reject malformed optional evidence independently of the wallet payload."""
+    try:
+        if (not isinstance(frame["cursor_filtered"], bool)
+                or datetime.fromisoformat(frame["utc"]).utcoffset() != timedelta(0)
+                or not isinstance(frame["items"], list) or not 1 <= len(frame["items"]) <= 60):
+            return False
+        slots = set()
+        for cell in frame["items"]:
+            row, col, qty = cell["row"], cell["column"], cell["quantity"]
+            if (any(isinstance(n, bool) or not isinstance(n, int) for n in (row, col, qty))
+                    or not (1 <= row <= 5 and 1 <= col <= 12 and qty > 0)
+                    or (row, col) in slots
+                    or not isinstance(cell["item"], str) or not cell["item"].strip()
+                    or not 0 <= cell["icon_score"] <= 1.00001):
+                return False
+            slots.add((row, col))
+        return isinstance(frame["t"], (int, float))
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 class CurrencyFeed:
     """ascan publishes its existing valuation. The teleprompter never runs OCR or prices items."""
-    SIZE = 4096
+    SIZE = 32768
+    CELL_TTL = 1.25
 
     def __init__(self, league, *, buffer=None):
         self.buffer = buffer if buffer is not None else mmap.mmap(
-            -1, self.SIZE, tagname=rf"Local\ascan-currency-v2-{league}")
+            -1, self.SIZE, tagname=rf"Local\ascan-currency-v3-{league}")
         self.previous = {}
         self.bag_at = None
         self.samples = []
+        self.frames = []
+        self.continuous = False
+        self.cell_context = self.cell_since = self.seen_frame = None
 
-    def publish(self, report, state, last_read, *, bag=None, sightings=None, tabs=None):
+    def _remember(self, cells, now):
+        # Retain brief sightings through the next "Watching" publish. Refresh
+        # unchanged positives without creating a new event on every poll.
+        self.frames = [f for f in self.frames if 0 <= now-f["t"] <= self.CELL_TTL]
+        if cells and _valid_cells(cells) and 0 <= now-cells["t"] <= self.CELL_TTL:
+            frame = dict(cells, first=cells["t"])
+            if self.continuous and self.frames:
+                prev = self.frames[-1]
+                if (prev["items"] == frame["items"] and
+                        prev["cursor_filtered"] == frame["cursor_filtered"]):
+                    frame["first"] = self.frames.pop()["first"]
+            self.frames.append(frame)
+            self.frames = self.frames[-4:]
+            self.continuous = True
+        else:
+            self.continuous = False
+
+    def publish(self, report, state, last_read, *, bag=None, sightings=None, tabs=None, cells=None):
         mark = report.mark if report else {}
         now = time.monotonic()
         if bag is not None:
@@ -42,7 +85,14 @@ class CurrencyFeed:
                     last_read=read_at, bag=bag, bag_at=self.bag_at, tabs=tabs or {},
                     sightings=positive, first_sample=self.samples[0][0], periods_ex=periods,
                     estimated=bool(mark.get("BagEstimate")))
-        payload = json.dumps(data, allow_nan=False).encode("ascii")
+        self._remember(cells, now)
+        if self.frames:
+            data["cells"] = self.frames.copy()
+        payload = json.dumps(data, allow_nan=False, separators=(",", ":")).encode("ascii")
+        # Drop oldest optional evidence before sacrificing balance information.
+        while len(payload) > self.SIZE and data.get("cells"):
+            data["cells"].pop(0)
+            payload = json.dumps(data, allow_nan=False, separators=(",", ":")).encode("ascii")
         if len(payload)>self.SIZE:
             data.pop("sightings")
             payload = json.dumps(data, allow_nan=False).encode("ascii")
@@ -79,3 +129,21 @@ class CurrencyFeed:
         t = sample.get("heartbeat", 0)
         if sample.get("first_sample",0) >= visible_since and 0 <= time.monotonic()-t <= 1.25:
             return sample.get("sightings")
+
+    def take_cells(self, context):
+        """Consume point evidence once within continuous foreground/area coverage.
+
+        A close between recorder ticks is OK. A focus, layout or zone change
+        is a fence. The source timestamp belongs to the grab, never this tick.
+        """
+        now = time.monotonic()
+        if context is None or context != self.cell_context:
+            self.cell_context, self.cell_since, self.seen_frame = context, now, None
+            return []
+        events = []
+        for frame in self.read().get("cells", ()):
+            if (_valid_cells(frame) and frame["t"] >= self.cell_since and 0 <= now-frame["t"] <= self.CELL_TTL
+                    and (self.seen_frame is None or frame["first"] > self.seen_frame)):
+                events.append({k: frame[k] for k in ("utc", "cursor_filtered", "items")})
+                self.seen_frame = frame["first"]
+        return events

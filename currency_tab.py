@@ -630,6 +630,7 @@ class Reader:
 
     def read_bag(self, pack, *, evidence=None, at=None):
         """A clear bag may be empty. An uncertain bag is never a zero balance."""
+        self.cells = []
         hints = Counter()
         result = self._scan(pack, evidence=evidence, at=at, hints=hints)
         # Unambiguous positive cells survive an unrelated failure as lower
@@ -690,7 +691,7 @@ class Reader:
             return None
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
 
-        def visit(surface, origin, location, position, totals, fixed=None):
+        def visit(surface, origin, location, position, totals, fixed=None, slot=None):
             x, y = position
             tile = crop(surface, (x, y, x+68, y+68), origin)
             name, count, issue, score = self.read_slot(tile, position, fixed, bag=totals is bag)
@@ -712,6 +713,10 @@ class Reader:
                 diagnostics.append(f"{location} icon={digest[:12]} match={match} count={count}{detail}")
             elif name and count:
                 totals[name] += count
+                if (slot is not None and hints is not None and name in self.tracked
+                        and score is not None and np.isfinite(score)):
+                    self.cells.append(dict(row=slot//12+1, column=slot%12+1, item=name,
+                                           quantity=int(count), icon_score=round(float(score), 7)))
 
         if tab is not None:
             for name, pos in FIXED.items():
@@ -721,7 +726,7 @@ class Reader:
             for i, pos in enumerate(FLEX):
                 visit(tab, TAB, f"Extra {i+1}", pos, stash)
         for i, pos in enumerate(BAG):
-            visit(pack, PACK, f"Bag R{i//12+1} C{i%12+1}", pos, bag)
+            visit(pack, PACK, f"Bag R{i//12+1} C{i%12+1}", pos, bag, slot=i)
         return Reading({k: stash[k] for k in self.tracked}, {k: bag[k] for k in self.tracked},
                        tuple(warnings), tuple(diagnostics))
 
@@ -729,6 +734,21 @@ class Reader:
         if not self.matches(crop(image, ANCHORS[3]), 3):
             return None
         return self.read(crop(image, TAB), crop(image, PACK))
+
+
+def cell_evidence(cells, pointers, started, at):
+    """One frame of positive, individually readable stacks. No aggregate or zeros."""
+    if pointers:
+        # Exclude the swept rectangle with room for a dragged item and its label.
+        xs, ys = zip(*pointers)
+
+        def distant(cell):
+            x, y = BAG[(cell["row"]-1)*12 + cell["column"]-1]
+            return (x+68 < min(xs)-180 or x > max(xs)+180
+                    or y+68 < min(ys)-180 or y > max(ys)+180)
+        cells = [cell for cell in cells if distant(cell)]
+    if cells:
+        return dict(t=started, utc=at, cursor_filtered=bool(pointers), items=cells)
 
 
 class ScreenSource:
@@ -752,6 +772,7 @@ class ScreenSource:
         import win32gui as win
         self.bag = None
         self.sightings = {}
+        self.cells = None
         hwnd = win.GetForegroundWindow()
         if not hwnd or win.GetWindowText(hwnd) != "Path of Exile 2":
             self.status = "Away"
@@ -766,18 +787,21 @@ class ScreenSource:
             frame = self.screen.grab((l+left, t+top, r+left, b+top))
             return cv2.cvtColor(np.asarray(frame), cv2.COLOR_BGRA2RGB)
 
-        def clear(boxes):
-            if win.GetForegroundWindow() != hwnd:
+        def clear(boxes, pointers=None):
+            if win.GetForegroundWindow() != hwnd or win.ClientToScreen(hwnd, (0, 0)) != (left, top):
                 self.status = "Away"
                 return False
             x, y = win32api.GetCursorPos()
+            if pointers is not None:
+                pointers.append((x-left, y-top))
             for l, t, r, b in boxes:
                 # The pointer may rest on the tab selector while browsing.
                 # Still require the entire item grid and the bag to be clear.
                 over_names = (l, t, r, b) == TAB and 126 <= y-top < 157
                 if l <= x-left <= r and t <= y-top <= b and not over_names:
                     self.status = "Move cursor"
-                    return False
+                    if pointers is None:
+                        return False
                 for px in (l, (l+r)//2, r-1):
                     for py in (t, (t+b)//2, b-1):
                         if win.WindowFromPoint((left+px, top+py)) != hwnd:
@@ -794,15 +818,24 @@ class ScreenSource:
             return None
         stash = self.reader.matches(grab(ANCHORS[0]), 0)
         boxes = (TAB, PACK) if stash else (PACK,)
-        if not clear(boxes):
+        # Only a standalone bag can supply evidence away from a hovered cell.
+        # Paired reads retain the strict whole-panel pointer guard.
+        pointers = None if stash else []
+        if not clear(boxes, pointers):
             return None
         if not stash:
-            self.status = "Bag unclear"
+            started = time.monotonic()
             pack = grab(PACK)
             at = datetime.now(timezone.utc).isoformat()
-            if (clear(boxes) and self.reader.matches(grab(ANCHORS[3]), 3)
+            if (clear(boxes, pointers) and self.reader.matches(grab(ANCHORS[3]), 3)
                     and self.reader.matches(grab(ANCHORS[0]), 0) == stash):
-                counts = self.reader.read_bag(pack, evidence=self.evidence, at=at)
+                hovered = any(PACK[0] <= x <= PACK[2] and PACK[1] <= y <= PACK[3]
+                              for x, y in pointers)
+                counts = self.reader.read_bag(pack, evidence=None if hovered else self.evidence, at=at)
+                self.cells = cell_evidence(self.reader.cells, pointers if hovered else (), started, at)
+                if hovered:
+                    return None
+                self.status = "Bag unclear"
                 self.sightings = self.reader.sightings
                 if counts is not None:
                     self.bag = dict(counts=counts, stash=False)

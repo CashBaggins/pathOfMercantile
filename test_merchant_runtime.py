@@ -161,6 +161,9 @@ class ProducerTests(unittest.TestCase):
         fake.grabber.grab.assert_not_called()
         self.assertFalse(self.health()["consumer"])
         self.assertEqual(self.health()["state"], "paused")
+        self.assertEqual(self.health()["evidence"], "gaps_only")
+        self.assertEqual(self.health()["capture"]["status"], "gaps_only")
+        self.assertEqual(self.health()["capture"]["complete"], 0)
         self.assertIn(
             ("recorder disconnected",),
             self.rows("select json_extract(body,'$.reason') from fact"),

@@ -1166,11 +1166,26 @@ class CurrencyTabTests(unittest.TestCase):
             pointer.return_value = BAG[8]
             self.assertIsNone(src.poll())
             self.assertIsNone(src.bag)
+            self.assertIsNone(src.cells)
+            self.assertFalse(src.sightings)
             self.assertEqual(src.status, "Move cursor")
+            pointer.return_value = BAG[0]
+            self.assertIsNone(src.poll())
+            self.assertIsNone(src.bag)
+            self.assertFalse(src.sightings)
+            self.assertTrue(src.cells["cursor_filtered"])
+            self.assertEqual([(i["column"], i["item"], i["quantity"])
+                              for i in src.cells["items"]], [(9, D, 1)])
+            pointer.side_effect = [BAG[0], BAG[10]]
+            self.assertIsNone(src.poll())
+            self.assertIsNone(src.cells)
+            self.assertIsNone(src.bag)
+            pointer.side_effect = None
             pointer.return_value = (1300,670)
             owner.return_value = 13
             self.assertIsNone(src.poll())
             self.assertIsNone(src.bag)
+            self.assertIsNone(src.cells)
             self.assertEqual(src.status, "Covered")
 
     def test_hold_ambiguous_blank_and_manual_mode(self):

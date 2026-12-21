@@ -263,7 +263,8 @@ def observe(db, session, stop=None, merchant=None):
                     merchant.game_ended = bool(game and signaled(game))
                 return
             now = time.time()
-            if now - last_tick > 3:
+            interrupted = now - last_tick > 3
+            if interrupted:
                 ledger.interrupt()
                 visible_since = None
             last_tick = now
@@ -378,6 +379,16 @@ def observe(db, session, stop=None, merchant=None):
                 if partial and bag_feed:
                     trace["bag_items"] = partial
                 key = context.revision if focus == "foreground" and resolution == (2560, 1440) else None
+                # Only the source saw the inventory at the recorded UTC instant.
+                # A late point observation never becomes this tick's bag or totals.
+                if bag_feed is not None:
+                    try:
+                        valid = not interrupted and visibility in ("visible", "hidden", "unreadable")
+                        cells = bag_feed.take_cells(key if valid else None)
+                        if cells:
+                            trace["bag_cells"] = cells
+                    except Exception as exc:
+                        print(f"Skipping bag cell evidence. {exc}", flush=True)
                 if play is not None:
                     valid = context.code and visibility in ("visible", "hidden", "unreadable")
                     play_key = key if valid else None

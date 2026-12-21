@@ -1,6 +1,22 @@
-# Data Capture handoff · 20 December 2026
+# Data Capture handoff · 21 December 2026
 
 Data Capture now owns currency identification, artwork, OCR, stack counts and detection accuracy. Mercantile owns the GUI, planning, trading engine, execution workflow and valuation. Coordinate changes to item names, price keys and exchange fees. A recognized stack does not enable a trading pair.
+
+## Inventory point observations
+
+The normal session starts the currency publisher, recorder and display together. All three use the v3 Windows currency mapping. Reload them together at a session boundary. No recording or separate worker is required.
+
+The [standalone bag reader](currency_tab.py) emits individually readable stacks even when the complete bag fails. The [feed](currency_status.py) carries up to four recent changes for 1.25 seconds. The [recorder](campaign_gold.py) appends them to the existing JSON in `gold_states.trace` as optional `bag_cells`. Each entry contains the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `utc` | Time of the grid capture in UTC. The enclosing state may already show a closed bag. |
+| `cursor_filtered` | The pointer touched the bag. Cells near the pointer path were excluded and the frame could supply only point evidence. |
+| `items[]` | One positive stack per readable position. `row` and `column` are one-based. `item` is the catalog name and `quantity` is the count in this cell alone. `icon_score` measures artwork similarity only. |
+
+Use the capture timestamp for corroboration. An item can appear again in another frame, a different slot, a confirmed bag and a stash receipt. Never sum across observations or treat an absent stack as zero. One sighting alone establishes neither acquisition nor a spendable balance. There is no change to the three-sample `trace.bag_items` lower bounds, confirmed `bag`, paired wallet checks or trade evidence.
+
+Unchanged consecutive views are coalesced. The recorder rejects stale data and fences delivery on loss of focus, unsupported layout, observation interruptions and area changes. An empty or missing field gives no evidence. The reader cannot see items between polls, under the cursor or behind a failed panel check. Reproduce these boundaries with `python -B -m unittest test_capture_reliability test_currency_tab`.
 
 ## Dedicated stash evidence
 

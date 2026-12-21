@@ -22,24 +22,41 @@ from .vision import buttons, gray, similarity
 
 LOG = logging.getLogger(__name__)
 
+# Window hit tests at the monitor seam can hit an adjacent resize border.
+# The inventory ROI ends at 2550 exclusive. Never bypass an occlusion test.
+RIGHT = 2550
+
+
+class Unavailable(Exception):
+    """Only controlled diagnostic codes, never exception text from the desktop."""
+
+
+def grab(capture, x, y, w, h):
+    pixels = capture(x, y, w, h)
+    if pixels is None:
+        raise Unavailable(getattr(capture, "rejection", None) or "covered")
+    view = np.asarray(pixels)
+    if view.shape[:2] != (h, w):
+        raise Unavailable("short grab")
+    return view
+
 
 def patch(capture, x, y, w, h):
     box = [round(v * 4 / 3) for v in (x, y, x + w, y + h)]
     left, top, right, bottom = box
-    im = capture(left, top, right - left, bottom - top)
-    if im is None:
-        raise ValueError("covered")
-    return cv.resize(gray(np.asarray(im)), (w, h), interpolation=cv.INTER_AREA)
+    im = grab(capture, left, top, right - left, bottom - top)
+    return cv.resize(gray(im), (w, h), interpolation=cv.INTER_AREA)
 
 
 def pair(capture):
     # The two grids must come from the same instant. Skip the centre entirely
     # during conversion. Only the two ROIs may be queued.
-    pixels = capture(0, 0, 2560, 1152)
-    if pixels is None:
-        raise ValueError("covered")
-    view = np.asarray(pixels)
-    return np.vstack([view[:1080, :880, :3], view[770:, 1680:, :3]])
+    view = grab(capture, 0, 0, RIGHT, 1152)
+    # Preserve the native archive shape. Padding is outside every read ROI.
+    grids = np.zeros((1462, 880, 3), np.uint8)
+    grids[:1080] = view[:1080, :880, :3]
+    grids[1080:, : RIGHT - 1680] = view[770:, 1680:, :3]
+    return grids
 
 
 class Probe:
@@ -49,6 +66,62 @@ class Probe:
         self.last = self.quiet = self.away = None
         self.recent = {}
         self.dropped = None
+        self.attempts = self.complete = self.consecutive_failures = 0
+        self.last_success = self.last_failure = None
+        self.failures = {}
+        self.faults = []
+        self.pending_gaps = {}
+        self.inactive_ticks = self.observed = 0
+
+    def health(self):
+        if not self.attempts:
+            status = "inactive" if self.inactive_ticks else "waiting"
+        elif not self.complete and not self.observed:
+            status = "gaps_only"
+        elif self.consecutive_failures:
+            status = "degraded"
+        else:
+            status = "observing"
+        return dict(
+            status=status,
+            attempts=self.attempts,
+            complete=self.complete,
+            inactive_ticks=self.inactive_ticks,
+            consecutive_failures=self.consecutive_failures,
+            last_success=self.last_success,
+            last_failure=self.last_failure,
+            failures=self.failures.copy(),
+            inactive_since=self.away,
+        )
+
+    def failed(self, t, stage, error):
+        code = str(error) if isinstance(error, Unavailable) else type(error).__name__
+        reason = f"{stage}: {code}"
+        self.faults.append(reason)
+        self.failures[reason] = self.failures.get(reason, 0) + 1
+        self.last_failure = dict(t=t, reason=reason)
+        # Report immediately, then bound disk writes during continuous blockage.
+        if reason not in self.pending_gaps:
+            self.emit(t, "gap", reason="capture unavailable: " + reason)
+            self.pending_gaps[reason] = None
+        else:
+            old = self.pending_gaps[reason]
+            self.pending_gaps[reason] = (old[0], t, old[2] + 1) if old else (t, t, 1)
+
+    def finish_gaps(self, t, active=()):
+        for reason, span in list(self.pending_gaps.items()):
+            if reason in active and (not span or t - span[0] < 15):
+                continue
+            if span:
+                start, end, n = span
+                self.emit(
+                    start,
+                    "gap",
+                    through=end,
+                    samples=n,
+                    reason="capture unavailable: " + reason,
+                )
+            del self.pending_gaps[reason]
 
     def emit(self, t, kind, pixels=None, **meta):
         if self.dropped is not None:
@@ -59,8 +132,14 @@ class Probe:
             self.dropped = None
         if not self.submit(t, kind, pixels, **meta):
             self.dropped = t
+        elif kind != "gap":
+            self.observed += 1
 
     def flush(self, t):
+        self.finish_gaps(t)
+        self.flush_intervals(t)
+
+    def flush_intervals(self, t):
         if self.quiet is not None:
             self.emit(self.quiet, "notice", through=self.last, role="quiet")
             self.quiet = None
@@ -79,16 +158,28 @@ class Probe:
         return True
 
     def poll(self, t, eligible, panel, capture):
+        due = eligible and t >= self.next
+        self.faults = []
         try:
             self._poll(t, eligible, panel, capture)
         except Exception as exc:
             self.flush(t)
-            self.emit(t, "gap", reason="capture unavailable: " + type(exc).__name__)
+            self.failed(t, "probe", exc)
             self.next = t + 0.5
             self.recent.clear()
+        if due:
+            self.finish_gaps(t, self.faults)
+            self.attempts += 1
+            if self.faults or self.dropped is not None:
+                self.consecutive_failures += 1
+            else:
+                self.complete += 1
+                self.consecutive_failures = 0
+                self.last_success = t
 
     def _poll(self, t, eligible, panel, capture):
         if not eligible:
+            self.inactive_ticks += 1
             if self.away is None:
                 self.flush(t)
                 self.away = t
@@ -103,58 +194,76 @@ class Probe:
             self.flush(t)
             self.emit(self.last, "gap", through=t, reason="polling paused")
         groups = []
-        for side in (1220, 1881):
-            ys = buttons(patch(capture, side, 278, 39, 548), self.refs)
+        for side, width in ((1220, 39), (1881, 31)):
+            try:
+                strip = patch(capture, side, 278, width, 548)
+                ys = buttons(strip, self.refs, inset=side == 1881)
+            except Exception as exc:
+                self.flush_intervals(t)
+                self.failed(t, f"strip {side}", exc)
+                continue
             if ys:
-                groups.append((side, ys))
+                groups.append((side, width, ys))
         if groups:
             self.active = t + 1.0
-            self.flush(t)
+            self.flush_intervals(t)
             if len(groups) > 1:
-                self.emit(t, "gap", reason="multiple notification columns")
-                self.next = t + 0.25
-                return
-            for side, ys in groups:
+                self.failed(t, "notices", Unavailable("multiple notification columns"))
+                groups.clear()
+            for side, width, ys in groups:
                 # Re-read the control in the same capture as the text.
                 top = min(ys) - 56
-                area = patch(capture, side - 552, top, 591, max(ys) + 22 - top)
-                same = buttons(area[:, -39:], self.refs, top)
+                try:
+                    area = patch(
+                        capture, side - 552, top, 552 + width, max(ys) + 22 - top
+                    )
+                    same = buttons(area[:, -width:], self.refs, top, inset=side == 1881)
+                except Exception as exc:
+                    self.failed(t, f"notice {side}", exc)
+                    continue
                 if len(same) != len(ys) or any(
                     abs(i - j) > 2 for i, j in zip(same, ys)
                 ):
-                    self.emit(t, "gap", reason="moving notification", role=str(side))
+                    self.failed(t, f"notice {side}", Unavailable("moving notification"))
                     continue
                 strip = area[:, :562].copy()
                 if self.changed("notice", t, strip):
                     self.emit(t, "notice", strip, side=side, ys=ys)
-        else:
+        elif not self.faults:
             self.recent.pop("notice", None)
             if self.quiet is None:
                 self.quiet = t
             elif t - self.quiet >= 20:
-                self.flush(t)
+                self.flush_intervals(t)
                 self.quiet = t
         self.last = t
         if panel in ("merchant", "inventory"):
-            header = patch(capture, 280, 140, 105, 67)
-            if similarity(header, self.refs["page"]) >= 0.88:
-                self.active = t + 1.0
-                grids = pair(capture)
-                header = cv.resize(
-                    gray(grids[:180]), (660, 135), interpolation=cv.INTER_AREA
-                )
-                if (
-                    similarity(header[49:88, 260:400], self.refs["merchant"]) >= 0.89
-                    and similarity(header[85:130, 254:489], self.refs["earnings"])
-                    >= 0.72
-                    and self.changed("balance", t, grids)
-                ):
-                    self.emit(t, "balance", grids, native=True)
+            try:
+                self._balance(t, capture)
+            except Exception as exc:
+                self.failed(t, "balance", exc)
+                self.recent.pop("balance", None)
         else:
             self.recent.pop("balance", None)
         self.next = t + (
             0.16 if panel == "merchant" else 0.33 if t < self.active else 0.5
         )
+
+    def _balance(self, t, capture):
+        header = patch(capture, 280, 140, 105, 67)
+        if similarity(header, self.refs["page"]) >= 0.88:
+            self.active = t + 1.0
+            grids = pair(capture)
+            header = cv.resize(
+                gray(grids[:180]), (660, 135), interpolation=cv.INTER_AREA
+            )
+            if not (
+                similarity(header[49:88, 260:400], self.refs["merchant"]) >= 0.89
+                and similarity(header[85:130, 254:489], self.refs["earnings"]) >= 0.72
+            ):
+                raise Unavailable("unverified paired controls")
+            if self.changed("balance", t, grids):
+                self.emit(t, "balance", grids, native=True, right_padding=2560 - RIGHT)
 
 
 class Session:
@@ -171,6 +280,7 @@ class Session:
         self.metrics = Timings()
         self.high_water = self.drops = 0
         self.pixel_bytes = self.omitted = self.recognition_errors = 0
+        self.stored = dict(gap=0, quiet=0, notice=0, balance=0)
         self.ocr_mode = "idle"
         self.sid = self.gold
         self.threads = []
@@ -205,8 +315,12 @@ class Session:
                 except queue.Empty:
                     continue
                 tick = time.perf_counter()
+                before = store.db.total_changes
                 with store.db:
                     store.add(self.stream, *args, pack_id=self.calibration, **kw)
+                if store.db.total_changes > before:
+                    kind = "quiet" if kw.get("role") == "quiet" else args[1]
+                    self.stored["gap" if store.omitted > self.omitted else kind] += 1
                 self.pixel_bytes = store.used.get(self.stream, 0)
                 self.omitted = store.omitted
                 self.metrics.record("store", tick)
@@ -221,6 +335,7 @@ class Session:
                         reason="queue full",
                         role="final",
                     )
+                self.stored["gap"] += 1
         self.written.set()
         self.wake.set()
 
@@ -285,10 +400,12 @@ class Session:
             grabs += 1
             start = time.perf_counter()
             try:
-                return capture(*args)
+                pixels = capture(*args)
+                measured.rejection = getattr(capture, "rejection", None)
+                return pixels
             finally:
                 self.metrics.record(
-                    "paired_grab" if args[2] == 2560 else "strip_grab", start
+                    "paired_grab" if args[2] == RIGHT else "strip_grab", start
                 )
 
         self.probe.poll(t, eligible, panel, measured)
