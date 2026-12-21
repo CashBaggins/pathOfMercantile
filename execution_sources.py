@@ -1,0 +1,337 @@
+"""Read archived inputs into a private execution journal. No observer is launched."""
+import csv
+import json
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from execution_evidence import elapsed, key, utc
+
+
+def stamp(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="microseconds")
+
+
+def posting_hints(report):
+    """Find an uninterrupted prefix of possible fees. No balances or status change."""
+    alert, events = report["forecast"], report["evidence"]
+    start = utc(alert["timestamp"])
+    scan = utc(alert.get("scan_timestamp", alert["timestamp"]))
+    if "scan_timestamp" in alert:
+        joins = [r for r in events if r["kind"] == "ledger" and r["facts"].get("baseline_join")]
+        if len(joins) != 1 or joins[0]["facts"].get("sizing_matches") is not True:
+            return []
+    legs = alert["best_loop"]["orders"]
+    result = []
+    session = (alert.get("gold_read") or {}).get("session")
+    previous = start
+    for r in events:
+        if r["at"] < scan:
+            continue
+        f = r["facts"]
+        if (
+            r["kind"] == "ledger"
+            and not f.get("baseline_join")
+            and (f.get("row", {}).get("Event") in ("Scan", "Edit"))
+        ):
+            break
+        if r["kind"] != "gold" or f.get("net") == 0:
+            continue
+        leg = legs[len(result)]
+        if (
+            not leg.get("fee")
+            or not session
+            or f.get("segment") != session
+            or f.get("visibility") != "visible"
+            or f.get("crossed_areas") != []
+            or not f.get("previous_utc")
+            or utc(f["previous_utc"]) < previous
+            or not 0 < elapsed(utc(f["previous_utc"]), r["at"]) <= 5
+            or f.get("net") != -leg["fee"]
+            or (not result and elapsed(start, r["at"]) > 300)
+        ):
+            break
+        result.append(
+            dict(
+                leg=len(result) + 1,
+                evidence_id=r["id"],
+                fee=leg["fee"],
+                bounds=[utc(f["previous_utc"]), r["at"]],
+                proof_of_fill=False,
+            )
+        )
+        previous = r["at"]
+        if len(result) == len(legs):
+            break
+    return result
+
+
+def import_telemetry(journal, aid, snapshot, start, stop):
+    """Copy observations only, never decide which order they belong to.
+
+    The gold recorder extends its current interval. Distinct revisions are
+    retained and unioned for coverage. Overlap from multiple sessions is not
+    double counted. Include the recorder's session, even after a restart.
+    """
+    start, stop = utc(start), utc(stop)
+    if start >= stop:
+        raise ValueError("Empty evidence window")
+    with closing(sqlite3.connect(Path(snapshot).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        for row in db.execute(
+            "SELECT * FROM wallet WHERE observed_utc BETWEEN ? AND ? " "ORDER BY observed_utc",
+            (start, stop),
+        ):
+            data = dict(row)
+            if isinstance(data.get("crossed_areas"), str):
+                data["crossed_areas"] = json.loads(data["crossed_areas"] or "null")
+            journal.observe(aid, "gold", row["observed_utc"], "wallet", row["id"], data)
+        for row in db.execute(
+            "SELECT * FROM currency_checks WHERE confirmed_utc BETWEEN ? AND ?", (start, stop)
+        ):
+            journal.observe(
+                aid,
+                "currency_check",
+                row["confirmed_utc"],
+                "currency_checks",
+                row["confirmed_utc"],
+                dict(row),
+            )
+        limits = (datetime.fromisoformat(start).timestamp(), datetime.fromisoformat(stop).timestamp())
+        for row in db.execute(
+            "SELECT session,start,stop,focus,wallet_state,area,scene,panel,bag "
+            "FROM gold_states WHERE stop>=? AND start<=? ORDER BY start",
+            limits,
+        ):
+            data = dict(row)
+            data["start"], data["stop"] = stamp(row["start"]), min(stop, stamp(row["stop"]))
+            if data["bag"]:
+                data["bag"] = json.loads(data["bag"])
+            ref = f'{row["session"]}/{row["start"]}/{data["stop"]}'
+            journal.observe(aid, "context", data["stop"], "gold_states", ref, data)
+
+
+def import_wallet(journal, aid, ledger, stop):
+    """Keep the exact sizing join separate from later balance reads and repricing."""
+    import trade_log
+
+    alert = journal._attempt(aid)[1]
+    baseline = alert.get("scan_timestamp", alert["timestamp"])
+    currencies = {leg[k] for leg in alert["best_loop"]["orders"] for k in ("give", "take")}
+    prior = None
+    with Path(ledger).open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            at = row["Timestamp"]
+            if utc(at) < utc(baseline):
+                if row["Event"] == "Edit":
+                    prior = None
+                if row["Event"] == "Inventory":
+                    audit = json.loads(row.get("BalanceRead") or "null")
+                    # A specialty tab can carry forward a currency reading but
+                    # must never refresh its age or mask a change to the route.
+                    if not audit or audit.get("warnings"):
+                        prior = None
+                    elif not audit.get("source"):
+                        prior = row
+                    elif prior and any(prior.get(k) != row.get(k) for k in currencies):
+                        prior = None
+                continue
+            if utc(at) > utc(stop):
+                continue
+            exact = row["Event"] == "Scan" and row["ScanID"] == str(alert["scan_id"]) and at == baseline
+            if exact and prior:
+                journal.observe(
+                    aid,
+                    "inventory",
+                    prior["Timestamp"],
+                    "wealth_log",
+                    key(prior["Timestamp"], "Inventory", prior["ScanID"]),
+                    dict(row=prior, baseline_join=False, sizing_matches=None, price_only=False),
+                )
+            sizing = None
+            if exact and "sizing_wallet_id" in alert:
+                wallet = {k: int(v or 0) for k, v in row.items() if k not in trade_log.wealth.FIELDS}
+                sizing = trade_log.wallet_id(wallet) == alert["sizing_wallet_id"]
+            facts = dict(
+                row=row, baseline_join=exact, sizing_matches=sizing, price_only=row["Event"] == "Refresh"
+            )
+            kind = "inventory" if row["Event"] == "Inventory" else "ledger"
+            journal.observe(aid, kind, at, "wealth_log", key(at, row["Event"], row["ScanID"]), facts)
+
+
+def import_book(journal, aid, metadata, market_csv, ref):
+    """Keep source orientation, levels and stock units. Never use the opposite side's stock."""
+    m = metadata
+    with Path(market_csv).open(encoding="utf-8-sig", newline="") as stream:
+        rows = [
+            r
+            for r in csv.DictReader(stream)
+            if r["lot_id"] == m["lot_id"]
+            and r["scan_id"] == str(m["scan_id"])
+            and r["timestamp_utc"] == m["timestamp_utc"]
+        ]
+    seen = set()
+    for r in rows:
+        side = r["trade_type"]
+        idx = (side, r["row_num"])
+        if (
+            side not in ("available_trades", "competing_trades")
+            or idx in seen
+            or any(r[k] != m[k] for k in ("currency_have", "currency_want"))
+            or not Decimal(r["ratio"]).is_finite()
+            or Decimal(r["ratio"]) <= 0
+            or int(r["stock"]) <= 0
+        ):
+            raise ValueError("Ambiguous or invalid depth")
+        seen.add(idx)
+        r["stock_unit"] = m["currency_want" if side == "available_trades" else "currency_have"]
+    if not rows:
+        raise ValueError("Missing book")
+    at = datetime.fromisoformat(m["timestamp_utc"])
+    if at.tzinfo is None:  # the scanner explicitly labels this field UTC
+        at = at.replace(tzinfo=timezone.utc)
+    data = dict(
+        session=m["session"],
+        scan_id=m["scan_id"],
+        want=m["currency_want"],
+        have=m["currency_have"],
+        rows=rows,
+        metadata=m,
+    )
+    return journal.observe(aid, "book", at.isoformat(), "scanner", ref, data, precision="second")
+
+
+def oriented_book(reading, give, take):
+    """Rates in take per give. Available stock in take, competing stock in give."""
+    b = reading["facts"]
+    if (give, take) not in ((b["have"], b["want"]), (b["want"], b["have"])):
+        raise ValueError("Different market")
+    reverse = give == b["want"]
+    out = {"available": [], "competing": []}
+    for r in b["rows"]:
+        available = (r["trade_type"] == "available_trades") != reverse
+        side = "available" if available else "competing"
+        price = Decimal(r["ratio"])
+        out[side].append(
+            dict(
+                rate=float(1 / price if reverse else price),
+                stock=int(r["stock"]),
+                unit=r["stock_unit"],
+                level=int(r["row_num"]),
+            )
+        )
+    for side in out:
+        out[side].sort(key=lambda x: x["level"])
+    spread = None
+    if out["available"] and out["competing"]:
+        spread = out["competing"][0]["rate"] - out["available"][0]["rate"]
+    return dict(**out, spread=spread, evidence_id=reading["id"], at=reading["at"], give=give, take=take)
+
+
+def placement_context(report, order):
+    """Point to the closest before and after books separately. No forward filling."""
+    give, take = order["give"], order["take"]
+    lo, hi = order["placement_utc"]
+    result = {}
+    for r in report["evidence"]:
+        if r["kind"] != "book" or {r["facts"]["want"], r["facts"]["have"]} != {give, take}:
+            continue
+        if r["at"] <= lo:
+            side, offset = "before", elapsed(lo, r["at"])
+        elif r["at"] >= hi:
+            side, offset = "after", elapsed(hi, r["at"])
+        else:
+            side, offset = "within_window", 0
+        if side not in result or abs(offset) < abs(result[side]["offset_s"]):
+            result[side] = dict(oriented_book(r, give, take), offset_s=offset)
+    return result
+
+
+def card_candidates(reports, scope, card):
+    """Return hints only. Slot, matching terms and disappearance never establish identity."""
+    if card["kind"] != "card" or card["facts"].get("ambiguous") or card["facts"].get("occluded"):
+        return []
+    f = card["facts"]
+    return [
+        (report["attempt_id"], order["order_id"])
+        for report in reports
+        if report["scope"] == scope
+        for order in report["orders"]
+        if order["state"] in ("posted", "listed", "partial")
+        and card["at"] >= order["last_card_at"]
+        and all(f.get(k) == order[k] for k in ("give", "take", "requested", "offered"))
+        and (not f.get("native_id") or f["native_id"] == order["order_id"])
+    ]
+
+
+def leg_sightings(report):
+    """Index literal observations by compatible forecast legs without assigning a fill.
+
+    This is useful before an order identity has been established, and on an
+    interrupted session. Multiple compatible legs stay explicitly ambiguous.
+    """
+    alert = report["forecast"]
+    start = utc(alert["timestamp"])
+    legs = alert["best_loop"]["orders"]
+    sightings = []
+    assigned = {rid for claim in report["attributions"] for rid in claim["proof"]}
+    for r in report["evidence"]:
+        if r["kind"] != "card" or r["source"] != "order_cards" or r["at"] < start or r["id"] in assigned:
+            continue
+        f = r["facts"]
+        terms = ("give", "take", "offered", "requested")
+        if f.get("occluded") or any(f.get(k) is None for k in terms):
+            continue
+        hits = [i for i, leg in enumerate(legs, 1) if all(leg[k] == f[k] for k in terms)]
+        if not hits:
+            continue
+        sightings.append(
+            dict(
+                at=r["at"],
+                evidence_id=r["id"],
+                possible_legs=hits,
+                label=f.get("label"),
+                buy_badge=f.get("buy_badge"),
+                sell_badge=f.get("sell_badge"),
+                uncertain=bool(f.get("ambiguous", True) or len(hits) != 1),
+            )
+        )
+    return sightings
+
+
+def import_panel(journal, attempts, packet):
+    """Store order_cards.Reader output once per frame, even when nothing was visible.
+
+    A candidate hint is deliberately not an attribution. A new session can
+    supply evidence for many old attempts without reusing any one fill.
+    """
+    if packet.get("schema") != "order-card/1" or not packet.get("session"):
+        raise ValueError("Unknown reader or session")
+    ids = list(dict.fromkeys(attempts))
+    if not ids:
+        return []
+    scopes = {journal._attempt(aid)[0] for aid in ids}
+    if len(scopes) != 1:
+        raise ValueError("Do not cross accounts or leagues")
+    stamp = utc(packet["at"])
+    ref = f'{packet["session"]}/{stamp}/{packet["digest"]}'
+    for card in packet["cards"]:
+        if (
+            card["session"] != packet["session"]
+            or card["frame_digest"] != packet["digest"]
+            or card["layout"] != packet["layout"]
+        ):
+            raise ValueError("Mismatched frame")
+    cards = []
+    for aid in ids:
+        journal.observe(aid, "panel", stamp, "order_cards", ref, packet)
+        for i, gap in enumerate(packet["gaps"]):
+            journal.observe(aid, "gap", stamp, "order_cards", f"{ref}/gap/{i}", gap)
+        for i, card in enumerate(packet["cards"]):
+            rid = journal.observe(aid, "card", stamp, "order_cards", f"{ref}/card/{i}", card)
+            if aid == ids[0]:
+                cards.append(rid)
+    return cards
