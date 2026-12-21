@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Merchant ledger · Historical review</title>
+<style>
+:root{color-scheme:dark;--ink:#e7e9e6;--dim:#aab8bb;--line:#344248;--accent:#82d6cb;--gold:#edd19a}
+body{margin:0;background:#10171b;color:var(--ink);font:16px/1.45 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(95%,1080px);margin:32px auto 70px}
+header,nav,.summary{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+header{justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:12px;color:var(--accent)}
+header,small,th{font-weight:600;font-size:12px;letter-spacing:.065em;text-transform:uppercase}
+small,th,p,footer{color:var(--dim)}
+h1,h2{font:normal 40px/1.18 Georgia,serif;letter-spacing:-.02em;margin:22px 0 10px}h2{font-size:24px}
+p{max-width:85ch;margin:8px 0 16px}
+button,select{background:#142126;border:1px solid #42545a;border-radius:4px;color:var(--dim);padding:7px 14px;font:inherit;cursor:pointer}
+button[aria-pressed=true]{background:#203838;color:var(--accent);border-color:#4b7f77}
+.summary{display:grid;grid-template-columns:repeat(4,1fr);padding:15px 0 20px;margin:15px 0;border-block:1px solid var(--line)}
+.summary div+div{border-left:1px solid var(--line);padding-left:9%}
+strong{display:block;font-size:29px;font-weight:500}
+.summary div:first-child strong{color:var(--accent)}.summary div:last-child strong{color:var(--gold)}
+section{overflow:auto}table{border-collapse:collapse;min-width:650px;width:100%}
+th,td{text-align:right;padding:9px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+.left,th:first-child,td:first-child{text-align:left}
+td.left{white-space:normal;max-width:390px;overflow-wrap:anywhere}
+tr:hover{background:#1c282e}tr.total{font-weight:600;color:var(--accent)}
+.negative{color:#edafb7}.uncertain{color:var(--gold)}
+details{border-bottom:1px solid var(--line);padding:10px 2px}
+summary{color:var(--gold);cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#172329;padding:12px}
+footer{font-size:14px;border-top:1px solid var(--line);margin-top:28px;padding:16px 0}
+@media(max-width:740px){body{font-size:14px}h1{font-size:32px}.summary{grid-template-columns:repeat(2,1fr);gap:12px}.summary div:nth-child(3){padding-left:0;border:0}strong{font-size:24px}header{align-items:start}button{padding:7px 10px}}
+</style></head>
+<body><main><header>Historical analytics &nbsp; / &nbsp; Experimental <select aria-label="Session" id="sessions"></select></header>
+<h1>Merchant ledger</h1><p id="context"></p><div class="summary" id="summary"></div><nav id="views"></nav><div id="work"></div>
+<footer>Private replay · Local time · Only the original wallet records determine balances. A dash indicates missing information. Receivables follow the shared account across sessions.</footer></main>
+<script>
+const d=/*SNAPSHOT*/;
+const by=id=>document.getElementById(id);
+function el(p,tag,text,cls){let x=document.createElement(tag);if(text!=null)x.textContent=text;if(cls)x.className=cls;p.append(x);return x}
+const instant=t=>new Date(t*1000);
+const day=t=>instant(t).toLocaleDateString('en-US',{month:'short',day:'numeric'});
+const clock=t=>instant(t).toLocaleTimeString('en-GB');
+const fmt=(n,s=0)=>n==null?'—':(n<0?'(':'')+Math.abs(n).toLocaleString('en-US',{minimumFractionDigits:s,maximumFractionDigits:s})+(n<0?')':'');
+const ex='Exalted Orb',unit=a=>a===ex?'Ex':a==='Chaos Orb'?'Chaos':a;
+const amounts=o=>Object.entries(o||{}).map(([a,n])=>fmt(n)+' '+unit(a)).join(' · ')||'—';
+const add=(rows,key)=>rows.reduce((n,r)=>n+(key(r)||0),0);
+const tabs=['Review','Transactions','Wallet','Valuation','Stock'];
+const sessions=new Map((d.sessions||[]).map(s=>[s.id,s]));
+for(let r of [...d.ledger,...d.exceptions,...d.wallet])if(!sessions.has(r.session))sessions.set(r.session,{id:r.session,start:r.t});
+for(let [id,s]of sessions){let op=el(by('sessions'),'option',day(s.start)+'  '+clock(s.start)+'  ·  '+id.slice(0,7));op.value=id}
+const focus=[...d.ledger,...d.exceptions].sort((a,b)=>b.t-a.t)[0];
+if(focus)by('sessions').value=focus.session;
+const selected=new URLSearchParams(location.search).get('session');
+if(sessions.has(selected))by('sessions').value=selected;
+else if(location.hash && sessions.has(location.hash.slice(1)))by('sessions').value=location.hash.slice(1);
+let page='Review',asset=ex;
+for(const tab of tabs){let b=el(by('views'),'button',tab);b.onclick=()=>{page=tab;draw()}}
+by('sessions').onchange=()=>{asset=ex; location.hash=by('sessions').value;draw()};
+window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(sessions.has(id)){by('sessions').value=id;asset=ex;draw()}});
+const work=by('work');
+function table(headers,left=[]){
+ const t=el(el(work,'section'),'table'),head=el(t,'tr');
+ headers.forEach((h,i)=>el(head,'th',h,left.includes(i)?'left':''));
+ return (cells,total=false)=>{let tr=el(t,'tr',null,total?'total':'');cells.forEach((v,i)=>el(tr,'td',v??'—',left.includes(i)?'left':String(v).startsWith('(')?'negative':''))}
+}
+function details(label,record){let detail=el(work,'details');el(detail,'summary',label);el(detail,'pre',JSON.stringify(record,null,2))}
+function draw(){
+ work.replaceChildren();by('summary').replaceChildren();
+ for(let b of by('views').children)b.setAttribute('aria-pressed',b.textContent===page);
+ let id=by('sessions').value,session=sessions.get(id)||{},inside=r=>r.session===id;
+ let events=d.ledger.filter(inside),issues=d.exceptions.filter(inside),wallet=d.wallet.filter(inside),marks=(d.marks||[]).filter(inside);
+ let sales=events.filter(r=>r.kind==='sale'),collections=events.filter(r=>r.kind==='collection');
+ let last=marks.filter(x=>x.session_ex!=null).at(-1);
+ let outstanding=d.scopes.flatMap(b=>Object.entries(b.sales).map(([key,r])=>({...r,id:key}))).filter(x=>(x.open||x.unresolved)&&inside(x));
+ let pending=d.pending.filter(x=>events.some(e=>e.id===x.id));
+ by('context').textContent=events.length?'Sales record revenue once. Collections move the proceeds into the wallet. The session value includes other holdings and spending.':'No posted merchant evidence for this session. Coverage is unknown. Wallet and valuation history remain available.';
+ for(let [name,v] of [['Sales · Ex',sales.length?fmt(add(sales,r=>r.revenue[ex])):'—'],['Collections · Ex',collections.length?fmt(add(collections,r=>r.flows[ex])):'—'],['Unlinked · Ex',collections.length?fmt(add(collections,r=>r.unassigned[ex])):'—'],['Last priced net · Ex',fmt(last?.session_ex,2)]]){
+ let box=el(by('summary'),'div');el(box,'small',name);el(box,'strong',v)}
+ if(page==='Review'){
+ el(work,'h2','Items to review');
+ el(work,'p','Expand an entry to see its evidence. An unlinked receipt confirms money collected. Its source remains unknown.');
+ const lookup=id=>d.ledger.find(e=>e.id===id)||(d.held||[]).filter(e=>e.id===id);
+ for(let r of issues.filter(r=>r.kind!=='gap')){
+ const e=lookup(r.id), linked=Object.keys(e.proposed_only||{}).map(id=>lookup(id));
+ let title=clock(r.t)+'  ·  '+(e.unassigned?amounts(e.unassigned)+'  ·  ':'')+r.reason;
+ if(linked.length)title+='  ·  Possible match only';
+ details(title,{issue:r,event:e});
+ if(linked.length)el(work,'p','Possible sources include '+linked.map(v=>v.item+' ('+day(v.t)+', '+amounts(v.revenue)+')').join(' and ')+'. The amounts agree. The observations do not establish which sales funded this payout.');
+ }
+ for(let r of pending)details('Awaiting wallet observation · '+fmt(r.amount)+' '+unit(r.asset),r);
+ for(let r of outstanding)details((r.unresolved?'Collection unknown':'Open')+' · '+r.item+' · '+fmt(r.open||r.unresolved)+' '+unit(r.currency),r);
+ const gaps=d.review_groups.filter(g=>inside(g)&&g.kind==='gap');
+ if(gaps.length){
+   const wrap=el(work,'details');
+   el(wrap,'summary','Coverage · '+gaps.length+' intervals · '+add(gaps,g=>g.ids.length)+' flags');
+   for(let g of gaps){
+     let item=el(wrap,'details');
+     el(item,'summary',clock(g.t)+(g.through>g.t?' – '+clock(g.through):'')+' · '+g.reason);
+     el(item,'pre',JSON.stringify(g.ids.map(lookup),null,2));
+   }
+ }
+ if(!issues.length&&!pending.length&&!outstanding.length&&events.length)el(work,'p','No outstanding exceptions in the supplied events.');
+ for(let warning of session.warnings||[])el(work,'p',warning,'uncertain');
+ el(work,'h2','Exalted Orb movements');
+ el(work,'p','Residuals are observed changes after the signed transactions below. A negative residual can indicate missed spending or a timing difference.');
+ const row=table(['Wallet read','Balance','Change','Expected','Residual','Transactions'],[5]);
+ let list=wallet.filter(r=>r.asset===ex);
+ for(let x of list)row([clock(x.t),fmt(x.balance),fmt(x.delta),fmt(x.expected),fmt(x.residual),Object.entries(x.links).map(([k,n])=>{const e=lookup(k);return e.kind==='collection'?'Collected '+fmt(n):e.category||e.kind||'Other'}).join(' · ')||'—']);
+ if(list.length)row(['Total',fmt(list.at(-1).balance),fmt(add(list,r=>r.delta)),fmt(add(list,r=>r.expected)),fmt(add(list,r=>r.residual)),''],true)
+ if(list.some(r=>r.residual))el(work,'p','Unexplained increases '+fmt(add(list,r=>Math.max(0,r.residual)))+' Ex · decreases '+fmt(add(list,r=>Math.max(0,-r.residual)))+' Ex. The net can hide offsetting changes.');
+ }else if(page==='Transactions'){
+ el(work,'h2','Economic events');
+ el(work,'p','Original currency units. The sale and collection columns must never be added. Select any event to see its evidence.');
+ for(let r of events)details([clock(r.t),r.kind,r.item?fmt(r.units)+' × '+r.item:r.category,amounts(r.kind==='sale'?r.revenue:r.flows)].filter(v=>v&&v!=='—').join('  ·  '),r)
+ }else if(page==='Wallet'){
+ el(work,'h2','Wallet reconciliation');
+ el(work,'p','Amounts are in the chosen asset. New coverage is opening stock. Residuals are differences against this experimental transaction ledger. Gold categories in the original statement remain separate.');
+ const a=el(work,'select');a.setAttribute('aria-label','Asset');
+ for(let k of new Set([ex,'Gold',...wallet.map(r=>r.asset)]))el(a,'option',k).value=k;
+ if(!Array.from(a.options).some(o=>o.value===asset))asset=ex;
+ a.value=asset;a.onchange=()=>{asset=a.value;draw()};
+ const row=table(['Time','Balance','Opening stock','Change','Expected','Residual','Residual Ex']);
+ const list=wallet.filter(r=>r.asset===asset);
+ for(let x of list)row([clock(x.t),fmt(x.balance),fmt(x.opening),fmt(x.delta),fmt(x.expected),fmt(x.residual),fmt(x.residual_ex,2)]);
+ if(list.length)row(['Total',fmt(list.at(-1).balance),fmt(add(list,r=>r.opening)),fmt(add(list,r=>r.delta)),fmt(add(list,r=>r.expected)),fmt(add(list,r=>r.residual)),''],true)
+ }else if(page==='Valuation'){
+ el(work,'h2','What changed the value?');
+ el(work,'p','All values in Ex. Each interval uses its ending prices for the quantity change. Repricing applies to prior holdings. Session net values the cumulative change at each row’s prices.');
+ const row=table(['Time','Event','Quantity','Opening stock','Repricing','Balance','Session net'],[1]);
+ for(let m of marks)row([clock(m.t),m.event,...['quantity_ex','opening_ex','revaluation_ex','balance_ex','session_ex'].map(k=>fmt(m[k],2))])
+ }else{
+ el(work,'h2','Inventory activity');
+ el(work,'p','Net listed is the change implied by these events. Starting stock, missing listings and purchases outside the recorded period can affect the ending count. Actual costs stay in the currency paid.');
+ const row=table(['Item','Acquired','Listed','Withdrawn','Sold','Net listed','Actual costs'],[6]);
+ for(let item of new Set(events.filter(x=>x.item).map(x=>x.item))){
+ const xs=events.filter(x=>x.item===item||(x.kind==='withdraw'&&d.ledger.find(y=>y.id===x.listing)?.item===item)), count=k=>add(xs,r=>r.kind===k?r.units:0);
+ const costs={};for(let r of xs)for(let [a,n] of Object.entries(r.costs||{}))costs[a]=(costs[a]||0)+n;
+ row([item,count('acquisition'),count('listing'),count('withdraw'),count('sale'),count('listing')-count('withdraw')-count('sale'),amounts(costs)])}
+ }
+}
+draw()
+</script></body></html>
