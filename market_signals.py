@@ -26,8 +26,9 @@ def project(pairs):
     for hub in (EX, CHAOS):
         if DIV in links.get(hub, {}):
             rates[hub] = links[hub][DIV][0]
-    return {x: {a: (q, v * rates[a]) for a, (q, v) in sides.items() if a in rates}
-            for x, sides in links.items()}
+    return {
+        x: {a: (q, v * rates[a]) for a, (q, v) in sides.items() if a in rates} for x, sides in links.items()
+    }
 
 
 def gaps(links):
@@ -58,18 +59,116 @@ def metrics(points):
     # Require persistence on two horizons and discount dispersion. A screening
     # priority in log points, never an estimated return, probability or price.
     priority = 0
-    if (len(values) >= 18 and len(latest) >= 4 and window[-1] and window[-1][1] >= MIN_FLOW
-            and recent * typical > 0):
+    if (
+        len(values) >= 18
+        and len(latest) >= 4
+        and window[-1]
+        and window[-1][1] >= MIN_FLOW
+        and recent * typical > 0
+    ):
         priority = max(0, min(abs(recent), abs(typical)) - noise)
-    return dict(hours=len(values), recent_hours=len(latest),
-                flow=round(statistics.median(v for _, v in active), 3),
-                gap24=round(typical, 7), gap6=round(recent, 7) if recent is not None else None,
-                dispersion=round(noise, 7), priority=round(priority, 7))
+    return dict(
+        hours=len(values),
+        recent_hours=len(latest),
+        flow=round(statistics.median(v for _, v in active), 3),
+        gap24=round(typical, 7),
+        gap6=round(recent, 7) if recent is not None else None,
+        dispersion=round(noise, 7),
+        priority=round(priority, 7),
+    )
+
+
+def bridges(network, allowed=None):
+    """B -> X -> A -> Y -> B. Compare only simultaneous hourly observations."""
+    for a, b, paths in network["via"]:
+        items = sorted(x for x in paths if allowed is None or x in allowed)
+        for x, y in combinations(items, 2):
+            points = [(p[0] - q[0], min(p[1], q[1])) if p and q else None for p, q in zip(paths[x], paths[y])]
+            stats = metrics(points)
+            if stats:
+                yield dict(route=[b, x, a, y], **stats)
+
+
+def relationships(hours, labels):
+    """Compact paths for the desktop, plus leading four-leg and direct material crosses."""
+    if len(hours) != 24:
+        raise ValueError("Expected 24 completed exchange hours")
+    via = {(a, b): {} for a, b in combinations(HUBS, 2)}
+    direct = defaultdict(lambda: [None] * 24)
+    marks = defaultdict(list)
+    activity = defaultdict(lambda: dict(hours=0, units=0, anchors={}))
+    for i, pairs in enumerate(hours):
+        links = project(pairs)
+        traded = set()
+        for x, y, vx, vy, *_ in pairs:
+            if vx and vy:
+                traded.update((x, y))
+                activity[x]["units"] += vx
+                activity[y]["units"] += vy
+        for x in traded:
+            activity[x]["hours"] += 1
+        for x, prices in links.items():
+            if DIV in prices:
+                marks[x].append(prices[DIV][0])
+            if x in HUBS:
+                continue
+            for a, (_, volume) in prices.items():
+                leg = activity[x]["anchors"].setdefault(a, [0, 0.0])
+                leg[0] += 1
+                leg[1] += volume
+            for (a, b), paths in via.items():
+                if a in prices and b in prices:
+                    ax, v = prices[a]
+                    bx, w = prices[b]
+                    if min(v, w) >= MIN_FLOW:
+                        paths.setdefault(x, [None] * 24)[i] = [
+                            round(math.log(ax / bx), 9),
+                            round(min(v, w), 3),
+                        ]
+        for x, y, vx, vy, *_ in pairs:
+            if x in HUBS or y in HUBS or not vx or not vy:
+                continue
+            if x > y:
+                x, y, vx, vy = y, x, vy, vx
+            for a in HUBS:
+                if a not in links.get(x, {}) or a not in links.get(y, {}):
+                    continue
+                ax, v = links[x][a]
+                ay, w = links[y][a]
+                rate = 1 if a == DIV else links[a][DIV][0]
+                # A -> X -> Y -> A. Count the smaller mark of the cross once.
+                flow = min(v, w, vx * ax * rate, vy * ay * rate)
+                direct[a, x, y][i] = math.log(vy / vx * ay / ax), flow
+    network = dict(
+        names={x: labels.get(x) for x in sorted(activity)},
+        activity=dict(activity),
+        prices={x: statistics.median(values) for x, values in marks.items()},
+        via=[[a, b, paths] for (a, b), paths in via.items()],
+        crosses=[],
+    )
+    for route, points in sorted(direct.items()):
+        stats = metrics(points)
+        if stats:
+            network["crosses"].append(dict(route=list(route), **stats))
+    # One partner per item for catalog research. The full vectors support any
+    # selector set or custom pair without storing the quadratic expansion.
+    leaders = {}
+    for row in bridges(network):
+        if row["priority"] <= 0:
+            continue
+        for x in row["route"][1::2]:
+            if x not in leaders or (row["priority"], row["flow"]) > (
+                leaders[x]["priority"],
+                leaders[x]["flow"],
+            ):
+                leaders[x] = row
+    network["leaders"] = list({tuple(r["route"]): r for r in leaders.values()}.values())
+    return network
 
 
 def forecast(folder, config, end, labels, clock):
     """Freeze one dated screen per completed window. Do not invent earlier predictions."""
-    history = []
+    history, recent = [], []
     shares = defaultdict(lambda: [0.0] * 7)
     totals = [0.0] * 7
     full_week = True
@@ -84,6 +183,7 @@ def forecast(folder, config, end, labels, clock):
         links = project(obj["pairs"])
         if i >= 144:
             history.append(dict(gaps(links)))
+            recent.append(obj["pairs"])
         for x, sides in links.items():
             if x not in HUBS:
                 value = sum(v for q, v in sides.values())
@@ -103,6 +203,16 @@ def forecast(folder, config, end, labels, clock):
     if not rows or not history[-1]:
         raise ValueError("Insufficient current anchor coverage")
     rows.sort(key=lambda row: (-row["priority"], -row["flow"], row["item"]))
-    return dict(kind="forecasts", version=1, realm=REALM, league=config["league"],
-                start_utc=config["start_utc"], slot=end, seen=clock().isoformat(),
-                method="persistent-gap-v1", rows=rows)
+    network = relationships(recent, labels)
+    return dict(
+        kind="forecasts",
+        version=1,
+        realm=REALM,
+        league=config["league"],
+        start_utc=config["start_utc"],
+        slot=end,
+        seen=clock().isoformat(),
+        method="persistent-gap-v2",
+        rows=rows,
+        network=network,
+    )

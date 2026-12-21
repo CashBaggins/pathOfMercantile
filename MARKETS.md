@@ -2,9 +2,41 @@
 
 The hourly data help decide which markets to inspect. They cannot establish an executable price, depth, funding or successful fill. [Discovery and focused verification](ASCAN.md) stay manual. Market data never write wallet rates, trades, alerts or planner settings.
 
+## Choosing the next scan
+
+Run from the desktop checkout. The first command saves a dated research snapshot. The others inspect or test alternatives without recording a recommendation.
+
+~~~powershell
+python .\market_discovery.py
+python .\market_discovery.py --dry-run --pin "Orb of Alchemy" --exclude "Vaal Orb"
+python .\market_discovery.py --dry-run --pin-pair "Orb of Alchemy" "Orb of Annulment" --json
+python .\market_discovery.py --selectors
+python .\market_validation.py
+~~~
+
+The [recommender](market_discovery.py) returns editable physical book sets. The GUI can call `market_discovery.suggest(profile=profile)` on a background thread. Each suggestion has a title, reason, pairs, estimated seconds and incremental seconds. An optional evidence block exposes the factors. Show notices and refresh after another scan completes. Apply a draft through the ordinary desk checks. Accepting a suggestion does not authorize a scan. Use focused verification before considering an order.
+
+- Use repeated **--pin**, **--pin-pair**, **--exclude** and **--exclude-pair** flags for one question. Their Python counterparts are **pinned**, **pin_pairs**, **excluded** and **exclude_pairs**. A pinned currency adds its anchor books. A pair adds that market and required Divine marks. Contradictory requirements fail explicitly. Use the desk editor for an arbitrary book set.
+- Use **--watch "Currency A" "Currency B" "Currency C" --note "Reason"** to remember a hypothesis, even without selectors. List each currency once. A single item also works. **--forget ID** hides a watch. **--dry-run** makes no changes. Dated recommendations and manually or automatically watched ideas stay in the private league folder under **live/discovery**. They reserve no scan ID and cannot modify the desk request.
+- The recommended basket considers persistent dislocations, common-hour flow, changes in turnover share, verified trade outcomes, portfolio exposure, fees per marked Divine and recent book evidence per additional second. An indirect path can move up after a direct quote deteriorates. A second material can test a strong four-leg path for three extra books. Alternatives include a shorter scan, less-visited material, direct material cross, watch, Vaal comparison and core when distinct and supported. Weights are exploratory. Time estimates use [desk timing](scan_planner.py) and exclude OCR fallback.
+- [Recent evidence](market_evidence.py) checks original captures, sessions and accepted results for up to four recent scans. A bounded integer probe distinguishes a quote gap from an example size. It can miss sizes. Promising examples and expensive persistent triangles stay on watch across rotations. A watch identifies the earlier stake and fee, potential shortfalls and later contradictions. The current wallet uses existing marks after holding out uncertain quantities and pending orders. Gold uses the desk's active-session check with its confirmation time and age. Unknown gold stays unknown. Funding conversions and fresh depth must still be checked by the trading engine.
+- A missing, stale or mismatched hourly feed leaves controls and eligible watches available with a warning. The first request can take several seconds over the network. The process caches immutable summaries. Old forecasts remain intact. For an older forecast the desktop can reconstruct the extra relationships from its completed hours and labels the result **derived** at request time.
+
+### Which selectors to add
+
+**--selectors --json** returns the [independent catalog audit](market_coverage.py), including inactive variants, one-sided activity, unrecognized market IDs and items missing fees. It scores activity, joint anchor flow, persistence, partner opportunities, historical turnover share, verified usage, documented crafting sinks, unit costs and confirmed portfolio exposure before annotating missing capabilities. An absent quantity is unknown. A file and fee establish draft eligibility only. Verify exact identities and both selector directions independently. Never merge named variants or substitute a related tier.
+
+Qualitative uses are dated hypotheses. Examples include [Battle](https://poe2db.tw/us/Perfect_Essence_of_Battle), [Opulence](https://poe2db.tw/us/Greater_Essence_of_Opulence), [Hysteria](https://poe2db.tw/us/Essence_of_Hysteria), [Ferocity](https://poe2db.tw/us/Potent_Liquid_Ferocity), the [Suffering reforge chain](https://poe2db.tw/us/Concentrated_Liquid_Suffering), [attack catalysts](https://www.poe2wiki.net/wiki/Reaver_Catalyst), [Forgemarks](https://vaalcore.com/reference/items/sanguine-iron) and [Abyss crafting](https://www.youtube.com/watch?v=GZzCBMEJWRY). Review these annotations after [mechanic changes](https://poe2db.tw/us/Version_1.0.0). Retire obsolete uses and rotate out weak activity. A bench recipe does not imply a fill.
+
+### Measuring discovery
+
+[Prospective validation](market_validation.py) uses the last intact same-league recommendation generated before the next plan and its first capture, within two hours of the data boundary. It only scores portfolio-policy discoveries with saved inputs. It separately replays the captured markets, controls and each fully observed suggestion with just that subset's funding books. It uses the saved wallet, exclusions, outstanding commitments, fees and gold. Missing books stay unobserved. A measured zero is a distinct result.
+
+Use **--json** for modeled opportunity counts, stake and funding orders, best Divine surplus and efficiency, incremental value per estimated second and linked refresh and trade-journal outcomes. The engine timestamp measures arrival at analysis. Plan-to-result time also includes sizing and depends on original filesystem timestamps. Disregard that duration on restored copies. A surviving refresh still requires execution evidence. Search bounds and different funding options can change the winner. These conditional comparisons cannot establish the value of never-scanned markets. Deliberately rotate controls and exploration before making claims about performance.
+
 ## Desktop PowerShell
 
-An existing [NAS archive](GOLD.md#scheduled-archive) needs one upgrade from the desktop checkout.
+For an existing [NAS archive](GOLD.md#scheduled-archive), run this once from the desktop checkout to install or update the market worker. The next new forecast includes the v2 relationships in the existing JSON payload. No historical forecasts need replacing.
 
 ```powershell
 python .\automation.py markets
@@ -32,7 +64,9 @@ The [signal calculation](market_signals.py) requires both legs and the direct co
 
 The stored research also includes less active observations and, where a full week exists, the item’s latest share of total non-anchor turnover through D, E and C divided by its median share on days one through five. Missing or zero baseline share has no ratio. [RePoE](https://repoe-fork.github.io/poe2/) supplies display names. All identities and orientation come from the [GGG exchange feed](https://www.pathofexile.com/developer/docs/reference#currencyexchange). A catalog failure leaves the last good names available and unknown IDs intact.
 
-## What the study tests
+The v2 forecast also compares B → X → A → Y → B using just the common hours of four anchor legs, and A → X → Y → A when a material cross trades. For a direct cross use the lower of its two same-hour marks in the chosen anchor. Both screens use the same persistence rules. The archive keeps the underlying hourly paths, leading partners and material crosses independently of desktop selectors.
+
+## Earlier fixed-budget study
 
 [Study code](market_study.py) compares the first observation of a triangle per digest hour. It excludes refreshes from the first-choice comparison. Eligible labels need a normal scan wallet entry, complete validated sides, rates for every leg, and a result within 120 seconds of the first book. It keeps missing observations out of the denominator. Only captured markets can be evaluated.
 
