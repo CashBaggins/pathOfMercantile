@@ -98,9 +98,20 @@ def wait_or_stop(seconds):
     return win32event.WaitForSingleObject(event, int(seconds * 1000)) == win32event.WAIT_OBJECT_0
 
 
+def start_shadow():
+    """Keep the private reader independent from either child and its restart cycle."""
+    try:
+        from ascan_settings import PROFILE
+        from execution_shadow import Supervisor
+        return Supervisor(PROFILE)
+    except Exception as error:
+        print(f"Execution shadow unavailable. {error}", flush=True)
+
+
 def start_pair(game, stop, resume_id=None):
     env = dict(os.environ, POM_DESKTOP_GAME=str(game.pid), PYTHONUNBUFFERED="1")
     children = {}
+    shadow = None
     try:
         for name, script, flag in (("Gold", "campaign_gold.py", "--watch"),
                                    ("ascan", "ascan.py", "--live")):
@@ -112,6 +123,7 @@ def start_pair(game, stop, resume_id=None):
             children[name] = subprocess.Popen(
                 command, cwd=ROOT, env=env,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        shadow = start_shadow()
         print(f"Tracking PoE 2 process {game.pid}. Exit the game or press Ctrl+C here to finish.", flush=True)
         while children and not game.ended() and not signaled(stop):
             for name, child in list(children.items()):
@@ -131,6 +143,8 @@ def start_pair(game, stop, resume_id=None):
         win32event.SetEvent(stop)
         for child in children.values():
             child.wait()
+        if shadow is not None:
+            shadow.close()
         print("Desktop session ended.", flush=True)
 
 

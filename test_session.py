@@ -23,6 +23,7 @@ class SessionTests(unittest.TestCase):
         self.enterContext(patch.multiple(session, STOP=self.prefix, ASCAN=self.prefix + "-a",
                                          GOLD=self.prefix + "-g"))
         self.enterContext(patch.dict(os.environ, POM_DESKTOP_GAME="", POM_ASCAN_STOP=""))
+        self.shadow = self.enterContext(patch.object(session, "start_shadow"))
         self.addCleanup(session.scan_stop.cache_clear)
 
     def event(self):
@@ -100,6 +101,8 @@ sys.exit(17)
                 game = session.Game()
                 self.assertTrue(game.attach())
                 session.start_pair(game, stop)
+                self.shadow.assert_called_once_with()
+                self.shadow.return_value.close.assert_called_once_with()
                 self.assertEqual(source.wait(), 17)
                 self.assertTrue(all(Path(p + ".closed").exists() for p in marks))
 

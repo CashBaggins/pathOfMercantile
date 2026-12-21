@@ -48,7 +48,21 @@ def _audit(row):
     return json.loads(row.get("BalanceRead") or "null") or {}
 
 
-def _boundaries(report, currencies):
+def _checkpoint(orders, at):
+    """Only observed cash leaving on post and arriving on withdrawal is spendable."""
+    change = Counter()
+    for order in orders:
+        lo, hi = order["charge_bounds"]
+        require(not lo <= at <= hi, "inventory overlaps a posting")
+        if hi < at:
+            change[order["give"]] -= order["offered"]
+        for p in order["pickups"]:
+            if p["at"] <= at:
+                change[order["give" if p["role"] == "returned" else "take"]] += p["quantity"]
+    return change
+
+
+def _boundaries(report, currencies, *, isolated=None):
     """Stop at the first independent paired inventory, even if a later one fits better."""
     forecast = report["forecast"]
     start = utc(forecast["timestamp"])
@@ -69,6 +83,10 @@ def _boundaries(report, currencies):
         anchor["at"] == scan and anchor["facts"]["sizing_matches"] is True, "unverified sizing wallet"
     )
     baseline = anchor["facts"]["row"]
+    active_scan = baseline["ScanID"]
+    previous = baseline
+    checkpoints = []
+    finish = max(o["last_pickup"] for o in isolated) if isolated else None
     prior = None
     for r in rows:
         row = r["facts"]["row"]
@@ -78,19 +96,24 @@ def _boundaries(report, currencies):
             continue
         if r["id"] == anchor["id"] or row["Event"] == "Refresh":
             continue
+        if isolated and row["Event"] == "Scan":
+            require(
+                all(row.get(k) == previous.get(k) for k in currencies), "route changed at later scan"
+            )
+            active_scan = row["ScanID"]
+            continue
         require(row["Event"] == "Inventory", "intervening scan or edit")
         after = _audit(row)
         require(after and not after.get("warnings"), "uncertain inventory")
         if after.get("source"):
-            require(all(row.get(k) == baseline.get(k) for k in currencies), "intervening tab movement")
+            require(all(row.get(k) == previous.get(k) for k in currencies), "intervening tab movement")
             continue
-        require(
-            row["ScanID"] == baseline["ScanID"] and r["at"] > start, "inventory belongs to another scan"
-        )
+        require(row["ScanID"] == active_scan and r["at"] > start, "inventory belongs to another scan")
         end = utc(after["at"])
         require(end > start, "inventory predates alert")
         before = after["before"]
-        checked = after.get("beforeAt")
+        if not checkpoints:
+            checked = after.get("beforeAt")
         if not checked:
             require(prior, "missing paired baseline")
             audit = _audit(prior["facts"]["row"])
@@ -108,13 +131,17 @@ def _boundaries(report, currencies):
         require(0 <= elapsed(utc(checked), start) <= 900, "stale sizing wallet")
         import wealth
 
-        fields = set(row) - set(wealth.FIELDS)
+        fields = (set(row) | set(baseline)) - set(wealth.FIELDS)
         require(
-            all(int(baseline.get(k) or 0) == before.get(k, 0) for k in fields | set(before)),
+            all(
+                int(previous.get(k) or 0) == before.get(k, 0)
+                for k in (currencies if isolated else fields | set(before))
+            ),
             "wallet changed before comparison",
         )
         require(
-            all(int(row[k] or 0) == int(baseline[k] or 0) for k in fields - currencies),
+            isolated
+            or all(int(row.get(k) or 0) == int(baseline.get(k) or 0) for k in fields - currencies),
             "unrelated wallet changes",
         )
         require(
@@ -127,7 +154,16 @@ def _boundaries(report, currencies):
             "incomplete closing inventory",
         )
         delta = {k: int(row[k] or 0) - int(baseline[k] or 0) for k in sorted(currencies)}
+        if finish and end < finish:
+            expected = _checkpoint(isolated, end)
+            require(
+                all(expected[k] == delta[k] for k in currencies), "unexplained interim wallet change"
+            )
+            checkpoints.append(r["id"])
+            previous = row
+            continue
         return dict(
+            **({"interim_ids": checkpoints} if checkpoints else {}),
             start=start,
             end=end,
             checked=utc(checked),
@@ -151,7 +187,7 @@ def _terms(c, leg, requested):
     )
 
 
-def _orders(report, cards, debits, end):
+def _orders(report, cards, debits, end, *, pending=False):
     legs = report["forecast"]["best_loop"]["orders"]
     orders = []
     for i, debit in enumerate(debits):
@@ -208,8 +244,8 @@ def _orders(report, cards, debits, end):
         )
         confirmed = [c for c in matches if c["facts"].get("offered") == offered]
         terminal = [c for c in confirmed if c["facts"]["label"] in ("completed", "cancelled")]
-        require(terminal, "no positive terminal evidence")
-        first = terminal[0]
+        require(terminal or (pending and i == len(debits) - 1), "no positive terminal evidence")
+        first = terminal[0] if terminal else confirmed[-1]
         label = first["facts"]["label"]
         require(
             all(c["facts"]["label"] == label for c in matches if c["at"] >= first["at"]),
@@ -225,7 +261,8 @@ def _orders(report, cards, debits, end):
             and c["facts"].get("offered") == offered
             and c["facts"]["label"] == label
         ]
-        terminal += late
+        if terminal:
+            terminal += late
         # A withdrawal tooltip commonly covers one of the two icons. After
         # establishing a terminal status on a clear card, allow only a
         # continuous run with both original counts and a compatible visible
@@ -283,7 +320,7 @@ def _orders(report, cards, debits, end):
         prev_at = utc(debit["facts"]["previous_utc"])
         observed = [
             max(0, elapsed(stamp, last_open)) if last_open else 0,
-            max(0, elapsed(prev_at, first["at"])),
+            max(0, elapsed(prev_at, first["at"])) if terminal else None,
         ]
         orders.append(
             dict(
@@ -297,8 +334,8 @@ def _orders(report, cards, debits, end):
                 fee=fee,
                 state=label,
                 charge_bounds=[prev_at, stamp],
-                first_terminal=first["at"],
-                last_seen=trail[-1]["at"],
+                first_terminal=first["at"] if terminal else None,
+                last_seen=trail[-1]["at"] if trail else confirmed[-1]["at"],
                 last_open=last_open,
                 approx_wait_seconds=observed,
                 partials=partials,
@@ -311,7 +348,7 @@ def _orders(report, cards, debits, end):
                             nearby[0]["id"],
                             confirmed[0]["id"],
                             first["id"],
-                            terminal[-1]["id"],
+                            terminal[-1]["id"] if terminal else confirmed[-1]["id"],
                         ]
                     )
                 ),
@@ -321,11 +358,11 @@ def _orders(report, cards, debits, end):
                 _trail=trail,
             )
         )
-    require(orders and orders[-1]["leg"] == len(legs), "incomplete route")
+    require(orders and (pending or orders[-1]["leg"] == len(legs)), "incomplete route")
     return orders
 
 
-def _receipts(orders, rows, currencies):
+def _pickups(orders, rows, currencies):
     """A pickup needs a bag increase beside its own terminal card.
 
     The source stack can be split between bag and stash. Missing badges
@@ -375,13 +412,19 @@ def _receipts(orders, rows, currencies):
                 continue
             options = []
             for o in orders:
-                if at < o["charge_bounds"][0] or elapsed(o["first_terminal"], at) < -0.5:
+                if (
+                    not o["first_terminal"]
+                    or at < o["charge_bounds"][0]
+                    or elapsed(o["first_terminal"], at) < -0.5
+                ):
                     continue
                 if o["give"] == currency:
                     role = "returned"
                     if o["state"] == "completed" and o["_cards"][0]["facts"].get("sell_badge") == 0:
                         continue
-                elif o["take"] == currency and o["state"] == "completed":
+                elif o["take"] == currency and (
+                    o["state"] == "completed" or o["_cards"][0]["facts"].get("buy_badge")
+                ):
                     role = "received"
                 else:
                     continue
@@ -407,6 +450,13 @@ def _receipts(orders, rows, currencies):
                 dict(role=role, quantity=new - old, at=at, proof=[before["id"], after["id"], card["id"]])
             )
 
+
+def _receipts(orders, rows, currencies):
+    _pickups(orders, rows, currencies)
+    _settlements(orders)
+
+
+def _settlements(orders):
     for i, o in enumerate(orders):
         require(o["pickups"], "no collection observed")
         o["first_pickup"] = o["pickups"][0]["at"]
@@ -418,7 +468,18 @@ def _receipts(orders, rows, currencies):
         require(0 <= sold <= o["offered"] and 0 <= got <= o["requested"], "pickup above posted quantity")
         require(
             (o["state"] == "completed" and got and sold and got * o["offered"] >= sold * o["requested"])
-            or (o["state"] == "cancelled" and sold == got == 0),
+            or (
+                o["state"] == "cancelled"
+                and (
+                    sold == got == 0
+                    or (
+                        0 < sold < o["offered"]
+                        and got * o["offered"] >= sold * o["requested"]
+                        and o["_cards"][0]["facts"].get("buy_badge") == got
+                        and o["_cards"][0]["facts"].get("sell_badge") == o["returned"]
+                    )
+                )
+            ),
             "terminal status conflicts with collections",
         )
         require(
@@ -456,7 +517,7 @@ def _credits(orders, credits):
         options = [
             o
             for o in orders
-            if o["state"] == "completed"
+            if o["state"] in ("completed", "cancelled")
             and not o["credit"]
             and o["returned"]
             and abs(elapsed(o["first_pickup"], credit["at"])) <= 2
@@ -474,7 +535,9 @@ def _credits(orders, credits):
             )
         o["net_fee"] = o["fee"] - o["credit"]
         o["fee_evidence"] = (
-            "credit_at_pickup"
+            "cancellation_credit_at_pickup"
+            if o["state"] == "cancelled" and o["credit"]
+            else "credit_at_pickup"
             if o["credit"]
             else "cancelled_no_credit_seen"
             if o["state"] == "cancelled"
@@ -518,6 +581,7 @@ def _candidate(report):
     require(debits and elapsed(bounds["start"], debits[0]["at"]) <= 300, "no timely posting")
     cards = [r for r in rows if r["kind"] == "card" and r["source"] == "order_cards"]
     orders = _orders(report, cards, debits, bounds["end"])
+    require(orders[-1]["state"] == "completed", "final order cancelled without a completed replacement")
     _receipts(orders, rows, currencies)
     _credits(orders, credits)
     net = Counter()

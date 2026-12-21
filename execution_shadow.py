@@ -1,0 +1,478 @@
+"""One private, local reader for the combined session. No game, GUI or ledger writes."""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import threading
+
+from execution_evidence import Journal, elapsed, key, pack, utc
+from execution_lifecycle import interpret, conflicts
+from execution_sources import import_panel, import_telemetry, import_wallet
+
+
+def clock():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def shifted(at, delta):
+    return (datetime.fromisoformat(at) + timedelta(seconds=delta)).isoformat(timespec="microseconds")
+
+
+def folder(profile):
+    from ascan_settings import PROFILE
+
+    profile = Path(profile).resolve()
+    if profile == PROFILE.resolve():
+        return Path(profile.anchor) / "Mercantile-private" / profile.name / "execution"
+    return profile / "live" / "execution-shadow"
+
+
+def write(path, data):
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(data, encoding="utf-8")
+    os.replace(temp, path)
+
+
+def duration(seconds):
+    if seconds is None:
+        return "open"
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, s = divmod(round(seconds), 60)
+    return f"{minutes}m {s:02}s"
+
+
+def interval(pair):
+    if not pair:
+        return "—"
+    lo, hi = pair
+    if hi is None:
+        return f"≥ {duration(lo)}"
+    if hi - lo <= 1:
+        return f"≈ {duration(hi)}"
+    return f"{duration(lo)} – {duration(hi)}"
+
+
+def amounts(amounts):
+    return ", ".join(f"{n:+,} {c}" for c, n in amounts.items())
+
+
+def _import_events(j, aid, start, events, cursor):
+    for e in events:
+        at, packet = utc(e["at"]), e["packet"]
+        if e["seq"] != cursor + 1:
+            j.observe(
+                aid,
+                "gap",
+                at,
+                "exchange_spool",
+                f"lost/{aid}/{cursor}/{e['seq']}",
+                dict(reason="expired", first=cursor + 1, last=e["seq"] - 1),
+            )
+        cursor = e["seq"]
+        if at < shifted(start, -10):
+            continue
+        if e["kind"] == "panel":
+            if e["session"] != packet["session"] or utc(packet["at"]) != at:
+                raise ValueError("Spool identity mismatch")
+            import_panel(j, [aid], packet)
+        elif e["kind"] == "gap":
+            j.observe(aid, "gap", at, "exchange_spool", f"{e['session']}/{cursor}", packet)
+        else:
+            raise ValueError("Unknown capture event")
+    return cursor
+
+
+def digest(view):
+    # Keep the transitions and the latest observations, without storing identical reports every poll.
+    return key(
+        view["status"],
+        view["confidence"],
+        view["issues"],
+        view.get("totals"),
+        [
+            (o["order_id"], o["state"], len(o["partials"]), len(o["pickups"]), o.get("credit_proof"))
+            for o in view["orders"]
+        ],
+    )
+
+
+class Shadow:
+    def __init__(self, profile, *, now=None, stream=None):
+        self.profile = Path(profile)
+        self.live = self.profile / "live"
+        self.root = folder(profile)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.start = now or clock()
+        self.stream = stream
+        self.j = Journal(self.root / "journal.sqlite3")
+        db = self.j.db
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        db.executescript(
+            """
+          CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, value TEXT);
+          CREATE TABLE IF NOT EXISTS runs(
+            started TEXT PRIMARY KEY, stopped TEXT, last_sequence INTEGER);
+          CREATE TABLE IF NOT EXISTS queue(seq INTEGER PRIMARY KEY, at TEXT, payload TEXT);
+          CREATE TABLE IF NOT EXISTS consumer(
+            attempt TEXT PRIMARY KEY REFERENCES attempts, cursor INTEGER, through TEXT, dirty INTEGER);
+          CREATE TABLE IF NOT EXISTS latest(
+            attempt TEXT PRIMARY KEY REFERENCES attempts, result TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS changes(
+            attempt TEXT REFERENCES attempts, at TEXT, body TEXT NOT NULL);
+        """
+        )
+        with db:
+            db.execute("INSERT OR IGNORE INTO settings VALUES('since',?)", (shifted(self.start, -300),))
+            db.execute("INSERT OR IGNORE INTO runs(started) VALUES(?)", (self.start,))
+        self.since = db.execute("SELECT value FROM settings WHERE k='since'").fetchone()[0]
+        self.scope = key("local", str(self.profile.resolve()).casefold())
+        self.seen = {}
+        self.errors = []
+        self.last_render = None
+        self.health = {}
+        self.ledger_version = None
+        self.cache = {}
+        self.written = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.j.db.close()
+
+    def _discover(self, now):
+        for path in (self.live / "plans").glob("*.result.json"):
+            stamp = path.stat().st_mtime_ns
+            if self.seen.get(path) == stamp:
+                continue
+            try:
+                alert = json.loads(path.read_text(encoding="utf-8-sig"))
+                if not alert.get("profitable") or not alert.get("best_loop"):
+                    self.seen[path] = stamp
+                    continue
+                at = utc(alert["timestamp"])
+                if at > now:
+                    continue
+                if at >= self.since:
+                    if path.name != f"{alert['session']}-{alert['scan_id']}.result.json":
+                        raise ValueError("Unexpected plan identity")
+                    aid = self.j.start(self.scope, alert)
+                    with self.j.db:
+                        self.j.db.execute("INSERT OR IGNORE INTO consumer VALUES(?,NULL,NULL,1)", (aid,))
+                self.seen[path] = stamp
+            except Exception as exc:
+                self.errors.append(f"{path.name}: {exc}")
+
+    def summaries(self):
+        return {a: json.loads(v) for a, v in self.j.db.execute("SELECT attempt,result FROM latest")}
+
+    def _stage(self):
+        """Acknowledge only durable, complete packets. Older attempts consume from their own cursor."""
+        from order_cards.archive import spool_path, read_events
+
+        stream = self.stream or spool_path(self.profile)
+        status = self.live / "merchant" / "health.json"
+        if status.is_file():
+            try:
+                source = json.loads(status.read_text(encoding="utf-8-sig"))
+                self.health.update(observer=source.get("exchange"), observer_reported=source.get("t"))
+            except (OSError, ValueError):
+                self.health["observer"] = "health unreadable"
+        db = self.j.db
+        position = db.execute("SELECT value FROM settings WHERE k='sequence'").fetchone()
+        cursor = int(position[0]) if position else 0
+        self.health.update(last_sequence=cursor, capture="no capture database")
+        if not stream.is_file():
+            return
+        events = read_events(stream, after=cursor, limit=512)
+        with db:
+            for event in events:
+                if event["seq"] <= cursor:
+                    raise ValueError("Non-increasing exchange cursor")
+                if event["seq"] != cursor + 1:
+                    db.execute("INSERT OR REPLACE INTO settings VALUES('lost_before',?)", (event["at"],))
+                db.execute(
+                    "INSERT INTO queue VALUES(?,?,?)", (event["seq"], utc(event["at"]), pack(event))
+                )
+                cursor = event["seq"]
+            if events:
+                db.execute("INSERT OR REPLACE INTO settings VALUES('sequence',?)", (str(cursor),))
+        last = db.execute("SELECT at FROM queue ORDER BY seq DESC LIMIT 1").fetchone()
+        self.health.update(
+            last_sequence=cursor,
+            capture="available",
+            last_packet_utc=last[0] if last else None,
+            backlog=len(events) == 512,
+        )
+        loss = db.execute("SELECT value FROM settings WHERE k='lost_before'").fetchone()
+        if loss:
+            self.health["expired_before"] = loss[0]
+
+    def _inputs(self, aid, alert, cursor, through, now):
+        db = self.j.db
+        start = utc(alert.get("scan_timestamp", alert["timestamp"]))
+        events = [
+            json.loads(x[0])
+            for x in db.execute(
+                "SELECT payload FROM queue WHERE seq>? ORDER BY seq LIMIT 512", (cursor or 0,)
+            )
+        ]
+        if events:
+            if cursor is None:
+                cursor = events[0]["seq"] - 1
+                loss = self.health.get("expired_before")
+                if loss and utc(loss) >= start:
+                    self.j.observe(
+                        aid,
+                        "gap",
+                        loss,
+                        "exchange_spool",
+                        f"expired/{aid}/{loss}",
+                        dict(reason="expired"),
+                    )
+            with db:
+                db.execute("BEGIN")
+                cursor = _import_events(self.j, aid, start, events, cursor)
+                db.execute("UPDATE consumer SET cursor=?,dirty=1 WHERE attempt=?", (cursor, aid))
+            if len(events) == 512:
+                self.health["backlog"] = True
+        with db:
+            db.execute("BEGIN")
+            decision = self.live / "plans" / f"{alert['session']}-{alert['scan_id']}.decision.json"
+            if decision.is_file():
+                d = json.loads(decision.read_text(encoding="utf-8-sig"))
+                if d["alert"] == alert["timestamp"] and d["scan_id"] == alert["scan_id"]:
+                    self.j.observe(aid, "decision", d["at"], "desk", key(aid, d["at"]), d)
+            ledger = self.live / "wealth_log.csv"
+            if ledger.is_file():
+                import_wallet(self.j, aid, ledger, now)
+            else:
+                self.errors.append("Waiting for the wallet ledger")
+        snapshot = self.profile / "observations.sqlite3"
+        if snapshot.is_file():
+            lower = max(start, shifted(through, -30)) if through else start
+            if lower < now:
+                with db:
+                    db.execute("BEGIN")
+                    import_telemetry(self.j, aid, snapshot, lower, now)
+                    db.execute("UPDATE consumer SET through=?,dirty=1 WHERE attempt=?", (now, aid))
+        else:
+            self.errors.append("Waiting for the gold recorder")
+
+    def _project(self, aid, now):
+        # An in-progress gold interval can be extended by the next recorder
+        # commit. Keep all raw versions and reduce only the longest revision.
+        position, context, readings = self.cache.get(aid, (0, {}, []))
+        for rowid, body in self.j.db.execute(
+            "SELECT links.rowid,body FROM links JOIN readings ON id=reading "
+            "WHERE attempt=? AND links.rowid>? ORDER BY links.rowid",
+            (aid, position),
+        ):
+            position = rowid
+            r = json.loads(body)
+            if r["kind"] == "context":
+                c = r["facts"]
+                k = (c["session"], c["start"])
+                if k not in context or context[k]["at"] < r["at"]:
+                    context[k] = r
+            elif r["kind"] in ("card", "inventory", "ledger", "gold", "decision", "gap"):
+                readings.append(r)
+        self.cache[aid] = (position, context, readings)
+        alert = self.j._attempt(aid)[1]
+        return interpret(
+            dict(
+                attempt_id=aid,
+                forecast=alert,
+                evidence=[*readings, *context.values()],
+                recorder_sessions=True,
+            ),
+            now,
+        )
+
+    def tick(self, now=None, *, final=False):
+        now = utc(now or clock())
+        self.errors = []
+        self.health = dict(at=now, started=self.start, stopped=final, backlog=False)
+        db = self.j.db
+        self._discover(now)
+        try:
+            self._stage()
+        except Exception as exc:
+            self.health["capture"] = "unavailable"
+            self.errors.append(f"Order feed: {exc}")
+        old = self.summaries()
+        updates = {}
+        ledger = self.live / "wealth_log.csv"
+        version = ledger.stat().st_mtime_ns if ledger.is_file() else 0
+        for aid, cursor, through, dirty in db.execute("SELECT * FROM consumer").fetchall():
+            alert = self.j._attempt(aid)[1]
+            previous = old.get(aid, {})
+            if not dirty and through:
+                if (
+                    previous.get("status") in ("skipped", "no_verified_post")
+                    and elapsed(utc(alert["timestamp"]), through) > 420
+                ):
+                    self.cache.pop(aid, None)
+                    continue
+                if (
+                    previous.get("status") in ("reconciled", "route_observed")
+                    and elapsed(previous["bounds"]["end"], through) > 90
+                ):
+                    self.cache.pop(aid, None)
+                    continue
+                if (
+                    not final
+                    and self.ledger_version == version
+                    and self.health.get("last_sequence", 0) <= (cursor or 0)
+                    and 0 < elapsed(through, now) < 30
+                ):
+                    continue
+            try:
+                self._inputs(aid, alert, cursor, through, now)
+                updates[aid] = self._project(aid, now)
+            except Exception as exc:
+                self.cache.pop(aid, None)
+                self.errors.append(f"Scan {alert['scan_id']}: {exc}")
+        self.ledger_version = version
+        combined = {**old, **updates}
+        collisions = conflicts(combined)
+        with db:
+            if final:
+                db.execute(
+                    "UPDATE runs SET stopped=?,last_sequence=? WHERE started=?",
+                    (now, self.health.get("last_sequence"), self.start),
+                )
+            for aid in updates.keys() | collisions.keys():
+                view = combined[aid]
+                body = pack(view)
+                if aid not in old or digest(old[aid]) != digest(view):
+                    db.execute("INSERT INTO changes VALUES(?,?,?)", (aid, now, body))
+                db.execute("INSERT OR REPLACE INTO latest VALUES(?,?)", (aid, body))
+                db.execute(
+                    "UPDATE consumer SET dirty=? WHERE attempt=?",
+                    (int(bool(self.errors) or self.health["backlog"]), aid),
+                )
+            if not self.errors and not self.health["backlog"]:
+                # The producer owns crop retention. Keep only a short late-alert buffer here.
+                db.execute("DELETE FROM queue WHERE at<?", (shifted(now, -900),))
+        self.health.update(
+            errors=sorted(set(self.errors)),
+            attempts=len(combined),
+            reconciled=sum(s["status"] == "reconciled" for s in combined.values()),
+            review=sum(s["status"] == "review" for s in combined.values()),
+        )
+        self.render(combined)
+        write(self.root / "health.json", json.dumps(self.health, indent=2))
+        return combined
+
+    def render(self, views):
+        stamp = key(views)
+        if stamp == self.last_render:
+            return
+        lines = [
+            "# Execution journal · shadow only",
+            "",
+            "Times are UTC. Results require review. Only paired wallet results are reconciled.",
+            "Market wait ends at the terminal display. Pickup and recovery are separate. A dash means no observation.",
+            "",
+            "[Health](health.json) · [Supporting evidence](journal.sqlite3)",
+            "",
+        ]
+        if not views:
+            lines.append("Waiting for an actionable desktop alert.")
+        for aid, view in sorted(views.items(), key=lambda item: item[1]["alert_utc"], reverse=True):
+            revision = key(view)
+            if self.written.get(aid) != revision:
+                write(self.root / f"{aid}.json", json.dumps(view, ensure_ascii=False, indent=2))
+                self.written[aid] = revision
+            title = view["status"].replace("_", " ")
+            lines.extend(
+                [
+                    f"## [Scan {view['scan']}](./{aid}.json) · {title} · {view['confidence']}",
+                    "",
+                    view["alert_utc"],
+                    "",
+                ]
+            )
+            prediction = view["prediction"]
+            lines.extend([f"Forecast  {amounts(prediction['net'])} · {prediction['gold']:,} gold", ""])
+            totals = view["totals"] or view.get("exchange_only")
+            if totals:
+                label = "Paired wallet" if view["totals"] else "Exchange evidence only · review"
+                lines.extend(
+                    [
+                        f"**{label}  {amounts(totals['net'])}**",
+                        f"{totals['gross']:,} charged − {totals['credits']:,} credited = {totals['net_gold']:,} gold net",
+                        "",
+                    ]
+                )
+            if view["orders"]:
+                lines.extend(
+                    [
+                        "| Leg | Posted | Last state | Observed exchange | Returned | Fee | Credit | Market wait | Until pickup | Recovery |",
+                        "|---|---|---|---|---|---|---|---|---|---|",
+                    ]
+                )
+                for o in view["orders"]:
+                    terms = f"{o['offered']} {o['give']} → {o['requested']} {o['take']}"
+                    fill = o if "spent" in o else o.get("last_observed_fill")
+                    value = f"{fill['spent']} → {fill['received']}" if fill else "unknown"
+                    credit = f"{o['credit']:,}" if o.get("credit") else "—"
+                    lines.append(
+                        f"| {o['leg']} | {terms} | {o['state']} | {value} | {o.get('returned','?')} | {o['fee']:,} | {credit} | "
+                        f"{interval(o['market_wait_s'])} | {interval(o['collection_delay_s'])} | {interval(o.get('recovery_to_post_s'))} |"
+                    )
+                lines.append("")
+                lines.extend(
+                    [
+                        f"Last card observation  {max(o['last_seen'] for o in view['orders'])} · "
+                        f"Sessions {len(view['sessions'])} · Gap reports {view['gap_count']} · "
+                        f"Partial card readings {view.get('partial_card_readings', 0)}",
+                        "",
+                    ]
+                )
+            lines.extend(f"- {issue}" for issue in view["issues"])
+            lines.append("")
+        write(self.root / "Journal.md", "\n".join(lines))
+        self.last_render = stamp
+
+
+class Supervisor:
+    """A single background reader. The normal launcher stops it after both producers drain."""
+
+    def __init__(self, profile):
+        self.profile = profile
+        self.stop = threading.Event()
+        self.worker = threading.Thread(target=self.run, name="execution-shadow", daemon=True)
+        self.worker.start()
+
+    def run(self):
+        error = None
+        while True:
+            try:
+                with Shadow(self.profile) as shadow:
+                    while True:
+                        final = self.stop.is_set()
+                        shadow.tick(final=final)
+                        if final and not shadow.health["backlog"]:
+                            return
+                        if final:
+                            continue
+                        self.stop.wait(0.25 if shadow.health["backlog"] else 5)
+            except Exception as exc:
+                if str(exc) != error:
+                    print(f"Execution shadow delayed. {exc}", flush=True)
+                    error = str(exc)
+                if self.stop.wait(10):
+                    return
+
+    def close(self):
+        self.stop.set()
+        self.worker.join(8)
+        if self.worker.is_alive():
+            print(
+                "Execution shadow still draining. Remaining evidence will be retried next session.",
+                flush=True,
+            )

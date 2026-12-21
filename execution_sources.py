@@ -124,6 +124,15 @@ def import_wallet(journal, aid, ledger, stop):
     prior = None
     with Path(ledger).open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
+            if None in row or None in row.values():
+                raise ValueError("Incomplete wallet row")
+            # A later wallet catalog expansion backfills old rows with zeros.
+            # Preserve a stable private observation across header migrations.
+            row = {
+                k: v
+                for k, v in row.items()
+                if k in trade_log.wealth.FIELDS or v not in ("", "0") or k in currencies
+            }
             at = row["Timestamp"]
             if utc(at) < utc(baseline):
                 if row["Event"] == "Edit":
@@ -148,7 +157,7 @@ def import_wallet(journal, aid, ledger, stop):
                     "inventory",
                     prior["Timestamp"],
                     "wealth_log",
-                    key(prior["Timestamp"], "Inventory", prior["ScanID"]),
+                    key(aid, prior["Timestamp"], "Inventory", prior["ScanID"]),
                     dict(row=prior, baseline_join=False, sizing_matches=None, price_only=False),
                 )
             sizing = None
@@ -159,7 +168,11 @@ def import_wallet(journal, aid, ledger, stop):
                 row=row, baseline_join=exact, sizing_matches=sizing, price_only=row["Event"] == "Refresh"
             )
             kind = "inventory" if row["Event"] == "Inventory" else "ledger"
-            journal.observe(aid, kind, at, "wealth_log", key(at, row["Event"], row["ScanID"]), facts)
+            # The exact sizing join is relative to this alert. A later scan
+            # may be both a new baseline and evidence for an older attempt.
+            journal.observe(
+                aid, kind, at, "wealth_log", key(aid, at, row["Event"], row["ScanID"]), facts
+            )
 
 
 def import_book(journal, aid, metadata, market_csv, ref):

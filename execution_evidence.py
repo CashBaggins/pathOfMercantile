@@ -7,7 +7,7 @@ import hashlib
 import json
 import sqlite3
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,6 +40,7 @@ READINGS = {
     "currency_check",
     "activity",
     "panel",
+    "decision",
 }
 
 
@@ -138,14 +139,18 @@ class Journal:
 
     def observe(self, aid, kind, at, source, ref, facts, *, precision="observed"):
         """ref identifies one immutable reading, not a mutable file or slot."""
-        scope, _ = self._attempt(aid)
+        scope = self.db.execute("SELECT scope FROM attempts WHERE id=?", (aid,)).fetchone()
+        if scope is None:
+            raise KeyError(aid)
+        scope = scope[0]
         if kind not in READINGS or not all((ref, source, precision)):
             raise ValueError("Invalid reading")
         rid = key(scope, source, ref)
         body = pack(
             dict(id=rid, kind=kind, at=utc(at), source=source, ref=ref, facts=facts, precision=precision)
         )
-        with self.db:
+        # A live consumer commits a whole batch and its durable cursor together.
+        with nullcontext() if self.db.in_transaction else self.db:
             self.db.execute("INSERT OR IGNORE INTO readings VALUES(?,?,?)", (rid, scope, body))
             if self.db.execute("SELECT body FROM readings WHERE id=?", (rid,)).fetchone()[0] != body:
                 raise ValueError("Evidence reference reused with different facts")
