@@ -88,8 +88,9 @@ class Editor(tk.Frame):
         self.menu.bind("<<ComboboxSelected>>", self.open_doc)
         button(343, 9, 65, "New", lambda: self.load(library.document("Untitled", [])))
         button(415, 9, 66, "Clone", self.clone)
-        button(488, 9, 96, "Ideas", self.ideas)
-        label(601, 12, 185, "DISCOVERY   /   EDIT", GOLD)
+        self.suggestion=None
+        self.recommend=button(488, 9, 96, "Ideas", self.ideas)
+        button(593, 9, 192, "Next experiment", self.rotate)
         self.name = entry(14, 45, 322)
         button(343, 45, 138, "Save / rename", self.save)
         self.time = label(488, 48, 301, color=TEAL)
@@ -106,13 +107,15 @@ class Editor(tk.Frame):
         self.pair = label(295, 84, 492, color=BLUE)
         self.books = listing(295, 110, 490, 139)
         self.books.bind("<<ListboxSelect>>", self.select)
-        button(295, 254, 80, "Add", lambda: self.change("add"))
-        button(382, 254, 88, "Remove", lambda: self.change("remove"))
-        button(477, 254, 120, "Swap A ↔ B", lambda: self.change("swap"))
-        button(605, 254, 115, "Pin / unpin", lambda: self.change("pin"))
-        self.note = label(14, 285, 774)
-        self.info = label(14, 320, 537, color=GOLD)
-        self.info.place_configure(y=307, height=53)
+        for x,w,title,op in ((295,63,"Add","add"),(364,85,"Remove","remove"),(455,115,"Swap A ↔ B","swap"),
+                             (576,96,"Pin pair","pin"),(678,107,"Exclude pair","exclude")):
+            button(x,254,w,title,lambda op=op:self.change(op))
+        button(14,287,77,"Pin A",lambda:self.asset("pin"))
+        button(97,287,89,"Exclude A",lambda:self.asset("exclude"))
+        self.restore = button(192,287,90,"Restore",lambda:self.asset("reset"))
+        self.note = label(295, 290, 490)
+        self.info = label(14, 316, 537, color=GOLD)
+        self.info.place_configure(height=48)
         self.info.config(wraplength=530, justify="left")
         button(561, 318, 87, "Cancel", lambda: close(None))
         self.apply = button(655, 318, 130, "Use search", self.use, True)
@@ -121,8 +124,12 @@ class Editor(tk.Frame):
         if desk.baseline:
             self.docs["Shared checklist"] = library.document("Shared", protocol.pairs(desk.baseline))
         self.reload_saved()
-        self.append("History", library.history(profile))
-        self.load(desk.draft or library.document("Discovery", desk.crosses))
+        self.previous = library.history(profile)
+        self.append("History", self.previous)
+        self.rotations = library.rotations(desk.supported, self.previous)
+        self.append("Rotate", self.rotations)
+        self.load(desk.proposal or desk.draft or library.document("Discovery", desk.crosses))
+        desk.proposal = None
         self.background("History", lambda: library.history(profile, shared))
         self.after(140, self.check)
         self.query.focus_set()
@@ -139,7 +146,7 @@ class Editor(tk.Frame):
         self.docs = {k: v for k, v in self.docs.items() if not k.startswith(prefix)}
         for d in docs:
             self.docs[prefix + d["title"]] = d
-        self.menu.config(values=list(self.docs))
+        self.menu.config(values=sorted(self.docs,key=lambda k: not k.startswith("Ideas  /")))
         self.menu.set("Open preset, history or idea")
 
     def background(self, group, fn):
@@ -164,7 +171,14 @@ class Editor(tk.Frame):
             self.busy.discard(group)
             notice = ""
             if group == "Ideas" and not error:
-                docs, notice = docs
+                docs, notice, prefs, rotations = docs
+                if prefs != self.preferences():
+                    self.info.config(text="Filters changed · Refresh Ideas")
+                    self.after(180, self.check)
+                    return
+                if rotations:
+                    self.rotations = rotations
+                    self.append("Rotate", rotations)
             if not error:
                 self.append(group, docs)
             if group == "Ideas":
@@ -175,18 +189,42 @@ class Editor(tk.Frame):
                 )
                 if notice:
                     msg += " · " + notice
+                if docs:
+                    self.suggestion=docs[0],prefs
+                    self.recommend.config(text="Review idea", bg=TEAL, fg=BG)
+                    msg = "Suggested · " + docs[0]["title"] + " · Other ideas in list"
                 self.info.config(text=msg)
         self.after(180, self.check)
 
     def ideas(self):
+        if self.suggestion:
+            doc, filters = self.suggestion
+            self.suggestion = None
+            self.recommend.config(text="Ideas", bg=RULE, fg=TEXT)
+            if filters == self.preferences():
+                self.offer(doc)
+                return
         profile = self.profile
+        prefs = self.preferences()
+        supported, previous = self.desk.supported, self.previous
 
         def research():
             import market_discovery
 
-            report = market_discovery.suggest(profile=profile)
+            report = market_discovery.suggest(profile=profile, include_rotation=True, **prefs)
             notice = " · ".join(report.get("notices", []))
-            return [library.from_suggestion(s) for s in report["suggestions"]], notice
+            from datetime import datetime
+
+            observed = report.get("data_through")
+            stamp = (
+                datetime.fromisoformat(observed).astimezone().strftime("%b %d %H:%M")
+                if observed
+                else "No hourly feed"
+            )
+            docs = [library.from_suggestion(s) for s in report["suggestions"]]
+            for doc in docs:
+                doc["reason"] = stamp + " · " + doc["reason"]
+            return docs, notice, prefs, library.rotations(supported, previous, report.get("rotation", ()))
 
         self.info.config(text="Checking market research…")
         self.background("Ideas", research)
@@ -195,7 +233,74 @@ class Editor(tk.Frame):
         key = self.menu.get()
         if key in self.docs:
             doc = self.docs[key]
+            if key.startswith(("Ideas  /", "Rotate  /")):
+                return self.offer(doc)
             self.load(doc, doc if key.startswith("Saved  /  ") else None)
+
+    def preferences(self):
+        return dict(
+            pin_pairs=sorted(self.pins), excluded=sorted(self.excluded), exclude_pairs=sorted(self.blocked)
+        )
+
+    def offer(self, doc):
+        try:
+            adjusted = library.adapt(doc, self.preferences())
+            if not adjusted["pairs"] or not (
+                planner.normalize(doc["pairs"]) & planner.normalize(adjusted["pairs"])
+            ):
+                raise ValueError("Filters exclude this idea.")
+            self.load(adjusted)
+        except ValueError as exc:
+            self.info.config(text=str(exc))
+
+    def rotate(self):
+        for _ in range(len(self.rotations)):
+            doc = self.rotations.pop(0)
+            self.rotations.append(doc)
+            adjusted = library.adapt(doc, self.preferences())
+            pairs = planner.normalize(adjusted["pairs"])
+            if pairs != self.chosen and len(pairs & planner.normalize(doc["pairs"])) == len(doc["pairs"]):
+                self.load(adjusted)
+                return
+        self.info.config(text="No further full rotations fit these exclusions · Use Ideas or edit manually")
+
+    def asset(self, op):
+        if op == "reset":
+            self.excluded.clear()
+            self.blocked.clear()
+        elif not self.first:
+            self.info.config(text="Set A first")
+            return
+        elif op == "pin":
+            pairs = {p for p in self.chosen if self.first in p} or {
+                planner.book(a, self.first) for a in planner.ANCHORS[:2] if a != self.first
+            }
+            if pairs <= self.pins:
+                self.pins -= pairs
+            else:
+                try:
+                    library.document(
+                        "Draft", self.chosen | pairs, excluded=self.excluded, exclude_pairs=self.blocked
+                    )
+                except ValueError as exc:
+                    self.info.config(text=str(exc))
+                    return
+                self.chosen.update(pairs)
+                self.pins.update(pairs)
+        else:
+            self.excluded.add(self.first)
+            self.chosen = {p for p in self.chosen if self.first not in p and self.first != planner.DIV}
+            self.pins &= self.chosen
+        self.redraw()
+        self.filters()
+
+    def filters(self):
+        values = sorted(self.excluded) + [" / ".join(map(planner.label, p)) for p in sorted(self.blocked)]
+        self.info.config(
+            text=("Excluded · " + ", ".join(values))
+            if values
+            else "Pins carry into Ideas and rotations. Restore clears exclusions."
+        )
 
     def load(self, doc, opened=None):
         self.opened = opened
@@ -203,15 +308,17 @@ class Editor(tk.Frame):
         self.name.delete(0, tk.END)
         self.name.insert(0, doc["title"])
         self.chosen, self.pins = planner.normalize(doc["pairs"]), planner.normalize(doc["pinned"])
+        self.excluded = set(doc.get("excluded", ()))
+        self.blocked = planner.normalize(doc.get("exclude_pairs", ()))
         self.catalog.update(c for p in self.chosen for c in p)
         self.clear()
         self.redraw()
-        self.info.config(
-            text=self.reason or "Search any currency · Double-click two names or set A and B"
-        )
+        self.info.config(text=self.reason or "Search any currency · Double-click two names or set A and B")
+        if (self.excluded or self.blocked) and not self.reason:
+            self.filters()
 
     def document(self):
-        return library.document(self.name.get(), self.chosen, self.pins, self.reason)
+        return library.document(self.name.get(), self.chosen, self.pins, self.reason,self.excluded,self.blocked)
 
     def clone(self):
         self.opened = None
@@ -286,7 +393,17 @@ class Editor(tk.Frame):
                 d = library.swap(self.document(), self.first, self.second)
                 self.chosen, self.pins = planner.normalize(d["pairs"]), planner.normalize(d["pinned"])
             elif op == "add":
+                library.document("Draft",self.chosen|{p},excluded=self.excluded,exclude_pairs=self.blocked)
                 self.chosen.add(p)
+            elif op == "exclude":
+                self.blocked.add(p)
+                self.chosen.discard(p)
+                if planner.DIV in p:
+                    self.chosen = {pair for pair in self.chosen if p[1] not in pair}
+                self.pins &= self.chosen
+                self.redraw()
+                self.filters()
+                return
             elif p not in self.chosen:
                 raise ValueError("Required valuation book · Remove its dependent crosses first.")
             elif op == "pin":
@@ -300,6 +417,8 @@ class Editor(tk.Frame):
             self.info.config(text=str(exc))
 
     def redraw(self):
+        count = len(self.excluded)+len(self.blocked)
+        self.restore.config(text=f"Restore {count}" if count else "Restore",state="normal" if count else "disabled")
         self.books.delete(0, tk.END)
         self.items = []
         self.apply.config(state="disabled")

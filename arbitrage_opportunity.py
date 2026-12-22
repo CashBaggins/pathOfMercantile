@@ -630,7 +630,7 @@ class BalanceChanged(ValueError):
 
 
 def live_portfolio(scan_id, state, checklist, league, oldest, request, books, paths, rates, fees,
-                   wallet, scan_timestamp):
+                   wallet, scan_timestamp, rows=None):
     base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
     last_update = 0
 
@@ -678,6 +678,13 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
                       [ts, scan_id, winner["path_string"], winner["start_currency"], winner["investment"],
                        winner["investment_benchmark"], winner["profit_benchmark"],
                        winner["gold_cost"], winner["efficiency"], winner["scale"]])
+    if rows is not None:
+        # This local comparison never changes the alert, journal or replay inputs.
+        import desk_quotes
+        try:
+            protocol.write(base.with_suffix(".desk.json"), desk_quotes.snapshot(result, books, rows))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[WARN] Desk comparison unavailable: {exc}")
     publish_alert(result)
     print(f"[PORTFOLIO] {request['mode']} | {result['search']} | {gold['balance']:,} gold")
 
@@ -779,7 +786,7 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
         try:
             return live_portfolio(scan_id, state, checklist, league, oldest, request, market_books,
                                   all_candidate_paths, robust_rates, gold_cost_lookup, starting_investments,
-                                  scan_timestamp)
+                                  scan_timestamp, rows=df)
         except (OSError, ValueError, TypeError, IndexError, KeyError, csv.Error) as error:
             changed = isinstance(error, BalanceChanged)
             if changed or str(error) in (trade_gold.REFRESH, trade_gold.OFFLINE):

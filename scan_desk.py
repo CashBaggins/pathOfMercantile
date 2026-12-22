@@ -1,10 +1,16 @@
 """Display and select one manual request in the existing desktop alert."""
 from datetime import datetime
 import time
+import sqlite3
+import csv
 
 from PIL import Image, ImageDraw
 
 import alert_panel
+import desk_journal
+import desk_quotes
+import desk_pages
+import market_search
 import scan_planner as planner
 import scan_pause
 import scan_protocol as protocol
@@ -61,17 +67,68 @@ class Desk:
         self.block = "Checking laptop OCR"
         self.notice = ""
         self.notice_until = 0
+        self.view = "main"
+        self.offset = 0
+        self.leg = 0
+        self.evidence = {}
+        self.proposal = None
+        self.rotations = market_search.rotations(self.supported, [])
+        self.suggested = 0
+        self.history_at = None
+        self.journal = []
+        self.attempt = None
+        self.health = {}
+        self.paired = 0
+        self.free = {}
+        self.journal_at = 0
+        self.model = None
+        self.tested = ""
+        self.posting = None
+
+    @property
+    def review_only(self):
+        return self.view in ("ideas", "journal", "posting", "exits", "model", "sizes")
 
     def warn(self, message):
         self.notice, self.notice_until = message, time.monotonic() + 10
+
+    def observations(self, profile, changed):
+        if changed:
+            self.evidence = {}
+            try:
+                self.evidence = desk_quotes.load(profile, self.record)
+            except (OSError, KeyError, ValueError, TypeError, IndexError, ArithmeticError, AttributeError):
+                self.warn("Depth unavailable · Recheck before posting")
+        if time.monotonic() < self.journal_at:
+            return
+        self.journal_at = time.monotonic() + 5
+        try:
+            self.journal, self.health = desk_journal.read(profile)
+            if self.journal and self.view in ("journal", "exits"):
+                self.paired = desk_journal.latest_pair(profile)
+                self.free = desk_journal.free_balances(profile, self.wallet)
+        except (OSError, sqlite3.Error, csv.Error, KeyError, ValueError, TypeError, AttributeError):
+            self.paired = 0
+            self.free = {}
+            self.health = {"errors": ["Last reading only"]}
+
+    def journal_index(self):
+        return next((i for i, v in enumerate(self.journal) if v["attempt_id"] == self.attempt), 0)
 
     def poll(self, profile, shared, record, saved, dismissed, capturing):
         """Read only. A service recovery, new alert or click never starts capture."""
         self.saved = None if dismissed else saved
         self.record = {} if dismissed else record
         key = (self.record.get("scan_id"), self.record.get("timestamp"))
+        self.observations(profile,key != self.result)
         self.ideas = self.record.get("plan", {}).get("candidates", []) if not saved else []
         if key != self.result:
+            if self.view not in ("journal","posting","exits"):
+                self.view,self.offset,self.leg="main",0,0
+            self.tested = ""
+            if self.model and key[0] is not None and self.model[0] != key and not self.record.get("waiting_balance"):
+                self.tested=desk_quotes.verify_model(self.model,self.record,self.evidence)
+                self.model=None
             self.result = key
             # A new result (including automatic re-sizing) must not discard edits.
             self.sale = 0
@@ -95,6 +152,10 @@ class Desk:
             state = protocol.read(shared / "run_state.json", {})
             done = protocol.read(shared / "ocr_complete.json", {})
             self.previous = state.get("last_scan_id", -1)
+            if self.history_at != self.previous:
+                self.history_at=self.previous
+                self.rotations=market_search.rotations(self.supported,market_search.history(profile))
+                self.suggested=0
             last = protocol.read(profile / "live" / "last_processed.json", {}).get("last_processed_id", -1)
             complete = done.get("latest_complete_scan", -1) == self.previous
             if done.get("status") in ("recovered", "incomplete") and complete:
@@ -166,6 +227,7 @@ class Desk:
         """Stage discovery. A draft never carries live eligibility, a quote or a trigger."""
         planner.draft_pairs(doc)
         self.draft = doc
+        self.view,self.model="main",None
         self.edit = self.choice = self.source = self.target = self.picker = None
         self.detail = False
         self.prepare()
@@ -179,6 +241,52 @@ class Desk:
     def action(self, target):
         if self.progress:
             return
+        if isinstance(target, tuple) and target[0] == "page":
+            if self.view == "model":
+                self.leg = 0
+            self.view, self.offset = target[1], 0
+            if self.view == "depth" and self.evidence.get("reports"):
+                self.leg = self.evidence["reports"][0]["inspect_first"][0]
+            if self.view in ("main", "depth"):
+                self.offset = (self.leg // 4) * 4
+            if self.view in ("journal", "exits"):
+                self.journal_at = 0
+                self.free = {}
+            if self.view == "journal" and self.journal:
+                self.attempt = self.journal[self.journal_index()]["attempt_id"]
+            return
+        if isinstance(target, tuple) and target[0] == "posting":
+            self.view, self.posting = "posting", target[1]
+            return
+        if isinstance(target, tuple) and target[0] in ("offset", "leg", "suggested"):
+            if target[0] == "offset" and self.view in ("main", "depth"):
+                self.leg = target[1]
+            setattr(self, target[0], target[1])
+            return
+        if isinstance(target, tuple) and target[0] == "attempt":
+            self.attempt, self.offset = target[1], 0
+            return
+        if isinstance(target, tuple) and target[0] == "model":
+            self.view, self.offset = "model", 0
+            self.leg = target[1]
+            return
+        if target == "recheck":
+            # Only the original route is eligible for a focused scan. Proposed
+            # terms stay in this process, never in the request or matching log.
+            self.model = (self.result, self.record["session"], self.evidence["models"][self.leg]["terms"])
+            self.view, self.offset, self.leg = "main", 0, 0
+            return
+        if target == "exit_scan":
+            o = self.journal[self.journal_index()]["orders"][-1]
+            if o["take"] in planner.ANCHORS:
+                self.view, self.model, self.picker = "main", None, o["give"]
+                self.action(("convert", o["take"]))
+            else:
+                self.use_search(market_search.document("Check exit", [(o["give"], o["take"])]))
+            return
+        if target in ("discover", "markets", "portfolio", "detail") or type(target) is int:
+            self.view, self.offset, self.leg = "main", 0, 0
+            self.model = None
         if target == "markets":
             self.edit = self.crosses.copy()
         elif target == "portfolio":
@@ -194,6 +302,21 @@ class Desk:
         elif isinstance(target, tuple) and target[0] == "asset":
             self.picker = target[1]
         elif isinstance(target, tuple) and target[0] == "convert":
+            if not target[1] and self.draft:
+                extras = planner.prepare(
+                    self.baseline, self.previous, self.crosses, source=self.picker, draft=self.draft
+                )
+                try:
+                    market_search.document(
+                        "Portfolio",
+                        extras["pairs"],
+                        excluded=self.draft.get("excluded", ()),
+                        exclude_pairs=self.draft.get("exclude_pairs", ()),
+                    )
+                except ValueError:
+                    self.warn("Portfolio conflicts with filters · Restore in Markets")
+                    self.picker = None
+                    return
             self.source, self.target = self.picker, target[1]
             self.edit = self.picker = self.choice = None
             self.detail = False
@@ -201,6 +324,9 @@ class Desk:
             self.sale = target[1]
         elif target == "detail":
             self.detail = not self.detail
+            if self.detail and self.evidence.get("reports"):
+                self.leg = self.evidence["reports"][self.choice]["inspect_first"][0]
+                self.offset = (self.leg // 4) * 4
         elif target == "cancel":
             self.edit = self.picker = None
         elif target == "apply" and self.edit:
@@ -214,7 +340,7 @@ class Desk:
         elif target == "shared" and self.edit is not None:
             self.edit = saved_crosses(self.baseline) or self.edit
         elif target in planner.OPTIONS:
-            self.edit = set(planner.CROSSES[:planner.OPTIONS[target]])
+            self.edit = set(planner.CROSSES[: planner.OPTIONS[target]])
         elif isinstance(target, tuple) and self.edit is not None:
             self.edit.symmetric_difference_update([target])
         elif type(target) is int and target < len(self.ideas):
@@ -223,6 +349,9 @@ class Desk:
         self.prepare()
 
     def start(self):
+        if self.review_only:
+            self.warn("Return to your plan before scanning")
+            return None
         if self.block or self.progress or not self.request or self.edit is not None:
             return None
         self.notice_until = 0
@@ -347,16 +476,19 @@ def render(desk, now=None):
     if plan and plan.get("source"):
         scope_label = (names([plan["source"], plan["target"]]) if plan["target"] else
                        "Including " + planner.label(plan["source"]))
-    text(26, 55, scope_label, 15, MUTED, limit=290)
-    if not desk.progress:
-        button(327, 37, 104, "Portfolio", "portfolio")
+    if desk.progress:
+        text(26, 55, scope_label, 15, MUTED, limit=290)
+    else:
+        button(26, 37, 119, "Next idea", ("page","ideas"),desk.view=="ideas")
+        button(152, 37, 104, "Portfolio", "portfolio")
+        button(263, 37, 162, desk_pages.journal_label(desk), ("page","journal"),desk.view in ("journal","posting","exits"))
     warning = time.monotonic() < desk.notice_until
     gold = desk.gold
     stamp = (desk.record.get("gold_read") or {}).get("confirmed_utc")
     if stamp and not desk.progress:
         seconds = max(0, int((now if now is not None else time.time()) - datetime.fromisoformat(stamp).timestamp()))
         if not desk.record.get("reserved"):
-            gold = f"Sized with {desk.record['gold_read']['balance']:,} gold   ·   Read {seconds:,}s ago"
+            gold = f"Sized with {desk.record['gold_read']['balance']:,} gold   ·   Read {desk_pages.duration(seconds)} ago"
     text(774, 55, desk.notice if warning else gold, 14, AMBER if warning else MUTED,
          right=True, limit=326)
     record = desk.record
@@ -384,24 +516,27 @@ def render(desk, now=None):
         oldest = datetime.fromisoformat(record["oldest_utc"]).timestamp()
         seconds = max(0, int((now if now is not None else time.time()) - oldest))
         expired = seconds >= protocol.QUOTE_TTL
-        age = f"Oldest quote {seconds:,}s ago"
+        age = f"Oldest quote {desk_pages.duration(seconds)} ago"
+    paint=desk_pages.Paint(text,button,rule,draw,hits)
+    if desk.view=="ideas":
+        desk_pages.idea(paint,desk)
+        return image,hits
+    if desk.view in ("journal","posting","exits"):
+        desk_pages.journal(paint,desk,now if now is not None else time.time(),age,expired)
+        return image,hits
     if record.get("waiting_balance"):
         text(26,105,f"Scan {number}   ·   Books saved",19,GOLD,BOLD)
         text(774,105,age,15,AMBER if expired else MUTED,right=True)
         text(26,162,record["problem"],17,TEXT)
         text(26,214,"Sizing resumes when balances are confirmed. No new capture required.",16,MUTED)
         return image,hits
-    if desk.saved or (record.get("profitable") and desk.choice is not None):
+    if not desk.saved and record.get("profitable") and desk.choice is not None:
+        desk_pages.forecast(paint,desk,now if now is not None else time.time(),age,expired)
+        return image,hits
+    if desk.saved:
         image.paste(alert_panel.render(record, desk.saved, now=datetime.fromtimestamp(now).astimezone()
                                        if now is not None else None), (0, 76))
-        if selected and not desk.saved:
-            fresh = desk.ideas[0]
-            text(26, 343, f"Scan {result['previous']} → {number}     "
-                 f"{selected['investment']:,} → {fresh['investment']:,} {planner.label(fresh['route'][0])}     "
-                 f"{selected['profit']:.4f} → {fresh['profit']:.4f} Div     "
-                 f"{selected['gold']:,} → {fresh['gold']:,} gold", 16, TEAL, BOLD)
-        elif desk.saved:
-            text(26, 343, "Trade history keeps the forecast and observed changes.", 15, MUTED)
+        text(26, 343, "Trade history keeps the forecast and observed changes.", 15, MUTED)
         return image, hits
 
     if desk.target:
@@ -430,6 +565,9 @@ def render(desk, now=None):
         text(26,343,"Verify prices manually. Conversion proceeds stay out of trade income.",15,MUTED)
         return image,hits
     if desk.ideas and desk.choice is not None and desk.detail:
+        if desk.evidence.get("reports"):
+            desk_pages.depth(paint,desk,now if now is not None else time.time(),discovery=True)
+            return image,hits
         c = desk.ideas[desk.choice]
         text(26,104,"Verify manually   ·   Discovery estimate",19,AMBER,BOLD)
         text(774,104,age,15,AMBER if expired else MUTED,right=True)
@@ -514,7 +652,10 @@ def render(desk, now=None):
         rule(297)
         text(26, 319, f"{len(groups)-4} more groups · See Markets for the full order" if len(groups)>4
              else "Each market covers both directions. Rank by Divine profit per million gold.", 15, MUTED)
-        text(26, 345, "Discovery prepares a shortlist. Refresh a route separately to see orders.", 15, TEAL)
+        if desk.rotations and not desk.draft:
+            text(26,345,"Suggested   ·   "+desk.rotations[0]["title"]+"   ·   Review in Next idea",15,TEAL,limit=735)
+        else:
+            text(26, 345, "Discovery prepares a shortlist. Refresh a route separately to see orders.", 15, TEAL)
     else:
         text(26, 123, "No scan prepared. Check the desktop and laptop connection.", 18, MUTED)
     return image, hits

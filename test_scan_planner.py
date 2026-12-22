@@ -225,11 +225,15 @@ class ManualScanTests(unittest.TestCase):
         self.assertTrue(second["profitable"])
         self.assertEqual(second["best_loop"]["gold_cost"], 46880)
         self.assertTrue(arb.OPPORTUNITY_LOG_FILE.exists())
-        with patch("alert_panel.render", wraps=scan_desk.alert_panel.render) as render:
+        self.assertTrue(self.desk.evidence["reports"])
+        self.assertEqual(self.desk.evidence["change"]["failed"],0)
+        with patch("desk_pages.forecast", wraps=scan_desk.desk_pages.forecast) as render:
             scan_desk.render(self.desk)
             render.assert_called_once()
+            self.assertFalse(render.call_args.args[-1])
             scan_desk.render(self.desk, now=time.time()+protocol.QUOTE_TTL)
             self.assertEqual(render.call_count, 2)
+            self.assertTrue(render.call_args.args[-1])
         self.prices[(C, A)] = (8, 10)
         self.capture()
         lost = self.finish()
@@ -543,7 +547,18 @@ class ManualScanTests(unittest.TestCase):
                     self.assertEqual(editor.chosen,{(C,A)})
                     self.assertIn("3 markets",editor.time.cget("text"))
                     self.assertNotIn("~2s",editor.time.cget("text"))
-                    self.assertEqual(editor.info.cget("text"),"Liquidity")
+                    self.assertEqual(editor.info.cget("text"),"No hourly feed · Liquidity")
+                    editor.first=C
+                    editor.asset("pin")
+                    self.assertEqual(editor.pins,{(C,A)})
+                    editor.first=V
+                    editor.asset("exclude")
+                    editor.rotate()
+                    self.assertEqual(editor.chosen,{(C,A)})
+                    editor.asset("reset")
+                    editor.rotate()
+                    self.assertIn((C,A),editor.pins)
+                    self.assertIn((D,V),editor.chosen)
                     launch.assert_not_called()
             editor.load(market_search.document("Custom",[(C,A)]))
             editor.first,editor.second = E,A

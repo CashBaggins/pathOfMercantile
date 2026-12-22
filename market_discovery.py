@@ -537,7 +537,7 @@ def selector_report(*, profile=PROFILE, settings=None):
     )
 
 
-def suggest(*, profile=PROFILE, settings=None, record=True, **preferences):
+def suggest(*, profile=PROFILE, settings=None, record=True, include_rotation=False, **preferences):
     """One explicit research refresh. Run off the UI thread. Returned pairs are drafts only."""
     import scan_planner
 
@@ -594,6 +594,10 @@ def suggest(*, profile=PROFILE, settings=None, record=True, **preferences):
         out = profile / "live" / "discovery" / "forecasts"
         name = digest(encode(report))[:16]
         save(out / f"{through}-{name}.json", report)
+    if include_rotation and board and VAAL in supported and set(ANCHORS) <= supported:
+        from market_validation import rotations
+        # Optional display context stays out of the immutable forecast and its digest.
+        report["rotation"] = rotations(board, recent, supported, VAAL)
     return report
 
 

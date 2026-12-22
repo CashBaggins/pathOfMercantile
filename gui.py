@@ -203,7 +203,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.markets_button = action("Markets", lambda: self.desk_action("markets"))
             self.markets_button.pack(side=tk.LEFT, padx=(8, 0))
             self.mode_button = action("Discovery", lambda: self.desk_action(
-                0 if self.desk.offer_refresh() else "discover"))
+                0 if self.desk.model or self.desk.offer_refresh() else "discover"))
         self.dismiss_button = action("Skip trade", self.on_dismiss)
 
         self.scan_process = None
@@ -227,6 +227,26 @@ class ArbitrageOverlay(tk.Toplevel):
             self.desk_action(target)
 
     def desk_action(self, target):
+        signals = target == "signal_idea"
+        if signals:
+            target = "markets"
+        if target == "edit_idea":
+            import market_search
+
+            idea = self.desk.rotations[self.desk.suggested]
+            self.desk.proposal = market_search.adapt(idea, market_search.preferences(self.desk.draft or {}))
+            target = "markets"
+        if target == "check_entry" and not self.editor:
+            from entry_check import Entry
+
+            self.desk.edit = set()
+            self.editor = Entry(
+                self.canvas, self.desk.record, self.desk.leg, lambda: self.desk_action("cancel")
+            )
+            self.editor.place(x=0, y=0, relwidth=1, relheight=1)
+            self.update_actions()
+            self.update_display()
+            return
         self.desk.action(target)
         if target == "markets" and self.desk.edit is not None and not self.editor:
             from search_editor import Editor
@@ -239,6 +259,8 @@ class ArbitrageOverlay(tk.Toplevel):
                 self.update_display()
             self.editor = Editor(self.canvas, self.desk, PROFILE, BASE_SHARED_DIR, close)
             self.editor.place(x=0, y=0, relwidth=1, relheight=1)
+            if signals:
+                self.editor.ideas()
         self.update_actions()
         self.update_display()
 
@@ -334,12 +356,23 @@ class ArbitrageOverlay(tk.Toplevel):
             if self.editor and not editing:
                 self.editor.destroy()
                 self.editor = None
+            if self.editor and getattr(self.editor,"identity",self.desk.result)!=self.desk.result:
+                self.editor.destroy()
+                self.editor=None
+                self.desk.edit=None
+                editing=False
             self.markets_button.config(state=tk.DISABLED if editing or self.desk.progress else tk.NORMAL)
             if self.scan_process is None and not self.quit_until:
                 self.scan_status.config(text="Finish selection" if editing else
                                         "Waiting for result" if self.desk.progress else
                                         "Scan unavailable" if self.desk.block else "Ctrl+Shift+F8 to scan")
-            if editing or self.desk.progress:
+            if editing or self.desk.progress or self.desk.review_only:
+                if not editing and not self.desk.progress:
+                    self.scan_status.config(text="Review only   ·   Return to scan")
+                return
+            if self.desk.model:
+                self.mode_button.config(text="Undo recheck")
+                self.mode_button.pack(side=tk.LEFT,before=self.scan_status,padx=(8,0))
                 return
             if self.desk.target or self.desk.source or self.desk.ideas:
                 self.mode_button.config(text="Refresh" if self.desk.offer_refresh() else "Discovery")
