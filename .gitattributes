@@ -1,1 +1,2 @@
 hooks/pre-commit text eol=lf
+review_templates/*.html text eol=lf

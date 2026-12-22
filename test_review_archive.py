@@ -1,11 +1,15 @@
 """Exercise revision capture, the existing delivery queue, and isolated replay."""
 import base64
+import io
+import json
+import os
+import subprocess
 from datetime import timedelta
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import archive_sync as sync
 import archive_wire as wire
@@ -48,6 +52,56 @@ class TestReviewArchive(unittest.TestCase):
     def packets(self):
         return self.queue.execute("select digest,content from pending order by created").fetchall()
 
+    def test_draft_uses_committed_renderer_and_rechecks_after_commit(self):
+        template = self.root / "session_review.html"
+        template.write_bytes(b"local draft __REVIEW_DATA__\r\n")
+        committed = b"shipped __REVIEW_DATA__\n"
+        with patch.object(archive, "TEMPLATE", template), patch.object(
+            archive, "_git", return_value=committed
+        ) as git:
+            self.assertEqual(self.capture(), 1)
+            git.assert_called_once_with("cat-file", "blob", "HEAD:session_review.html")
+            self.assertEqual(self.capture(), 0)
+            self.assertIn("template", self.status["reviews"])
+            git.return_value = template.read_bytes()
+            self.assertEqual(self.capture(), 1)
+            self.assertEqual(self.capture(), 0)
+            self.assertEqual(git.call_count, 3)
+        first, second = [archive.extract(*next(archive.revisions(archive.unpack_rows(blob))))
+                         for _, blob in self.packets()]
+        self.assertEqual(first["template"], wire.digest(committed))
+        self.assertEqual(second["template"], wire.digest(b"local draft __REVIEW_DATA__\n"))
+        self.assertEqual(first["model"], second["model"])
+        with patch.object(archive, "_history", return_value={first["template"]: committed.decode()}):
+            self.assertEqual(archive.rebuild(first)["html"], session_review.render(first["model"], committed.decode()))
+
+    def test_pinned_intermediate_is_exact_and_never_taken_from_dump(self):
+        key = "9dfe273fd543039181e600551d4acd9759a4c95e7d4ab1772f129ee2e994f5fc"
+        original = (archive.FROZEN / (key + ".html")).read_text(encoding="utf8")
+        self.assertEqual(wire.digest(original.encode()), key)
+        model = {"id": self.sid, "ended": True, "text": "</script>"}
+        expected = session_review.render(model, original)
+        # Fixed synthetic page catches changes to JSON formatting, escaping
+        # and encoding even if capture and restore change in lockstep.
+        rendered = "f017f370fd1faa8d2194f7528429f4d4464724cd84a4d878ddbf75201b7d54ab"
+        self.assertEqual(wire.digest(expected), rendered)
+        bundle = dict(model=model, template=key, rendered=rendered, notes={},
+                      html="<script>untrusted()</script>")
+        with patch.object(archive, "_git", side_effect=AssertionError):
+            self.assertEqual(archive.rebuild(bundle)["html"], expected)
+            with self.assertRaisesRegex(ValueError, "differs"):
+                archive.rebuild(dict(bundle, rendered="0"*64))
+            with self.assertRaisesRegex(ValueError, "digest"):
+                archive.rebuild(dict(bundle, template="../session_review"))
+            with patch.object(archive, "FROZEN", self.root):
+                (self.root / (key + ".html")).write_text("changed")
+                with self.assertRaisesRegex(ValueError, "pinned"):
+                    archive.rebuild(bundle)
+        with patch.object(archive, "_history", return_value={}):
+            raw = bundle["html"].encode()
+            with self.assertRaises(archive.MissingTemplate):
+                archive.rebuild(dict(bundle, template=wire.digest(raw), rendered=wire.digest(raw)))
+
     def test_migration_gate_does_not_block_ordinary_rows(self):
         self.assertEqual(self.capture(), 1)
         key, blob = self.packets()[0]
@@ -66,6 +120,59 @@ class TestReviewArchive(unittest.TestCase):
         self.assertEqual(len(self.packets()), 1)
         self.assertEqual(self.capture(True), 0)
         self.assertIn((key, blob), self.packets())
+
+    def test_one_batch_and_no_console_for_background_tools(self):
+        raw = "Old · __REVIEW_DATA__\r\n".encode()
+        old = raw.replace(b"\r\n", b"\n")
+        key = wire.digest(old)
+        log = b"a"*40 + b"\n" + b"b"*40 + b"\n"
+        batch = b"hash blob %d\n" % len(raw) + raw + b"\nremoved:session_review.html missing\n"
+        calls = [subprocess.CompletedProcess([], 0, data) for data in (log, batch)]
+        proc = MagicMock()
+        proc.__enter__.return_value = proc
+        proc.stdout = io.BytesIO(b"COPY public.archive (x) FROM stdin;\n\\.\n")
+        proc.wait.return_value = 0
+        cache = {}
+        with patch.object(archive.subprocess, "run", side_effect=calls) as git, patch.object(
+            archive.subprocess, "Popen", return_value=proc
+        ) as pg:
+            for _ in range(5):
+                self.assertEqual(archive.trusted_template(key, cache), old.decode())
+                with self.assertRaises(archive.MissingTemplate):
+                    archive.trusted_template("0"*64, cache)
+            self.assertEqual(list(archive.dump_rows(self.root / "check.dump")), [])
+        self.assertEqual(git.call_count, 2)
+        self.assertIn("--batch", git.call_args.args[0])
+        self.assertEqual(git.call_args.kwargs["input"].count(b":session_review.html\n"), 2)
+        for call in [*git.call_args_list, pg.call_args]:
+            self.assertEqual(call.kwargs["creationflags"], 0x08000000 if os.name == "nt" else 0)
+            self.assertFalse(call.kwargs.get("shell"))
+        self.assertEqual(pg.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_git_and_postgres_failures_are_reported(self):
+        with patch.object(archive.subprocess, "run", return_value=subprocess.CompletedProcess(
+            [], 128, b"", b"bad checkout"
+        )):
+            self.assertEqual(self.capture(), 0)
+            self.assertIn("bad checkout", str(self.status["errors"]))
+            self.assertFalse(self.packets())
+        proc = MagicMock()
+        proc.__enter__.return_value = proc
+        proc.stdout = io.BytesIO()
+        proc.wait.return_value = 1
+        with patch.object(archive.subprocess, "Popen", return_value=proc):
+            with self.assertRaisesRegex(ValueError, "pg_restore"):
+                list(archive.dump_rows(self.root / "check.dump"))
+
+    def test_unfinished_local_edit_cannot_block_historical_recovery(self):
+        template = self.root / "session_review.html"
+        template.write_bytes(b"unfinished \xe2\x80")
+        released = "ready __REVIEW_DATA__"
+        key = wire.digest(released.encode())
+        with patch.object(archive, "TEMPLATE", template), patch.object(
+            archive, "_history", return_value={key: released}
+        ):
+            self.assertEqual(archive.trusted_template(key), released)
 
     def test_revisions_roundtrip_including_reversion_and_old_notes(self):
         first = self.page.read_bytes()
@@ -166,6 +273,52 @@ class TestReviewArchive(unittest.TestCase):
         path.write_bytes(b"current")
         with patch.object(archive, "dump_rows", return_value=archive.unpack_rows(blob)):
             self.assertEqual(verify(), dict(verified=1, waiting=0))
+
+    def test_missing_template_is_a_persistent_failure_until_verified(self):
+        self.assertEqual(self.capture(), 1)
+        _, blob = self.packets()[0]
+        self.queue.execute("DELETE FROM pending")
+        key, parts = next(archive.revisions(archive.unpack_rows(blob)))
+        model = archive.extract(key, parts)["model"]
+        old = b"lost __REVIEW_DATA__"
+        expected = wire.digest(old)
+        rev, lost, _ = archive.packet("Test", self.sid, key[2], model, {}, old.decode())
+        path = self.root / "auto-2025-01-01.dump"
+        path.write_bytes(b"example")
+        meta = dict(digest=wire.digest(path.read_bytes()), created=wire.now().isoformat())
+        wire.save(self.root / "index.json", dict(latest=path.name, dumps={path.name: meta}))
+
+        def verify():
+            return archive.verify_backup(self.queue, self.root, "Test")
+
+        def bookmark():
+            return json.loads(self.queue.execute(
+                "SELECT value FROM bookmarks WHERE key='review_backup:Test'"
+            ).fetchone()[0])
+
+        rows = [*archive.unpack_rows(blob), *archive.unpack_rows(lost)]
+        with patch.object(archive, "dump_rows", return_value=rows) as pg, patch.object(
+            archive, "_history", return_value={}
+        ) as history, patch.object(archive, "FROZEN", self.root):
+            for _ in range(3):
+                with self.assertRaisesRegex(ValueError, rev + ".*" + expected):
+                    verify()
+            self.assertEqual((pg.call_count, history.call_count), (1, 1))
+            self.assertNotIn("verified", bookmark())
+            self.assertNotIn("digest", bookmark())
+            receipt = bookmark()["confirmed"]
+            self.assertIn(key[3], receipt)
+            with patch.object(archive, "now", return_value=wire.now() + timedelta(hours=7)):
+                with self.assertRaisesRegex(ValueError, expected):
+                    verify()
+            self.assertEqual(pg.call_count, 2)
+            (self.root / (expected + ".html")).write_bytes(old)
+            self.assertEqual(verify(), dict(verified=2, waiting=0))
+            self.assertEqual(verify(), dict(verified=2, waiting=0))
+            self.assertEqual(pg.call_count, 3)
+            self.assertNotIn("blocked", bookmark())
+            self.assertEqual(bookmark()["confirmed"], receipt)
+            self.assertEqual(bookmark()["digest"], meta["digest"])
 
 
 class AuditTests(unittest.TestCase):

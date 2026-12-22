@@ -164,6 +164,8 @@ def report(local, jobs):
                     print(" ", state["book"])
                 if info := state.get("reviews"):
                     print("  Review revisions", info["total"], "| Awaiting receipt", info["pending"])
+                    if info.get("template"):
+                        print(" ", info["template"])
                     if backup := info.get("backup"):
                         print("  Rebuilt from backup", backup["verified"], "| Awaiting next dump", backup["waiting"])
                     if info.get("staged"):
