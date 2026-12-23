@@ -328,6 +328,16 @@ Start the laptop command below and run `python .\ascan.py --check` on the deskto
 
 Desktop `live/plans/` keeps the request by scanner session and scan ID. The desk saves the oldest validated quote time in `.prices.json`, sizing inputs in `.input.json`, progress in `.progress.json` and completed results in `.result.json`. A refresh pins the selected option. **Skip trade** saves an explicit `.decision.json` separately. Inactivity implies nothing. Only confirmed opportunities enter `opportunity_log.csv`. The shared alert belongs to the current scan. For discrepancies compare each completed image and its metadata with the same scan and lot in shared `market_data.csv`.
 
+### Exchange selector coverage
+
+The desktop reads `currency_name_templates` in `game_config.json`. The editor loads coverage on launch. A name needs a selector file and a positive posting fee. Inventory art, holdings, market activity and fees alone cannot identify a picker row. Existing `currency_*.png` entries use native nameplates. New `label_*.png` entries use [complete text masks](exchange_labels.py) shared across both sides of the centered English 2560 × 1440 exchange.
+
+For these masks, the scanner checks the picker heading and **All**, matches the whole one- or two-line label within a column, then verifies the same row after moving the pointer. Popular may repeat an identical item. Counts, artwork and the number of results are immaterial. It checks the selected field again after the click and verifies each new-style field before capturing the book. A missing or changed label stops that attempt. Keep the full picker and both selected fields unobstructed. Never substitute a related tier or an Ancient variant.
+
+**Optional reference collection.** Run `python .\selector_evidence.py` from the desktop checkout. This separate reader sends no input. It can observe ordinary picker visits, including those during a manually initiated scan. For missing families, center the exchange, open **I Want** and browse the category pages. Move the pointer away from results and hold each page still for about a second. Overlap one row when scrolling. For a second sample, use **I Have → All** and search a short distinctive term. No order, scan or item selection is required.
+
+The reader stops after three minutes, 48 new pages or Ctrl+C. It saves only stable grayscale label strips under `D:\MercantilePrivate\selector-review` by default. Filenames distinguish the side and All versus other views. Keep these files private. Review spelling, wrapping, neighboring tiers and a separate sample before registering a mask. Replay both directions, the selected fields and wrong-result controls with `python -m unittest test_exchange_labels test_exchange_navigation`. Collection never grants coverage or changes an active plan.
+
 ### Laptop OCR recovery
 
 With `--digits-first`, each side can have one to five consecutive levels. The reader checks the background in both columns across every remaining line of a short book, including the summary area. A verified blank tail needs no vision model. A missing field, an interior gap, an empty side or uncertain pixels can still trigger whole-image fallback. The desktop independently reads the original PNG and requires matching metadata, row numbers, ratios and stocks. Model output alone cannot clear a failed check.

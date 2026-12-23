@@ -293,7 +293,12 @@ class ExchangeTests(unittest.TestCase):
             with (patch.object(nav, "_picker_frame", side_effect=[owned, ready] * len(names)),
                   patch.object(nav, "_find_and_click_currency", return_value=True) as select):
                 scanner.capture_cycle(16, groups)
-            self.assertEqual(select.call_args_list, [call(name, ready) for name in names])
+            expected = []
+            for group in groups:
+                expected.append(call(group["base_currency"], ready, side="currency_have_window"))
+                expected.extend(call(t, ready, side="currency_want_window")
+                                for t in group["target_currencies"])
+            self.assertEqual(select.call_args_list, expected)
             self.assertEqual(self.click.call_count, len(names))
 
     def test_fallback_and_no_typing_outside_picker(self):

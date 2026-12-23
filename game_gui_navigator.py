@@ -1,4 +1,5 @@
 import pyautogui
+import exchange_labels as labels
 from scan_pause import FocusLost
 from PIL import Image, ImageStat
 from typing import NamedTuple
@@ -316,7 +317,7 @@ def _open_all_currencies():
         raise ActionFailedException("Could not confirm All currencies. Search stopped.") from exc
 
 
-def _find_and_click_currency(currency_name, picker=None):
+def _find_and_click_currency(currency_name, picker=None, *, side=None):
     """Internal function to find and click a specific currency template."""
     print(f"[INFO] Searching for currency template '{currency_name}'...")
     template_path = config['currency_name_templates'].get(currency_name)
@@ -327,15 +328,23 @@ def _find_and_click_currency(currency_name, picker=None):
     picker = picker or _confirmed_all()
     if not picker or not picker.all_selected:
         return False
-    location = _match(template_path, picker.frame, search_region)
+    target = labels.reference(currency_name, template_path) if labels.is_label(template_path) else None
+    if target is not None:
+        location = labels.locate(picker.frame, target, side)
+    else:
+        location = _match(template_path, picker.frame, search_region)
 
     if location:
-        center = pyautogui.center(location)
+        center = location if target is not None else pyautogui.center(location)
         print(f"  [SUCCESS] Found currency '{currency_name}' at {location}.")
         def same_result():
             live = _confirmed_all()
+            if target is not None:
+                return live and labels.locate(live.frame, target, side, previous=center)
             return live and _match(template_path, live.frame, search_region) == location
         _move_to_selector(center)
+        if target is not None and not same_result():
+            raise FocusLost(f"Cannot reconfirm {currency_name} under the pointer. Scan paused.")
         _target_guard(center, same_result)
         pyautogui.mouseDown(*center)
         human_like_delay(0.05, 0.12)
@@ -358,13 +367,46 @@ def open_trade_window():
     _center_exchange()
     print("[SUCCESS] Trade window is open.")
 
+def _verify_labels(requested):
+    """Do not label a book by the typed search or by the return of a banner."""
+    targets = {}
+    for side, name in requested.items():
+        path = config["currency_name_templates"].get(name)
+        if path and labels.is_label(path):
+            targets[side] = labels.reference(name, path)
+    if not targets:
+        return
+
+    def confirmed():
+        _new_view()
+        frame = pyautogui.screenshot()
+        return (_layout_in(frame) == "centered" and
+                all(labels.selected(frame, target, side) for side, target in targets.items()))
+
+    try:
+        retry_action(confirmed, delay=0.2)
+    except ActionFailedException as exc:
+        names = ", ".join(requested[key] for key in targets)
+        raise ActionFailedException(f"Cannot verify selected currency ({names}). Capture stopped.") from exc
+
+
 def select_currency(currency_name, window_config_key):
     """Selects a currency in either the 'want' or 'have' window."""
     print(f"\n--- Selecting '{currency_name}' in '{window_config_key}' ---")
+    path = config["currency_name_templates"].get(currency_name)
+    if not path:
+        raise ActionFailedException(f"No selector for '{currency_name}'.")
+    if labels.is_label(path):
+        try:
+            labels.reference(currency_name, path)
+        except ValueError as exc:
+            raise ActionFailedException(str(exc)) from exc
     retry_action(_find_and_click, config_key=window_config_key, action='click')
     human_like_delay(0.375, 0.625)
     picker = _open_all_currencies()
-    if not _find_and_click_currency(currency_name, picker):
+    if labels.is_label(path) and labels.picker_side(picker.frame) != window_config_key:
+        raise ActionFailedException("Cannot verify the requested exchange side. Search stopped.")
+    if not _find_and_click_currency(currency_name, picker, side=window_config_key):
         # Filter only when the requested currency isn't already in the grid.
         _target_guard(picker.search_point, lambda: _same_picker(picker))
         pyautogui.click(*picker.search_point)
@@ -391,9 +433,10 @@ def select_currency(currency_name, window_config_key):
         else:
             pyautogui.typewrite(currency_name, interval=secs_between_keys())
         human_like_delay(0.125, 0.25)
-        retry_action(_find_and_click_currency, currency_name=currency_name)
+        retry_action(_find_and_click_currency, currency_name=currency_name, side=window_config_key)
     human_like_delay(0.125, 0.25)
     retry_action(_is_centered, delay=0.2)
+    _verify_labels({window_config_key: currency_name})
     print(f"[SUCCESS] Selected '{currency_name}'.")
 
 def capture_market_data(scan_id, screenshot_index, currency_want, currency_have):
@@ -401,6 +444,7 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
     print("\n--- Capturing Market Data ---")
     alt_down = False
     try:
+        _verify_labels({labels.HAVE: currency_have, labels.WANT: currency_want})
         retry_action(_find_and_click, config_key="pre_screenshot_hover_target", action='hover')
         require_game_focus()
         random_x_movement = random_int(1,10)
