@@ -14,6 +14,32 @@ STATUS = ("listed", "completed", "cancelled")
 COUNTER = (714, 166, 27, 19)
 
 
+def validate_crop(sample):
+    """Shared geometry and integrity checks before interpreting either panel."""
+    from activity_reader import EXCHANGE_CENTER
+
+    layout = sample["layout"]
+    if layout not in ("inventory", "centered"):
+        raise ValueError("Invalid execution crop")
+    _, _, w, h = sample["xywh"]
+    pixels = sample["pixels"]
+    if pixels.dtype != np.uint8 or pixels.shape != (h, w, 3):
+        raise ValueError("Invalid execution crop")
+    scale = 1 if h == 764 else 4 / 3
+    for dx in ((0,) if layout == "inventory" else EXCHANGE_CENTER):
+        x0 = round((244 + dx) * scale)
+        y0 = round(156 * scale)
+        box = (x0, y0, round((1002 + dx) * scale) - x0, round(920 * scale) - y0)
+        if tuple(sample["xywh"]) == box:
+            break
+    else:
+        raise ValueError("Unknown geometry")
+    digest = sha256(np.ascontiguousarray(pixels)).hexdigest()
+    if sample["digest"] != digest:
+        raise ValueError("Execution crop digest mismatch")
+    return digest
+
+
 def gray(bgr):
     return cv.cvtColor(bgr, cv.COLOR_BGR2GRAY)
 
@@ -397,24 +423,8 @@ class Reader:
         layout = sample["layout"]
         x0, y0, w, h = sample["xywh"]
         pixels = sample["pixels"]
-        if (
-            layout not in ("inventory", "centered")
-            or pixels.dtype != np.uint8
-            or pixels.shape != (h, w, 3)
-        ):
-            raise ValueError("Invalid execution crop")
-        scale = 1.0 if h == 764 else 4 / 3
-        base = 244 if layout == "inventory" else 578
-        if (x0, y0, w, h) != (
-            round(base * scale),
-            round(156 * scale),
-            round((base + 758) * scale) - round(base * scale),
-            round(920 * scale) - round(156 * scale),
-        ):
-            raise ValueError("Unknown geometry")
-        digest = sha256(np.ascontiguousarray(pixels)).hexdigest()
-        if sample["digest"] != digest:
-            raise ValueError("Execution crop digest mismatch")
+        digest = validate_crop(sample)
+        scale = 1 if h == 764 else 4 / 3
         grid = (
             cv.resize(pixels, (758, 764), interpolation=cv.INTER_AREA)
             if scale != 1

@@ -1,7 +1,6 @@
-"""Offline prototype for the existing foreground-guarded merchant worker.
+"""Pixel sampler shared by the foreground-guarded merchant worker and offline replay.
 
-No window access here. poll accepts its capture callback. A downstream consumer
-must archive changed crops before recognition. Never run on the gold thread.
+No window access here. poll accepts its capture callback. Never run on the gold thread.
 """
 from datetime import datetime, timezone
 import hashlib
@@ -25,7 +24,7 @@ def layout(frame, *, region=False):
     if region:
         x, y = x - 240, y - 111
     scores = []
-    for offset in (0, 334):
+    for offset in (0, *ar.EXCHANGE_CENTER):
         patch = a[
             round(y * scale) : round((y + h) * scale),
             round((x + offset) * scale) : round((x + offset + w) * scale),
@@ -34,7 +33,9 @@ def layout(frame, *, region=False):
         gray = cv2.resize(gray, (w, h), interpolation=cv2.INTER_AREA)
         half = cv2.resize(gray, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
         scores.append((ar.match(half, ar.signatures()["exchange"]), offset))
-    (best, offset), (second, _) = sorted(scores, reverse=True)
+    # Compare two physical layouts. Neighbouring centered alignments
+    # compete only for the exact origin of that same panel.
+    (best, offset), (second, _) = sorted((scores[0],max(scores[1:])), reverse=True)
     if best >= 0.83 and best - second >= 0.14:
         return offset
     return None

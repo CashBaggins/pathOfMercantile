@@ -4,6 +4,64 @@ Passive reader for the English personal order grid. The merchant child supplies
 the existing guarded pixels. Capture has no game inputs, OBS dependency,
 order identity, financial claims or wallet authority.
 
+## GUI handoff for the order editor
+
+The same guarded sample feeds the [editor reader](editor.py) in the session
+worker before the disk archive. Install the private `editor.npz` alongside
+`controls.npz`. The reader only sees the visible pixels. Opportunity selection,
+manual edits, comparison and presentation remain with the GUI.
+
+On each refresh use the active league directory and the current **gold
+recorder session ID**. The scanner and merchant run IDs are different.
+
+```python
+from order_cards.editor_feed import check_args
+from execution_options import editor_check
+
+args = check_args(profile, gold_session)
+comparison = editor_check(expected_leg, **args) if args else None
+```
+
+Clear any previous comparison when the result is absent or the intended leg
+changes. Poll off the UI thread roughly every 100–200 ms while displaying
+an editor check. Expire a displayed result even if polling fails. Do not
+persist this as a posting or auto-advance a trade. A comparison says what
+matched at capture time. The player can change the fields at any instant.
+
+For diagnostics, `editor_feed.latest(profile, gold_session)` reads the one
+private, atomically replaced `editor-latest.json`. Missing, future, expired
+(over 850 ms) and wrong-session readings return None. Each observed
+`exchange-editor/1` row has UTC `at`, calculated `age_ms`, layout, source
+panel box and digest, calibration fingerprint, `observed`, `fields`, `state`,
+`visible`, `highlighted`, `ready` and any preceding gap. An invalidation row
+has only session, schema, timestamp, age, reason in `state` and readiness
+and visibility flags. Scores are template similarities. Treat null values
+and the field's `reason` as unknown. Avoid displaying a partial match.
+
+* I Have is `give` and `offered`. I Want is `take` and `requested`. The coin
+  and grouped fee digits are read independently. The market line provides
+  the literal `fields.market.value` in left-to-right order and the optional
+  exact fraction string `displayed_rate` in requested units per offered unit.
+  A missing or changing quote yields no price comparison. The center line
+  between the amounts is excluded.
+* Only `stable` rows with a highlighted order button and matching complete
+  terms spanning at least 400 ms are eligible. Until then, expect
+  `changing`. Empty, incomplete, red, inactive, covered or ambiguous
+  readings never authorize a check. Hiding or losing focus, a gap, a
+  layout change or an interruption breaks confirmation. Committed historical
+  panels recovered after a restart never enter the live feed.
+* The supported currency set is the private editor calibration. Both
+  artwork and text must agree. Picker search results and wallet holdings
+  cannot supply missing identities. Calibrate new identities from selected
+  slots on both sides and test lookalike names and shared artwork separately.
+
+See `exchange.editor` and `timings.exchange_editor` in merchant health.
+Check frames, confirmed frames, time, errors and fault independently of
+card counts. A missing editor pack disables comparison only. Run
+`python -B -m unittest test_order_editor test_order_capture test_activity`.
+Set `ORDER_EDITOR_REPLAY_DIR` to a local private replay set to include
+reviewed fields, direction and complete terms.
+
 ## Trade Tracking handoff
 
 Use this read-only API from the journal consumer. No exchange folder or
@@ -73,7 +131,7 @@ not erase a reading. The observer never requires an alert or journal.
 The sampler supplies a timezone-aware `at`, optional `gap`, `layout`
 (`inventory` or `centered`), native client `xywh`, SHA-256 `digest`
 and a contiguous BGR `pixels` array. The canonical crop spans x 244–1002
-(shifted by 334 for centered), y 156–920 at 1080p. For 1440p round each
+(shifted by 333 or 334 for centered), y 156–920 at 1080p. For 1440p round each
 edge separately after scaling by 4/3. Unsupported geometry, naive timestamps
 and mismatched hashes raise ValueError. Use `decode` on isolated card crops
 only for calibration or field tests. It cannot establish panel visibility.

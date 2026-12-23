@@ -56,6 +56,8 @@ class Observer:
         self.written = 0
         self.calibration = None
         self.done = False
+        self.editor = None
+        self.editor_error = None
 
     def start(self):
         if not self.pack.is_file():
@@ -115,7 +117,21 @@ class Observer:
             retained_bytes=self.retained,
             written_bytes=self.written,
             expired=self.evicted,
+            editor=self.editor.health()
+            if self.editor
+            else dict(state="unavailable", fault=self.editor_error),
         )
+
+    def _editor(self, method, *args):
+        # Optional comparison evidence must never interrupt card persistence.
+        if self.editor is None:
+            return
+        try:
+            getattr(self.editor, method)(*args)
+        except Exception as exc:
+            self.editor_error = type(exc).__name__
+            self.editor = None
+            LOG.warning("Editor observation paused (%s)", self.editor_error)
 
     def _run(self):
         stage = "archive"
@@ -134,12 +150,20 @@ class Observer:
                 store.gap(
                     self.session, prev[0] if prev else start, start, "observer_start"
                 )
+                try:
+                    from .editor_feed import Feed
+
+                    self.editor = Feed(self.profile, self.session)
+                    self._editor("open")
+                except Exception as exc:
+                    self.editor_error = type(exc).__name__
                 self.ready = True
                 stage = "storage"
                 while not self.stop.is_set() or not self.sampler.out.empty():
                     try:
                         sample = self.sampler.out.get(timeout=0.1)
                     except queue.Empty:
+                        self._editor("flush")
                         continue
                     try:
                         self._consume(store, reader, sample)
@@ -160,8 +184,16 @@ class Observer:
         except Exception as exc:
             self.fault = stage + ": " + type(exc).__name__
             LOG.warning("Order evidence stopped (%s)", self.fault)
+        finally:
+            self._editor("clear", "stopped")
 
     def _consume(self, store, reader, sample):
+        # Publish fresh terms before potentially slow archive commits. The
+        # guarded sampler has already checked the title and screen ownership.
+        # Recovery never enters this path.
+        tick = time.perf_counter()
+        self._editor("consume", sample)
+        self.metrics.record("exchange_editor", tick)
         start = time.perf_counter()
         seq = store.save(self.session, sample, reader.calibration)
         self.saved += 1
@@ -173,6 +205,7 @@ class Observer:
         self.evicted = store.expired.copy()
         self.written = store.written
         if packet is None:
+            self._editor("clear", "invalid_panel")
             self.failed += 1
             self.last_failure = dict(at=sample["at"], reason="recognition_failed")
             return
@@ -218,6 +251,7 @@ class Observer:
         sampler = self.sampler
         if not eligible or not exchange:
             if self.active:
+                self._editor("invalidate", "away" if not eligible else "hidden")
                 sampler.poll(t, eligible, None, None)
                 sampler.next_at = 0
                 self.until = 0
@@ -267,6 +301,7 @@ class Observer:
         )
         if sampler.gap:
             reason = sampler.latest_reason
+            self._editor("invalidate", reason)
             self.consecutive += 1
             self.drops += int(reason == "queue_full")
             self.refused += int(reason != "queue_full")

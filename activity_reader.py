@@ -23,6 +23,9 @@ TITLES = {
     "purchase": (556, 144, 144, 24),
     "exchange": (503, 118, 246, 26),
 }
+# Rounding the centered UI can move it by one reference pixel. These
+# adjacent alignments describe one physical title, unlike a second panel.
+EXCHANGE_CENTER = (333, 334)
 # Independent from inventory and exchange calibration. Widths include the comma.
 WIDTHS = (
     (8, 10),
@@ -68,12 +71,20 @@ def heading(gray):
     for name, (x, y, w, h) in TITLES.items():
         x -= HEADINGS[0]
         y -= HEADINGS[1]
-        for offset in [0, 334] if name == "exchange" and gray.shape[1] == 864 else [0]:
+        centered = name == "exchange" and gray.shape[1] == 864
+        aligned = []
+        for offset in (0, *EXCHANGE_CENTER) if centered else (0,):
             patch = gray[y : y + h, x + offset : x + offset + w]
             small = cv2.resize(
                 patch, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA
             )
-            scores.append((match(small, refs[name]), name))
+            score = match(small, refs[name])
+            if offset:
+                aligned.append(score)
+            else:
+                scores.append((score, name))
+        if aligned:
+            scores.append((max(aligned), name))
     (score, name), (runner, _) = sorted(scores, reverse=True)[:2]
     if score >= 0.83 and score - runner >= 0.14:
         if name == "vendor" and gray.shape[0] == 240:
