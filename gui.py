@@ -336,6 +336,7 @@ class ArbitrageOverlay(tk.Toplevel):
             return
         self.scan_process = None
         status = {0: "Capture ended. Check results.",
+                  protocol.EXIT_CANCELLED: "Scan cancelled. Saved captures kept for history.",
                   protocol.Offline.exit_code: protocol.OFFLINE,
                   protocol.Pending.exit_code: protocol.PENDING,
                   protocol.EXIT_PREFLIGHT: "Check share and staged code. Run ascan --check."}

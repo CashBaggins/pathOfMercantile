@@ -374,8 +374,6 @@ def bind(profile, shared, session, scan, request):
     if request.get("policy") != POLICY:
         raise ValueError("Restart the desktop desk to use portfolio sizing")
     config = effective(request, baseline)
-    if estimate(config["trade_sessions"]) >= protocol.CAPTURE_TIMEOUT:
-        raise ValueError("Exceeds OCR window. Split the search.")
     previous = request["previous"]
     state = protocol.read(shared / "run_state.json", {})
     processed = protocol.read(profile / "live" / "last_processed.json", {})

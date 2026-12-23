@@ -226,7 +226,7 @@ class ScanTest(unittest.TestCase):
     def test_preflight_fails_before_capture_or_counter_change(self):
         now = time.time()
         for changes in [dict(at=now-11), dict(at=now+5), dict(ready=False),
-                        dict(version=7), dict(league="other"), dict(service=""), None]:
+                        dict(version=7), dict(version=8), dict(league="other"), dict(service=""), None]:
             if changes:
                 self.online(**changes)
             else:
@@ -275,6 +275,47 @@ class ScanTest(unittest.TestCase):
                 self.queue.poll()
         self.assertEqual(arb.get_latest_complete_scan(), 1)
         self.assertEqual((self.failed/"scan_000001_001.png.part").read_bytes(), b"partial")
+
+    def test_live_scanner_and_ocr_backlog_have_no_total_deadline(self):
+        # The first image can finish long before the final image arrives.
+        with self.capture():
+            state = protocol.read(self.state)
+            self.image(0)
+            self.queue.poll()
+            self.image(1)
+            with patch("time.time", return_value=state["started"] + 1800):
+                self.online()
+                stop = Mock()
+                stop.wait.side_effect = [False, True]
+                protocol._keep_alive(self.root, state["capture_id"], stop)
+                arb.poll_scan()
+                self.queue.poll()
+                self.assertFalse(self.signal.exists())
+                self.assertFalse(self.alert.exists())
+                self.assertEqual(protocol.read(self.state), state)
+        with patch("time.time", return_value=state["started"] + 3600):
+            self.online()
+            arb.poll_scan()
+            self.assertFalse(self.alert.exists())
+            self.queue.poll()
+            self.assertEqual(protocol.read(self.signal)["status"], "complete")
+            self.assertEqual(self.reader.read.call_count, 2)
+
+    def test_unrelated_or_stale_heartbeat_cannot_keep_dead_scanner_alive(self):
+        with self.capture():
+            state = protocol.read(self.state)
+            pulse = self.root / "capture_status.json"
+            now = state["started"] + 600
+            with patch("time.time", return_value=now):
+                self.online()
+                for identity, stamp in (("other", now), (state["capture_id"], now + 600),
+                                        (state["capture_id"], now - protocol.ORPHAN_GRACE)):
+                    protocol.write(pulse, dict(capture_id=identity, at=stamp))
+                    self.assertTrue(protocol.orphaned(self.root, state))
+                arb.poll_scan()
+                self.assertIn("stopped reporting", protocol.read(self.alert)["problem"])
+                self.queue.poll()
+                self.assertEqual(protocol.read(self.signal)["status"], "incomplete")
 
     def test_restart_and_duplicate_delivery(self):
         with self.capture():

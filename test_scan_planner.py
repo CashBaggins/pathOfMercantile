@@ -340,14 +340,14 @@ class ManualScanTests(unittest.TestCase):
             raise scan_pause.FocusLost()  # lost focus before final Escape
 
         with protocol.capture(self.root,0,SESSION,config,"L"):
-            with patch.object(scan_pause,"wait_for_request",return_value=time.time()+60) as resume:
+            with patch.object(scan_pause,"wait_for_request") as resume:
                 scan_pause.run(self.root,self.root,SESSION,0,config,request,cycle,nav)
                 resume.assert_called_once()
-                self.assertEqual(resume.call_args.args[3],4)
+                self.assertEqual(resume.call_args.args[2],4)
         self.assertEqual(seen,pairs)
         self.assertEqual(protocol.read(self.root/"run_state.json")["phase"],"finished")
 
-    def test_resume_expires_and_ignores_unrelated_trigger(self):
+    def test_resume_ignores_unrelated_trigger_and_rechecks_identity(self):
         request = self.desk.start()
         config = planner.bind(self.root,self.root,SESSION,0,request)
         with protocol.capture(self.root,0,SESSION,config,"L"):
@@ -358,9 +358,6 @@ class ManualScanTests(unittest.TestCase):
             scan_pause.request_resume(marker,"stale")
             self.assertFalse(marker.with_suffix(".accept").exists())
             marker.unlink()
-            with self.assertRaisesRegex(ValueError,"No time"):
-                scan_pause.wait_for_request(self.root,self.root,dict(state,started=0),0,
-                                            config["trade_sessions"],Mock())
             with self.assertRaisesRegex(ValueError,"Capture mismatch"):
                 scan_pause.revalidate(self.root,self.root,state,config,request,1)
             with self.assertRaisesRegex(ValueError,"changed"):
@@ -398,9 +395,46 @@ class ManualScanTests(unittest.TestCase):
                 self.assertIsNone(self.desk.start())
                 scan_pause.request_resume(*self.desk.pause)
             with patch.object(scan_pause.time,"sleep",side_effect=press) as waited:
-                scan_pause.wait_for_request(self.root,self.root,state,0,config["trade_sessions"],nav)
+                scan_pause.wait_for_request(self.root,dict(state,started=0),0,nav)
                 waited.assert_called_once()
         self.assertFalse(marker.exists())
+
+    def test_cancel_indefinite_pause_without_focus_keeps_evidence(self):
+        request = self.desk.start()
+        config = planner.bind(self.root,self.root,SESSION,0,request)
+        nav = Mock()
+        nav.game_is_focused.return_value = False
+        def cancel(_):
+            self.desk.poll(self.root,self.root,{},None,None,True)
+            self.assertIn("cancel_capture", [key for _, key in scan_desk.render(self.desk)[1]])
+            self.desk.action("cancel_capture")
+        with self.assertRaises(SystemExit) as exc:
+            with protocol.capture(self.root,0,SESSION,config,"L"):
+                state = protocol.read(self.root/"run_state.json")
+                with patch.object(scan_pause.time, "sleep", side_effect=cancel):
+                    scan_pause.wait_for_request(self.root,state,0,nav)
+        self.assertEqual(exc.exception.code,protocol.EXIT_CANCELLED)
+        self.assertEqual(protocol.read(self.root/"run_state.json")["phase"],"aborted")
+        self.queue.poll()
+        self.assertEqual(protocol.read(self.root/"ocr_complete.json")["status"],"incomplete")
+        self.assertFalse(scan_pause.marker(self.root,SESSION,0).exists())
+
+    def test_large_themed_search_can_be_edited_staged_and_bound(self):
+        import search_editor
+        themed = {c for c in self.desk.supported if c.startswith(("Omen of ", "Perfect "))}
+        chosen = planner.markets(planner.CROSSES) | {(E, c) for c in themed}
+        editor = Mock(desk=self.desk, chosen=chosen, pins=set(), excluded=set(), blocked=set())
+        search_editor.Editor.redraw(editor)
+        editor.apply.config.assert_called_with(state="normal")
+        self.desk.use_search(market_search.document("Core and crafting", chosen))
+        self.poll()
+        self.assertFalse(self.desk.block)
+        self.assertFalse((self.root/"run_state.json").exists())
+        request = self.desk.start()
+        config = planner.bind(self.root,self.root,SESSION,0,request)
+        self.assertGreater(planner.estimate(config["trade_sessions"]), 180)
+        self.assertEqual(set(map(tuple,request["pairs"])), chosen | {(D,c) for c in themed})
+        self.assertEqual(protocol.read(self.config), BASE)
 
     def test_discovery_history_reopens_as_draft_without_ownership(self):
         item = next(k for k in planner.supported() if k not in planner.SHORT)

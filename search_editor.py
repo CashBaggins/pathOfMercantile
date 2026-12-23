@@ -445,8 +445,6 @@ class Editor(tk.Frame):
                 raise ValueError(
                     missing[0] + (f"  ·  {len(missing)-1} more" if len(missing) > 1 else "")
                 )
-            if duration >= protocol.CAPTURE_TIMEOUT:
-                raise ValueError("Exceeds OCR window · Split the search before scanning.")
             if len({c for p in self.items for c in p}) > 6:
                 self.note.config(
                     text="All 3–4 leg cycles checked · Longer cycles have partial coverage", fg=MUTED

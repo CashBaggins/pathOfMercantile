@@ -1,15 +1,19 @@
 """File contract shared by desktop capture, analysis and laptop OCR. Standard library only."""
 import json
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
-PROTOCOL = 8
+PROTOCOL = 9
 EXIT_PREFLIGHT = 22
+EXIT_CANCELLED = 23
 PULSE_TTL = 10
 QUOTE_TTL = 120
-CAPTURE_TIMEOUT = 180
+CAPTURE_PULSE_INTERVAL = 5
+ORPHAN_GRACE = 180  # Silence from the capture process, never total scan time.
 OFFLINE = "Start laptop OCR, check both clocks and retry."
 PENDING = "Previous scan pending. Check laptop OCR."
 
@@ -87,6 +91,31 @@ def ready(shared, league):
     return service
 
 
+def orphaned(shared, state):
+    """A finished desktop may still have a long, healthy OCR backlog."""
+    if state.get("phase") in ("finished", "aborted"):
+        return False
+    last = state["started"]
+    now = time.time()
+    if state.get("capture_id"):
+        pulse = read(shared / "capture_status.json", {})
+        stamp = pulse.get("at")
+        if (pulse.get("capture_id") == state["capture_id"]
+                and type(stamp) in (float, int) and last <= stamp <= now + PULSE_TTL):
+            last = stamp
+    return now - last >= ORPHAN_GRACE
+
+
+def _keep_alive(shared, capture_id, stop):
+    # Resume checks run_state for exact equality. A separate pulse can never
+    # overwrite the terminal phase or change the original capture timestamp.
+    while not stop.wait(CAPTURE_PULSE_INTERVAL):
+        try:
+            write(shared / "capture_status.json", dict(capture_id=capture_id, at=time.time()))
+        except OSError as exc:
+            print(f"[CAPTURE] Could not refresh scanner heartbeat. Retrying. {exc}", flush=True)
+
+
 @contextmanager
 def capture(shared, scan_id, session, config, league):
     """Publish intent before any game input, including a scan with zero frames."""
@@ -96,9 +125,12 @@ def capture(shared, scan_id, session, config, league):
         raise Pending(PENDING)
     state = dict(last_scan_id=scan_id, session=session, league=league, service=service,
                  started=time.time(), pairs=pairs(config), trade_limits=config.get("trade_limits"),
-                 phase="capturing")
+                 phase="capturing", capture_id=uuid4().hex)
+    stop = threading.Event()
+    worker = threading.Thread(target=_keep_alive, args=(shared, state["capture_id"], stop), daemon=True)
     write(path, state)
     try:
+        worker.start()
         yield
     except BaseException:
         state["phase"] = "aborted"
@@ -106,6 +138,9 @@ def capture(shared, scan_id, session, config, league):
     else:
         state["phase"] = "finished"
     finally:
+        stop.set()
+        if worker.is_alive():
+            worker.join(timeout=1)
         if read(path).get("last_scan_id") == scan_id:
             write(path, state)
 

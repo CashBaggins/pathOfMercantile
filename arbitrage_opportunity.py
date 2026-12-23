@@ -1130,8 +1130,8 @@ def poll_scan():
                 try:
                     if protocol.service_id(SHARED, state["league"]) != state["service"]:
                         raise ValueError("OCR restarted. Wait for recovery and rescan.")
-                    if time.time() - state["started"] > protocol.CAPTURE_TIMEOUT:
-                        raise ValueError("Scan timed out. Check laptop OCR and rescan.")
+                    if protocol.orphaned(SHARED, state):
+                        raise ValueError("Desktop scanner stopped reporting. Check capture and rescan.")
                 except ValueError as error:
                     reject_scan(current, error)
                     set_last_processed_scan(current)

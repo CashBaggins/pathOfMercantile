@@ -181,10 +181,9 @@ class Desk:
                     if capturing and self.active and planner.planned(state.get("session")):
                         path = scan_pause.marker(profile, state["session"], self.previous)
                         pause = protocol.read(path, {})
-                        if pause and pause["until"] > time.time():
+                        if pause:
                             self.pause = (path, pause["token"])
-                            self.progress = (f"Paused    ·    {pause['count']}/{size} saved    ·    "
-                                             f"{int(pause['until']-time.time())}s to resume")
+                            self.progress = f"Paused    ·    {pause['count']}/{size} saved"
                 elif last != self.previous:
                     self.progress = f"Scan {self.previous}    ·    Verifying captures and market depth"
                     if planner.planned(state.get("session")):
@@ -219,9 +218,6 @@ class Desk:
                                        source=None if selected else self.source,
                                        target=None if selected else self.target,
                                        draft=None if selected or self.target else self.draft)
-        groups = planner.effective(self.request, self.baseline)["trade_sessions"]
-        if planner.estimate(groups) >= protocol.CAPTURE_TIMEOUT:
-            self.block = "Split this search  ·  Exceeds OCR window"
 
     def use_search(self, doc):
         """Stage discovery. A draft never carries live eligibility, a quote or a trigger."""
@@ -240,6 +236,11 @@ class Desk:
 
     def action(self, target):
         if self.progress:
+            if self.pause and target == "cancel_capture":
+                try:
+                    scan_pause.request_resume(*self.pause, cancel=True)
+                except (OSError, ValueError):
+                    self.warn("Could not cancel. Check capture status.")
             return
         if isinstance(target, tuple) and target[0] == "page":
             if self.view == "model":
@@ -500,7 +501,8 @@ def render(desk, now=None):
         if desk.pause:
             text(26, 173, "Close the exchange. Return to the trader with PoE focused.", 17, TEXT)
             text(26, 220, "Ctrl + Shift + F8    Resume remaining markets", 18, GOLD, BOLD)
-            text(26, 323, "If time runs out the saved captures remain history only.", 16, MUTED)
+            text(26, 323, "Cancelling keeps the saved captures for history only.", 16, MUTED)
+            button(622, 307, 152, "Cancel scan", "cancel_capture")
             return image, hits
         computing = "sizing" in desk.progress or "Verifying" in desk.progress
         text(26, 173, "Checking whole quantities, exchange fees and remaining liquidity." if computing else

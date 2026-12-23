@@ -340,6 +340,9 @@ def process_screenshot_job(png_path, extractor, *, validate=None):
     return meta
 
 
+OCR_STALL_SECONDS = 180  # A single blocked poll or inference, independent of scan length.
+
+
 class Queue:
     """One synchronous consumer. Progress survives restarts in the original files."""
     def __init__(self, folder, extractor, service):
@@ -348,6 +351,7 @@ class Queue:
         self.signal = folder / "ocr_complete.json"
         self.league = protocol.read(folder / "league.json")["league"]
         self.started = time.time()
+        self.progress = time.monotonic()
 
     def poll(self):
         # List first, then read the counter. A just-published scan might already
@@ -371,8 +375,8 @@ class Queue:
                     if legacy else state["pairs"])
         lots = {f"{prefix}{i:03d}": pair for i, pair in enumerate(expected)}
         started = state.get("started", self.started)
-        closed = (state.get("phase") in ("aborted", "finished")
-                  or time.time() - started >= (25 if legacy else protocol.CAPTURE_TIMEOUT))
+        closed = (state.get("phase") in ("aborted", "finished") or
+                  (time.time() - started >= 25 if legacy else protocol.orphaned(self.folder, state)))
 
         def validate(meta):
             if (type(meta["scan_id"]) is not int or meta["scan_id"] != scan
@@ -388,11 +392,13 @@ class Queue:
         for image in sorted(self.pending.glob(prefix + "*.png")):
             if image.with_suffix(".json").exists() or closed:
                 process_screenshot_job(image, self.extractor, validate=validate)
+                self.progress = time.monotonic()
         if not closed:
             return
         for path in sorted(self.pending.glob(prefix + "*")):
             if path.suffix == ".json" and (self.completed / path.with_suffix(".png").name).exists():
                 process_screenshot_job(path.with_suffix(".png"), self.extractor, validate=validate)
+                self.progress = time.monotonic()
             else:
                 print(f"[INCOMPLETE] Preserving {path.name} in failed")
                 archive([path], self.failed)
@@ -412,13 +418,13 @@ def run_service(queue):
     # Keep reporting while loading the fallback model. A hung reader eventually
     # loses readiness even if the pulse thread itself is still scheduled.
     stop = threading.Event()
-    progress = time.monotonic()
+    queue.progress = time.monotonic()
     blocked = False
     publishing = threading.Lock()
 
     def publish():
         with publishing:
-            ready = not (blocked or stop.is_set()) and time.monotonic() - progress < protocol.CAPTURE_TIMEOUT
+            ready = not (blocked or stop.is_set()) and time.monotonic() - queue.progress < OCR_STALL_SECONDS
             try:
                 protocol.write(queue.folder / "ocr_status.json",
                                dict(version=protocol.PROTOCOL, league=queue.league, at=time.time(),
@@ -434,7 +440,7 @@ def run_service(queue):
     worker.start()
     try:
         publish()
-        print("--- SERVICE RUNNING (v8) | Ctrl+C to stop ---", flush=True)
+        print(f"--- SERVICE RUNNING (v{protocol.PROTOCOL}) | Ctrl+C to stop ---", flush=True)
         failures = 0
         while True:
             try:
@@ -450,7 +456,7 @@ def run_service(queue):
                     print(f"[RETRY] Check file access. Retrying automatically: {exc}", flush=True)
                 time.sleep(.15 if failures < 3 else 2)
                 continue
-            progress = time.monotonic()
+            queue.progress = time.monotonic()
             if failures:
                 failures = 0
                 blocked = False
@@ -469,7 +475,7 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("--digits-first", action="store_true", help="Try fixed-layout digits before DocStrange")
     args = cli.parse_args()
-    print("--- Starting OCR Watchdog Service v8 ---")
+    print(f"--- Starting OCR Watchdog Service v{protocol.PROTOCOL} ---")
     base = Path(__file__).resolve().parent
     config = base / "trade_config.json"
     if not (base / "league.json").is_file() or not config.is_file():

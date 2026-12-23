@@ -50,30 +50,28 @@ def marker(profile, session, scan):
     return planner.path(profile, session, scan).with_suffix(".pause.json")
 
 
-def request_resume(path, token):
+def request_resume(path, token, *, cancel=False):
     if protocol.read(path, {}).get("token") == token:
-        protocol.write(path.with_suffix(".accept"), {"token": token})
+        protocol.write(path.with_suffix(".accept"), dict(token=token, cancel=cancel))
 
 
-def wait_for_request(profile, shared, state, count, groups, nav):
+def wait_for_request(profile, state, count, nav):
     scan, session = state["last_scan_id"], state["session"]
     path = marker(profile, session, scan)
     accept = path.with_suffix(".accept")
     token = uuid.uuid4().hex
-    # Budget for re-opening the exchange as well as the remaining markets.
-    until = state["started"] + protocol.CAPTURE_TIMEOUT - planner.estimate(groups)
-    if until <= time.time():
-        raise ValueError("No time to resume. Captures retained for history.")
-    protocol.write(path, dict(token=token, count=count, until=until))
+    protocol.write(path, dict(token=token, count=count))
     try:
-        while time.time() < until:
+        while True:
             focused = nav.game_is_focused()  # also checks for an overlay shutdown
-            if protocol.read(accept, {}).get("token") == token:
+            decision = protocol.read(accept, {})
+            if decision.get("token") == token:
                 accept.unlink()
+                if decision.get("cancel"):
+                    raise SystemExit(protocol.EXIT_CANCELLED)
                 if focused:
-                    return until
+                    return
             time.sleep(0.15)
-        raise ValueError("Resume timed out. Captures retained for history.")
     finally:
         path.unlink(missing_ok=True)
         accept.unlink(missing_ok=True)
@@ -123,15 +121,13 @@ def run(profile, shared, session, scan, config, request, cycle, nav):
     checkpoint = []
     total = len(protocol.pairs(config))
     groups = config["trade_sessions"]
-    resume_by = None
+    resuming = False
     while True:
         try:
             with watching(nav):
-                if resume_by is not None:
+                if resuming:
                     time.sleep(1)  # Give the operator time to release the trigger chord.
                     revalidate(profile, shared, state, config, request, len(checkpoint))
-                    if time.time() >= resume_by:
-                        raise ValueError("Resume expired")
                     if nav._exchange_layout():
                         raise FocusLost("Close the exchange before resuming.")
                 nav.require_game_focus()
@@ -141,4 +137,5 @@ def run(profile, shared, session, scan, config, request, cycle, nav):
             if len(checkpoint) == total:
                 return  # Only the optional closing Escape was interrupted.
             groups = remaining(config["trade_sessions"], len(checkpoint))
-            resume_by = wait_for_request(profile, shared, state, len(checkpoint), groups, nav)
+            wait_for_request(profile, state, len(checkpoint), nav)
+            resuming = True

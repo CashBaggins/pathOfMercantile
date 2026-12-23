@@ -165,7 +165,7 @@ class DeskIntegration(unittest.TestCase):
         self.assertIn("no longer funded", quotes.verify_model(d.model, fresh, self.ctx))
         self.assertIn("fresh", quotes.verify_model(d.model, self.r, self.ctx))
 
-    def test_pages_and_read_only_interrupted_view(self):
+    def test_pages_and_cancel_only_interrupted_view(self):
         d = self.d
         for name in ("main", "depth", "ideas", "journal", "sizes", "model"):
             d.view = name
@@ -177,9 +177,11 @@ class DeskIntegration(unittest.TestCase):
                     self.assertTrue(x1 < l or y1 < t or x > r or y > b, (target, other))
         d.pause = True
         d.progress = "Paused"
-        self.assertEqual(scan_desk.render(d, T)[1], [])
+        self.assertEqual([target for _, target in scan_desk.render(d, T)[1]], ["cancel_capture"])
         self.assertIsNone(d.start())
         d.pause = False
+        d.progress = "Capturing"
+        self.assertEqual(scan_desk.render(d, T)[1], [])
         d.progress = ""
         d.view = "depth"
         d.evidence = {}
