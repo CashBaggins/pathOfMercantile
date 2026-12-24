@@ -1104,6 +1104,22 @@ def retry_balance(state, current):
     run_analysis(current, balance_retry=attempt, scan_timestamp=record.get("scan_timestamp") or record["timestamp"])
 
 
+def _check_capture(state):
+    """A busy share proves neither a valid heartbeat nor an abandoned scan."""
+    for delay in (.05, .1, None):
+        try:
+            if protocol.orphaned(SHARED, state):
+                raise ValueError("Desktop scanner stopped reporting. Check capture and rescan.")
+            return
+        except PermissionError as error:
+            if delay is None:
+                # No result yet. Leave the cursor alone and poll all state again.
+                print(f"[WATCHER] Scan {state['last_scan_id']} heartbeat unavailable "
+                      f"({error}). Will check again next poll.")
+                return
+            time.sleep(delay)
+
+
 def poll_scan():
     """Retire orphaned live requests once, even if the laptop never comes back."""
     previous = get_last_processed_scan()
@@ -1130,8 +1146,7 @@ def poll_scan():
                 try:
                     if protocol.service_id(SHARED, state["league"]) != state["service"]:
                         raise ValueError("OCR restarted. Wait for recovery and rescan.")
-                    if protocol.orphaned(SHARED, state):
-                        raise ValueError("Desktop scanner stopped reporting. Check capture and rescan.")
+                    _check_capture(state)
                 except ValueError as error:
                     reject_scan(current, error)
                     set_last_processed_scan(current)

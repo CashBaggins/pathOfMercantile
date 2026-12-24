@@ -318,6 +318,23 @@ class ScanTest(unittest.TestCase):
             self.assertEqual(protocol.read(self.signal)["status"], "complete")
             self.assertEqual(self.reader.read.call_count, 2)
 
+    def test_busy_capture_heartbeat_does_not_retire_or_publish(self):
+        with self.capture(), patch.object(arb, "set_last_processed_scan") as advance, \
+                patch.object(arb, "run_analysis") as analyze, patch("time.sleep") as delay:
+            with patch.object(protocol, "orphaned", side_effect=[PermissionError(), False]):
+                arb.poll_scan()
+                delay.assert_called_once_with(.05)
+            with patch.object(protocol, "orphaned", side_effect=PermissionError()) as busy:
+                arb.poll_scan()
+                self.assertEqual(busy.call_count, 3)
+            advance.assert_not_called()
+            analyze.assert_not_called()
+            self.assertFalse(self.alert.exists())
+            with patch.object(protocol, "orphaned", return_value=True):
+                arb.poll_scan()
+            advance.assert_called_once()
+            self.assertIn("stopped reporting", protocol.read(self.alert)["problem"])
+
     def test_unrelated_or_stale_heartbeat_cannot_keep_dead_scanner_alive(self):
         with self.capture():
             state = protocol.read(self.state)
