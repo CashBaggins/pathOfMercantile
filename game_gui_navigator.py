@@ -7,6 +7,7 @@ from PIL import Image, ImageStat
 from typing import NamedTuple
 import json
 import os
+from pathlib import Path
 import time
 from ascan_settings import get_settings
 from datetime import datetime, timezone
@@ -115,25 +116,29 @@ def _require_uncovered(point):
         raise FocusLost("The game no longer owns the selector target.")
 
 
-def _target_guard(point, verify=None, *, steady=None):
-    """Only a normal, template-backed selector click may restore foreground focus."""
+def _target_guard(point, verify=None, *, steady=None, stage="selector"):
+    """An interrupted movement requires independent identification at its end."""
     try:
         require_game_focus()
     except FocusLost:
         if not _owns_target(point):
-            raise
+            raise FocusLost(f"{stage}: focus lost and target not owned at {point}.")
         if focus_lost is not None:
-            focus_lost.set()  # Even a flicker shorter than the background poll.
-        if verify is not None and (not verify() or not _owns_target(point)):
-            raise FocusLost("Selector changed. Check the exchange before resuming.")
-    else:
-        check = steady or verify
-        if check is not None and not check():
-            raise FocusLost("Selector changed. Check the exchange before resuming.")
-        if steady is not None:
-            require_game_focus()  # A loss during the comparison invalidates it.
+            focus_lost.set()
         if verify is not None:
-            _require_uncovered(point)
+            print(f"  [GUARD] {stage} at {point}: interruption, verifying independently.")
+            if not verify():
+                raise FocusLost(f"{stage}: independent verification failed after interruption.")
+            if not _owns_target(point):
+                raise FocusLost(f"{stage}: ownership changed during verification.")
+    else:
+        if verify is None:
+            return
+        _require_uncovered(point)
+        if not (steady or verify)():
+            raise FocusLost(f"{stage}: target unreadable during uninterrupted movement.")
+        require_game_focus()  # Also check for a loss during the comparison.
+        _require_uncovered(point)
 
 
 def _move_to_selector(point):
@@ -157,9 +162,106 @@ def _slot_region(side):
 
 
 def _banner_matches(template, location, confidence):
-    # Check the actual click target, not an unrelated banner on the other side.
-    frame = pyautogui.screenshot()
-    return frame.size == (2560, 1440) and bool(_match(template, frame, location, confidence))
+    """Strict reacquisition only. Never borrow continuity across a focus break."""
+    frame = _screen()
+    if frame is None or not _match(template, frame, location, confidence):
+        print(f"  [GUARD] Interrupted opening at {location}: "
+              f"{'no screen' if frame is None else 'heading did not match'}.")
+        return False
+    side = labels.HAVE if template == config["navigation"][labels.HAVE]["template"] else labels.WANT
+    return _slot_evidence(frame, side, location, confidence) == "heading"
+
+
+def _anchor(frame, key, region, confidence=.8):
+    # Matching the local crop avoids converting the entire screen for each check.
+    x, y, w, h = region
+    crop = frame.crop((x, y, x+w, y+h))
+    found = _match(config["navigation"][key]["template"], crop, (0, 0, w, h), confidence)
+    return (x+int(found.left), y+int(found.top)) if found else None
+
+
+def _slot_evidence(frame, side, location, confidence):
+    """A verified click zone survives a shaded heading only on a corroborated layout."""
+    have = config["navigation"][labels.HAVE]
+    x, y = have["with_inventory"]
+    if _anchor(frame, labels.HAVE, (x-12, y-12, 222, 64)):
+        raise FocusLost(f"{side}: inventory displaced the exchange.")
+    if _anchor(frame, "picker_all", config["navigation"]["picker_all"]["region"]):
+        raise FocusLost(f"{side}: picker already open. Check the exchange.")
+    region = _slot_region(side)
+    target = _anchor(frame, side, region, confidence)
+    if target:
+        # A few pixels of template jitter stay inside the same slot. Do not retarget.
+        if max(abs(target[0]-location[0]), abs(target[1]-location[1])) > 2:
+            raise FocusLost(f"{side}: heading moved to {target}.")
+        return "heading"
+    other = labels.HAVE if side == labels.WANT else labels.WANT
+    if _anchor(frame, other, region):
+        raise FocusLost(f"{side}: opposite heading at the opening target.")
+    opposite = _anchor(frame, other, _slot_region(other))
+    ratio = _anchor(frame, "pre_screenshot_hover_target", (1160, 200, 250, 72))
+    if opposite and ratio:
+        ox, oy, _, _ = _slot_region(other)
+        if max(abs(opposite[0] - ox - 12), abs(opposite[1] - oy - 12),
+               abs(ratio[0] - 1181), abs(ratio[1] - 218)) > 2:
+            raise FocusLost(f"{side}: exchange anchors displaced, opposite={opposite}, ratio={ratio}.")
+        return "opposite heading and market ratio"
+    print(f"  [GUARD] {side}: heading missing, opposite={opposite}, ratio={ratio}.")
+    return None
+
+
+def _diagnose_opening(frame, side, point):
+    """At most six native header strips in the existing ignored desktop log directory."""
+    profile = get_settings().profile
+    if not isinstance(profile, Path) or frame is None or not game_is_focused():
+        return
+    x, y, width, height = _slot_region(side)
+    if not all(_owns_target(p) for p in (point, (x, y), (x+width-1, y+height-1), (x+width//2, y+height//2))):
+        return
+    try:
+        folder = profile / "live" / "navigation"
+        folder.mkdir(parents=True, exist_ok=True)
+        paths = [folder / f"opening-{i}.png" for i in range(6)]
+        dest = min(paths, key=lambda p: p.stat().st_mtime_ns if p.exists() else -1)
+        frame.crop((x,y,x+width,y+height)).save(dest)
+        print(f"  [GUARD] {side} at {point}: native header {dest.name} {datetime.now(timezone.utc).isoformat()}")
+    except OSError as exc:
+        print(f"  [GUARD] Could not save opening diagnostic: {exc}")
+
+
+def _opening_continues(side, location, point, confidence):
+    # Re-read at most once on missing evidence, before any mouse-down.
+    for attempt in (1, 2):
+        if attempt == 2:
+            time.sleep(.2)
+        require_game_focus()
+        _require_uncovered(point)
+        _check_pointer(point)
+        frame = _screen()
+        if frame is not None:
+            try:
+                basis = _slot_evidence(frame, side, location, confidence)
+            except FocusLost:
+                _diagnose_opening(frame, side, point)
+                raise
+            if basis:
+                if attempt > 1 or basis != "heading":
+                    print(f"  [GUARD] {side} at {point}: steady, read {attempt}, {basis}.")
+                return True
+    _diagnose_opening(frame, side, point)
+    raise FocusLost(f"{side}: centered slot unconfirmed after two reads at {point}.")
+
+
+def _click_once(*, hold=None):
+    # retry_action may retry a lookup, never an uncertain down/up or its delay.
+    try:
+        if hold is None:
+            buttons.click()
+        else:
+            with buttons.held():
+                human_like_delay(*hold)
+    except Exception as exc:
+        raise FocusLost(f"Click outcome uncertain ({type(exc).__name__}). Check the game before resuming.") from exc
 
 
 def _find_and_click(config_key, action='click', search_region=None, confidence=0.8):
@@ -216,19 +318,23 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
             require_game_focus()
             pyautogui.moveRel(-random_x_movement_return, -random_y_movement_return, duration=get_mouse_speed(), tween=focused_tween)
             require_game_focus()
-            _check_pointer((target_x + random_x_movement - random_x_movement_return,
-                            target_y + random_y_movement - random_y_movement_return))
-            buttons.click()
+            final = (target_x + random_x_movement - random_x_movement_return,
+                     target_y + random_y_movement - random_y_movement_return)
+            _check_pointer(final)
+            _require_uncovered(final)
+            _click_once()
             print("  [INFO] Clicked trader NPC.")
         else:
             if selector:
-                _target_guard((target_x, target_y),
-                              lambda: _banner_matches(template_path, location, confidence))
+                point = (target_x, target_y)
+                _target_guard(point, lambda: _banner_matches(template_path, location, confidence),
+                              steady=lambda: _opening_continues(config_key, location, point, confidence),
+                              stage=f"open {config_key}")
             else:
                 require_game_focus()
+                _require_uncovered((target_x, target_y))
             _check_pointer((target_x, target_y))
-            with buttons.held():
-                human_like_delay(0.027, 0.035)
+            _click_once(hold=(0.027, 0.035))
         # -----------------------------------------------------------------
 
     elif action == 'hover':
@@ -240,6 +346,8 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
         print(f"  [ACTION] Hovering '{config_key}' in zone at ({target_x}, {target_y})")
         require_game_focus()
         pyautogui.moveTo(target_x, target_y, duration=get_mouse_speed(), tween=focused_tween)
+        _check_pointer((target_x, target_y))
+        _require_uncovered((target_x, target_y))
 
     return location
 
@@ -368,22 +476,39 @@ def _continuation(picker, *, search=False, tab=False):
         raise FocusLost("Exchange picker switched sides.")
     if not tab and _all_state(frame, inactive_only=True) is False:
         raise FocusLost("All is no longer selected.")
-    if search and _search_point(frame) != picker.search_point:
-        raise FocusLost("Currency search field moved or disappeared.")
+    if search:
+        target = _search_point(frame)
+        if not target:
+            return None
+        if target != picker.search_point:
+            raise FocusLost("Currency search field moved.")
     if tab:
         control = config["navigation"]["picker_all"]
         if not _match(control["template"], frame, control["region"], 0.8):
-            raise FocusLost("Cannot locate the All tab for the switch.")
+            return None
     return picker._replace(frame=frame)
 
 
 def _picker_click(point, picker):
     _move_to_selector(point)
     search = point == picker.search_point
+
+    def steady():
+        for attempt in range(2):
+            if attempt:
+                time.sleep(.2)
+            require_game_focus()
+            _check_pointer(point)
+            _require_uncovered(point)
+            if _continuation(picker, search=search, tab=not search):
+                return True
+        return False
+
     _target_guard(point, lambda: _same_picker(picker),
-                  steady=lambda: _continuation(picker, search=search, tab=not search))
+                  steady=steady,
+                  stage="search field" if search else "All tab")
     _check_pointer(point)
-    buttons.click()
+    _click_once()
 
 
 def _open_all_currencies(side):
@@ -507,10 +632,10 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
 
         _move_to_selector(point)
         _check_pointer(point)
-        _target_guard(point, lambda: same_result(interrupted=True), steady=same_result)
+        _target_guard(point, lambda: same_result(interrupted=True), steady=same_result,
+                      stage=f"result {side} {currency_name}")
         _check_pointer(point)
-        with buttons.held():
-            human_like_delay(0.05, 0.12)
+        _click_once(hold=(0.05, 0.12))
         human_like_delay(0.086, 0.122)
         return True
 
