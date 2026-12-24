@@ -1,0 +1,159 @@
+"""Side channel for guarded inventory samples. Never produces a Reading or a balance."""
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from hashlib import blake2b
+import json
+import math
+from pathlib import Path
+import time
+
+import currency_tab as ct
+from currency_status import _valid_cells
+
+
+@lru_cache(maxsize=1)
+def _shared():
+    return json.loads(Path(__file__).with_name("currency_catalog_exceptions.json")
+                      .read_text(encoding="utf8"))["shared_art"]
+
+
+class Reader(ct.Reader):
+    """Tap the existing row-major scan. Keep only the original slot decisions."""
+
+    observation = None
+    _collect = None
+
+    def _scan(self, pack, tab=None, **kwargs):
+        self.observation = None
+        at = kwargs.get("at")
+        self._collect = [] if at else None
+        start = time.monotonic()
+        try:
+            result = super()._scan(pack, tab, **kwargs)
+            if result is not None and self._collect is not None:
+                self.observation = (at, start, self._collect)
+            return result
+        finally:
+            self._collect = None
+
+    def read_slot(self, tile, position, fixed, *, bag):
+        result = super().read_slot(tile, position, fixed, bag=bag)
+        if bag and self._collect is not None:
+            self._collect.append((position, result))
+        return result
+
+    def _empty(self, position):
+        # A count of zero may also be an interior square of large equipment.
+        entry = self._vacant[position, None, True]
+        if not hasattr(self, "_proofs"):
+            self._proofs = {}
+        previous, code = self._proofs.get(position, (None, None))
+        if entry is not previous:
+            digest = blake2b(entry[0], digest_size=16).hexdigest()
+            code = "." if digest in ct.VACANCIES["bag"] else "g" if digest in ct.VACANCIES["gear"] else "?"
+            self._proofs[position] = entry, code
+        return code
+
+
+class ScreenSource(ct.ScreenSource):
+    """Standalone equivalent when the paired-wallet worker is disabled."""
+
+    def __init__(self, evidence=None):
+        import mss
+        self.evidence = evidence
+        self.reader = Reader()
+        self.screen = mss.mss()
+        self.status = "Watching"
+        self.bag = None
+
+
+def _coverage(reader, rows, survivors):
+    mask, items, reasons, art = [], [], [], []
+    if len(rows) != len(ct.BAG):
+        raise ValueError("incomplete grid")
+    for i, (position, (name, count, issue, score)) in enumerate(rows):
+        if position != ct.BAG[i]:
+            raise ValueError("out of order grid")
+        positive = name and count and not issue and name in ct.stack_marks.LIMITS
+        if survivors is not None and (i, name, count) not in survivors:
+            # The standard filter only tells us which positives survived.
+            # Never expose a vetoed identity, count or vacancy.
+            code = "c" if positive else "~"
+        elif name in _shared():
+            code = "s"
+        elif issue in ("obscured", "unverified vacancy", "icon"):
+            code = {"obscured": "o", "unverified vacancy": "u", "icon": "i"}[issue]
+        elif count == 0 and not name and not issue:
+            code = reader._empty(position)
+        elif (name in ct.stack_marks.LIMITS and score is not None and math.isfinite(score)
+              and 0 <= score <= 1.00001):
+            if positive and int(count) == count and 0 < count <= ct.stack_marks.LIMITS[name]:
+                code = "+"
+            else:
+                code = "h" if issue == "highlighted" else "q"
+                reasons.append([i, issue or "invalid count"])
+            items.append([i, name, int(count) if code == "+" else None, round(float(score), 7)])
+        else:
+            code = "?"
+        # Only the high-peak path computed an icon key for THIS cell.
+        # Preserve opaque visual changes even if two consecutive unknowns
+        # have the same reason. No new hashing or matching from this key.
+        if (survivors is None and code in "iqhs?" and score is not None
+                and position in reader._matches):
+            art.append([i, reader._matches[position][0].hex()])
+        mask.append(code)
+    return dict(mask="".join(mask), items=items, reasons=reasons, art=art)
+
+
+def sample(source, reading, interruption, pending):
+    """Consume exactly once, after wallet publication and all original guards."""
+    reader = source.reader
+    observation, reader.observation = reader.observation, None
+    status = source.status
+    if (interruption and interruption != "feed unavailable") or not observation:
+        reason = interruption or status
+        if not interruption and status in ("Bag", "Bag unclear", "Check tab", "Reading"):
+            reason = "grid unconfirmed"
+        return {"gap": reason}
+    at, mono, rows = observation
+    if datetime.fromisoformat(at).utcoffset() != timedelta(0):
+        raise ValueError("require capture UTC")
+    paired = reading is not None
+    filtered = status == "Move cursor"
+    if (paired and status != "Reading") or (not paired and status not in
+                                            ("Bag", "Bag unclear", "Check tab", "Move cursor")):
+        return {"gap": "inconsistent guards"}
+    survivors = None
+    if filtered:
+        survivors = set()
+        frame = source.cells
+        if (frame and _valid_cells(frame) and frame["cursor_filtered"] and frame["utc"] == at):
+            survivors = {((c["row"]-1)*12+c["column"]-1, c["item"], c["quantity"])
+                         for c in frame["items"]}
+    result = _coverage(reader, rows, survivors)
+    if interruption:
+        result["warning"] = interruption
+    result.update(utc=at, mono=mono, guard=status, cursor=filtered,
+                  panel=reading.panel if paired else "other_stash" if status == "Check tab" else "bag",
+                  held=bool(paired and (pending or reading.warnings or reading.unknown)))
+    return result
+
+
+class Publisher:
+    def __init__(self, league, *, buffer=None):
+        from inventory_feed import Writer
+        self.writer = Writer(league, buffer=buffer)
+        self.gap = None
+
+    def poll(self, source, reading, interruption, pending):
+        try:
+            row = sample(source, reading, interruption, pending)
+        except Exception:
+            row = {"gap": "observer error"}
+        gap = row.get("gap")
+        if gap:
+            if gap == self.gap:
+                return
+            row.update(mono=time.monotonic(), utc=datetime.now(timezone.utc).isoformat())
+        self.writer.append(row)
+        self.gap = gap

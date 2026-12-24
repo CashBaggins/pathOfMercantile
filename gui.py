@@ -811,7 +811,7 @@ class WealthTrackerWindow(tk.Toplevel):
         except OSError as exc:
             print(f"Currency status display unavailable. {exc}", flush=True)
         try:
-            from currency_tab import BagTracker, BalanceSync, ScreenSource
+            from currency_tab import BagTracker, BalanceSync
             from capture_evidence import Evidence
             self.bag_tracker = BagTracker()
             self.sync = BalanceSync(PROFILE)
@@ -821,10 +821,21 @@ class WealthTrackerWindow(tk.Toplevel):
                 self.source = create_source(PROFILE, SETTINGS.session, self.sync, evidence)
             except Exception as exc:
                 print(f"Partial wallet unavailable ({type(exc).__name__}).", flush=True)
+                try:
+                    from inventory_evidence import ScreenSource
+                except ImportError:
+                    from currency_tab import ScreenSource
                 self.source = ScreenSource(evidence)
         except Exception as exc:
             print(f"Currency reader unavailable. F5 manual entry remains available. {exc}", flush=True)
             return
+        self.inventory_publisher = None
+        try:
+            from inventory_evidence import Publisher
+            if evidence.enabled:
+                self.inventory_publisher = Publisher(PROFILE.name)
+        except Exception as exc:
+            print(f"Inventory evidence unavailable ({type(exc).__name__}).", flush=True)
         print("Currency reader ready. Auto-save on after three matching views.", flush=True)
         self.poll_reader()
 
@@ -907,6 +918,11 @@ class WealthTrackerWindow(tk.Toplevel):
                         interruption or ("" if self.currency_feed else "feed unavailable"))
         except Exception as exc:
             print(f"Partial wallet diagnostics skipped ({type(exc).__name__})", flush=True)
+        try:
+            if publisher := getattr(self, "inventory_publisher", None):
+                publisher.poll(self.source, reading, interruption, self.sync.pending)
+        except Exception as exc:
+            print(f"Inventory evidence skipped ({type(exc).__name__})", flush=True)
         self.after(delay, self.poll_reader)
 
     def open_audit(self):
