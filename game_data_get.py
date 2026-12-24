@@ -93,9 +93,13 @@ if __name__ == '__main__':
     try:
         with open(CONFIG_FILE, 'r') as f:
             config = json.load(f)
-        if SETTINGS.profile and scan_planner.planned(SETTINGS.session):
+        if SETTINGS.profile:
             # Only the displayed, explicitly triggered plan may drive this child.
+            if not scan_planner.planned(SETTINGS.session) or not os.environ.get("POM_SCAN_REQUEST"):
+                raise ValueError("Choose a search in Arbitrage Alert and trigger it manually.")
             request = json.loads(os.environ["POM_SCAN_REQUEST"])
+            if not isinstance(request, dict) or request.get("policy") != scan_planner.POLICY:
+                raise ValueError("Invalid desktop request. Reopen the search in Arbitrage Alert.")
             config = scan_planner.effective(request, config)
         TRADE_SESSIONS = config['trade_sessions']
         CYCLE_WAIT_SECONDS = config['cycle_wait_seconds']
@@ -131,15 +135,11 @@ if __name__ == '__main__':
         print(f"\n{'='*60}\n--- STARTING CYCLE {cycle_num + 1}/{NUMBER_OF_CYCLES} | SCAN ID: {current_scan_id} ---\n{'='*60}")
         if SETTINGS.profile:
             try:
-                if scan_planner.planned(SETTINGS.session):
-                    config = scan_planner.bind(SETTINGS.profile, SHARED, SETTINGS.session,
-                                               current_scan_id, request)
+                config = scan_planner.bind(SETTINGS.profile, SHARED, SETTINGS.session,
+                                           current_scan_id, request)
                 with protocol.capture(SHARED, current_scan_id, SETTINGS.session, config, league):
-                    if scan_planner.planned(SETTINGS.session):
-                        scan_pause.run(SETTINGS.profile, SHARED, SETTINGS.session, current_scan_id,
-                                       config, request, capture_cycle, nav)
-                    else:
-                        capture_cycle(current_scan_id, config["trade_sessions"])
+                    scan_pause.run(SETTINGS.profile, SHARED, SETTINGS.session, current_scan_id,
+                                   config, request, capture_cycle, nav)
             except (protocol.Offline, protocol.Pending) as exc:
                 print(f"Scan stopped: {exc}")
                 sys.exit(exc.exit_code)

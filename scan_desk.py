@@ -10,6 +10,7 @@ import alert_panel
 import desk_journal
 import desk_observer
 import desk_orders
+import sequence_panel
 import desk_quotes
 import desk_pages
 import market_search
@@ -46,8 +47,11 @@ def saved_crosses(config):
 
 class Desk:
     def __init__(self):
-        self.crosses = set(planner.CROSSES)
+        # Only a deliberate fixed-basket selection populates crosses. A checklist
+        # on the laptop is a capture baseline, never a desktop discovery choice.
+        self.crosses = set()
         self.draft = None
+        self.sequence = None
         self.pause = None
         self.edit = None
         self.choice = None
@@ -149,12 +153,8 @@ class Desk:
         try:
             self.wallet = read_json(profile / "my_currency.json")
             config = read_json(shared / "trade_config.json")
-            saved_set = saved_crosses(config)
             if self.baseline and config != self.baseline:
-                self.edit = self.choice = None
-                if saved_set:
-                    self.crosses = saved_set
-                self.warn("Checklist changed. Check markets and limits.")
+                self.warn("Shared checklist changed · Selection kept")
             self.baseline = config
             state = protocol.read(shared / "run_state.json", {})
             done = protocol.read(shared / "ocr_complete.json", {})
@@ -217,14 +217,28 @@ class Desk:
         if self.progress or not self.baseline or self.edit is not None:
             return
         selected = self.ideas[self.choice] if self.choice is not None else None
+        if not (selected or self.target or self.draft or self.crosses):
+            return
         self.request = planner.prepare(self.baseline, self.previous, self.crosses, selected,
                                        source=None if selected else self.source,
                                        target=None if selected else self.target,
                                        draft=None if selected or self.target else self.draft)
 
+    def discovery_document(self):
+        """Keep a holding added from Sell holdings when reopening or extending discovery."""
+        doc = self.draft or market_search.document("Discovery", self.crosses)
+        if self.source and not self.target:
+            expanded = planner.prepare(self.baseline, self.previous, self.crosses,
+                                       source=self.source, draft=self.draft)
+            return market_search.document(**dict(doc, pairs=expanded["pairs"]))
+        return doc
+
     def use_search(self, doc):
         """Stage discovery. A draft never carries live eligibility, a quote or a trigger."""
         planner.draft_pairs(doc)
+        if self.sequence:
+            self.sequence.automatic = None
+        self.crosses.clear()
         self.draft = doc
         self.view,self.model="main",None
         self.edit = self.choice = self.source = self.target = self.picker = None
@@ -309,6 +323,9 @@ class Desk:
         elif isinstance(target, tuple) and target[0] == "asset":
             self.picker = target[1]
         elif isinstance(target, tuple) and target[0] == "convert":
+            if not target[1] and not (self.draft or self.crosses):
+                self.warn("Choose a discovery search first")
+                return
             if not target[1] and self.draft:
                 extras = planner.prepare(
                     self.baseline, self.previous, self.crosses, source=self.picker, draft=self.draft
@@ -363,6 +380,8 @@ class Desk:
             return None
         self.notice_until = 0
         self.active = self.request
+        if self.sequence:
+            self.sequence.triggered(self, self.request)
         self.progress = "Preparing capture"
         return self.active
 
@@ -438,7 +457,9 @@ def render(desk, now=None):
         for i, target in enumerate(planner.ANCHORS):
             button(26+100*i, 287, 90, planner.label(target),
                    ("convert", target) if ready and desk.picker != target else None)
-        button(342, 287, 210, "Include in discovery", ("convert", None) if ready else None)
+        discovery = bool(desk.draft or desk.crosses)
+        button(342, 287, 210, "Include in discovery" if discovery else "Choose a search first",
+               ("convert", None) if ready and discovery else None)
         button(667, 287, 104, "Cancel", "cancel")
         text(26, 344, "Stages the next manual scan. Check the quoted orders and place them yourself.", 15, MUTED)
         return image, hits
@@ -448,7 +469,8 @@ def render(desk, now=None):
             groups = planner.sessions(planner.markets(desk.edit))
             text(774, 27, market_label(groups), 18, TEAL, BOLD, right=True)
         for i, (name, n) in enumerate(planner.OPTIONS.items()):
-            button(26+i*130, 56, 119, f"{name}  ·  {len(planner.markets(planner.CROSSES[:n]))}",
+            caption = "Legacy A + V" if name == planner.LEGACY_BASKET else name
+            button(26+i*130, 56, 119, f"{caption}  ·  {len(planner.markets(planner.CROSSES[:n]))}",
                    name, name == scope(desk.edit))
         if desk.baseline and (saved_set := saved_crosses(desk.baseline)):
             button(655, 56, 119, f"Shared  ·  {len(planner.markets(saved_set))}", "shared")
@@ -484,7 +506,8 @@ def render(desk, now=None):
     plan = desk.active if desk.progress else desk.request
     title = ("Consolidation" if plan and plan.get("target") else
              "Focused recheck" if plan and plan["selected"] else
-             desk.draft["title"] if desk.draft else scope(desk.crosses)+" discovery")
+             sequence_panel.selected_title(desk.draft) if desk.draft else
+             scope(desk.crosses)+" discovery" if desk.crosses else "Discovery")
     draw.rectangle((0, 0, WIDTH, 72), fill=HEADER)
     text(26, 24, title, 22, GOLD, SERIF, limit=278)
     if plan:
@@ -493,7 +516,7 @@ def render(desk, now=None):
     action = "Recheck route" if plan and plan.get("selected") else "Scan sale" if desk.target else "Start discovery"
     status = desk.block or ("Input paused" if desk.pause else "Scanning" if desk.progress else
                            "Review only" if desk.review_only else
-                           "Ctrl+Shift+F8    " + action if plan else "No plan")
+                           "Ctrl+Shift+F8    " + action if plan else "No search staged")
     text(774, 25, status, 15, AMBER if desk.block or desk.pause else TEAL, BOLD, right=True, limit=286)
     scope_label = "Owned holdings   ·   Full session gold"
     if plan and plan.get("source"):
@@ -502,7 +525,13 @@ def render(desk, now=None):
     if desk.progress:
         text(26, 55, scope_label, 15, MUTED, limit=290)
     else:
-        button(26, 37, 119, "Suggestions", "signal_idea")
+        if desk.sequence:
+            title = (
+                sequence_panel.label(desk.sequence) if desk.ideas and desk.choice is not None else "Startup"
+            )
+            button(26, 37, 119, title, sequence_panel.action(desk.sequence, "open"))
+        else:
+            button(26, 37, 119, "Searches", "markets")
         button(152, 37, 104, "Sell holdings", "portfolio")
         button(263, 37, 162, "Order activity", ("page","journal"),desk.view in ("journal","posting","exits"))
     warning = time.monotonic() < desk.notice_until
@@ -638,18 +667,48 @@ def render(desk, now=None):
     elif plan:
         if record.get("problem") and "History only" not in desk.note:
             note = f"Scan {number} skipped    ·    {record['problem']}"
-        elif desk.draft or desk.ideas:
-            note = "Discovery    ·    Edit search to change markets or open a saved theme"
-        elif result:
+        elif result and not desk.ideas:
             note = f"Scan {number}    ·    " + ("Selected route no longer pays" if selected else
                     "No positive quote within available gold" if record.get("over_budget") else "No positive quote")
         else:
             note = desk.note or "Ready for your first discovery"
+        groups = planner.effective(plan, desk.baseline)["trade_sessions"]
+        if desk.sequence:
+            feed = desk.sequence
+            hint = feed.note
+            if (
+                not hint
+                and not record.get("problem")
+                and (not result or desk.ideas)
+                and "History only" not in desk.note
+            ):
+                hint = (f"{len(groups)-4} more groups in Edit search" if len(groups) > 4
+                        else "Edit search to change markets, pins or exclusions")
+                if feed.automatic and desk.draft == feed.automatic[1] and not desk.source:
+                    hint = "Startup selection   ·   " + hint
+            text(26, 91, hint or note, 15, AMBER if feed.note or record.get("problem") else MUTED, BOLD)
+            if sequence_panel.coverage(paint, plan["pairs"]):
+                sequence_panel.strip(paint, desk)
+                return image, hits
+            for x, s in ((26, "HAVE"), (223, "WALLET"), (253, "WANT"), (771, "MARKETS")):
+                text(x, 113, s, 12, MUTED, BOLD, right=x in (223, 771))
+            rule(125)
+            for i, group in enumerate(groups[:4]):
+                have, targets = group["base_currency"], group["target_currencies"]
+                y = 138 + i * 22
+                text(26, y, planner.label(have), 15, TEXT, BOLD, limit=140)
+                text(223, y, f"{desk.wallet.get(have,0):,}", 15, BLUE, BOLD, right=True, limit=54)
+                summary = "    ".join(planner.label(t) for t in targets[:4])
+                if len(targets) > 4:
+                    summary += f"    ·    {len(targets)-4} more"
+                text(253, y, summary, 15, limit=447)
+                text(771, y, str(len(targets)), 15, MUTED, right=True)
+            sequence_panel.strip(paint, desk)
+            return image, hits
         text(26, 99, note, 17, AMBER if record.get("problem") or (result and not desk.ideas) else TEXT, BOLD)
         for x, s in ((26, "HAVE"), (255, "WALLET"), (300, "WANT"), (771, "MARKETS")):
             text(x, 137, s, 13, MUTED, BOLD, right=x in (255, 771))
         rule(152)
-        groups = planner.effective(plan, desk.baseline)["trade_sessions"]
         for i, group in enumerate(groups[:4]):
             have, targets = group["base_currency"], group["target_currencies"]
             y = 172 + i*33
@@ -661,6 +720,8 @@ def render(desk, now=None):
         text(26, 319, f"{len(groups)-4} more groups · Edit search shows the full order" if len(groups)>4
              else "Each market covers both directions. Ranking uses quoted Div per million gold.", 15, MUTED)
         text(26, 345, "Stand by Ange with panels closed. Discovery finds candidates. Recheck one to see orders.", 15, TEAL)
+    elif desk.sequence and desk.baseline:
+        sequence_panel.unstaged(paint, desk)
     else:
         text(26, 123, "No scan prepared. Check the desktop and laptop connection.", 18, MUTED)
     return image, hits

@@ -241,6 +241,23 @@ class ScanTest(unittest.TestCase):
             with self.capture():
                 self.fail("queue not empty")
 
+    def test_paired_child_requires_displayed_request_even_when_laptop_is_ready(self):
+        import ascan
+        import ascan_settings
+        import os
+        for session, payload in (("desk-test", ""), ("desk-test", "{}"), ("legacy", '{"policy":"portfolio-v1"}')):
+            nav, automation = Mock(), Mock()
+            settings = SimpleNamespace(profile=self.root, active_share=self.root, session=session)
+            with (patch.dict(sys.modules, game_gui_navigator=nav, pyautogui=automation),
+                  patch.dict(os.environ, POM_SCAN_REQUEST=payload),
+                  patch.object(ascan_settings, "get_settings", return_value=settings),
+                  patch.object(ascan, "check_live"), patch("session.scan_stopping", return_value=False),
+                  patch.object(protocol, "ready"), self.assertRaises(SystemExit) as exc):
+                runpy.run_module("game_data_get", run_name="__main__")
+            self.assertEqual(exc.exception.code, protocol.EXIT_PREFLIGHT)
+            self.assertFalse(nav.mock_calls or automation.mock_calls)
+            self.assertFalse(self.state.exists())
+
     def test_timeout_during_inference_and_all_failed(self):
         with self.capture():
             self.image(0)

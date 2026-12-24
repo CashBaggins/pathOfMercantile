@@ -90,7 +90,8 @@ class Editor(tk.Frame):
         self.menu.bind("<<ComboboxSelected>>", self.open_doc)
         button(343, 9, 65, "New", lambda: self.load(library.document("Untitled", [])))
         button(415, 9, 66, "Clone", self.clone)
-        button(488, 9, 161, "Refresh suggestions", self.ideas)
+        self.recommendations = None
+        button(488, 9, 161, "Suggestions", self.ideas)
         self.themes = ttk.Combobox(self, state="disabled", font=("Segoe UI", -14))
         self.themes.set("Add theme")
         self.themes.place(x=656, y=9, width=129, height=28)
@@ -131,7 +132,9 @@ class Editor(tk.Frame):
         self.previous = library.history(profile)
         self.append("History", self.previous)
         self.append("Rotate", library.rotations(desk.supported, self.previous))
-        self.load(desk.draft or library.document("Discovery", desk.crosses))
+        self.load(desk.discovery_document())
+        if not self.chosen:
+            self.info.config(text="Start with Suggestions, choose a saved search or add markets manually.")
         self.background("Themes", self.provider)
         self.background("History", lambda: library.history(profile, shared))
         self.after(140, self.check)
@@ -192,8 +195,8 @@ class Editor(tk.Frame):
         self.docs = {k: v for k, v in self.docs.items() if not k.startswith(prefix)}
         for d in docs:
             self.docs[prefix + d["title"]] = d
-        self.menu.config(values=sorted(self.docs,key=lambda k: not k.startswith("Ideas  /")))
-        self.menu.set("Search list · Suggestions, presets and history")
+        self.menu.config(values=list(self.docs))
+        self.menu.set("Search list · Presets, history and rotations")
 
     def background(self, group, fn):
         if group in self.busy:
@@ -237,55 +240,47 @@ class Editor(tk.Frame):
                         self.theme_done(error)
                 self.after(180, self.check)
                 return
-            notice = ""
-            if group == "Ideas" and not error:
-                docs, notice, prefs, rotations = docs
-                if prefs != self.preferences():
-                    self.info.config(text="Filters changed · Refresh suggestions")
-                    self.after(180, self.check)
-                    return
-                if rotations:
-                    self.append("Rotate", rotations)
             if not error:
                 self.append(group, docs)
-            if group == "Ideas":
-                msg = ("Research offline · Rotations and manual editing available" if error else
-                       "Choose a suggestion from the search list above" if docs else "No new suggestions")
-                self.info.config(text=msg + (" · " + notice if notice else ""))
         self.after(180, self.check)
 
+    def sync(self):
+        if self.recommendations:
+            self.recommendations.sync()
+
     def ideas(self):
-        self.append("Ideas", [])
-        profile = self.profile
-        prefs = self.preferences()
-        supported, previous = self.desk.supported, self.previous
+        import sequence_panel
 
-        def research():
-            import market_discovery
+        if self.recommendations or "Expansion" in self.busy:
+            return
+        try:
+            base = self.document()
+        except ValueError as exc:
+            self.info.config(text=str(exc))
+            return
+        feed = self.desk.sequence
+        feed.change_base(base)
 
-            report = market_discovery.suggest(profile=profile, include_rotation=True, **prefs)
-            notice = " · ".join(report.get("notices", []))
-            from datetime import datetime
+        def finish(doc, edit):
+            self.recommendations.destroy()
+            self.recommendations = None
+            feed.change_base()
+            if doc:
+                try:
+                    if self.document() != base:
+                        raise ValueError("Draft changed. Request suggestions again.")
+                    self.load(doc)
+                except ValueError as exc:
+                    self.info.config(text=str(exc))
+            self.query.focus_set()
 
-            observed = report.get("data_through")
-            stamp = (
-                datetime.fromisoformat(observed).astimezone().strftime("%b %d %H:%M")
-                if observed
-                else "No hourly feed"
-            )
-            docs = [library.from_suggestion(s) for s in report["suggestions"]]
-            for doc in docs:
-                doc["reason"] = stamp + " · " + doc["reason"]
-            return docs, notice, prefs, library.rotations(supported, previous, report.get("rotation", ()))
-
-        self.info.config(text="Checking market research…")
-        self.background("Ideas", research)
+        self.recommendations = sequence_panel.Review(self, self.desk, finish, editing=True)
 
     def open_doc(self, _):
         key = self.menu.get()
         if key in self.docs:
             doc = self.docs[key]
-            if key.startswith(("Ideas  /", "Rotate  /")):
+            if key.startswith("Rotate  /"):
                 return self.offer(doc)
             self.load(doc, doc if key.startswith("Saved  /  ") else None)
 
@@ -340,7 +335,7 @@ class Editor(tk.Frame):
         self.info.config(
             text=("Excluded · " + ", ".join(values))
             if values
-            else "Pins carry into Ideas and rotations. Restore clears exclusions."
+            else "Pins carry into suggestions and rotations. Restore clears exclusions."
         )
 
     def load(self, doc, opened=None):

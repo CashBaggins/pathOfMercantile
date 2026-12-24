@@ -74,7 +74,7 @@ class PlanTests(unittest.TestCase):
         for label, count in zip(planner.OPTIONS, (10, 9, 6, 3)):
             crosses = planner.CROSSES[:planner.OPTIONS[label]]
             self.assertEqual(len(planner.markets(crosses)), count)
-            if label != "Broad":
+            if label != planner.LEGACY_BASKET:
                 self.assertEqual(planner.markets(crosses), expected_pairs(read_json(PROFILE / PRESETS[label.lower()])))
 
     def test_historical_plan_keeps_caps(self):
@@ -94,6 +94,15 @@ class PlanTests(unittest.TestCase):
         desk = scan_desk.Desk()
         extra = "Orb of Chance"
         desk.baseline, desk.previous, desk.wallet = BASE, 1, {extra: 1}
+        desk.action("portfolio")
+        desk.action(("asset", extra))
+        self.assertNotIn(("convert", None), [action for _, action in scan_desk.render(desk)[1]])
+        desk.action(("convert", None))
+        self.assertIsNone(desk.request)
+        desk.action("cancel")
+        desk.action("markets")
+        desk.action(planner.LEGACY_BASKET)
+        desk.action("apply")
         desk.action("portfolio")
         desk.action(("asset", extra))
         self.assertIn(("convert", None), [action for _, action in scan_desk.render(desk)[1]])
@@ -182,6 +191,11 @@ class ManualScanTests(unittest.TestCase):
         self.queue = ocr.Queue(root, self.reader, "ocr")
         self.desk = scan_desk.Desk()
         self.poll()
+        # These historical order-book fixtures deliberately exercise the old ten markets.
+        self.assertIsNone(self.desk.request)
+        self.desk.action("markets")
+        self.desk.action(planner.LEGACY_BASKET)
+        self.desk.action("apply")
 
     def poll(self):
         self.desk.poll(self.root, self.root, protocol.read(self.alert, {}), None, None, False)
@@ -211,6 +225,74 @@ class ManualScanTests(unittest.TestCase):
         arb.poll_scan()
         self.poll()
         return protocol.read(self.alert)
+
+    def test_intelligent_discovery_and_next_answer_leave_focused_plan_intact(self):
+        import desk_sequence
+        import market_sequence
+        from test_desk_sequence import Immediate
+        from test_market_sequence import board, T
+
+        # Begin with an unconfigured desk and the real provider's cross-theme basket.
+        self.desk = scan_desk.Desk()
+        self.poll()
+        feed = self.desk.sequence = desk_sequence.Feed(self.root, self.settings)
+        inputs = dict(catalog={}, selectors={D, C, E, A, V}, fees=dict.fromkeys((D, C, E, A, V), 10),
+                      samples=[], board=board())
+
+        def research(profile, settings, base):
+            self.assertEqual(settings.session, SESSION)
+            row = market_sequence.sequence(inputs=inputs, session=SESSION, now=T+100, base=base,
+                                           include=["explore"], prefer=[A, V] if base is None else [V])
+            return dict(row, league="L", previous=self.desk.previous, resources={}, notices=[])
+
+        self.enterContext(patch.object(desk_sequence, "Thread", Immediate))
+        self.enterContext(patch.object(desk_sequence, "resource_key", return_value="test"))
+        worker = self.enterContext(patch.object(desk_sequence, "research", side_effect=research))
+
+        def recommend():
+            with patch("desk_sequence.time.time", return_value=T+100):
+                feed.poll(self.desk)
+                feed.poll(self.desk)
+            self.assertEqual(feed.error, "")
+
+        recommend()
+        self.assertEqual(len(self.desk.request["pairs"]), 9)
+        self.assertFalse((self.root/"run_state.json").exists())
+        self.capture()
+        self.finish()
+        focused = self.desk.request.copy()
+        self.assertEqual(focused["mode"], "refresh")
+        recommend()
+        self.assertEqual(worker.call_count, 2)
+        self.assertEqual(feed.report["previous"], 0)
+        self.assertEqual(len(protocol.read(feed.last_path)["draft"]["pairs"]), 9)
+        self.assertEqual(self.desk.request, focused)
+        self.capture()
+        self.assertTrue(self.finish()["profitable"])
+        recommend()
+        self.assertEqual(protocol.read(feed.last_path)["scan"], 0)
+        self.assertEqual(protocol.read(self.root/"run_state.json")["last_scan_id"], 1)
+        self.assertEqual(protocol.read(self.config), BASE)
+
+    def test_shared_changes_never_replace_edits_or_focused_check(self):
+        self.desk.action("markets")
+        self.desk.action("Vaal")
+        edited = self.desk.edit.copy()
+        protocol.write(self.config, read_json(PROFILE / PRESETS["starter"]))
+        self.poll()
+        self.assertEqual(self.desk.edit, edited)
+        self.assertIsNone(self.desk.start())
+        self.desk.action("cancel")
+        self.assertEqual(len(self.desk.request["pairs"]), 10)
+        self.capture()
+        self.finish()
+        old = self.desk.request
+        self.assertEqual(old["mode"], "refresh")
+        protocol.write(self.config, BASE)
+        self.poll()
+        self.assertEqual(self.desk.request, dict(old, baseline=BASE))
+        with self.assertRaisesRegex(ValueError, "Checklist"):
+            planner.effective(old, BASE)
 
     def test_ten_market_discovery_then_focused_refresh_then_loss(self):
         self.assertEqual(len(self.desk.request["pairs"]), 10)
@@ -567,43 +649,86 @@ class ManualScanTests(unittest.TestCase):
         with patch.object(gui.ArbitrageOverlay, "update_loop"):
             w = gui.ArbitrageOverlay(root)
             w.withdraw()
+
+        def ready(check_only=False):
+            feed = w.desk.sequence
+            feed.token = object()
+            feed.running = True
+            base = feed.context.base or market_search.document("Previous", [])
+            draft = market_search.document("Candidate", [(C, A)], reason="Liquidity")
+            row = dict(draft=draft, added=draft["pairs"], removed=[], seconds=2)
+            report = dict(
+                schema="market-sequence/1",
+                session=SESSION,
+                league="L",
+                previous=-1,
+                editor=base,
+                recommendations=[row],
+                saved=[],
+                repeat=None,
+                pooled=None,
+                additions=[],
+                markets=[],
+                generated=datetime.now(timezone.utc).isoformat(),
+                resources={},
+                missing_hours=[],
+                data_through=None,
+            )
+            feed.jobs.put((feed.token, "key", report, None))
+
+        self.enterContext(patch.object(w.desk.sequence, "run", side_effect=ready))
+        self.enterContext(patch("search_editor.Editor.background"))
         with patch.object(gui.subprocess, "Popen") as launch:
             w.sync_desk()
+            self.assertIsNone(w.desk.request)
+            w.trigger_scan()
+            launch.assert_not_called()
+            w.sync_desk()
+            seq_button = next(
+                t for _, t in w.desk_hits if isinstance(t, tuple) and t[:2] == ("sequence", "use")
+            )
+            w.desk_action(seq_button)
+            self.assertEqual(len(w.desk.request["pairs"]), 3)
+            self.assertEqual(w.desk.draft["title"], "Candidate")
+            launch.assert_not_called()
+            w.sync_desk()
+            w.sync_desk()
+            w.desk_action(
+                next(t for _, t in w.desk_hits if isinstance(t, tuple) and t[:2] == ("sequence", "open"))
+            )
+            w.trigger_scan()
+            launch.assert_not_called()
+            w.editor.finish(None, False)
+
             w.markets_button.invoke()
             editor = w.editor
             self.assertIsNotNone(editor)
-            report = dict(suggestions=[dict(title="Candidate",reason="Liquidity",
-                                            pairs=[[C,A]],estimated_seconds=2)],notices=["Check coverage"])
-            with patch("market_discovery.suggest", return_value=report):
-                with patch.object(editor,"background",side_effect=lambda name,fn:
-                                  editor.answers.put((name,fn(),None))):
-                    editor.ideas()
-                    while not editor.answers.empty():
-                        editor.check()
-                    editor.menu.set("Ideas  /  Candidate")
-                    editor.open_doc(None)
-                    self.assertEqual(editor.chosen,{(C,A)})
-                    self.assertIn("3 markets",editor.time.cget("text"))
-                    self.assertNotIn("~2s",editor.time.cget("text"))
-                    self.assertEqual(editor.info.cget("text"),"No hourly feed · Liquidity")
-                    editor.first=C
-                    editor.asset("pin")
-                    self.assertEqual(editor.pins,{(C,A)})
-                    editor.first=V
-                    editor.asset("exclude")
-                    rotation = next(k for k in editor.docs if k.startswith("Rotate  /"))
-                    editor.menu.set(rotation)
-                    editor.open_doc(None)
-                    self.assertFalse(any(V in pair for pair in editor.chosen))
-                    editor.asset("reset")
-                    editor.menu.set(rotation)
-                    editor.open_doc(None)
-                    self.assertIn((C,A),editor.pins)
-                    self.assertIn((D,V),editor.chosen)
-                    launch.assert_not_called()
+            editor.ideas()
+            w.sync_desk()
+            w.sync_desk()
+            self.assertIsNotNone(editor.recommendations)
+            editor.recommendations.apply.invoke()
+            self.assertIsNone(editor.recommendations)
+            self.assertEqual(editor.chosen, {(C, A)})
+            self.assertIn("3 markets", editor.time.cget("text"))
+            self.assertNotIn("~2s", editor.time.cget("text"))
+            self.assertEqual(editor.info.cget("text"), "Liquidity")
+            editor.first = C
+            editor.asset("pin")
+            self.assertEqual(editor.pins, {(C, A)})
+            editor.first = V
+            editor.asset("exclude")
+            rotation = next(k for k in editor.docs if k.startswith("Rotate  /"))
+            editor.menu.set(rotation)
+            editor.open_doc(None)
+            self.assertFalse(any(V in pair for pair in editor.chosen))
+            editor.asset("reset")
+            editor.menu.set(rotation)
+            editor.open_doc(None)
+            self.assertIn((C, A), editor.pins)
+            self.assertIn((D, V), editor.chosen)
+            launch.assert_not_called()
             # Exercise the optional provider without running research or touching a saved preset.
-            from types import SimpleNamespace
-
             base = market_search.document("Pinned",[(C,E)],[(C,E)])
             editor.load(base)
             steps = [dict(item=n,extra_seconds=20,estimated_seconds=s) for n,s in [(A,64),(V,84)]]
@@ -642,7 +767,7 @@ class ManualScanTests(unittest.TestCase):
             w.desk_action("apply")
             self.assertEqual(len(w.desk.request["pairs"]), 6)
             w.desk_action("markets")
-            w.desk_action("Broad")
+            w.desk_action(planner.LEGACY_BASKET)
             w.desk_action("apply")
             launch.assert_not_called()
             launch.return_value.poll.return_value = None

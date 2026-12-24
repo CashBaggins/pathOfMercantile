@@ -130,7 +130,7 @@ def set_preset(name, profile=PROFILE, shared=SHARED):
     if len({frozenset(pair) for pair in pairs}) != len(pairs):
         raise ValueError("A single book covers both directions")
     if config == json.loads(before):
-        print(f"{name} is already active.")
+        print(f"The shared checklist already matches {name}. The desk selection is unchanged.")
         return
     counter = shared / "run_state.json"
     last = read_json(counter)["last_scan_id"] if counter.exists() else None
@@ -152,7 +152,8 @@ def set_preset(name, profile=PROFILE, shared=SHARED):
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
-    print(f"Activated {name} with {len(pairs)} pairs for the next manual scan. Backup at {backup}")
+    print(f"Saved {name} with {len(pairs)} pairs to the shared checklist. Backup at {backup}")
+    print("To scan these pairs, choose Edit search > Shared checklist in Arbitrage Alert.")
 
 
 def check_live(profile=PROFILE, shared=SHARED):
@@ -185,7 +186,7 @@ def check_live(profile=PROFILE, shared=SHARED):
     print(f"{config['league']} | Day {clock['league_day']} | {shared.resolve()}")
     print("Staged OCR files match desktop.")
     print(f"Shared checklist: {len(pairs)} pairs | {trade['number_of_cycles']} cycle(s)")
-    print("Arbitrage Alert uses one cycle, owned balances and current session gold.")
+    print("Arbitrage Alert uses the displayed search for one cycle, owned balances and current session gold.")
     if trade.get("trade_limits"):
         print("Legacy preset limits are retained for replay only. No live preset ceilings.")
     for base, target in sorted(pairs):
@@ -242,7 +243,7 @@ if __name__ == "__main__":
     modes.add_argument("--history", metavar="ITEM", help="Read archived daily quotes and scan benchmarks offline")
     parser.add_argument("--legacy-2025", action="store_true", help="Use only the separate 2025 scan archive with --backfill or --history")
     modes.add_argument("--prepare", action="store_true", help="Stage a separate laptop OCR folder")
-    modes.add_argument("--preset", choices=PRESETS, help="Choose pairs for the next manual scan")
+    modes.add_argument("--preset", choices=PRESETS, help="Update the shared checklist without changing the desk selection")
     modes.add_argument("--check", action="store_true", help="Check staged files and scan settings without starting capture")
     modes.add_argument("--live", action="store_true", help="Start the league overlay and watcher")
     args = parser.parse_args()

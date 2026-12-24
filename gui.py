@@ -26,6 +26,8 @@ import trade_log
 import alert_panel
 import scan_desk
 import desk_observer
+import desk_sequence
+import sequence_panel
 import scan_planner
 import wallet_panel
 from currency_status import CurrencyFeed
@@ -217,6 +219,7 @@ class ArbitrageOverlay(tk.Toplevel):
         # --- Start Polling ---
         if self.desk:
             self.desk.editor_feed = desk_observer.EditorPoll(PROFILE)
+            self.desk.sequence = desk_sequence.Feed(PROFILE, SETTINGS)
             self.bind("<Destroy>", self.stop_editor_poll, add="+")
             self.after(100, self.poll_editor)
         self.update_loop()
@@ -246,10 +249,81 @@ class ArbitrageOverlay(tk.Toplevel):
         if target is not None:
             self.desk_action(target)
 
+    def choose_search(self, target):
+        _, key, revision, report_id = target
+        d = self.desk
+        feed = d.sequence
+        if self.editor or d.progress:
+            return
+        report = feed.report
+        try:
+            if key == "retry":
+                feed.invalidate()
+                feed.note = ""
+                return self.sync_desk()
+            if key == "local":
+                if not feed.last or d.request or revision != feed.revision:
+                    raise ValueError("Selection changed. Review the current choices.")
+                d.refresh_coverage()
+                d.use_search(desk_sequence.checked(feed.last["draft"], d)[0])
+                feed.note = ""
+                feed.invalidate()
+                self.update_actions()
+                return self.update_display()
+            if key != "open":
+                if revision != feed.revision or id(report) != report_id:
+                    raise ValueError("Suggestions updated. Review the new search.")
+                feed.require(d, report)
+            if key in ("use", "edit", "repeat"):
+                row = report["repeat"] if key == "repeat" else sequence_panel.primary(feed)
+                d.refresh_coverage()
+                doc = desk_sequence.checked(row["draft"], d)[0]
+                if key == "edit":
+                    self.desk_action("markets")
+                    self.editor.load(doc)
+                else:
+                    d.use_search(doc)
+                    feed.note = ""
+                    feed.invalidate()
+            else:
+                if key == "add":
+                    base = desk_sequence.addition_base(report, d)
+                    if any(
+                        base.get(k) != report["editor"].get(k)
+                        for k in ("pairs", "pinned", "excluded", "exclude_pairs")
+                    ):
+                        feed.change_base(base)
+                d.edit = set()
+
+                def finish(doc, edit):
+                    if feed.override is not None:
+                        feed.change_base()
+                    d.edit = None
+                    self.update_actions()
+                    if doc and edit:
+                        self.desk_action("markets")
+                        self.editor.load(doc)
+                    elif doc:
+                        d.use_search(doc)
+                        feed.note = ""
+                        feed.invalidate()
+                    else:
+                        d.prepare()
+                    self.update_actions()
+                    self.update_display()
+
+                self.editor = sequence_panel.Review(self.canvas, d, finish, add=key == "add")
+                if key == "broad":
+                    self.editor.show_broad()
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            d.warn(str(exc))
+        self.update_actions()
+        self.update_display()
+
     def desk_action(self, target):
-        signals = target == "signal_idea"
-        if signals:
-            target = "markets"
+        self.desk.sequence.touch()
+        if isinstance(target, tuple) and target[0] == "sequence":
+            return self.choose_search(target)
         if isinstance(target, tuple) and target[0] == "check_entry" and not self.editor:
             from entry_check import Entry
 
@@ -269,18 +343,21 @@ class ArbitrageOverlay(tk.Toplevel):
                     self.desk.action("cancel")
                 else:
                     self.desk.use_search(doc)
+                    self.desk.sequence.note = ""
+                    self.desk.sequence.invalidate()
                 self.update_actions()
                 self.update_display()
             self.editor = Editor(self.canvas, self.desk, PROFILE, BASE_SHARED_DIR, close)
             self.editor.place(x=0, y=0, relwidth=1, relheight=1)
-            if signals:
-                self.editor.ideas()
         self.update_actions()
         self.update_display()
 
     def sync_desk(self):
         self.desk.poll(PROFILE, BASE_SHARED_DIR, self.alert_record, self.saved_trade,
                        self.dismissed_timestamp, self.scan_process is not None)
+        self.desk.sequence.poll(self.desk)
+        if self.editor and hasattr(self.editor, "sync"):
+            self.editor.sync()
         self.update_actions()
         self.update_display()
 
@@ -316,9 +393,12 @@ class ArbitrageOverlay(tk.Toplevel):
             return
         if isinstance(self.desk, scan_desk.Desk) and self.editor:
             return
+        if SETTINGS.profile and not isinstance(self.desk, scan_desk.Desk):
+            self.scan_status.config(text="Start the desk with ascan --live")
+            return
         # Keep the old prompt for the standalone launcher, which sends Alt+Tab.
         if not SETTINGS.profile and not messagebox.askyesno(
-                "Confirm Scan", "Start a new market scan?", parent=self):
+                "Legacy scanner", "Run the standalone fixed checklist instead of the discovery desk?", parent=self):
             return
         try:
             options = {}
@@ -326,6 +406,7 @@ class ArbitrageOverlay(tk.Toplevel):
                 request = self.desk.start()
                 if request is None:
                     self.scan_status.config(text="Finish selection" if self.desk.edit is not None
+                                            else "Choose a search" if not self.desk.request and not self.desk.progress
                                             else "Waiting for readiness")
                     return
                 options["env"] = dict(os.environ, POM_SCAN_REQUEST=json.dumps(request))
@@ -372,6 +453,8 @@ class ArbitrageOverlay(tk.Toplevel):
             if self.editor and not editing:
                 self.editor.destroy()
                 self.editor = None
+                if self.desk.sequence and self.desk.sequence.override is not None:
+                    self.desk.sequence.change_base()
             if self.editor and getattr(self.editor,"identity",self.desk.result)!=self.desk.result:
                 self.editor.destroy()
                 self.editor=None
@@ -382,6 +465,7 @@ class ArbitrageOverlay(tk.Toplevel):
                 self.scan_status.config(text="Finish selection" if editing else
                                         "Waiting for result" if self.desk.progress else
                                         "Scan unavailable" if self.desk.block else
+                                        "Choose a search" if not self.desk.request else
                                         "Ctrl+Shift+F8 to recheck" if desk_observer.showing_orders(self.desk)
                                         else "Manual scan")
             if editing or self.desk.progress or self.desk.review_only:

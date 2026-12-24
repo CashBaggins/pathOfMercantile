@@ -13,7 +13,9 @@ SHORT = {DIV: "Div", EX: "Ex", CHAOS: "Chaos", ALCH: "Alch", VAAL: "Vaal"}
 # existing Vaal preset, plus the missing Alchemy/Vaal cross.
 CROSSES = ((CHAOS, EX), (EX, ALCH), (CHAOS, ALCH),
            (CHAOS, VAAL), (EX, VAAL), (ALCH, VAAL))
-OPTIONS = {"Broad": 6, "Vaal": 5, "Alchemy": 3, "Starter": 1}
+LEGACY_BASKET = "Legacy Alchemy + Vaal"
+# Explicit fixed presets only. Broad comes from Market Intelligence's pooled choice.
+OPTIONS = {LEGACY_BASKET: len(CROSSES), "Vaal": 5, "Alchemy": 3, "Starter": 1}
 ANCHORS = (DIV, EX, CHAOS)
 POLICY = "portfolio-v1"
 

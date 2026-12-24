@@ -260,7 +260,9 @@ class ShortcutTests(unittest.TestCase):
 
     def test_live_scan_no_prompt_no_overlap_and_retry(self):
         import gui
-        window = Mock(scan_process=None)
+        desk = gui.scan_desk.Desk()
+        desk.start = Mock(return_value={"mode": "discovery", "pairs": [["Divine Orb", "Chaos Orb"]]})
+        window = Mock(scan_process=None, desk=desk, editor=None)
         window.poll_capture.side_effect = lambda: gui.ArbitrageOverlay.poll_capture(window)
         with (patch.object(gui, "SETTINGS", SimpleNamespace(profile=Path("test"))),
               patch.object(gui.messagebox, "askyesno") as prompt,
@@ -268,13 +270,23 @@ class ShortcutTests(unittest.TestCase):
             launch.return_value.poll.side_effect = [None, 1, 0]
             gui.ArbitrageOverlay.trigger_scan(window)
             gui.ArbitrageOverlay.trigger_scan(window)
-            launch.assert_called_once_with([sys.executable, str(gui.GAME_SCANNER_SCRIPT)])
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0], [sys.executable, str(gui.GAME_SCANNER_SCRIPT)])
+            self.assertEqual(json.loads(launch.call_args.kwargs["env"]["POM_SCAN_REQUEST"]), desk.start.return_value)
             window.after.call_args.args[1]()
             self.assertIsNone(window.scan_process)
             gui.ArbitrageOverlay.trigger_scan(window)
             self.assertEqual(launch.call_count, 2)
             self.assertIsNone(window.scan_process)
             prompt.assert_not_called()
+
+    def test_profile_without_desk_cannot_start_shared_checklist(self):
+        import gui
+        window = Mock(scan_process=None, desk=None)
+        with (patch.object(gui, "SETTINGS", SimpleNamespace(profile=Path("test"))),
+              patch.object(gui.subprocess, "Popen") as launch):
+            gui.ArbitrageOverlay.trigger_scan(window)
+            launch.assert_not_called()
 
     def test_standalone_can_decline(self):
         import gui
