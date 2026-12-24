@@ -140,6 +140,7 @@ def run(profile, shared, session, scan, config, request, cycle, nav):
         except FocusLost as exc:
             if len(checkpoint) == total:
                 return  # Only the optional closing Escape was interrupted.
+            print(f"[PAUSED] Scan {scan}, {len(checkpoint)}/{total} saved: {exc}", flush=True)
             groups = remaining(config["trade_sessions"], len(checkpoint))
             wait_for_request(profile, state, len(checkpoint), nav, book=isinstance(exc, BookUnverified))
             resuming = True

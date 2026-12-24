@@ -124,6 +124,10 @@ def matches(band, target):
 def locate(frame, target, side, *, previous=None):
     if side not in SLOTS or picker_side(frame) != side:
         return None
+    return _row(frame, target, previous)
+
+
+def _row(frame, target, previous):
     for x, band in zip(COLUMNS, columns(frame)):
         for y in matches(lettering(band), target):
             # A visible top rule distinguishes an actual cell from a tooltip
@@ -134,6 +138,48 @@ def locate(frame, target, side, *, previous=None):
             if previous is None or (point[0] == previous[0] and abs(point[1]-previous[1]) <= 2):
                 return point
     return None
+
+
+def hovered_row(before, frame, target, side, previous, highlight):
+    """A result tooltip can shade both the side heading and the selected All tab.
+
+    Require the original lettering to remain visible through the shade, not
+    just a similar brightness or the location of a prior match. The result
+    itself must still pass the full unmodified label test at the same row.
+    """
+    if picker_side(before) != side or side not in SLOTS:
+        return False
+    current = picker_side(frame)
+    if current is not None and current != side:
+        return False
+    x, y, w, h = highlight
+
+    def light(image):
+        return np.asarray(image.crop((x, y, x + w, y + h)).convert("L"), dtype=np.float32)
+
+    original, live = light(before), light(frame)
+    if not 140 <= np.median(original) <= 185:
+        return False
+    # The dark backing transmits about a quarter of the original colours.
+    # Reject deselection, missing tabs and opaque popups.
+    if np.mean(np.abs(live - original * .25) <= 6) < .90:
+        return False
+    region = (915, 99, 999, 123)
+    ref = _crop(before, region).astype(np.float32)
+    after = _crop(frame, region).astype(np.float32)
+    ink = (ref[:, :, 0] > 205) & (ref[:, :, 0] - ref[:, :, 2] > 75)
+    match = np.max(np.abs(after - ref * .25), axis=2) <= 13
+    if match.mean() < .70 or match[ink].mean() < .70:
+        return False
+    # A uniformly dark rectangle must not count as retained lettering.
+    if np.median(after[:, :, 0][ink]) - np.median(after[:, :, 0][~ink]) < 15:
+        return False
+    return _row(frame, target, previous) is not None
+
+
+def icon_point(center):
+    """Aim eight normalized pixels into the 40px icon preceding the name."""
+    return center[0] - (WIDTH // 2 + 32) * 4 // 3, center[1]
 
 
 def selected(frame, target, side):

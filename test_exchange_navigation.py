@@ -48,6 +48,7 @@ class FocusTests(unittest.TestCase):
         self.enterContext(patch.object(nav, "human_like_delay"))
         self.enterContext(patch("time.sleep"))
         self.move = self.enterContext(patch.object(nav.pyautogui, "moveTo"))
+        self.enterContext(patch.object(nav.pyautogui, "position", side_effect=lambda: self.move.call_args.args))
         self.down = self.enterContext(patch.object(nav.pyautogui, "mouseDown"))
         self.up = self.enterContext(patch.object(nav.pyautogui, "mouseUp"))
         self.click = self.enterContext(patch.object(nav.pyautogui, "click"))
@@ -75,7 +76,7 @@ class FocusTests(unittest.TestCase):
                 self.assertEqual(match.call_args.args[0], nav.config["navigation"][key]["template"])
         self.assertEqual(self.down.call_count, 2)
         self.assertEqual(self.up.call_count, 2)
-        self.assertEqual(self.down.call_args.args, self.move.call_args.args)
+        self.assertEqual(self.down.call_args.args, ())
         self.typewrite.assert_not_called()
         with self.assertRaises(nav.FocusLost):
             nav.require_game_focus()
@@ -113,6 +114,15 @@ class FocusTests(unittest.TestCase):
         self.click.assert_called_once()
         self.typewrite.assert_not_called()
 
+    def test_pointer_drift_does_not_snap_back_or_click(self):
+        page = nav.Picker(picker(), (1393, 1253), True)
+        with patch.object(nav.pyautogui, "position", return_value=(50, 80)), self.assertRaises(nav.FocusLost):
+            nav._picker_click(page.search_point, page)
+        self.click.assert_not_called()
+        self.assertEqual(self.move.call_count, 1)
+        self.assertEqual(self.move.call_args.args, page.search_point)
+        self.assertGreater(self.move.call_args.kwargs["duration"], .1)
+
     def test_keyboard_waits_for_the_expected_click_to_restore_focus(self):
         self.focus.return_value = False
         self.screen.side_effect = [picker(), picker(), picker(), picker("Chaos Orb"), exchange(1514)]
@@ -125,7 +135,8 @@ class FocusTests(unittest.TestCase):
         with patch.object(nav, "_find_and_click"):
             nav.select_currency("Chaos Orb", "currency_have_window")
         self.assertEqual("".join(c.args[0] for c in self.typewrite.call_args_list), "Chaos Orb")
-        self.assertEqual(self.click.call_args_list, [call(1393, 1253), call(1393, 1253)])
+        self.assertEqual(self.click.call_args_list, [call(), call()])
+        self.assertEqual([c.args for c in self.move.call_args_list[:2]], [(1393, 1253)] * 2)
 
     def test_mid_word_loss_still_stops_immediately(self):
         self.screen.return_value = picker()
@@ -192,6 +203,7 @@ class ExchangeTests(unittest.TestCase):
         for name in ("screenshot", "press", "mouseDown", "mouseUp", "moveTo", "click", "typewrite"):
             setattr(self, name, self.enterContext(patch.object(nav.pyautogui, name)))
         self.blank = Image.new("RGB", (2560, 1440))
+        self.enterContext(patch.object(nav.pyautogui, "position", side_effect=lambda: self.moveTo.call_args.args))
 
     def test_inventory_toggled_once_even_if_layout_lags(self):
         shifted = exchange(1070)
@@ -225,7 +237,8 @@ class ExchangeTests(unittest.TestCase):
                 with patch.object(nav, "_find_and_click_currency",
                                   wraps=nav._find_and_click_currency) as lookup:
                     nav.select_currency("Chaos Orb", selector)
-                self.click.assert_called_once_with(890, 220)
+                self.click.assert_called_once_with()
+                self.assertEqual(self.moveTo.call_args_list[-3].args, (890, 220))
                 self.assertEqual(lookup.call_count, 1)
                 self.assertIs(lookup.call_args.args[1].frame, ready)
                 self.typewrite.assert_not_called()
@@ -238,7 +251,13 @@ class ExchangeTests(unittest.TestCase):
                                       picker("Chaos Orb"), exchange(1514)]
         with patch.object(nav, "get_settings", return_value=SimpleNamespace(profile=True)):
             nav.select_currency("Chaos Orb", "currency_have_window")
-        self.assertEqual(self.click.call_args_list, [call(890, 220), call(1393, 1253)])
+        self.assertEqual(self.click.call_args_list, [call(), call()])
+        self.assertEqual([c.args for c in self.moveTo.call_args_list[:3]],
+                         [(890, 220), (1393, 1253), (1393, 1253)])
+        for move in self.moveTo.call_args_list:
+            self.assertGreater(move.kwargs["duration"], 0.1)
+            self.assertTrue(callable(move.kwargs["tween"]))
+        self.mouseDown.assert_called_once_with()
         self.assertEqual("".join(c.args[0] for c in self.typewrite.call_args_list), "Chaos Orb")
         self.mouseDown.assert_called_once()
         self.assertEqual(self.delay.call_args_list, [

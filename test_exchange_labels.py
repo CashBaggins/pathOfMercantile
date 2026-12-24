@@ -119,9 +119,46 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         for key in ("_find_and_click", "require_game_focus", "human_like_delay", "_move_to_selector"):
             self.enterContext(patch.object(nav, key))
+        self.enterContext(patch.object(nav.pyautogui, "position",
+                                       side_effect=lambda: nav._move_to_selector.call_args.args[0]))
         self.enterContext(patch("time.sleep"))
         for key in ("typewrite", "click", "mouseDown", "mouseUp", "moveTo", "screenshot"):
             setattr(self, key, self.enterContext(patch.object(nav.pyautogui, key)))
+
+    @staticmethod
+    def top_row(side=labels.WANT, item="Auric Gold", light=155, shaded=False):
+        page = opened(None, side, light=light)
+        cell(page, item, labels.COLUMNS[0], 177, True)
+        if shaded:
+            rect = (690, 110, 1390, 237)
+            page.paste(page.crop(rect).point(lambda x: x // 4), rect)
+        return page
+
+    def test_tooltip_shades_heading_and_all_on_first_result(self):
+        page = self.top_row()
+        hovered = self.top_row(shaded=True)
+        self.assertIsNone(labels.picker_side(hovered))
+        self.screenshot.return_value = hovered
+        self.assertTrue(nav._find_and_click_currency(
+            "Auric Gold", nav.Picker(page, (1393, 1253), True), side=labels.WANT))
+        # The click is inside the icon rather than the text to be rechecked.
+        x, y = nav._move_to_selector.call_args.args[0]
+        self.assertTrue(984 < x < 1036 and 240 < y < 289)
+        self.mouseDown.assert_called_once_with()
+
+    def test_tooltip_cannot_hide_changed_side_tab_name_location_or_missing_ink(self):
+        page = self.top_row()
+        hidden = self.top_row(shaded=True)
+        hidden.paste((36, 36, 36), (1220, 132, 1332, 164))
+        for bad in [hidden, self.top_row(labels.HAVE, shaded=True),
+                    self.top_row(light=100, shaded=True),
+                    self.top_row(item=PERFECT, shaded=True),
+                    opened("Auric Gold", labels.WANT)]:
+            self.screenshot.return_value = bad
+            with self.assertRaises(nav.FocusLost):
+                nav._find_and_click_currency("Auric Gold", nav.Picker(page, (1393, 1253), True),
+                                              side=labels.WANT)
+        self.mouseDown.assert_not_called()
 
     def test_zero_owned_filters_then_confirms_exact_result_before_and_after(self):
         for side in labels.SLOTS:

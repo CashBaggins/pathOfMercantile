@@ -135,6 +135,11 @@ def _move_to_selector(point):
     pyautogui.moveTo(*point, duration=get_mouse_speed(), tween=tween)
 
 
+def _check_pointer(point):
+    if tuple(pyautogui.position()) != tuple(point):
+        raise FocusLost("Pointer moved away from the verified target. Scan paused.")
+
+
 def _banner_matches(template, location, confidence):
     frame = pyautogui.screenshot()
     return (frame.size == (2560, 1440) and _layout_in(frame) == "centered"
@@ -198,7 +203,8 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
                               lambda: _banner_matches(template_path, location, confidence))
             else:
                 require_game_focus()
-            pyautogui.mouseDown(target_x, target_y)
+            _check_pointer((target_x, target_y))
+            pyautogui.mouseDown()
             human_like_delay(0.027, 0.035)
             pyautogui.mouseUp()
         # -----------------------------------------------------------------
@@ -259,7 +265,7 @@ class Picker(NamedTuple):
     all_selected: bool
 
 
-def _picker_frame():
+def _picker_frame(*, hover=None):
     """Verify the search clear icon and the All tab in the same centered picker."""
     _new_view(selector=True)
     search = config["navigation"]["search_box"]
@@ -270,14 +276,26 @@ def _picker_frame():
     if frame.size != (2560, 1440):
         return None
     clear = _match(icon, frame, search["clear_icon_region"])
-    if not clear or not _match(tab["template"], frame, tab["region"], 0.8):
+    if not clear:
         return None
     search_point = (int(clear.left)-150, int(clear.top)+clear.height//2)
+    if hover is not None:
+        prior, target, side, point = hover
+        if search_point != prior.search_point:
+            return None
     # The All label is identical in both states. Its blank right end is
     # light parchment when selected (~155) and dark when inactive (~100).
     x, y, w, h = tab["highlight_region"]
     patch = frame.crop((x, y, x+w, y+h)).convert("L")
     light = ImageStat.Stat(patch).median[0]
+    if hover is not None and light < 75:
+        if labels.hovered_row(prior.frame, frame, target, side, point, tab["highlight_region"]):
+            return Picker(frame, search_point, True)
+        return None
+    if not _match(tab["template"], frame, tab["region"], 0.8):
+        return None
+    if hover is not None and not labels.locate(frame, target, side, previous=point):
+        return None
     if 75 <= light <= 125:
         return Picker(frame, search_point, False)
     if 140 <= light <= 185:
@@ -296,6 +314,13 @@ def _same_picker(picker):
                 and live.search_point == picker.search_point)
 
 
+def _picker_click(point, picker):
+    _move_to_selector(point)
+    _target_guard(point, lambda: _same_picker(picker))
+    _check_pointer(point)
+    pyautogui.click()
+
+
 def _open_all_currencies():
     """The Have and Want pickers can choose different defaults on every open."""
     try:
@@ -306,11 +331,9 @@ def _open_all_currencies():
         return picker
     print("[ACTION] Selecting All currencies.")
     x, y, w, h = config["navigation"]["picker_all"]["highlight_region"]
-    _target_guard((x + w//2, y + h//2), lambda: _same_picker(picker))
-    pyautogui.click(x + w//2, y + h//2)
+    _picker_click((x + w//2, y + h//2), picker)
     # Verify away from the tab so a hover highlight cannot confirm a failed click.
-    _target_guard(picker.search_point)
-    pyautogui.moveTo(*picker.search_point)
+    _move_to_selector(picker.search_point)
     human_like_delay(0.125, 0.25)
     try:
         return retry_action(_confirmed_all, delay=0.2)
@@ -339,15 +362,20 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
         center = location if target is not None else pyautogui.center(location)
         print(f"  [SUCCESS] Found currency '{currency_name}' at {location}.")
         def same_result():
-            live = _confirmed_all()
             if target is not None:
-                return live and labels.locate(live.frame, target, side, previous=center)
+                live = _picker_frame(hover=(picker, target, side, center))
+                return live and live.all_selected
+            live = _confirmed_all()
             return live and _match(template_path, live.frame, search_region) == location
-        _move_to_selector(center)
+        # The icon is in the same row, left of the text. Keep the pointer
+        # out of the complete name that the second screenshot must prove.
+        point = labels.icon_point(center) if target is not None else center
+        _move_to_selector(point)
         if target is not None and not same_result():
             raise FocusLost(f"Cannot reconfirm {currency_name} under the pointer. Scan paused.")
-        _target_guard(center, same_result)
-        pyautogui.mouseDown(*center)
+        _target_guard(point, same_result)
+        _check_pointer(point)
+        pyautogui.mouseDown()
         human_like_delay(0.05, 0.12)
         pyautogui.mouseUp()
         human_like_delay(0.086, 0.122)
@@ -409,8 +437,7 @@ def select_currency(currency_name, window_config_key):
         raise ActionFailedException("Cannot verify the requested exchange side. Search stopped.")
     if not _find_and_click_currency(currency_name, picker, side=window_config_key):
         # Filter only when the requested currency isn't already in the grid.
-        _target_guard(picker.search_point, lambda: _same_picker(picker))
-        pyautogui.click(*picker.search_point)
+        _picker_click(picker.search_point, picker)
         human_like_delay(0.125, 0.25)
         print(f"[ACTION] Typing: '{currency_name}'")
         try:
@@ -422,8 +449,7 @@ def select_currency(currency_name, window_config_key):
             if not _same_picker(picker):
                 raise
             require_game_focus()
-            _target_guard(picker.search_point, lambda: _same_picker(picker))
-            pyautogui.click(*picker.search_point)
+            _picker_click(picker.search_point, picker)
             human_like_delay(0.125, 0.25)
             require_game_focus()
         if get_settings().profile:
