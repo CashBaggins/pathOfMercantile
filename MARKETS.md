@@ -2,6 +2,38 @@
 
 The hourly data help decide which markets to inspect. They cannot establish an executable price, depth, funding or successful fill. [Discovery and focused verification](ASCAN.md) stay manual. Market data never write wallet rates, trades, alerts or planner settings.
 
+## Themed searches for review
+
+[Market themes](market_themes.py) prints private JSON without starting a scan, editing a preset, reserving an ID or writing a watch. The live desk keeps its current behavior. Run from the desktop checkout.
+
+~~~powershell
+python .\market_themes.py rare --pair "Orb of Annulment" "Perfect Exalted Orb"
+python .\market_themes.py craft --pair "Orb of Annulment" "Perfect Exalted Orb"
+python .\market_themes.py mixed --strategy revisit
+python .\market_themes.py craft --prefer "Perfect Exalted Orb"
+python .\market_themes.py omens perfect --style lean
+python .\market_themes.py emotions --extra "Orb of Annulment"
+python .\market_themes.py essences
+python .\market_themes.py explore --strategy explore
+~~~
+
+The first two examples test a narrow and a wider crafting question with the same explicit cross. `rare` adds Annulment, Perfect Exalted and Perfect Chaos. Use `--pair` to retain a specific market or `--extra` for a material against the selected anchors. Exclusions still apply. These examples require the corresponding selectors and fees.
+
+Combine themes by listing them together. `mixed` combines Perfect Exalted, Perfect Chaos, Annulment, Light and Whittling. `craft` keeps the two Perfect orbs, Annulment and Whittling and adds Perfect Augmentation and Abyssal Echoes. Other choices include `greater`, `removal`, `desecration`, `reforge`, `finishing`, `forgemarks`, `catalysts` and `alloys`. The `explore` theme spans the eligible catalog, including little-used items. Use its ranked steps to pick a subset. Selector availability changes with the checkout. Inspect `research_only` for missing fees, selectors and ambiguous identities. No automatic substitutions.
+
+**Anchor policy.** Core connects Divine, Exalted and Chaos. Each addition includes its Divine valuation book. The default `full` adds both Exalted and Chaos crosses where allowed. `lean` chooses one using incremental evidence. `ex` and `chaos` specify which one. Two materials sharing two anchors already admit a four-leg path. Direct material crosses are optional, priced individually against the whole draft. Each needs observed hourly support or earlier sized evidence. Custom markets remain editable. Times include grouping and pins under the existing desk estimator, excluding fallback OCR and variable solver time. They impose no cutoff.
+
+**How to interpret the order.** Repeated `--prefer` names lead the expansion order. Pins control actual desk priority. `balanced` compares existing catalog scores, common-hour activity and persistent discrepancies, breadth of newly visible paths, earlier size examples, novelty and resource warnings per incremental estimated second. The network bonus saturates because paths share legs. `active_paths` counts distinct physical hypotheses with qualifying hourly evidence, even if the gap has since disappeared. `paths_per_minute` is incremental coverage. Neither measure predicts fills. Cross scores compare crosses with each other. An experiment counts as tested if at least one new cross and its marks were observed together. An example must use an added book and have every mark in that scan. Earlier fees and the cost of receiving one unit can flag gold pressure. An expensive unit stays in the theme. Unknown resources remain unknown.
+
+The `explore` strategy prioritizes fewer overlapping tests. Both it and `balanced` inspect up to four recent accepted observations. `revisit` reads available accepted desk history in the current league and prioritizes the number of scans with a standalone sized example for that material, then appearances. It favors repeatedly sampled markets. Treat all three as experiments. A missing current forecast leaves a dated-data warning and removes hourly signals. The research CLI never fills gaps with older forecasts.
+
+### GUI & Scans handoff
+
+1. Call `market_themes.suggest(["omens", "perfect"], base=doc, style="full", strategy="balanced")` off the UI thread after a user request. Pass the editor document or load a copy via `--saved "Name"`. Keep results tied to the same league, scan index and editor revision. Discard superseded responses. Show notices, data cutoff, resource ages, skipped items and research-only markets.
+2. Offer the full `draft` or `market_themes.prefix(result, n)` for any number of material steps. Show additional and cumulative seconds. For an individually accepted cross, pass `crosses=[row["pair"]]` to `prefix` and recompute the final grouped time. If `draft` is null there is no addition to offer. Keep the complete document, including pins and exclusions. Converting through `from_suggestion` would lose those fields. Leave edits, saving and starting the scan to the player.
+3. Progressive review remains a proposal. Only consider validated same-session, same-scan books, with route, funding, direct alternatives and valuation inputs present. Recompute on the prefix with then-known resources. Report pending books and age by leg. A player may prefer to finish or explicitly request a separate focused check. Never stop early on the first gap, publish partial results as executable, or reuse broad quotes for orders.
+4. Compare policies on identical observed books and elapsed capture time. Record scope offered, edits, accepted scope, observation failures, skipped alternatives, first eligible candidate, later improvements, verification losses and eventual outcomes. A missing book or an unattempted order has unknown outcome. Keep the separate controlled exploration sample and respect manual choices.
+
 ## Choosing the next scan
 
 Run from the desktop checkout. The first command saves a dated research snapshot. The others inspect or test alternatives without recording a recommendation.
