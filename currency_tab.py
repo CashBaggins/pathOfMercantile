@@ -22,6 +22,7 @@ import inventory_value
 import currency_layout
 import stack_marks
 import stack_stencils
+import stack_guard
 import dedicated_tabs
 import stash_coverage
 from ascan_settings import PROFILE, read_json
@@ -439,6 +440,7 @@ class Reader:
         if set(self.tracked) != set(stack_marks.LIMITS):
             raise ValueError("Currency catalog and inventory limits disagree")
         self._matches = {}
+        self._segments = {}
         self._vacant = {}
         self.crystals = None
         self.dedicated_cache = {}
@@ -582,9 +584,18 @@ class Reader:
         return matches[0] if len(matches) == 1 else None
 
     def read_count(self, tile, name=None, *, panel=None, exact=False, raw=None):
-        groups = [(x, y, glyph, self.read_group(glyph, exact=exact)
-                   if y > 0 and x+glyph.shape[1] < 65 else None)
-                  for x, y, glyph in sorted(ink_regions(tile), key=lambda group: group[0])]
+        # Reuse segmentation only on byte-identical native bands. Recheck
+        # the identity, artwork, ambiguity and obstruction gates on every
+        # sample. Never memoize a quantity or a decision to accept a slot.
+        key = (exact, tile[:28, :65].tobytes())
+        groups = self._segments.get(key)
+        if groups is None:
+            groups = [(x, y, glyph, self.read_group(glyph, exact=exact)
+                       if y > 0 and x+glyph.shape[1] < 65 else None)
+                      for x, y, glyph in sorted(ink_regions(tile), key=lambda group: group[0])]
+            if len(self._segments) >= 128:
+                self._segments.pop(next(iter(self._segments)))
+            self._segments[key] = groups
         if len(groups) > 1:
             label = stack_marks.abbreviation(tile, groups)
             if label:
@@ -598,6 +609,10 @@ class Reader:
         value = self._integer(tile, base, panel, groups, raw=raw)
         if value is None and not exact:
             value = self.reflected_suffix(tile, base, panel, groups)
+        if not exact and raw is None:
+            # A registered body requires intact artwork beyond the last
+            # digit even if segmentation alone accepted a shorter prefix.
+            value = stack_guard.verify(tile, panel, name, groups, value, covered_suffix, trailing_outline)
         if value is None:
             return None, "digits"
         if panel == "bag" and name in stack_marks.LIMITS and value > stack_marks.LIMITS[name]:
@@ -845,7 +860,7 @@ class Reader:
                 return None, 0, None, None
             return fixed, None, "unverified vacancy", None
 
-        # Match artwork again only when it changes. Check quantities every time.
+        # The icon digest alone never proves that the quantity is unchanged.
         digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).digest()
         cached = self._matches.get(position)
         if not cached or digest != cached[0]:
