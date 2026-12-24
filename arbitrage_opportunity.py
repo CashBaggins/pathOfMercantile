@@ -6,6 +6,7 @@ import discovery_coverage as coverage
 import trade_gold
 import portfolio
 import execution_options
+import execution_planning
 import stash_coverage
 import trade_log
 from ascan_settings import get_settings, read_json, verify_league, expected_pairs, matches_run
@@ -620,7 +621,15 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
             raise ValueError("Unverified market supplied to discovery")
     eligible = stash_coverage.funding_counts(inputs["wallet"], inputs)
     cash = portfolio.available(eligible, inputs["pending"])
-    market = portfolio.Exchange(books, rates, fees, cash, inputs["gold"]["balance"])
+    # Preserve historical forecasts, including v1 advisory-only results.
+    version = inputs.get("execution_model", 1)
+    if version not in (1, execution_planning.VERSION):
+        raise ValueError("Unsupported saved order construction version")
+    posted = version == execution_planning.VERSION and request["mode"] != "consolidate"
+    factory = execution_planning.PostedExchange if posted else portfolio.Exchange
+    market = factory(books, rates, fees, cash, inputs["gold"]["balance"])
+    if posted:
+        execution_planning.validate(market, request, partial)
     if request["mode"] == "consolidate":
         sales = market.consolidation(request["source"], request["target"])
         winner, plan = scan_planner.decision(request, [])
@@ -636,20 +645,30 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
         if partial:
             ranked, withheld = coverage.independent(request, ranked, usable)
             market.stats["withheld"] = withheld
+            if posted:
+                independent, _ = coverage.independent(request, market.inventory_only.values(), usable)
+                market.inventory_only = dict(enumerate(independent))
         winner, plan = scan_planner.decision(request, ranked, compare_sales=current)
     result = dict(policy=request["policy"], best_loop=winner, profitable=bool(winner),
                 plan=plan, rates=rates, search=market.stats, gold_cap=market.gold,
                 gold_read=inputs["gold"], over_budget=market.stats["over_budget"],
                 reserved={k: n-cash.get(k, 0) for k,n in inputs["wallet"].items()
                           if cash.get(k, 0) < n})
+    if posted:
+        resize = None if winner else execution_planning.retain_resize(request, ranked, plan)
+        assessment = execution_planning.assessment(books, market, ranked, plan, winner, paths,
+                                                   partial=partial, resize=resize)
+        result.update(execution_model=version, execution_assessment=assessment)
     if partial:
-        # Do not run alternative models or publish execution instructions on a subset.
+        # Only fully independent previews. Never authorize or publish orders.
         if winner is not None or plan.get("selected") or plan["mode"] != "discovery":
             raise ValueError("A partial discovery cannot authorize orders")
         result["coverage"] = inputs["coverage"]
         return result
     # Older portfolio snapshots replay without the advisory comparison.
-    if inputs.get("execution_review_version") == 1 and request["mode"] != "consolidate":
+    if posted:
+        result["execution_review"] = execution_planning.review(market, assessment, winner)
+    elif inputs.get("execution_review_version") == 1 and request["mode"] != "consolidate":
         limits = execution_options.LimitExchange(books, rates, fees, cash, market.gold)
         result["execution_review"] = execution_options.review(limits, paths, plan, winner)
     return result
@@ -685,6 +704,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
         raise ValueError("Check wallet quantities before sizing")
     inputs = dict(wallet=wallet, gold=gold, pending=pending, held=held, request=request,
                   search_version=SEARCH_VERSION, execution_review_version=1,
+                  execution_model=execution_planning.VERSION,
                   fees={k: fees.get(k) for k in rates})
     if evidence and evidence["status"] == "partial":
         inputs["coverage"] = evidence

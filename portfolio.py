@@ -47,10 +47,13 @@ def fill(rows, available, used=0, target=None):
 
 
 def net(orders):
-    change = Counter()
+    # This runs twice per sized funding variant. Avoid constructing Counter
+    # objects in the inner loop while retaining the same first-seen order.
+    change = {}
     for o in orders:
-        change[o["give"]] -= o["offered"]
-        change[o["take"]] += o["requested"]
+        x, y = o["give"], o["take"]
+        change[x] = change.get(x, 0) - o["offered"]
+        change[y] = change.get(y, 0) + o["requested"]
     return {k: v for k, v in change.items() if v}
 
 
