@@ -273,6 +273,12 @@ def sync(profile=PROFILE, local=LOCAL, remote=None, shared=None, reconcile=False
             if status["recovery"]:
                 revisions["backup"] = attempt("review_backup", lambda: review_archive.verify_backup(
                     db, local / "recovery", config["league"]))
+            def execution_backup():
+                import execution_archive
+                attempt("execution_books", lambda: execution_archive.cache_books(
+                    profile, shared, status.get("book")))
+                return execution_archive.backup(profile, remote, local)
+            status["execution"] = attempt("execution", execution_backup)
         attempt("review_audit", lambda: review_audit.refresh(db, local / "audit.md"))
         revisions["total"], revisions["pending"] = db.execute(
             """SELECT count(*), count(p.digest) FROM review_revisions r

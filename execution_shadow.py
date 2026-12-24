@@ -4,10 +4,13 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 
 from execution_evidence import Journal, elapsed, key, pack, utc
 from execution_lifecycle import interpret, conflicts
 from execution_sources import import_panel, import_telemetry, import_wallet
+import execution_inputs as inputs
+import execution_performance as measured
 
 
 def clock():
@@ -121,6 +124,8 @@ class Shadow:
             attempt TEXT PRIMARY KEY REFERENCES attempts, result TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS changes(
             attempt TEXT REFERENCES attempts, at TEXT, body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS decisions(
+            attempt TEXT PRIMARY KEY REFERENCES attempts, body TEXT NOT NULL);
         """
         )
         with db:
@@ -135,6 +140,10 @@ class Shadow:
         self.ledger_version = None
         self.cache = {}
         self.written = {}
+        self.editor = inputs.EditorSamples(self.profile, db)
+        self.book_version = None
+        self.book_index = {}
+        self.refresh = set()
 
     def __enter__(self):
         return self
@@ -143,6 +152,15 @@ class Shadow:
         self.j.db.close()
 
     def _discover(self, now):
+        cache = self.root / "books.csv"
+        if cache.is_file() and self.book_version != cache.stat().st_mtime_ns:
+            try:
+                version = cache.stat().st_mtime_ns
+                self.book_index = inputs.index_books(cache)
+                self.book_version = version
+                self.seen.clear()
+            except Exception as exc:
+                self.errors.append(f"Market cache: {exc}")
         for path in (self.live / "plans").glob("*.result.json"):
             stamp = path.stat().st_mtime_ns
             if self.seen.get(path) == stamp:
@@ -161,9 +179,34 @@ class Shadow:
                     aid = self.j.start(self.scope, alert)
                     with self.j.db:
                         self.j.db.execute("INSERT OR IGNORE INTO consumer VALUES(?,NULL,NULL,1)", (aid,))
+                    self._decision(aid, alert)
                 self.seen[path] = stamp
             except Exception as exc:
                 self.errors.append(f"{path.name}: {exc}")
+
+    def _decision(self, aid, alert):
+        db = self.j.db
+        saved = db.execute("SELECT body FROM decisions WHERE attempt=?", (aid,)).fetchone()
+        source = json.loads(saved[0]) if saved else inputs.snapshot(self.live / "plans", alert)
+        if saved and source.get("books"):
+            return
+        with db:
+            db.execute("BEGIN")
+            ids = inputs.attach_books(self.j, aid, alert, self.book_index)
+            if not saved or ids:
+                source["books"] = ids
+                db.execute("INSERT OR REPLACE INTO decisions VALUES(?,?)", (aid, pack(source)))
+                self.refresh.add(aid)
+
+    def _prediction(self, aid, alert):
+        db = self.j.db
+        saved = db.execute("SELECT body FROM decisions WHERE attempt=?", (aid,)).fetchone()
+        source = json.loads(saved[0]) if saved else {}
+        books = [
+            json.loads(db.execute("SELECT body FROM readings WHERE id=?", (rid,)).fetchone()[0])
+            for rid in source.pop("books", [])
+        ]
+        return measured.decision(alert, books=books, **source)
 
     def summaries(self):
         return {a: json.loads(v) for a, v in self.j.db.execute("SELECT attempt,result FROM latest")}
@@ -240,6 +283,7 @@ class Shadow:
                 self.health["backlog"] = True
         with db:
             db.execute("BEGIN")
+            self.editor.link(self.j, aid, utc(alert["timestamp"]), now)
             decision = self.live / "plans" / f"{alert['session']}-{alert['scan_id']}.decision.json"
             if decision.is_file():
                 d = json.loads(decision.read_text(encoding="utf-8-sig"))
@@ -277,11 +321,20 @@ class Shadow:
                 k = (c["session"], c["start"])
                 if k not in context or context[k]["at"] < r["at"]:
                     context[k] = r
-            elif r["kind"] in ("card", "inventory", "ledger", "gold", "decision", "gap"):
+            elif r["kind"] in (
+                "card",
+                "inventory",
+                "ledger",
+                "gold",
+                "decision",
+                "gap",
+                "editor",
+                "activity",
+            ):
                 readings.append(r)
         self.cache[aid] = (position, context, readings)
         alert = self.j._attempt(aid)[1]
-        return interpret(
+        view = interpret(
             dict(
                 attempt_id=aid,
                 forecast=alert,
@@ -290,6 +343,14 @@ class Shadow:
             ),
             now,
         )
+        try:
+            prediction = self._prediction(aid, alert)
+            observed = measured.observations(view, [*readings, *context.values()], prediction)
+            view["performance"] = measured.summarize(view, prediction, observed)
+        except (ValueError, KeyError, TypeError, IndexError, ArithmeticError) as exc:
+            # Optional context must never suppress a supported order or an unresolved attempt.
+            self.errors.append(f"Measurement {alert['scan_id']}: {exc}")
+        return view
 
     def tick(self, now=None, *, final=False):
         now = utc(now or clock())
@@ -309,6 +370,11 @@ class Shadow:
         for aid, cursor, through, dirty in db.execute("SELECT * FROM consumer").fetchall():
             alert = self.j._attempt(aid)[1]
             previous = old.get(aid, {})
+            if previous and (aid in self.refresh or "performance" not in previous):
+                try:
+                    updates[aid] = self._project(aid, through or now)
+                except Exception as exc:
+                    self.errors.append(f"Measurement {alert['scan_id']}: {exc}")
             if not dirty and through:
                 if (
                     previous.get("status") in ("skipped", "no_verified_post")
@@ -338,6 +404,10 @@ class Shadow:
         self.ledger_version = version
         combined = {**old, **updates}
         collisions = conflicts(combined)
+        for aid in collisions:
+            p = combined[aid].get("performance")
+            if p:
+                p.update(actual=None, interrupted=None, category="attempt_unresolved")
         with db:
             if final:
                 db.execute(
@@ -357,7 +427,11 @@ class Shadow:
             if not self.errors and not self.health["backlog"]:
                 # The producer owns crop retention. Keep only a short late-alert buffer here.
                 db.execute("DELETE FROM queue WHERE at<?", (shifted(now, -900),))
+                db.execute("DELETE FROM stable_edits WHERE at<?", (shifted(now, -900),))
+        self.refresh.difference_update(updates)
         self.health.update(
+            stable_editor_samples=self.editor.accepted,
+            editor_read_errors=self.editor.errors,
             errors=sorted(set(self.errors)),
             attempts=len(combined),
             reconciled=sum(s["status"] == "reconciled" for s in combined.values()),
@@ -371,13 +445,15 @@ class Shadow:
         stamp = key(views)
         if stamp == self.last_render:
             return
+        cohort = measured.cohort(views)
+        write(self.root / "cohort.json", json.dumps(cohort, ensure_ascii=False, indent=2))
         lines = [
             "# Execution journal · shadow only",
             "",
             "Times are UTC. Results require review. Only paired wallet results are reconciled.",
             "Market wait ends at the terminal display. Pickup and recovery are separate. A dash means no observation.",
             "",
-            "[Health](health.json) · [Supporting evidence](journal.sqlite3)",
+            "[All opportunities](cohort.json) · [Health](health.json) · [Supporting evidence](journal.sqlite3)",
             "",
         ]
         if not views:
@@ -397,6 +473,32 @@ class Shadow:
                 ]
             )
             prediction = view["prediction"]
+            performance = view.get("performance") or {}
+            if performance:
+                effort = performance["effort"]
+                lines.extend(
+                    [
+                        f"{performance['category'].replace('_',' ').capitalize()} · "
+                        f"{effort['observed_posts']} observed / {effort['planned_posts']} planned postings · "
+                        f"{effort['cancellations']} cancellation{'s' if effort['cancellations'] != 1 else ''} · "
+                        f"{effort['relist_links']} relist{'s' if effort['relist_links'] != 1 else ''}",
+                        "",
+                    ]
+                )
+                actual = performance.get("actual")
+                if (
+                    actual
+                    and actual["variance_div"] is not None
+                    and actual["div_per_million"] is not None
+                ):
+                    lines.extend(
+                        [
+                            f"At alert prices {actual['marked_div']:+.5f} Div · "
+                            f"{actual['variance_div']:+.5f} Div vs forecast · "
+                            f"{actual['div_per_million']:.3f} Div per million net gold",
+                            "",
+                        ]
+                    )
             lines.extend([f"Forecast  {amounts(prediction['net'])} · {prediction['gold']:,} gold", ""])
             totals = view["totals"] or view.get("exchange_only")
             if totals:
@@ -460,7 +562,13 @@ class Supervisor:
                             return
                         if final:
                             continue
-                        self.stop.wait(0.25 if shadow.health["backlog"] else 5)
+                        deadline = time.monotonic() + (0.25 if shadow.health["backlog"] else 5)
+                        while not self.stop.is_set():
+                            shadow.editor.poll(datetime.now(timezone.utc))
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            self.stop.wait(min(0.15, remaining))
             except Exception as exc:
                 if str(exc) != error:
                     print(f"Execution shadow delayed. {exc}", flush=True)

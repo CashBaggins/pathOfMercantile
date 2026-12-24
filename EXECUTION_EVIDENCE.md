@@ -1,5 +1,7 @@
 # Execution evidence v1
 
+For comparing decisions over time, see [Performance and coverage](#performance-and-coverage) and the [scheduled private snapshot](#scheduled-private-snapshot).
+
 The [combined launcher](session.py) starts a private shadow journal alongside the existing [trade ledger](trade_log.py). It reads saved observations and never edits an alert, balance, order or official trade. The journal also runs offline against preserved inputs. An existing non-journal database is refused.
 
 ## Replay
@@ -73,3 +75,49 @@ The [lifecycle reducer](execution_lifecycle.py) reports a last observed listing,
 - **Review** keeps unresolved evidence for inspection. Missing cards, currency obscured at collection, unverified baselines and identical competing orders can prevent a result. **No verified post** is a lack of evidence. Only an explicit desk decision supplies a skip. A cancellation can be collected later. An observed credit needs the actual gold movement with matching timing and amount, including on a cancelled order. Absence of a credit is not a universal refund rule.
 
 Run `python -B -m unittest test_execution_shadow test_execution_evidence test_execution_replay test_order_cards test_order_capture test_session test_trade_log`. The private fixture also tests intermediate states and the first closing boundary. Before considering any official writes, audit consecutive native sessions against independent receipts, including skipped alerts, competing routes, interrupted play, partial cancellations and delayed pickups. Require zero false settlements or duplicate evidence use, explain every discrepancy and keep review mandatory on incomplete evidence. The official matcher and its existing automation remain unchanged.
+
+## Performance and coverage
+
+Use the normal combined launcher. Read `cohort.json` beside the private journal or query SQLite `latest(attempt, result)` in one read transaction. Each `<attempt_id>.json` keeps the existing shadow contract and adds `performance` with schema `execution-performance/v1`. The [reader](execution_inputs.py) never supplies input to the game. The [performance calculations](execution_performance.py) never select a recommendation.
+
+| Evidence | Definition and limits |
+|---|---|
+| Original terms | `attempts.alert` stores the emitted forecast. `decisions.body` retains matched sizing inputs, linked prior discovery and book evidence IDs. The projection's `decision` contains recommended terms, outside funding, frozen rates, gold and available alternatives. A discovery selection expresses which route to refresh. Only the verified card and charge establish a posting. Missing alternatives stay unknown. |
+| Books | The desktop archive job caches the league-checked scanner CSV on a source change. A later journal pass, possibly the next launch, joins by scan, oldest timestamp, UTC window and pair. Raw rows retain source orientation. `decision.quotes` follows the recommended legs, with available stock in take units and competing stock in give units. Ages inherit the scanner's second precision. An earlier book and a fresh editor price cannot establish depth at posting. |
+| Drafts | Sample Data Capture's [editor feed](order_cards/README.md) about every 150 ms between journal drains. Require a fresh, stable, validated reading from the gold session. Preserve source fields, quote, calibration and digest. `editor_observations` groups stable runs. `commitments[].editor_near_debit` shows same-pair, same-session readings within three seconds leading up to a charge read. Check `before_charge_interval` and `matches_post` separately. A retained draft, repeated terms after posting or a difference from the plan cannot prove intent or a mistake. Fast edits can be missed. |
+| Time and capital | Join `commitments` to `orders` by order ID. First observed fill, last open, terminal, pickup and recovery are distinct. UTC bounds cover sampling uncertainty. A null upper bound stays open. Releases identify each observed returned input or output collected. Availability ends the observed lock on that posting, even when the cash was subsequently reinvested. `observed_draw` accumulates outside units and peak gold at read times, with debits first on ties. Asset peaks may occur separately. |
+| Effort | `effort` counts charges, partial counter updates, stacks, distinct bag transitions, cancellations, replacements and relists. These counts can overlap. A bag transition can represent several items. Neither frame counts nor bag transitions count clicks. `context_s` measures observed panel and focus coverage. `active_seconds` stays null without direct measurement. Waiting for pickup does not establish active work or a reason for absence. |
+| Realization | Only `actual` from an unambiguous paired settlement supplies a realized label. `interrupted` is a separate receipt comparison. Unresolved cases retain individual observations. At the original rates, value each nonzero portfolio movement including residuals. Missing prices withhold the affected mark. Keep raw currency outcomes separate from Div equivalents. `trading_surplus` and `quoted_profit_div` can differ from the comparable portfolio mark when funding changes composition. |
+| Variance | For each leg, add `fill_vs_post`, `post_vs_forecast` and `volume_effect` as exact fractions of the output currency. They describe receipts above or below the posted limit on actual spend, the change in limit on actual spend, and the difference in spent quantity at the original limit. Their sum is the change in receipts. Account for the change in input separately. A relist is linked by collected funds. Repeat charges, cancelled fees and relist costs are overlapping descriptions of gross fees. Deduct each observed credit once. |
+
+### Repeated trades
+
+`execution-cohort/v1` includes every saved actionable alert since installation. Use `attempt_id`, never scan number alone. Report counts by category, confidence, strategy version and issue before comparing results. A recorded skip without contrary posting evidence is `declined`. There is no timeout-based abandonment. An explicit matching `abandon` decision after a posting can label an unresolved attempt. The current desk emits skips. Ambiguous signals, unverified starts, open or cancelled attempts, interrupted receipts and missing measurements remain in the denominator. No missing outcome is worth an assumed zero. Conflict rows cannot contribute a realized return.
+
+The aggregate efficiency divides the sum of priced, paired outcomes, including losses, by their total net gold and scales by one million. Never generalize this conditional result to all starts without reporting censoring, outstanding costs and follow-up duration. A later alert overlapping an order includes the later funding requirement for that asset. An overlap can be only possible. It proves neither a blocked trade nor foregone profit. Discovery previews, unselected alternatives and unobserved markets have no fill labels.
+
+For [Arbitrage Engine](EXECUTION_ECONOMICS.md), load one private view and pass only an eligible receipt to the existing reducers.
+
+```python
+from execution_performance import receipt
+from execution_costs import settlement
+from execution_economics import resource_history
+
+candidate = receipt(view)  # raises on a conflict, gap in settlement proof or incomplete attempt
+rates = view["performance"]["decision"]["rates"]
+observed = settlement(candidate, rates)
+# Use independently verified free balances after other commitments.
+exposure = resource_history(candidate, rates, free_wallet, free_gold)
+```
+
+Keep strategy and forecast versions, the exact alternatives actually shown and a stable selected-variant ID in the desk result when available. GUI can supply explicit abandon or recovery choices with the alert identity and UTC. Data Capture can improve coverage with a durable editor sequence and independent interaction events. Market Intelligence can join simultaneous depth by directed pair and UTC. Until supplied, intent, active time, queue position and counterfactual outcomes remain unknown. Preserve native success and failure examples before comparing policies.
+
+## Scheduled private snapshot
+
+The existing [desktop bridge](archive_sync.py) runs [execution backup](execution_archive.py) after checking the active league. No extra job, game dependency, database credentials or NAS deployment is required. The first eligible journal and subsequent changes are backed up on a connected cycle, with a six-hour interval during play and a check after clean shutdown. A short session between syncs may first appear at the next connected cycle. The archive is a private SQLite recovery file outside the PostgreSQL import queue.
+
+Check `execution` and `errors` in the bridge's local `status.json`. `execution-backup.json` records the last verified file, signature and decompressed SHA-256. Look in the configured NAS archive under `automation/execution/<profile>/`. The source uses the SQLite online backup API, including committed WAL pages, with bounded contention. Compression and upload follow the local snapshot. A fresh download must pass digest, SQLite quick check, foreign keys and journal identity before publication. Interrupted partials have no acknowledgement. Older backups are never replaced or pruned. Monitor capacity.
+
+To verify a recovery independently, call `execution_archive.restore_check(archive_path, new_local_path, digest)` with Path arguments. The destination must be fresh. Keep recovered evidence separate from the active writer. The archive includes linked readings and forecasts. It does not guarantee retention of source pixels, external market files or recordings. The live league still requires a first successful scheduled cycle and restore check.
+
+Run `python -B -m unittest test_execution_performance test_execution_shadow test_order_editor test_automation test_execution_economics` for the integration checks.

@@ -175,17 +175,19 @@ def import_wallet(journal, aid, ledger, stop):
             )
 
 
-def import_book(journal, aid, metadata, market_csv, ref):
+def import_book(journal, aid, metadata, market_csv, ref, *, source_rows=None):
     """Keep source orientation, levels and stock units. Never use the opposite side's stock."""
     m = metadata
-    with Path(market_csv).open(encoding="utf-8-sig", newline="") as stream:
-        rows = [
-            r
-            for r in csv.DictReader(stream)
-            if r["lot_id"] == m["lot_id"]
-            and r["scan_id"] == str(m["scan_id"])
-            and r["timestamp_utc"] == m["timestamp_utc"]
-        ]
+    if source_rows is None:
+        with Path(market_csv).open(encoding="utf-8-sig", newline="") as stream:
+            source_rows = list(csv.DictReader(stream))
+    rows = [
+        dict(r)
+        for r in source_rows
+        if r["lot_id"] == m["lot_id"]
+        and r["scan_id"] == str(m["scan_id"])
+        and r["timestamp_utc"] == m["timestamp_utc"]
+    ]
     seen = set()
     for r in rows:
         side = r["trade_type"]
