@@ -574,6 +574,16 @@ def partition_receipts(receipts, movements, start, end, prices, *, between=None)
     return sorted(moves, key=lambda m: m["t"])
 
 
+def area_performance(states, projected, *, settled):
+    """Use the board's visit grouping and rate floors, without its display limit."""
+    from monitor_data import area_rows
+
+    rows = area_rows(states, (), projected, (), False, settled=settled, limit=None)
+    return [dict(scene=r.label, code=r.area_code, focus=r.focus, elapsed=r.span, div=r.div,
+                 focused_rate=r.rates()[1], elapsed_rate=r.rates(elapsed=True)[1],
+                 inferred=r.div_estimated, partial=r.div_partial) for r in rows]
+
+
 def review(db, folder, session_id=None, *, enriched=True):
     cur = db.cursor()
     cur.row_factory = sqlite3.Row
@@ -627,10 +637,12 @@ def review(db, folder, session_id=None, *, enriched=True):
     # Preserve the original economic timeline. Only the Timing display and
     # its archived rendering need the separate location evidence.
     locations = {}
+    area_rates = []
     if earnings:
         try:
             _, anchors = inventory_value.anchors(db, receipts, start, end, states)
             projected = area_evidence.project(folder, session_id, start, states, earnings, anchors)
+            area_rates = area_performance(states, projected, settled=s["ended"] is not None)
             locations = {
                 str(i): {k: m[k] for k in ("scene", "basis", "observed_at", "non_field") if k in m}
                 for i, m in enumerate(projected) if m.get("inferred") or m.get("non_field")
@@ -701,6 +713,7 @@ def review(db, folder, session_id=None, *, enriched=True):
         currency=markers,
         earnings=earnings,
         locations=locations,
+        area_rates=area_rates,
         timing_available=timing_available,
         between_sessions=[dict(t=t, items=items) for t, items in between.items()],
         bag=movements,

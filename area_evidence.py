@@ -498,6 +498,7 @@ def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None
 
     visit = returned = scene = None
     interrupted = return_break = False
+    paused_before_pickup = False
     stashing = cleared = full_return = reentered = False
     field, arrival, levels = set(), set(), {}
     by_run = defaultdict(set)
@@ -525,9 +526,19 @@ def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None
             interrupted |= s["focus"] == "background"
             continue
         if not hub:
-            if (s["kind"] != "map" or s["focus"] != "foreground" or panel or stash
-                    or (visit and key != visit)):
+            if s["kind"] != "map" or panel or stash or (visit and key != visit):
                 return
+            if s["focus"] == "background":
+                # An observed focus change inside a single instance is not
+                # a missing timeline. Never use it as evidence of possession.
+                # Require a local empty baseline and stronger proof below.
+                if (not visit or paired_start or first_read is not None or peak
+                        or returned or stashing or s.get("entry") or full is not None
+                        or n or s.get("bag_cells") or s.get("bag_items")
+                        or s.get("inventory_v1")):
+                    return
+                paused_before_pickup = True
+                continue
             if returned:
                 # A portal back to the same instance after stashing is
                 # compatible only with no further sightings of this item.
@@ -602,6 +613,14 @@ def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None
             levels.setdefault(n, at if qty == total else s["a"])
         peak = max(peak, n)
     if not (visit and returned and scene) or not 0 <= closing_bag <= remainder:
+        return
+    if paused_before_pickup:
+        # Require independent foreground captures, then a complete empty
+        # bag at the stash. A town sighting or a later check alone cannot
+        # bridge a focus break. Leave both economic timestamps untouched.
+        if (len(field) >= 2 and cleared and not interrupted and not reentered
+                and not closing_bag):
+            return visit[0], scene, "repeated field sightings after focus resumed", levels
         return
     if first_read is not None:
         # This was already booked from a full bag delta, before the first

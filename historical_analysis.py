@@ -10,6 +10,8 @@ from gold_activities import activity, map_scene, stage
 RECEIPTS = {"Vendor receipts", "Pickup sample", "Field residual", "Other gains", "Rewards"}
 COSTS = {
     "Equipment fees",
+    "Merchant fees",
+    "Recruitment",
     "Other exchange fees",
     "Loop fees",
     "Strongbox",
