@@ -145,7 +145,7 @@ class Recognition(unittest.TestCase):
 
     def test_only_positive_omens_and_runes_on_their_own_pages(self):
         for panel, name, other in (("ritual", OMEN, RUNE), ("runes", RUNE, OMEN)):
-            pos = next(iter(tabs.SLOTS[panel]))
+            pos = next(p for p in tabs.SLOTS[panel] if p not in tabs.RUNE_TRIPLETS)
             def read(t):
                 return tabs.read_slot(self.reader, panel, pos, t)[:3]
 

@@ -13,6 +13,10 @@ from stack_stencils import STENCILS
 
 # Only the audited, offline-built private snapshot can supply background pixels.
 SNAPSHOT = "c3c0ecab59ba3eaf960c1973419c36c5798413227f5edac24e66361c5fea6f81"
+# The frozen snapshot contains only Currency and bag controls. Replayed
+# unchanged after the Augments-only update. Record the actual new reader
+# in the journal. Any other code/calibration change still fails closed.
+REPLAYED = {("601933c58c4c173a", "7db25ef6ba7f0439")}
 RENDER = "native-2560x1440-en-1x-v1"
 MAX_BYTES = 4 * 1024 * 1024
 FIXED = {xy: name for name, xy in {**ct.FIXED, **ct.TIER_SLOTS}.items()}
@@ -108,7 +112,8 @@ class References:
         if hashlib.sha256(raw).hexdigest() != SNAPSHOT:
             raise ValueError("Unverified snapshot")
         doc = json.loads(raw)
-        if not reader or doc["reader"] != reader or doc["render"] != RENDER:
+        if (not reader or doc["render"] != RENDER
+                or (doc["reader"] != reader and (doc["reader"], reader) not in REPLAYED)):
             raise ValueError("Calibration drift")
         refs = cls()
         for row in doc["reviewed"]:
