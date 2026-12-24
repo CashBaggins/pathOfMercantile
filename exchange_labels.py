@@ -141,54 +141,6 @@ def _row(frame, target, previous):
     return None
 
 
-def _shaded_text(ref, live, ink):
-    # The tooltip transmits about a quarter of the underlying colours.
-    # Compare the letters separately from the background. A dark rectangle
-    # at the right brightness is not evidence of a visible control.
-    if ink.sum() < 40 or ink.all():
-        return False
-    match = np.max(np.abs(live - ref * .25), axis=2) <= 13
-    red = live[:, :, 0]
-    return (match.mean() >= .70 and match[ink].mean() >= .70
-            and np.median(red[ink]) - np.median(red[~ink]) >= 15)
-
-
-def same_heading(before, frame, side):
-    if side not in SLOTS or picker_side(before) != side:
-        return False
-    region = (915, 99, 999, 123)
-    ref, live = (_crop(f, region).astype(np.float32) for f in (before, frame))
-    ink = (ref[:, :, 0] > 205) & (ref[:, :, 0] - ref[:, :, 2] > 75)
-    current = picker_side(frame)
-    if current is not None:
-        # A fragment can still have enough colour to indicate a side.
-        return current == side and (np.max(abs(live - ref), axis=2)[ink] <= 24).mean() >= .9
-    if not _shaded_text(ref, live, ink):
-        return False
-    # Even with similar brightness the orange Have and yellow Want inks
-    # must remain distinguishable. Leave a dead band for uncertain colour.
-    hue = np.median((live[:, :, 0] - live[:, :, 1])[ink])
-    return bool(hue >= 8 if side == HAVE else hue <= 4)
-
-
-def shaded_all(before, frame, highlight):
-    """Verify both the lettering and the selected parchment through a tooltip."""
-    x, y, w, h = highlight
-    rect = (x, y, x + w, y + h)
-    original, live = (np.asarray(f.crop(rect).convert("L"), dtype=np.float32)
-                      for f in (before, frame))
-    if not 140 <= np.median(original) <= 185:
-        return False
-    if np.mean(np.abs(live - original * .25) <= 6) < .90:
-        return False
-    if (original.std() < 4 or live.std() < 1
-            or cv2.matchTemplate(live, original, cv2.TM_CCOEFF_NORMED)[0, 0] < .55):
-        return False
-    ref, word = (_crop(f, (534, 157, 564, 175)).astype(np.float32) for f in (before, frame))
-    return (_shaded_text(ref, word, ref.min(axis=2) > 204)
-            and cv2.matchTemplate(word, ref, cv2.TM_CCOEFF_NORMED)[0, 0] >= .8)
-
-
 def stationary(before, after, column, center_y, half_height):
     """Detect displacement or covering of a previously identified result.
 

@@ -150,10 +150,16 @@ def _check_pointer(point):
         raise FocusLost("Pointer moved away from the verified target. Scan paused.")
 
 
+def _slot_region(side):
+    # Centered client coordinates. Only Have has a calibrated inventory-open anchor.
+    x, y = config["navigation"][labels.HAVE]["centered"] if side == labels.HAVE else (848, 245)
+    return x - 12, y - 12, 222, 64
+
+
 def _banner_matches(template, location, confidence):
+    # Check the actual click target, not an unrelated banner on the other side.
     frame = pyautogui.screenshot()
-    return (frame.size == (2560, 1440) and _layout_in(frame) == "centered"
-            and bool(_match(template, frame, location, confidence)))
+    return frame.size == (2560, 1440) and bool(_match(template, frame, location, confidence))
 
 
 def _find_and_click(config_key, action='click', search_region=None, confidence=0.8):
@@ -166,6 +172,10 @@ def _find_and_click(config_key, action='click', search_region=None, confidence=0
         raise ActionFailedException(f"Config key '{config_key}' not found in game_config.json")
 
     template_path = item_config.get('template')
+    if selector:
+        search_region = _slot_region(config_key)
+    elif config_key == "pre_screenshot_hover_target":
+        search_region = (1160, 200, 250, 72)
     location = pyautogui.locateOnScreen(template_path, region=search_region, confidence=confidence)
 
     if not location:
@@ -250,10 +260,12 @@ def _layout_in(frame):
     if frame.size != (2560, 1440):
         raise ActionFailedException(f"Unexpected primary screen size: {frame.size}")
     have = config["navigation"]["currency_have_window"]
-    for layout in ("centered", "with_inventory"):
-        x, y = have[layout]
-        if _match(have["template"], frame, (x-12, y-12, 222, 64), 0.8):
-            return layout
+    for side in (labels.HAVE, labels.WANT):
+        if _match(config["navigation"][side]["template"], frame, _slot_region(side), 0.8):
+            return "centered"
+    x, y = have["with_inventory"]
+    if _match(have["template"], frame, (x-12, y-12, 222, 64), 0.8):
+        return "with_inventory"
     return None
 
 
@@ -272,51 +284,60 @@ def _is_centered():
 
 
 class Picker(NamedTuple):
+    """One opening only. Never carry a tab or a result across exchange slots."""
     frame: Image.Image
-    search_point: tuple[int, int]
+    search_point: tuple[int, int] | None
     all_selected: bool
+    side: str | None = None
 
 
-def _picker_frame(*, hover=None):
-    """Verify the search clear icon and the All tab in the same centered picker."""
-    if hover is None:
-        _new_view(selector=True)
-    search = config["navigation"]["search_box"]
-    tab = config["navigation"]["picker_all"]
-    with Image.open(search["template"]) as template:
-        icon = template.crop((template.width-37, 7, template.width-3, 36))
+def _screen():
     try:
         frame = pyautogui.screenshot()
     except OSError as exc:
         print(f"  [WARN] Could not read the currency picker: {exc}")
         return None
     if frame.size != (2560, 1440):
-        return None
+        raise FocusLost("Picker resolution changed. Check the game window.")
+    return frame
+
+
+def _search_point(frame):
+    search = config["navigation"]["search_box"]
+    with Image.open(search["template"]) as template:
+        icon = template.crop((template.width-37, 7, template.width-3, 36))
     clear = _match(icon, frame, search["clear_icon_region"])
-    if not clear:
-        return None
-    search_point = (int(clear.left)-150, int(clear.top)+clear.height//2)
-    if hover is not None:
-        prior, side = hover
-        if (not prior.all_selected or search_point != prior.search_point
-                or not labels.same_heading(prior.frame, frame, side)):
-            return None
-    # The All label is identical in both states. Its blank right end is
-    # light parchment when selected (~155) and dark when inactive (~100).
+    if clear:
+        return int(clear.left)-150, int(clear.top)+clear.height//2
+    return None
+
+
+def _all_state(frame, *, inactive_only=False):
+    """True, False or unreadable. Shaded parchment is not evidence of Owned."""
+    tab = config["navigation"]["picker_all"]
     x, y, w, h = tab["highlight_region"]
-    patch = frame.crop((x, y, x+w, y+h)).convert("L")
-    light = ImageStat.Stat(patch).median[0]
-    if hover is not None and light < 75:
-        if labels.shaded_all(prior.frame, frame, tab["highlight_region"]):
-            return Picker(frame, search_point, True)
+    light = ImageStat.Stat(frame.crop((x, y, x+w, y+h)).convert("L")).median[0]
+    if not (75 <= light <= 125 or (not inactive_only and 140 <= light <= 185)):
         return None
     if not _match(tab["template"], frame, tab["region"], 0.8):
         return None
-    if 75 <= light <= 125:
-        return Picker(frame, search_point, False)
-    if 140 <= light <= 185:
-        return Picker(frame, search_point, True)
-    return None
+    return light >= 140
+
+
+def _picker_frame():
+    """Independent observation on entry, after a tab switch or on recovery."""
+    _new_view(selector=True)
+    frame = _screen()
+    if frame is None:
+        return None
+    point = _search_point(frame)
+    active = _all_state(frame)
+    seen = labels.picker_side(frame)
+    # A visible result needs no search box. Still require a centered picker
+    # anchor in addition to All, and an off-tab destination before switching.
+    if active is None or (point is None and not (active and seen)):
+        return None
+    return Picker(frame, point, active, seen)
 
 
 def _confirmed_all():
@@ -324,43 +345,82 @@ def _confirmed_all():
     return picker if picker and picker.all_selected else None
 
 
+def _observed_side(picker):
+    return picker.side or labels.picker_side(picker.frame)
+
+
 def _same_picker(picker):
+    # After an interruption the action history no longer supplies missing evidence.
     live = _picker_frame()
-    side = labels.picker_side(picker.frame)
-    return bool(live and side and labels.picker_side(live.frame) == side
+    side = _observed_side(picker)
+    return bool(live and side and _observed_side(live) == side
                 and live.all_selected == picker.all_selected
                 and live.search_point == picker.search_point)
 
 
+def _continuation(picker, *, search=False, tab=False):
+    """Only verify the next target. Reject positive contradictions on the way."""
+    frame = _screen()
+    if frame is None:
+        return None
+    seen = labels.picker_side(frame)
+    if seen and seen != _observed_side(picker):
+        raise FocusLost("Exchange picker switched sides.")
+    if not tab and _all_state(frame, inactive_only=True) is False:
+        raise FocusLost("All is no longer selected.")
+    if search and _search_point(frame) != picker.search_point:
+        raise FocusLost("Currency search field moved or disappeared.")
+    if tab:
+        control = config["navigation"]["picker_all"]
+        if not _match(control["template"], frame, control["region"], 0.8):
+            raise FocusLost("Cannot locate the All tab for the switch.")
+    return picker._replace(frame=frame)
+
+
 def _picker_click(point, picker):
     _move_to_selector(point)
-    _target_guard(point, lambda: _same_picker(picker))
+    search = point == picker.search_point
+    _target_guard(point, lambda: _same_picker(picker),
+                  steady=lambda: _continuation(picker, search=search, tab=not search))
     _check_pointer(point)
     buttons.click()
 
 
 def _open_all_currencies(side):
-    """The Have and Want pickers can choose different defaults on every open."""
-    def readable_picker():
+    """The verified slot click establishes the side. Each opening resets All."""
+    interrupted = False
+
+    def observe(require_all=False):
+        nonlocal interrupted
+        interrupted |= bool(focus_lost and focus_lost.is_set())
         picker = _picker_frame()
-        return picker if picker and labels.picker_side(picker.frame) else None
+        if not picker:
+            return None
+        seen = _observed_side(picker)
+        if seen and seen != side:
+            # A later unreadable frame must not erase a contradiction.
+            interrupted = True
+            raise ActionFailedException("Wrong exchange side.")
+        if require_all and not picker.all_selected:
+            return None
+        if not seen and (interrupted or (focus_lost and focus_lost.is_set())):
+            raise FocusLost("Cannot establish the picker side after interruption.")
+        return picker._replace(side=side)
 
     try:
-        picker = retry_action(readable_picker, delay=0.2)
+        picker = retry_action(observe, delay=0.2)
     except ActionFailedException as exc:
-        raise ActionFailedException("Cannot verify the currency picker and All tab. Search stopped.") from exc
-    if labels.picker_side(picker.frame) != side:
-        raise ActionFailedException("Cannot verify the requested exchange side. Search stopped.")
+        raise ActionFailedException("Cannot verify the requested exchange side, picker or All tab.") from exc
     if picker.all_selected:
         return picker
     print("[ACTION] Selecting All currencies.")
     x, y, w, h = config["navigation"]["picker_all"]["highlight_region"]
     _picker_click((x + w//2, y + h//2), picker)
-    # Verify away from the tab so a hover highlight cannot confirm a failed click.
+    # Move off the tab so the hover itself cannot confirm a failed switch.
     _move_to_selector(picker.search_point)
     human_like_delay(0.125, 0.25)
     try:
-        return retry_action(_confirmed_all, delay=0.2)
+        return retry_action(observe, require_all=True, delay=0.2)
     except ActionFailedException as exc:
         raise ActionFailedException("Could not confirm All currencies. Search stopped.") from exc
 
@@ -399,12 +459,12 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
     search_region = config['navigation']['currency_search_results_region']
     picker = picker or _confirmed_all()
     if (not picker or not picker.all_selected or side not in labels.SLOTS
-            or labels.picker_side(picker.frame) != side):
+            or _observed_side(picker) != side):
         return False
     target = labels.reference(currency_name, template_path) if labels.is_label(template_path) else None
     text_x = None
     if target is not None:
-        location = labels.locate(picker.frame, target, side)
+        location = labels._row(picker.frame, target, None)
     else:
         location = _match(template_path, picker.frame, search_region)
         if location:
@@ -421,22 +481,28 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
         point = gaussian_random_point_in_rect(column - 47, y - 11, 5, 22)
 
         def same_result(*, interrupted=False):
-            live = _picker_frame(hover=(picker, side))
-            if live is None:  # One fresh read during a hover transition, no further input.
-                time.sleep(0.2)
-                live = _picker_frame(hover=(picker, side))
-            if not live or not live.all_selected:
-                raise FocusLost(f"Cannot reconfirm picker side, search and All for {currency_name}.")
-            if not interrupted:
-                matched = labels.stationary(picker.frame, live.frame, column, y, half_height)
-            elif target is not None:
-                matched = labels._row(live.frame, target, location) is not None
+            if interrupted:
+                live = _confirmed_all()
+                if (not live or _observed_side(live) != side
+                        or live.search_point != picker.search_point):
+                    raise FocusLost("Cannot re-establish the picker after a focus change.")
+                if target is not None:
+                    matched = labels._row(live.frame, target, location) is not None
+                else:
+                    matched = books.native_row(live.frame, location, currency_name, template_path) == text_x
             else:
-                matched = books.native_row(live.frame, location, currency_name, template_path) == text_x
+                for attempt in range(2):
+                    if attempt:
+                        time.sleep(0.2)
+                    live = _continuation(picker)
+                    if live and labels.stationary(picker.frame, live.frame, column, y, half_height):
+                        return True
+                    # Only move off a changed result in a recognizable picker.
+                    if live and picker.search_point and _search_point(live.frame) == picker.search_point:
+                        raise _ResultChanged(currency_name, point, picker.search_point)
+                raise FocusLost("Lost the result and the currency picker.")
             if not matched:
-                if interrupted:
-                    raise FocusLost(f"Cannot confirm {currency_name} after a focus change.")
-                raise _ResultChanged(currency_name, point, picker.search_point)
+                raise FocusLost(f"Cannot confirm {currency_name} after a focus change.")
             return True
 
         _move_to_selector(point)
@@ -452,13 +518,21 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
     return False
 
 
-def _select_result(currency_name, side, picker=None):
+def _select_result(currency_name, side, picker=None, *, filtered=False):
     """Retry only unclicked results. Never type twice or replay a mouse-down."""
     changed = False
+    search = picker if filtered else None
     for attempt in range(3):
         if attempt:
             time.sleep(0.5)  # existing search retry interval, only on a miss
         try:
+            # Allow intermediate search results to settle without retyping
+            # or requiring the heading to reappear between frames.
+            if search and not changed:
+                require_game_focus()
+                picker = _continuation(search)
+                if picker is None:
+                    continue
             found = _find_and_click_currency(currency_name, picker, side=side)
         except _ResultChanged as exc:
             if attempt == 2:
@@ -472,7 +546,7 @@ def _select_result(currency_name, side, picker=None):
             _check_pointer(exc.search_point)
             changed = True
         else:
-            if found or picker is not None:
+            if found or (picker is not None and not filtered):
                 return found
         picker = None
     error = FocusLost if changed else ActionFailedException
@@ -523,10 +597,14 @@ def select_currency(currency_name, window_config_key):
     retry_action(_find_and_click, config_key=window_config_key, action='click')
     human_like_delay(0.375, 0.625)
     picker = _open_all_currencies(window_config_key)
-    if labels.picker_side(picker.frame) != window_config_key:
-        raise ActionFailedException("Cannot verify the requested exchange side. Search stopped.")
     if not _select_result(currency_name, window_config_key, picker):
-        # Filter only when the requested currency isn't already in the grid.
+        # Only a miss makes the search control necessary.
+        if not picker.search_point:
+            def search_ready():
+                fresh = _confirmed_all()
+                if fresh and fresh.search_point and _observed_side(fresh) == window_config_key:
+                    return fresh
+            picker = retry_action(search_ready, delay=0.2)
         _picker_click(picker.search_point, picker)
         human_like_delay(0.125, 0.25)
         print(f"[ACTION] Typing: '{currency_name}'")
@@ -550,7 +628,7 @@ def select_currency(currency_name, window_config_key):
         else:
             pyautogui.typewrite(currency_name, interval=secs_between_keys())
         human_like_delay(0.125, 0.25)
-        _select_result(currency_name, window_config_key)
+        _select_result(currency_name, window_config_key, picker, filtered=True)
     human_like_delay(0.125, 0.25)
     _verify_selected({window_config_key: currency_name})
     print(f"[SUCCESS] Selected '{currency_name}'.")
@@ -617,10 +695,8 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
     print("\n--- Capturing Market Data ---")
     alt_down = False
     try:
-        requested = {labels.HAVE: currency_have, labels.WANT: currency_want}
-        if any(labels.is_label(config["currency_name_templates"].get(name, ""))
-               for name in requested.values()):
-            _verify_selected(requested)
+        # Slot selection checked the returned field. The only authoritative
+        # pair check is on the exact frame being saved, for both selector types.
         retry_action(_find_and_click, config_key="pre_screenshot_hover_target", action='hover')
         require_game_focus()
         random_x_movement = random_int(1,10)

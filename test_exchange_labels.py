@@ -13,7 +13,7 @@ import exchange_labels as labels
 import game_gui_navigator as nav
 import scan_planner
 import selector_evidence
-from test_exchange_navigation import exchange, picker
+from test_exchange_navigation import exchange, offline_inputs, picker
 
 
 GREATER = "Greater Chaos Orb"
@@ -116,6 +116,7 @@ class LabelTests(unittest.TestCase):
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
+        offline_inputs(self)
         for key in ("_find_and_click", "require_game_focus", "human_like_delay", "_move_to_selector"):
             self.enterContext(patch.object(nav, key))
         self.enterContext(patch.object(nav.pyautogui, "position",
@@ -147,14 +148,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(984 < x < 1036 and 240 < y < 289)
         self.mouseDown.assert_called_once_with()
 
-    def test_tooltip_cannot_hide_changed_side_tab_name_location_or_missing_ink(self):
+    def test_changed_side_tab_name_or_location_stops_the_click(self):
         page = self.top_row()
-        hidden = self.top_row(shaded=True)
-        hidden.paste((36, 36, 36), (1220, 132, 1332, 164))
-        for bad in [hidden, self.top_row(labels.HAVE, shaded=True),
-                    self.top_row(light=100, shaded=True),
-                    self.top_row(item=PERFECT, shaded=True),
-                    opened("Auric Gold", labels.WANT)]:
+        for bad in (self.top_row(labels.HAVE), self.top_row(light=100),
+                    self.top_row(item=PERFECT, shaded=True), opened("Auric Gold", labels.WANT)):
             self.screenshot.return_value = bad
             with self.assertRaises(nav.FocusLost):
                 nav._find_and_click_currency("Auric Gold", nav.Picker(page, (1393, 1253), True),
@@ -172,7 +169,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(nav._find_and_click_currency(
                     "Auric Gold", nav.Picker(before, (1393, 1253), True), side=side))
 
-    def test_shade_does_not_authorize_missing_all_or_ambiguous_side(self):
+    def test_covered_non_targets_do_not_erase_established_side_or_tab(self):
         page = nav.Picker(self.top_row(), (1393, 1253), True)
         for box, color in (((705, 200, 758, 238), (39, 39, 39)),
                            ((868, 208, 912, 232), (39, 39, 39)),
@@ -180,9 +177,8 @@ class WorkflowTests(unittest.TestCase):
             live = self.top_row(shaded=True)
             live.paste(color, box)
             self.screenshot.return_value = live
-            with self.assertRaises(nav.FocusLost):
-                nav._find_and_click_currency("Auric Gold", page, side=labels.WANT)
-        self.mouseDown.assert_not_called()
+            self.assertTrue(nav._find_and_click_currency("Auric Gold", page, side=labels.WANT))
+        self.assertEqual(self.mouseDown.call_count, 3)
 
     @unittest.skipUnless(os.environ.get("POM_NAV_FIXTURES"), "Private picker crops")
     def test_recorded_pointer_on_name_vs_icon_and_obscured_controls(self):
@@ -213,9 +209,13 @@ class WorkflowTests(unittest.TestCase):
                 obscured = after.copy()
                 obscured.paste((39, 39, 39), box)
                 self.screenshot.return_value = obscured
-                with self.assertRaises(nav.FocusLost):
-                    nav._find_and_click_currency("Auric Gold", page, side=labels.WANT)
-            self.mouseDown.assert_not_called()
+                if visible:
+                    self.assertTrue(nav._find_and_click_currency("Auric Gold", page, side=labels.WANT))
+                else:
+                    with self.assertRaises(nav.FocusLost):
+                        nav._find_and_click_currency("Auric Gold", page, side=labels.WANT)
+            self.assertEqual(self.mouseDown.call_count, 3 if visible else 0)
+            self.mouseDown.reset_mock()
 
     def test_zero_owned_filters_then_confirms_exact_result_before_and_after(self):
         for side in labels.SLOTS:
@@ -252,7 +252,7 @@ class WorkflowTests(unittest.TestCase):
         nav._find_and_click.assert_not_called()
         self.screenshot.assert_not_called()
 
-    def test_wrong_slot_after_click_and_changed_base_before_capture_stop(self):
+    def test_wrong_slot_after_click_and_changed_base_on_capture_stop(self):
         side = labels.WANT
         page = opened(PERFECT, side)
         wrong = closed(PERFECT, SIMILAR)
@@ -261,7 +261,8 @@ class WorkflowTests(unittest.TestCase):
             nav.select_currency(PERFECT, side)
         self.screenshot.side_effect = None
         self.screenshot.return_value = wrong
+        # The final gate is the frame itself, even if an earlier check passed.
         with patch.object(nav.pyautogui, "keyDown") as hotkey:
-            with self.assertRaisesRegex(nav.ActionFailedException, "verify selected"):
-                nav.capture_market_data(1, 0, SIMILAR, GREATER)
+            with self.assertRaises(nav.BookUnverified):
+                nav._read_book(GREATER, SIMILAR)
             hotkey.assert_not_called()

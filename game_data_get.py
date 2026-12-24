@@ -45,6 +45,8 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
         nav.open_trade_window()
         print("\n[SUCCESS] Trade window is open for this cycle.")
     except ActionFailedException as e:
+        if resumable:
+            raise nav.FocusLost(f"Exchange did not open or center: {e}") from e
         sys.exit(f"Exchange setup failed. Stopping without further input: {e}")
 
     # --- Phase 2: Loop Through Trade Sessions ---
@@ -73,6 +75,8 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
                 checkpoint.append((base_currency, target_currency))
                 print(f"[SUCCESS] Successfully captured data for {target_currency}.")
             except ActionFailedException as e:
+                if resumable:
+                    raise nav.BookUnverified(f"Cannot locate book for {target_currency} vs {base_currency}: {e}") from e
                 sys.exit(f"Capture stopped at '{target_currency}' vs '{base_currency}': {e}")
 
     # --- Close the trade window at the very end of the cycle ---

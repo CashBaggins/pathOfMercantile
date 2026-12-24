@@ -15,6 +15,22 @@ import scan_planner as planner
 from ascan_settings import PRESETS, PROFILE, read_json
 
 
+def offline_inputs(case):
+    """Deny unplanned desktop calls even if the navigator takes a new path."""
+    def denied(*args, **kwargs):
+        raise AssertionError("Unexpected desktop I/O in offline navigation test")
+
+    device = SimpleNamespace(locate=nav.pyautogui.locate,
+                             ImageNotFoundException=nav.pyautogui.ImageNotFoundException,
+                             MINIMUM_DURATION=nav.pyautogui.MINIMUM_DURATION,
+                             easeOutQuad=nav.pyautogui.easeOutQuad)
+    for key in ("screenshot", "locateOnScreen", "moveTo", "moveRel", "position",
+                "keyDown", "keyUp", "press", "typewrite"):
+        setattr(device, key, denied)
+    case.enterContext(patch.object(nav, "pyautogui", device))
+    case.enterContext(patch.object(nav, "buttons", SimpleNamespace(click=denied, held=denied)))
+
+
 def exchange(x, currency=None, side=nav.labels.HAVE):
     screen = Image.new("RGB", (2560, 1440))
     with Image.open("templates/have_banner.png") as banner:
@@ -93,6 +109,7 @@ class FocusTests(unittest.TestCase):
     """Verify window identity and the ordinary selector click without any desktop I/O."""
 
     def setUp(self):
+        offline_inputs(self)
         self.settings = self.enterContext(
             patch.object(nav, "get_settings", return_value=SimpleNamespace(profile=True))
         )
@@ -157,7 +174,7 @@ class FocusTests(unittest.TestCase):
         for focused in (True, False):
             self.focus.return_value = focused
             for replacement in (picker("Divine Orb"), picker("Chaos Orb", light=100),
-                                picker("Chaos Orb", side=nav.labels.WANT), picker("Chaos Orb", side=None)):
+                                picker("Chaos Orb", side=nav.labels.WANT)):
                 self.screen.return_value = replacement
                 with self.assertRaises(nav.FocusLost):
                     nav._find_and_click_currency("Chaos Orb", original, side=nav.labels.HAVE)
@@ -299,6 +316,7 @@ class WindowOwnershipTests(unittest.TestCase):
 
 class ExchangeTests(unittest.TestCase):
     def setUp(self):
+        offline_inputs(self)
         self.focus = self.enterContext(patch.object(nav, "require_game_focus"))
         self.delay = self.enterContext(patch.object(nav, "human_like_delay"))
         self.enterContext(patch.object(nav, "_find_and_click", return_value=True))
@@ -384,7 +402,7 @@ class ExchangeTests(unittest.TestCase):
     def test_changed_filter_during_search_cannot_supply_a_result(self):
         self.screenshot.side_effect = [picker(side=nav.labels.WANT)] * 2 + [
             picker("Chaos Orb", light=100, side=nav.labels.WANT)] * 3
-        with self.assertRaises(nav.ActionFailedException):
+        with self.assertRaisesRegex(nav.FocusLost, "All"):
             nav.select_currency("Chaos Orb", "currency_want_window")
         self.mouseDown.assert_not_called()
 
@@ -409,13 +427,14 @@ class ExchangeTests(unittest.TestCase):
         have, want = nav.labels.HAVE, nav.labels.WANT
         owned = {side: nav.Picker(picker(side=side, light=100), (1393, 1253), False)
                  for side in (have, want)}
-        ready = {side: nav.Picker(picker(side=side), (1393, 1253), True) for side in (have, want)}
+        ready = {side: nav.Picker(picker(side=side), (1393, 1253), True, side) for side in (have, want)}
         for method in ("open_trade_window", "close_trade_window", "capture_market_data", "_verify_selected"):
             self.enterContext(patch.object(nav, method, return_value=True))
         for config in configs:
             groups = config["trade_sessions"]
             sides = [s for group in groups for s in [have] + [want] * len(group["target_currencies"])]
-            frames = [page for s in sides for page in (owned[s], owned[s], ready[s])]
+            frames = [page for s in sides for page in (owned[s], ready[s])]
+            self.screenshot.side_effect = [owned[s].frame for s in sides]
             self.click.reset_mock()
             with (patch.object(nav, "_picker_frame", side_effect=frames),
                   patch.object(nav, "_find_and_click_currency", return_value=True) as select):
