@@ -449,7 +449,8 @@ def posting(p, d, v):
             return "—"
         return " – ".join(dict.fromkeys(duration(n) for n in span))
 
-    part = o.get("last_observed_fill") or {}
+    part = o.get("last_observed_fill") or (o.get("partials") or [{}])[-1]
+    taken = o.get("withdrawn", {})
     fields = [
         (
             "Posted",
@@ -465,7 +466,8 @@ def posting(p, d, v):
         ),
         (
             "Collected",
-            f"{quantity(o.get('received'))} {y}   ·   {quantity(o.get('returned'))} {x} back",
+            f"{quantity(taken.get('received', o.get('received')))} {y}   ·   "
+            f"{quantity(taken.get('returned', o.get('returned')))} {x} back",
             "Pickup delay",
             bounds("collection_delay_s"),
         ),
@@ -488,6 +490,18 @@ def posting(p, d, v):
                 (-772, 211, b, TEXT),
             ],
         )
+    if v.get("route"):
+        # Show only the tracker's own bounds for this physical order. The end
+        # of an order and the return of the funds can be different events.
+        spans = [row.get("commitment_s") for row in (v.get("performance") or {}).get("commitments", [])
+                 if row.get("order_id") == o["order_id"]]
+        span = spans[0] if len(spans) == 1 else None
+        terminal = o.get("terminal_bounds") or [None, None]
+        tied = " — " if not span else " – ".join(duration(n) for n in span)
+        p.line(316, [(26,97,"TERMINAL"),(128,230," – ".join(clock(t) for t in terminal),TEXT),
+                     (381,153,"FUNDS COMMITTED"),(-771,222,tied,TEXT)])
+        p.text(26,343,"Last observations only. A dash marks an unknown bound. Partial and pickup amounts overlap.",14,MUTED)
+        return
     ratio = o.get("predicted_rate")
     p.text(
         26,

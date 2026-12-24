@@ -120,6 +120,8 @@ def _validate(record):
 
 def read(record):
     """None denotes legacy. A broken or future contract never falls back to legacy."""
+    if "execution_schedule" in record or record.get("modeled_only") or record.get("comparison_only"):
+        return {"status": "invalid"}
     if "execution_assessment" not in record and record.get("execution_model", 1) == 1:
         return None
     try:

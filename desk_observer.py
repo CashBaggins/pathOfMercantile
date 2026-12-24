@@ -62,7 +62,7 @@ def showing_orders(desk):
 
 
 def editor_key(desk):
-    if showing_orders(desk) and desk_assessment.fresh(desk.record):
+    if showing_orders(desk) and desk_assessment.fresh(desk.record) and not desk.plans.reference_only(desk.attempt_key):
         r = desk.record
         session = (r.get("gold_read") or {}).get("session")
         if session:

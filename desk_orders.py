@@ -2,6 +2,7 @@
 import desk_assessment
 import desk_observer
 import desk_review
+import desk_route_panel
 import desk_decision as decision
 from desk_pages import PINK, amounts, duration, quantity
 from scan_planner import label
@@ -252,18 +253,9 @@ def draw(p, d, now, age, expired, warning):
         if not before:
             previous = r["plan"]["selected"]
             before = dict(previous, scan=r["plan"]["previous"], prior=[])
-        if expired or not age or not desk_assessment.fresh(r, now):
+        if expired or not age or not desk_assessment.fresh(r, now) or d.plans.reference_only(d.attempt_key):
             d.rendered_check = None
-            p.text(26, 19, "Quote expired or time unverified", 21, AMBER, SERIF)
-            p.text(774, 19, age or "Quote time unknown", 15, MUTED, BOLD, right=True)
-            decision.ledger(p, r, before)
-            p.text(26, 147, "Past estimate only. Recheck the route for current orders.", 18, TEXT, BOLD)
-            activity = observed(desk_observer.activity(d, now), orders)
-            hint = activity[0] if activity else d.block or "Check existing orders before rechecking."
-            p.text(26, 196, hint, 16, AMBER, BOLD)
-            p.button(26, 262, 144, "Order activity", ("page", "journal"))
-            if not d.saved:
-                p.button(180, 262, 149, "Past estimate", ("review", "Summary"))
+            desk_route_panel.draw(p, d, now, archive=True)
             return
         if not report:
             report = desk_assessment.reports(assessment, {})[0]
