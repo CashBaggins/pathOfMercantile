@@ -81,7 +81,7 @@ class Bridge:
             pass
         self.pending.put_nowait(message)
 
-    def poll(self, hwnd, pid, eligible, panel, *, exchange_hint=False):
+    def poll(self, hwnd, pid, eligible, panel, *, exchange_hint=False, selector_hint=None):
         try:
             if not self.sender or not self.sender.is_alive():
                 self.warn()
@@ -94,6 +94,7 @@ class Bridge:
                     eligible=bool(eligible),
                     panel=panel,
                     exchange_hint=bool(exchange_hint),
+                    selector_hint=selector_hint,
                 )
             )
         except Exception:

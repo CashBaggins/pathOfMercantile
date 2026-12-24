@@ -47,7 +47,12 @@ def _crop(frame, rect):
 
 def picker_side(frame):
     # The centered I Have heading is orange and I Want is yellow.
-    red, green, blue = cv2.split(_crop(frame, (915, 99, 999, 123)).astype(np.int16))
+    return heading_side(_crop(frame, (915, 99, 999, 123)))
+
+
+def heading_side(rgb):
+    """Color cue for a picker. Only the navigator can authorize a selection."""
+    red, green, blue = cv2.split(rgb.astype(np.int16))
     ink = (red > 205) & (red - blue > 75)
     if 150 <= ink.sum() <= 550:
         orange = np.mean((red - green)[ink] > 25)
@@ -55,6 +60,20 @@ def picker_side(frame):
             return HAVE
         if orange < .1:
             return WANT
+    return None
+
+
+def picker_hint(bgra, centered):
+    """Cheap hint in the existing native activity probe, relative to (240,48)."""
+    x = 915 if centered else 582
+    left = (x - 240) * 4 // 3
+    patch = bgra[68:100, left:left + 112]
+    if patch.shape != (32, 112, 4):
+        return None
+    rgb = cv2.cvtColor(cv2.resize(patch, (84, 24), interpolation=cv2.INTER_AREA),
+                       cv2.COLOR_BGRA2RGB)
+    if heading_side(rgb):
+        return "centered" if centered else "inventory"
     return None
 
 
@@ -80,13 +99,25 @@ def _explained(a, b):
         extra.astype(np.uint8), -1, (13, 13), normalize=False).max() <= 3)
 
 
+def _local_agreement(sample, target):
+    # Resampling can spread a bright stem into the one-pixel allowance of
+    # a different letter. A long identical first line can then hide a wrong
+    # second line (Ancient Liquid Disgust vs Despair). Bound the squared
+    # difference in every glyph-sized patch to eight full-contrast pixels.
+    delta = cv2.absdiff(_blur(sample), _blur(target)).astype(np.float32) / 255
+    energy = cv2.boxFilter(delta * delta, -1, (13, 13), normalize=False,
+                           borderType=cv2.BORDER_CONSTANT)
+    return energy.max() <= 8
+
+
 def matches(band, target):
     """Return only complete rows, even if Popular repeats a currency."""
     scores = cv2.matchTemplate(_blur(band), _blur(target), cv2.TM_CCORR_NORMED)
     for y in np.flatnonzero(scores.max(axis=1) >= .916):
         x = int(scores[y].argmax())
         sample = band[y:y + HEIGHT, x:x + WIDTH]
-        if _explained(target, sample) and _explained(sample, target):
+        if (_explained(target, sample) and _explained(sample, target)
+                and _local_agreement(sample, target)):
             yield int(y)
 
 

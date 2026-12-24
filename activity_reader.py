@@ -7,6 +7,7 @@ import re
 import cv2
 import numpy as np
 
+from exchange_labels import picker_hint
 from gold_activities import activity, map_scene
 
 # Coordinates in the 1080p reference space of the recording. Crop on the desktop
@@ -162,6 +163,7 @@ class Probe:
 
     def reset(self):
         self.key = self.value = self.candidate = None
+        self.selector_hint = None
         self.next = 0
         self.count = 0
         self.pending = False
@@ -181,6 +183,7 @@ class Probe:
             _, _, w, h = box
             shot = capture(*(v * 4 // 3 for v in box))
             result = None
+            self.selector_hint = None
             if shot is not None:
                 pixels = np.frombuffer(shot.bgra, np.uint8).reshape(
                     h * 4 // 3, w * 4 // 3, 4
@@ -191,6 +194,12 @@ class Probe:
                     interpolation=cv2.INTER_AREA,
                 )
                 result = map_counter(gray) if on_map else heading(gray)
+                if not on_map and result is None:
+                    # Reuse these pixels. Never let a candidate change activity.
+                    try:
+                        self.selector_hint = picker_hint(pixels, box == CENTERED)
+                    except Exception:
+                        self.selector_hint = None
                 if on_map and self.evidence is not None:
                     if result is not None or match(gray[8:25, 11:37], signatures()["coin"]) >= .85:
                         self.evidence.record(

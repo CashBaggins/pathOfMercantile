@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 
 import numpy as np
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from exchange_labels import BOTTOM, COLUMNS, HAVE, TOP, picker_side
 
@@ -22,20 +22,27 @@ def sample(picker):
         left = (x - 1) // 3 * 4
         strips.append(np.asarray(picker.frame.crop(
             (left, TOP * 4 // 3, left + 236, BOTTOM * 4 // 3)).convert("L")))
+    state = "all" if picker.all_selected else "other"
+    return make_page(side, state, np.hstack(strips))
+
+
+def make_page(side, state, image):
     # Quantize just for the digest, preserve the original grayscale for review.
-    image = np.hstack(strips)
     digest = sha256((image > 160).tobytes()).hexdigest()[:20]
     prefix = "have" if side == HAVE else "want"
-    state = "all" if picker.all_selected else "other"
     return f"{prefix}-{state}-{digest}.png", image
 
 
-def save(folder, page):
+def save(folder, page, *, stamp=None, layout=None):
     name, pixels = page
     folder.mkdir(exist_ok=True, parents=True)
+    metadata = PngImagePlugin.PngInfo()
+    if stamp and layout:
+        metadata.add_text("at_utc", stamp)
+        metadata.add_text("layout", layout)
     try:
         with (folder / name).open("xb") as out:
-            Image.fromarray(pixels).save(out, format="PNG")
+            Image.fromarray(pixels).save(out, format="PNG", pnginfo=metadata, compress_level=1)
     except FileExistsError:
         return False
     return True

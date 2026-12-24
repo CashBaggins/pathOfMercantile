@@ -39,6 +39,7 @@ class Desktop:
     def tick(self, owner, msg):
         now = time.time()
         exchange = getattr(owner, "exchange", None)
+        labels = getattr(owner, "selector", None)
         hwnd, pid = msg["hwnd"], msg["pid"]
         age = time.monotonic() - msg["t"]
         if (
@@ -51,6 +52,8 @@ class Desktop:
             owner.poll(now, False, None, None)
             if exchange is not None:
                 exchange.poll(False, False, None)
+            if labels is not None:
+                labels.poll(time.monotonic(), None, None)
             return
         self.pid = pid
 
@@ -96,6 +99,12 @@ class Desktop:
             exchange.poll(
                 fresh, msg["panel"] == "exchange" or msg.get("exchange_hint"), capture
             )
+        if labels is not None:
+            tick = time.monotonic()
+            hint = msg.get("selector_hint") if 0 <= tick - msg["t"] <= 0.75 else None
+            labels.poll(tick, hint, capture)
+            if hint:
+                owner.metrics.record("selector", tick)
 
 
 def status(owner, state, consumer=None):
@@ -136,6 +145,8 @@ def status(owner, state, consumer=None):
         if exchange
         else dict(status="unavailable", fault=getattr(owner, "exchange_error", None))
     )
+    labels = getattr(owner, "selector", None)
+    info["selector"] = labels.health() if labels else {"state": "unavailable"}
     path = owner.folder / "health.json"
     try:
         tmp = path.with_suffix(".tmp")
@@ -169,7 +180,15 @@ def serve(profile, sid, lines, desktop):
         final = False
         stopped = False
         owner.exchange = None
+        owner.selector = None
         try:
+            try:
+                from order_cards.archive import capture_folder
+                from selector_capture import Collector
+
+                owner.selector = Collector(capture_folder(profile) / "selector-review")
+            except Exception as exc:
+                LOG.warning("Picker collection unavailable (%s)", type(exc).__name__)
             try:
                 from order_cards.capture import Observer
 
@@ -198,6 +217,8 @@ def serve(profile, sid, lines, desktop):
         finally:
             if owner.exchange:
                 owner.exchange.stop.set()
+            if owner.selector:
+                owner.selector.close()
             if not stopped:
                 owner.probe.emit(time.time(), "gap", reason="recorder disconnected")
             closed = owner.close(final=final)
