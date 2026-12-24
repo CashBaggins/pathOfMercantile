@@ -22,6 +22,8 @@ INPUTS = (
     "stash_coverage.py",
     "stack_marks.py",
     "stack_stencils.py",
+    "stack_guard.py",
+    "stack_guards.json",
     "currency_slot_samples.npz",
     "currency_stack_samples.npz",
     "currency_panel_art.npz",
