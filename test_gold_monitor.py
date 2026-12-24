@@ -306,6 +306,9 @@ class GoldMonitorTest(unittest.TestCase):
                 focus[0] = 10 if balances[tick[0]] is not None else 20
 
         with (
+            # This fixture only supplies the six wallet strips. The guarded
+            # inventory path runs separately in test_inventory_probe.
+            patch.dict("os.environ", POM_INVENTORY_PROBE="0"),
             patch("win32gui.FindWindow", return_value=10),
             patch("win32process.GetWindowThreadProcessId", return_value=(3, 42)),
             patch("win32api.OpenProcess", return_value=77),

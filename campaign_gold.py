@@ -6,7 +6,7 @@ from collections import deque
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -204,6 +204,24 @@ def wallet_failure_signature(rgb):
     return digest.digest()
 
 
+@contextmanager
+def inventory_points(session_id):
+    service = None
+    try:
+        from inventory_probe import optional
+        service = optional(PROFILE, session_id)
+    except Exception as exc:
+        print(f"Extra inventory points unavailable ({type(exc).__name__}).", flush=True)
+    try:
+        yield service
+    finally:
+        if service:
+            try:
+                service.close()
+            except Exception as exc:
+                print(f"Inventory probe close failed ({type(exc).__name__}).", flush=True)
+
+
 def observe(db, session, stop=None, merchant=None):
     import ctypes
     import mss
@@ -220,8 +238,9 @@ def observe(db, session, stop=None, merchant=None):
     from session import desktop_stop, signaled
     xp = BarSampler()
     try:
-        from grind_reader import PlayProbe
+        from grind_reader import PlayProbe, FIELD, native
         play = PlayProbe()
+        field_box = native(FIELD)
     except Exception as exc:
         print(f"Play signals unavailable. Gold tracking continues. {exc}", flush=True)
         play = None
@@ -256,7 +275,8 @@ def observe(db, session, stop=None, merchant=None):
     last_tick = next_zone_check = time.time()
     x, y, w, h = BOX
     print("Waiting for PoE 2 at 2560 x 1440. Alt-tab freely. End with Ctrl+C.", flush=True)
-    with mss.mss() as grabber, Evidence(PROFILE, "gold", session.id) as evidence:
+    with (mss.mss() as grabber, Evidence(PROFILE, "gold", session.id) as evidence,
+          inventory_points(session.id) as extra):
         if probe:
             probe.evidence = evidence
 
@@ -271,6 +291,29 @@ def observe(db, session, stop=None, merchant=None):
                 return None
             patch = grabber.grab((left, top, left + width, top + height))
             return patch if win32gui.GetForegroundWindow() == hwnd else None
+
+        def cursor():
+            if (win32gui.GetForegroundWindow() != hwnd
+                    or win32gui.ClientToScreen(hwnd, (0, 0)) != origin):
+                raise RuntimeError("Inventory moved")
+            px, py = win32api.GetCursorPos()
+            return px-origin[0], py-origin[1]
+
+        def clear(px, py):
+            return win32gui.WindowFromPoint((origin[0]+px, origin[1]+py)) == hwnd
+
+        def play_capture(*box):
+            patch = capture(*box)
+            if (box == field_box and extra is not None and visibility == "hidden"
+                    and not panel and not interrupted and trace.get("log")
+                    and activity(context.code) in ("map", "campaign area", "trial area", "unique map")):
+                try:
+                    at = extra.labels.observe(patch, capture)
+                    if at:
+                        trace["label_probe_v1"] = {"utc": at, "area": context.code, "seed": context.seed}
+                except Exception:
+                    trace["label_probe_v1"] = {"gap": "probe unavailable"}
+            return patch
 
         def read_bar():
             strip = capture(760, 1416, 1040, 21)
@@ -419,11 +462,26 @@ def observe(db, session, stop=None, merchant=None):
                             trace["inventory_v1"] = points
                     except Exception as exc:
                         print(f"Skipping inventory evidence ({type(exc).__name__}).", flush=True)
+                if extra is not None:
+                    try:
+                        valid = not interrupted and key is not None
+                        if valid and visibility in ("visible", "unreadable"):
+                            origin = win32gui.ClientToScreen(hwnd, (0, 0))
+                        rows = extra.poll(key if valid else None,
+                                          context.code if trace["log"] else None,
+                                          context.seed if trace["log"] else None,
+                                          panel, visibility, trace.get("inventory_v1", ()),
+                                          capture, cursor, clear)
+                        if rows:
+                            trace["inventory_probe_v1"] = rows
+                    except Exception as exc:
+                        trace["inventory_probe_v1"] = [dict(gap=type(exc).__name__,
+                            utc=datetime.now(timezone.utc).isoformat())]
                 if play is not None:
                     valid = context.code and visibility in ("visible", "hidden", "unreadable")
                     play_key = key if valid else None
                     try:
-                        trace["play"] = play.poll(play_key, time.time(), capture)
+                        trace["play"] = play.poll(play_key, time.time(), play_capture)
                     except (win32gui.error, mss.exception.ScreenShotError):
                         play.reset()
                         trace["play"] = "unavailable"
