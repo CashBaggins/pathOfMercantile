@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 import stack_marks
+import stack_stencils
 from stash_coverage import dedicated_page
 
 LAYOUT = json.loads(Path(__file__).with_name("dedicated_layout.json").read_text())
@@ -65,6 +66,14 @@ RUNES = {
     for x in centers
 }
 SLOTS = {"essence": {**ESSENCE, **OVERFLOW}, "ritual": RITUAL, "runes": RUNES}
+# Only the ordinary tier triplets on the first four rows are mapped.
+# The coordinate can veto a wrong identity, never supply one.
+RUNE_TRIPLETS = dict(zip(RUNES, (
+    prefix + family + " Rune"
+    for family in ("Desert", "Glacial", "Storm", "Iron", "Body", "Mind",
+                   "Rebirth", "Inspiration", "Stone", "Robust", "Adept", "Resolve")
+    for prefix in ("Lesser ", "", "Greater ")
+)))
 GROUPS = {
     "essence": frozenset(ESSENCE.values()),
     "ritual": frozenset(k for k in stack_marks.LIMITS if dedicated_page(k) == "ritual"),
@@ -76,10 +85,12 @@ def _stamp(pixels):
     return blake2b(np.ascontiguousarray(pixels), digest_size=16).hexdigest()
 
 
-def _matches(image, ref):
+def _matches(image, ref, *, shape_only=False):
     """Test stationary ornaments across the grid, never the user's item art."""
     a = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), (12, 8), interpolation=cv2.INTER_AREA)
     b = np.array(ref, np.uint8)
+    if shape_only:
+        return bool(cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] >= .94)
     # Both comparisons yield NumPy scalars, even on the short-circuit path.
     # Sum Python booleans so failed layout hints remain JSON numbers.
     return bool(cv2.absdiff(a, b).mean() < 8 and
@@ -103,8 +114,7 @@ _X, _Y = _probes()
 
 
 def _socket_count(tab, origin, panel):
-    # Ritual and Augments have only scaled recording references. Approximate
-    # rim positions can request evidence but cannot authorize a page alone.
+    # A rough gate for the scaled references. Never authorizes a page alone.
     xy = np.array(list(SLOTS[panel])) - np.array(origin[:2])
     x, y = (xy + 34).T[..., None, None]
     v, distance = np.arange(-18, 19, 3), np.arange(34, 42)[:, None]
@@ -112,6 +122,30 @@ def _socket_count(tab, origin, panel):
                       tab[y-distance, x+v, 1], tab[y+distance, x+v, 1]], dtype=np.int16)
     strength = (edges[:, :, 2:] - edges[:, :, :-2]).mean(axis=3).max(axis=2)
     return int((strength >= 20).all(axis=0).sum())
+
+
+def _native_sockets(tab, origin, slots):
+    """Require four continuous edges at paired offsets, independent of contents.
+
+    Scaled centres round differently by row. Opposite peaks on the native
+    Augments grid are 75 px apart. Test each possible centre together with
+    its opposite, never picking unrelated edges independently.
+    """
+    xy = np.array(list(slots)) - origin[:2]
+    x, y = (xy + 34).T[..., None, None]
+    span, d = np.arange(-18, 19), np.arange(34, 42)[:, None]
+    g = tab[:, :, 1]
+
+    def paired(negative, positive):
+        # A peak must stay raised along the entire central span, compared
+        # with its outside seam. The inside can contain a bright icon.
+        return np.any(negative & positive[:, ::-1], axis=1)
+
+    left = (g[y+span, x-d].astype(np.int16) - g[y+span, x-d-2] >= 20).all(axis=2)
+    right = (g[y+span, x+d].astype(np.int16) - g[y+span, x+d+2] >= 20).all(axis=2)
+    top = (g[y-d, x+span].astype(np.int16) - g[y-d-2, x+span] >= 60).all(axis=2)
+    bottom = (g[y+d, x+span].astype(np.int16) - g[y+d+2, x+span] >= 60).all(axis=2)
+    return int((paired(left, right) & paired(top, bottom)).sum())
 
 
 def inspect(tab):
@@ -134,6 +168,16 @@ def inspect(tab):
     for panel in ("ritual", "runes"):
         sockets = _socket_count(tab, TAB, panel)
         count = sum(_matches(crop(tab, box, TAB), ref) for box, ref in LAYOUT[panel])
+        if panel == "runes" and sockets >= .6 * len(RUNES):
+            native = _native_sockets(tab, TAB, RUNES)
+            shapes = sum(_matches(crop(tab, box, TAB), ref, shape_only=True)
+                         for box, ref in LAYOUT[panel])
+            if native == len(RUNES) and shapes == len(LAYOUT[panel]):
+                return panel, 1, None
+            # A damaged native grid vetoes even the legacy ornament path.
+            if native or count < len(LAYOUT[panel]):
+                return None, 0, dict(panel=panel, sockets=sockets, marks=count,
+                                     native=native, shapes=shapes)
         if count == len(LAYOUT[panel]) and sockets >= .8 * len(SLOTS[panel]):
             return panel, 1, None
         if count >= 2 or sockets >= .6 * len(SLOTS[panel]):
@@ -234,6 +278,79 @@ def _crystal_count(reader, name, tile):
     return reader.read_count(clean, name, panel="essence", exact=True, raw=tile)
 
 
+def _clear_arc(tile, end, y, ink):
+    """Look for remnants of a second glyph or a patch over the reflection."""
+    band = tile[:28, end:end+16]
+    # Only the last ink column can explain black in the first shadow
+    # column. Even a single black or shaded pixel farther out is suspect.
+    border = np.zeros(28, bool)
+    border[y:y+len(ink)] = ink[:, -1]
+    border = np.convolve(border, [1, 1, 1], mode="same") > 0
+    if ((band[~border, 0].max(axis=1) == 0).any()
+            or (band[4:25, 1:, 2] < 24).any() or (band == 243).all(axis=2).any()):
+        return False
+    # A solid block or bar across the textured ring is not bare artwork.
+    for shape in ((4, 4), (2, 10)):
+        kernel = np.ones(shape, np.uint8)
+        hi = cv2.dilate(band, kernel, anchor=(0, 0))
+        lo = cv2.erode(band, kernel, anchor=(0, 0))
+        if (hi == lo)[4:27-shape[0], :17-shape[1]].all(axis=2).any():
+            return False
+    return True
+
+
+def _rune_count(reader, name, tile):
+    """Prove a diagonal reflection beside one independently read numeral.
+
+    The upper left of the circular border follows the same arc across
+    motifs. Register on the body below the label. A numeral must already
+    match both the production component and its full, outlined stencil.
+    Never search for a preferred digit, erase a column or change a count.
+    """
+    from currency_tab import ink_regions, outline
+
+    hold = None, "digits"
+    parts = sorted(ink_regions(tile), key=lambda part: part[0])
+    if len(parts) != 2 or name.startswith("Lesser "):
+        return hold
+    (x, y, ink), (u, v, arc) = parts
+    digit = reader.read_group(ink, exact=True)
+    end = x + ink.shape[1]
+    if (not digit or not stack_stencils.proven(tile, digit, x, y)
+            or reader.read_group(arc) or not end <= u <= end + 2
+            or outline(tile, u, v, arc) >= .4):
+        return hold
+
+    # The glint forms a rising, nearly white connected stroke. A second
+    # glyph, isolated fragment or neutral grey antialias cannot be removed.
+    rows, cols = np.nonzero(arc)
+    if (min(arc.shape) < 11 or max(arc.shape) > 16
+            or np.corrcoef(rows, cols)[0, 1] > -.75
+            or tile[v+rows, u+cols].min() < 250):
+        return hold
+    _, score, _, (dx, dy) = cv2.minMaxLoc(cv2.matchTemplate(
+        tile[20:67, 2:67], reader.icons[name], cv2.TM_CCOEFF_NORMED))
+    # Native 53x35 icon reference starts at (9,26) in a centred tile.
+    dx, dy = dx-7, dy-6
+    if (score < .92 or abs(dx) > 2 or abs(dy) > 2
+            or not (6 <= x-dx <= 9 and 5 <= y-dy <= 8)):
+        return hold
+    # Along the rim x+y is approximately constant. Demand a continuous
+    # saturated blue crest AND the contrasting socket above it across
+    # the next digit's footprint. A clipped prefix alone proves nothing.
+    crest = 35 if name.startswith("Greater ") else 33
+    diagonal = u + cols - dx + v + rows - dy
+    col = np.arange(end+2, end+12)
+    if (np.abs(diagonal - crest).max() > 5
+            or (tile[crest-(col-dx)+dy, col, 2] < 240).any()
+            or (tile[np.maximum(5, 26-(col-dx))+dy, col, 2] > 96).any()
+            or not _clear_arc(tile, end, y, ink)):
+        return hold
+    clean = tile.copy()
+    clean[v+rows, u+cols] = 0
+    return reader.read_count(clean, name, panel="runes", exact=True, raw=tile)
+
+
 def _miscellaneous(reader, tile):
     """Compete the entire catalog at both scales, only on a changed auxiliary cell."""
     full, full_score = reader.identify(tile, None)
@@ -309,7 +426,11 @@ def read_slot(reader, panel, pos, tile, *, layout=1):
         name, score = reader.identify(tile, None)
     if not name or (not misc and name not in GROUPS[panel]):
         return fixed, None, "icon", score
+    if panel == "runes" and pos in RUNE_TRIPLETS and name != RUNE_TRIPLETS[pos]:
+        return None, None, "unexpected rune", score
     n, issue = reader.read_count(tile, name, panel=panel)
+    if panel == "runes" and issue == "digits" and RUNE_TRIPLETS.get(pos) == name:
+        n, issue = _rune_count(reader, name, tile)
     if panel == "essence" and fixed and issue == "digits":
         n, issue = _crystal_count(reader, name, tile)
     if n and n > 5000:

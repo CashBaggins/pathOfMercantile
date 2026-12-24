@@ -47,6 +47,8 @@ class ProbeTests(unittest.TestCase):
         import currency_validation
         folder = Path(os.environ["POM_QUANTITY_REGRESSION"])
         refs = probe.References.load(folder/"controls.json", currency_validation.revision())
+        with self.assertRaisesRegex(ValueError, "Calibration drift"):
+            probe.References.load(folder/"controls.json", "unexpected-revision")
         reader = probe.ct.Reader()
         raw, meta, a = currency_validation._load(
             folder/"native-0439.png",
