@@ -82,6 +82,11 @@ def show(path):
     print(path)
 
 
+def _same_script(local, staged):
+    """Git can check out the same Python source with Windows or Unix newlines."""
+    return local.replace(b"\r\n", b"\n") == staged.replace(b"\r\n", b"\n")
+
+
 def prepare(shared=SHARED):
     """Stage the laptop OCR entry point and a starter config without resetting state."""
     if not shared.is_absolute() or not shared.parents[1].is_dir():
@@ -99,7 +104,10 @@ def prepare(shared=SHARED):
         dest.parent.mkdir(parents=True, exist_ok=True)
         content = source.read_bytes()
         if dest.exists():
-            if dest.name != "trade_config.json" and dest.read_bytes() != content:
+            if dest.name == "trade_config.json":
+                continue
+            existing = dest.read_bytes()
+            if existing != content and not (source.suffix == ".py" and _same_script(content, existing)):
                 raise ValueError(f"Existing file differs, review before replacing {dest}")
             continue
         with dest.open("xb") as out:
@@ -163,7 +171,7 @@ def check_live(profile=PROFILE, shared=SHARED):
     for name in ("pending", "completed", "failed"):
         if not (shared / name).is_dir():
             raise FileNotFoundError(shared / name)
-    if (ROOT / "ocr_watchdog.py").read_bytes() != (shared / "ocr_watchdog.py").read_bytes():
+    if not _same_script((ROOT / "ocr_watchdog.py").read_bytes(), (shared / "ocr_watchdog.py").read_bytes()):
         raise ValueError("Staged OCR code differs from desktop. Compare both copies before scanning.")
     wallet = read_json(profile / "my_currency.json")
     if not wallet or any(type(n) is not int or n < 0 for n in wallet.values()):
@@ -177,9 +185,9 @@ def check_live(profile=PROFILE, shared=SHARED):
             raise ValueError("Invalid scan counter")
     elif any((shared / f).exists() for f in ("market_data.csv", "ocr_complete.json")):
         raise ValueError("Existing scan data without run_state.json. Recover the counter before capture.")
-    if (ROOT / "exchange_digits.py").read_bytes() != (shared / "exchange_digits.py").read_bytes():
+    if not _same_script((ROOT / "exchange_digits.py").read_bytes(), (shared / "exchange_digits.py").read_bytes()):
         raise ValueError("Staged digit reader differs from desktop. Compare both copies before scanning.")
-    if (ROOT / "scan_protocol.py").read_bytes() != (shared / "scan_protocol.py").read_bytes():
+    if not _same_script((ROOT / "scan_protocol.py").read_bytes(), (shared / "scan_protocol.py").read_bytes()):
         raise ValueError("Staged scan protocol differs from desktop. Update laptop OCR before scanning.")
     if trade["number_of_cycles"] < 1 or trade["cycle_wait_seconds"] < 0:
         raise ValueError("Invalid scan timing")

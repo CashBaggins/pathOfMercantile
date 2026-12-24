@@ -457,6 +457,28 @@ def _observed_side(picker):
     return picker.side or labels.picker_side(picker.frame)
 
 
+def _reacquire_all(picker):
+    """After interruption, independently prove the picker before looking for a row."""
+    live = _confirmed_all()
+    side = _observed_side(picker)
+    if (not live or not side or _observed_side(live) != side
+            or (live.search_point and picker.search_point and live.search_point != picker.search_point)):
+        raise FocusLost("Cannot re-establish the picker after a focus change.")
+    return live
+
+
+def _lookup_frame(picker, *, search=False):
+    try:
+        require_game_focus()
+    except FocusLost:
+        if not game_is_focused():
+            raise
+        live = _reacquire_all(picker)
+        require_game_focus()
+        return live if not search or live.search_point else None
+    return _continuation(picker, search=search)
+
+
 def _same_picker(picker):
     # After an interruption the action history no longer supplies missing evidence.
     live = _picker_frame()
@@ -480,13 +502,14 @@ def _continuation(picker, *, search=False, tab=False):
         target = _search_point(frame)
         if not target:
             return None
-        if target != picker.search_point:
+        if picker.search_point and target != picker.search_point:
             raise FocusLost("Currency search field moved.")
+        picker = picker._replace(search_point=target)
     if tab:
         control = config["navigation"]["picker_all"]
         if not _match(control["template"], frame, control["region"], 0.8):
             return None
-    return picker._replace(frame=frame)
+    return picker._replace(frame=frame, side=_observed_side(picker))
 
 
 def _picker_click(point, picker):
@@ -607,10 +630,7 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
 
         def same_result(*, interrupted=False):
             if interrupted:
-                live = _confirmed_all()
-                if (not live or _observed_side(live) != side
-                        or live.search_point != picker.search_point):
-                    raise FocusLost("Cannot re-establish the picker after a focus change.")
+                live = _reacquire_all(picker)
                 if target is not None:
                     matched = labels._row(live.frame, target, location) is not None
                 else:
@@ -646,18 +666,18 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
 def _select_result(currency_name, side, picker=None, *, filtered=False):
     """Retry only unclicked results. Never type twice or replay a mouse-down."""
     changed = False
-    search = picker if filtered else None
+    established = picker if filtered else None
     for attempt in range(3):
         if attempt:
             time.sleep(0.5)  # existing search retry interval, only on a miss
         try:
             # Allow intermediate search results to settle without retyping
             # or requiring the heading to reappear between frames.
-            if search and not changed:
-                require_game_focus()
-                picker = _continuation(search)
+            if established:
+                picker = _lookup_frame(established)
                 if picker is None:
                     continue
+                established = picker
             found = _find_and_click_currency(currency_name, picker, side=side)
         except _ResultChanged as exc:
             if attempt == 2:
@@ -669,9 +689,12 @@ def _select_result(currency_name, side, picker=None, *, filtered=False):
             print(f"  [WARN] {exc} Clearing hover and checking the results again.")
             _move_to_selector(exc.search_point)
             _check_pointer(exc.search_point)
+            # Reflow invalidates the row, not the verified side and filter.
+            # Re-locate the name from scratch on the next observation.
+            established = picker
             changed = True
         else:
-            if found or (picker is not None and not filtered):
+            if found or (picker is not None and not filtered and not changed):
                 return found
         picker = None
     error = FocusLost if changed else ActionFailedException
@@ -726,9 +749,7 @@ def select_currency(currency_name, window_config_key):
         # Only a miss makes the search control necessary.
         if not picker.search_point:
             def search_ready():
-                fresh = _confirmed_all()
-                if fresh and fresh.search_point and _observed_side(fresh) == window_config_key:
-                    return fresh
+                return _lookup_frame(picker, search=True)
             picker = retry_action(search_ready, delay=0.2)
         _picker_click(picker.search_point, picker)
         human_like_delay(0.125, 0.25)

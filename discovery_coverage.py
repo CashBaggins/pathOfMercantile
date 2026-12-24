@@ -11,8 +11,7 @@ import scan_protocol as protocol
 
 
 def discovery(request):
-    return bool(request and request.get("policy") == planner.POLICY
-                and request.get("mode") == "discovery" and not request.get("selected"))
+    return planner.discovery(request)
 
 
 def terminal(shared, state, config, league, request):
