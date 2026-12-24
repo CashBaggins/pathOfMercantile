@@ -6,7 +6,7 @@ from execution_replay import integer_limits
 from portfolio import mark
 
 
-def settlement(replay, rates, *, mistakes=()):
+def settlement(replay, rates, *, mistakes=(), include_movements=False):
     """Reconcile observed cash movements at frozen marks, retaining review status.
 
     The caller identifies mistakes. A cancellation or relist alone says nothing
@@ -67,7 +67,8 @@ def settlement(replay, rates, *, mistakes=()):
     # the card when the player posts its replacement with separate capital.
     flow, needed = Counter(), Counter()
     gold = peak = 0
-    for at, movement, asset, quantity in sorted(ledger):
+    ledger.sort()
+    for at, movement, asset, quantity in ledger:
         if not start <= at <= end:
             raise ValueError("Outside paired settlement")
         gold -= movement
@@ -81,7 +82,7 @@ def settlement(replay, rates, *, mistakes=()):
         raise ValueError("Unreconciled settlement")
     value = mark(flow, rates)
     error_cost = sum(p["retained"] for p in postings if p["mistake"])
-    return dict(
+    result = dict(
         attempt_id=replay["attempt_id"],
         requires_review=True,
         postings=postings,
@@ -93,6 +94,9 @@ def settlement(replay, rates, *, mistakes=()):
         div_per_million=value * 1e6 / gold if gold else None,
         **totals,
     )
+    if include_movements:
+        result["movements"] = ledger
+    return result
 
 
 def lot_probe(offered, requested, spent, received):

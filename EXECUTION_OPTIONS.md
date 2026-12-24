@@ -1,5 +1,7 @@
 # Execution comparisons
 
+For offline comparisons of depth, recovery, gold efficiency and capital across repeated attempts, see [Execution economics](EXECUTION_ECONOMICS.md).
+
 The [portfolio desk](ASCAN.md) preserves the original sweep, funding method, focus selection and manual checks. Run the usual desktop watcher to pick up changes at the next start. There is no laptop or settings change. No code here places, cancels or collects an order.
 
 ## What a new scan records
