@@ -399,7 +399,7 @@
       #recovered .recKeys > :nth-child(3) b { color:var(--gold) }
       #recovered .recKeys > :nth-child(4) b { color:#91dae3 }
       #recovered small { display:block; overflow-wrap:anywhere }
-      #recovered table { white-space:nowrap; min-width:0; width:100% }
+      #areaRates table, #recovered table { white-space:nowrap; min-width:0; width:100% }
       #recovered p { margin:8px 0; max-width:100ch }
       #recovered details { margin-top:10px }
       #recovered details summary { padding:6px 0; border-top:1px solid var(--edge) }
@@ -417,6 +417,12 @@
       <p id="warning"></p>
       <section class="stats" id="stats" aria-label="Full session totals"></section>
       <section class="box" id="recovered" hidden></section>
+      <details class="box" id="areaRates" hidden>
+        <summary>Area earnings at closing prices</summary>
+        <p class="note">Gross increases by area, including repeat visits and short hideout returns.
+          ≈ indicates inferred location. A dash means insufficient evidence or under one minute for a rate.
+          See Timing for individual wallet entries.</p>
+      </details>
       <section class="box" id="statement" hidden>
         <div class="bar">
           <h2>Gold before spending</h2>
@@ -1177,6 +1183,27 @@
         button.dataset.mode = mode;
         views[mode] = {hint, headers, list, numeric};
       }
+      function grid(place, columns, rows) {
+        const wrap = el("div", null, "scroll", place);
+        const tab = el("table", null, "flow", wrap);
+        for (const [i,values] of [columns,...rows].entries()) {
+          const tr = el("tr", null, null, tab);
+          values.forEach((v,j)=>el(i ? "td":"th",v,j ? "num" : null,tr));
+        }
+      }
+      if (!reviewed && D.area_rates?.length) {
+        const areaBox = $("areaRates");
+        areaBox.hidden = false;
+        if (D.area_rates.some(r => r.partial))
+          el("p", "Partial coverage. Unplaced or unpriced increases are excluded from area totals.", "note", areaBox);
+        const amount = v => v == null ? "—" : v > 0 && v < .0005 ? "<0.001" : v.toFixed(3);
+        const areaName = row => D.area_rates.some(r => r !== row && r.scene === row.scene)
+          ? row.scene + " · " + row.code : row.scene;
+        grid(areaBox, ["Area", "Focus (min)", "Elapsed (min)", "Div", "DPH · focus", "DPH · elapsed"],
+          D.area_rates.map(r => [areaName(r), (r.focus/60).toFixed(1), (r.elapsed/60).toFixed(1),
+            (r.inferred && r.div != null ? "≈ " : "") + amount(r.div),
+            amount(r.focused_rate), amount(r.elapsed_rate)]));
+      }
       function recovered(e) {
         const box = $("recovered"), p = e.pace, c = D.history.cash, old = e.original.cash;
         box.hidden = false;
@@ -1195,14 +1222,6 @@
         const mil = x => x == null ? "—" : fixed(x/1e6,2);
         const rate = (x,s) => x == null || !s ? "—" : fixed(x*3600/s,3);
         const units = obj => Object.entries(obj || {}).filter(([k,n])=>n).map(([k,n])=>fmt(n)+" "+k).join(" · ") || "—";
-        const grid = (place, columns, rows) => {
-          const wrap = el("div", null, "scroll", place);
-          const tab = el("table", null, "flow", wrap);
-          for (const [i,values] of [columns,...rows].entries()) {
-            const tr = el("tr", null, null, tab);
-            values.forEach((v,j)=>el(i ? "td":"th",v,j ? "num" : null,tr));
-          }
-        };
         const disclosure = title => {
           const fold = el("details",null,null,box);
           el("summary",title,null,fold);
@@ -1300,7 +1319,7 @@
             row(earned, k + " · excluded", fmt(amount(k)), k);
         }
         for (const k of ["Equipment fees", "Loop fees", "Other exchange fees", "Exchange returns",
-            "Campaign map", "Strongbox", "Vendor purchases", "Passive respec", "Unassigned costs"])
+            "Merchant fees", "Recruitment", "Campaign map", "Strongbox", "Vendor purchases", "Passive respec", "Unassigned costs"])
           if (amount(k)) row(paid, categoryName(k), fmt(-amount(k)), k);
         row(paid, "Spending after credits", fmt(c.costs), "", "subtotal gold");
         row(rates, "Opening gold", fmt(D.opening));
@@ -1333,6 +1352,8 @@
         };
         selection("Optional for campaign (" + fmt(c.optional) + ")", l => l.campaign === "Optional");
         selection("Gear fees", l => l.category === "Equipment fees");
+        selection("Merchant fees", l => l.category === "Merchant fees");
+        selection("Recruitment", l => l.category === "Recruitment");
         selection("Exchange, net", l => ["Loop fees", "Other exchange fees", "Exchange returns"].includes(l.category));
         selection("Strongboxes", l => l.category === "Strongbox");
         selection("Campaign map", l => l.category === "Campaign map");

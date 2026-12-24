@@ -313,6 +313,39 @@ class MapSettlement(unittest.TestCase):
         return ae.classify(states, moves or [move(t=11.5, confirmed=11.5)],
                            [start, *extra, end or (11.5, {ITEM: 3}, {}, None)])
 
+    def test_focus_resumed_before_field_grabs_and_full_deposit(self):
+        states = [
+            home(0, panel="exchange"), home(1, bag=bag()), span(2, entry=True),
+            span(3, focus="background", wallet="unknown"), span(4),
+            span(5, bag_cells=[frame(4.5, 1)]), span(6, bag_cells=[frame(5.5, 1)]),
+            home(7, entry=True), home(8, panel="vendor"), home(9, panel="stash"),
+            home(10, panel="stash", bag=json.dumps(dict(stash=True, counts={}))),
+            home(11, panel="stash"),
+        ]
+        ledger = move(t=11.5, confirmed=11.5)
+        result, = self.apply(states, [ledger])
+        self.assertEqual((result["area"], result["observed_at"]), ("A", 4.5))
+        self.assertTrue(result["inferred"])
+        for key in ("t", "confirmed", "delta", "div", "seen"):
+            self.assertEqual(result[key], ledger[key])
+        self.assertIsNone(ledger["area"])
+        # Foreground capture continuity, no competing source, and a full
+        # deposit are all necessary for this exception.
+        for i, change in [
+            (1, dict(bag=bag(1))), (1, dict(bag=None)), (2, dict(focus="background")),
+            (3, dict(focus="unobserved")), (3, dict(seed=101)), (3, dict(entry=True)),
+            (3, dict(panel="exchange")), (3, dict(bag=bag(1))), (3, dict(login=True)),
+            (3, dict(unreliable=True)), (3, dict(bag_cells=[frame(2.5, 1)])),
+            (4, dict(entry=True)), (4, dict(seed=102)), (4, dict(a=4.1)),
+            (5, dict(focus="background")), (6, dict(bag_cells=[frame(4.5, 1)])),
+            (7, dict(focus="background")), (8, dict(panel="merchant")),
+            (10, dict(bag=None)), (10, dict(bag=bag(1))),
+        ]:
+            with self.subTest(i=i, change=change):
+                altered = states.copy()
+                altered[i] = dict(states[i], **change)
+                self.assertIsNone(self.apply(altered)[0]["area"])
+
     def test_shared_confirmation_is_item_specific_and_does_not_create_income(self):
         gains = [move(t=11.5, confirmed=11.5), move(t=11.5, confirmed=11.5, item="Other")]
         states = self.trip()

@@ -57,6 +57,7 @@ class Row:
     div_partial: bool = False
     current: bool = False
     gold_seconds: tuple | None = None
+    area_code: str | None = None
 
     @property
     def span(self):
@@ -154,7 +155,7 @@ def gross(values):
     return known(max(0, n) if n is not None else None for n in values)
 
 
-def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=True):
+def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=True, limit=LIMIT):
     """Group revisits by log ID. Charge only short, round-trip hideout visits."""
     visits = []
     for s in states:
@@ -178,7 +179,7 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
                 continue
             row = rows[visits[i - 1][0]]
         else:
-            row = rows.pop(code, Row(code))
+            row = rows.pop(code, Row(code, area_code=code))
             rows[code] = row
             row.current = active and i == len(visits) - 1
             for s in spans:
@@ -186,7 +187,7 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
                     row.label = place(s)
         for s in spans:
             row.add_time(kind, s["focus"], s["b"] - s["a"])
-    recent = list(rows.items())[::-1][:LIMIT]
+    recent = list(rows.items())[::-1][:limit]
     compared = {code for code, equal in area_evidence.observations(states) if equal}
     unplaced = any(not m["area"] and not m.get("non_field") and m.get("delta", 1) > 0 for m in moves)
     for code, row in recent:

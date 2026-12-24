@@ -47,6 +47,23 @@ fg, bg = "foreground", "background"
 
 
 class AccountingTest(unittest.TestCase):
+    def test_closed_review_keeps_all_areas_and_uses_board_clocks(self):
+        from session_review import area_performance
+
+        spans = states(*[(f"Map{i}", 120, fg) for i in range(8)], ("Map7", 60, bg))
+        for s in spans:
+            s.update(kind="map", scene="Repeated name")
+        moves = [dict(area="Map7", delta=1, div=1., inferred=True),
+                 dict(area=None, delta=2, div=.1)]
+        display = area_rows(spans, [], moves, [], False)
+        review = area_performance(spans, moves, settled=True)
+        self.assertEqual((len(display), len(review)), (7, 8))
+        self.assertEqual(len({r["code"] for r in review}), 8)
+        self.assertTrue(review[0]["partial"] and review[0]["inferred"])
+        self.assertEqual((review[0]["focused_rate"], review[0]["elapsed_rate"]), (30., 20.))
+        self.assertIsNone(review[-1]["div"])
+        self.assertIsNone(review[-1]["focused_rate"])
+
     def test_quick_hideout_return_no_hub_earnings_or_town_time(self):
         places = states(
             ("MapCreek", 100, fg),

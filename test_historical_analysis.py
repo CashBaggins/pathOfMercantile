@@ -174,6 +174,24 @@ class CashTests(unittest.TestCase):
             h.statement(cs, notes, [dict(a=8, b=10, focus="unobserved")], [])["timed"], [0, 0]
         )
 
+    def test_reviewed_costs_and_mixed_exchange_replace_only_the_matched_lines(self):
+        changes = [change(-12, 1), change(-7, 2), change(-5, 3, mixed=True)]
+        parts = [{"Recruitment": -12}, {"Merchant fees": -7},
+                 {"Vendor receipts": 9, "Pickup sample": 3, "Loop fees": -17}]
+        rows = [dict(seq=c["seq"], id=str(c["seq"]), previous_utc=iso(c["a"]),
+                     observed_utc=iso(c["b"]), balance=c["balance"], net=c["net"])
+                for c in changes]
+        notes = [dict(r, session_id="s", event_id=r["id"], wallet_net=r["net"],
+                      basis="Reviewed sequence", parts=p) for r, p in zip(rows, parts)]
+        notes[-1]["balance_path"] = [100, 109, 112, 95]
+        annotations = h.checked_annotations(dict(session_id="s", annotations=notes), rows)
+        raw = h.statement(changes, {}, [], [])
+        reviewed = h.statement(changes, annotations, [], [])
+        self.assertEqual(raw["totals"], {"Unassigned costs": -24})
+        self.assertEqual(reviewed["net"], raw["net"])
+        self.assertEqual((reviewed["receipts"], reviewed["costs"]), (12, 36))
+        self.assertNotIn("Unassigned costs", reviewed["totals"])
+
     def test_stale_duplicate_imbalanced_or_orphaned_annotations(self):
         rows, notes = [], []
         for i, n in enumerate([55, 35, -90]):
