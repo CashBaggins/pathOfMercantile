@@ -731,7 +731,7 @@ class WealthTrackerWindow(tk.Toplevel):
             from capture_evidence import Evidence
             self.bag_tracker = BagTracker()
             self.sync = BalanceSync(PROFILE)
-            self.source = ScreenSource(Evidence(PROFILE, "currency"))
+            self.source = ScreenSource(Evidence(PROFILE, "currency", shadow=True))
         except Exception as exc:
             print(f"Currency reader unavailable. F5 manual entry remains available. {exc}", flush=True)
             return
@@ -779,6 +779,7 @@ class WealthTrackerWindow(tk.Toplevel):
         except Exception as exc:
             self.sync.observe(None)
             self.bag_tracker.observe(None)
+            reading = None
             bag = None
             sightings = cells = None
             status = "Reader retrying"
@@ -798,6 +799,13 @@ class WealthTrackerWindow(tk.Toplevel):
                                            sightings=sightings, tabs=tabs, cells=cells)
             except (OSError, ValueError, TypeError) as exc:
                 print(f"Currency status display paused. {exc}", flush=True)
+        # Diagnostics run after publication and outside the recognition error
+        # path. A missing or broken observer cannot reset the wallet or bag.
+        try:
+            if evidence := getattr(self.source, "evidence", None):
+                evidence.finish_poll(reading, self.sync, previous_stamp)
+        except Exception as exc:
+            print(f"Quantity diagnostics skipped: {exc}", flush=True)
         self.after(delay, self.poll_reader)
 
     def open_audit(self):

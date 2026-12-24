@@ -792,7 +792,7 @@ class Reader:
             return None
         if not original:
             self._layout_evidence(tab, grid, evidence, "structural", at)
-        result = self._scan(pack, tab, evidence=evidence, at=at)
+        result = self._scan(pack, tab, evidence=evidence, at=at, tab_layout=1 if original else 2)
         if original and result and any(s.startswith(("Tab", "Extra")) for s in result.warnings):
             self._layout_evidence(tab, grid, evidence, "slot-hold", at)
         return result
@@ -861,7 +861,7 @@ class Reader:
             return name or fixed, count, reason if name else "icon", score
         return None, None, None, score  # Unnumbered equipment in the inventory.
 
-    def _scan(self, pack, tab=None, *, evidence=None, at=None, paired=False, hints=None):
+    def _scan(self, pack, tab=None, *, evidence=None, at=None, paired=False, hints=None, tab_layout=1):
         if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
             return None
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
@@ -875,7 +875,7 @@ class Reader:
             if evidence is not None and (issue or count is not None):
                 evidence.record("bag" if totals is bag else "tab", position, tile.tobytes,
                                 count, at=at, item=name, reason=issue, match=score, paired=paired or tab is not None,
-                                signature=signature)
+                                signature=signature, layout=tab_layout if totals is stash else None)
             if issue == "obscured":
                 warnings.append(f"{location} obscured")
             elif issue:

@@ -32,7 +32,7 @@ def scalar(value):
 class Evidence:
     """One producer thread. Never wait for the filesystem in the polling loop."""
 
-    def __init__(self, profile, writer, session=None):
+    def __init__(self, profile, writer, session=None, *, shadow=False):
         self.folder = Path(profile) / "live" / "capture-evidence" / writer
         self.slots, self.max_bytes = LIMITS[writer]
         self.writer = writer
@@ -56,6 +56,43 @@ class Evidence:
             except Exception as exc:
                 print(f"Currency revision unavailable: {exc}")
         self.thread = None
+        self.shadow = None
+        if (shadow and writer == "currency" and self.enabled
+                and os.getenv("POM_QUANTITY_SHADOW", "1") != "0"):
+            try:
+                from quantity_shadow import Study
+                self.shadow = Study(self.folder.parent.parent, self.reader_revision)
+            except Exception as exc:
+                print(f"Quantity shadow unavailable: {exc}", flush=True)
+
+    def finish_poll(self, reading, sync, previous_stamp):
+        # Only scalar facts leave the producer. No worker reference to either
+        # object, and no result is returned to the wallet or the displays.
+        if self.shadow is not None:
+            try:
+                if reading is None:
+                    self.shadow.finish()
+                else:
+                    self.shadow.finish(
+                        reading.panel, sync.matches, sync.last_read != previous_stamp,
+                        len(reading.warnings), len(reading.unknown),
+                        bool(sync.prior_manual or not sync.automatic or
+                             (sync.pending and len(sync.audit["warnings"]) != len(reading.warnings))))
+            except Exception as exc:
+                self._stop_shadow(exc)
+
+    def _stop_shadow(self, exc=None):
+        study, self.shadow = self.shadow, None
+        if exc is not None:
+            print(f"Quantity shadow paused: {exc}", flush=True)
+        if study is not None:
+            try:
+                if exc is None:
+                    study.close()
+                else:
+                    study.stop.set()  # never join a worker during gameplay
+            except Exception as error:
+                print(f"Quantity shadow close failed: {error}", flush=True)
 
     def __enter__(self):
         return self
@@ -65,6 +102,7 @@ class Evidence:
 
     def close(self):
         self.enabled = False
+        self._stop_shadow()
         if self.thread:
             try:
                 self.queue.put_nowait(None)
@@ -97,6 +135,14 @@ class Evidence:
         """Only the selected crop is copied, synchronously, before queuing bytes."""
         if not self.enabled:
             return
+        if self.shadow is not None:
+            try:
+                self.shadow.observe(at, source, layout or 1, xy, paired, rgb,
+                                    (item, value, reason, match), signature)
+            except Exception as exc:
+                self._stop_shadow(exc)
+            if source in ("essence", "ritual", "runes") and value == 0 and not reason:
+                return  # These vacancy controls were never part of the primary ring.
         try:
             now = time.monotonic()
             key = (source, xy) if layout is None else (source, layout, xy)

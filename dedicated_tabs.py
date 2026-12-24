@@ -335,7 +335,7 @@ def scan(reader, panel, tab, pack, evidence, at, *, layout=1):
         if not cached or cached[0] != digest:
             cached = reader.dedicated_cache[key] = digest, read_slot(reader, panel, pos, tile, layout=layout)
         name, n, issue, score = cached[1]
-        if evidence is not None and (issue or n):
+        if evidence is not None and (issue or n or (n == 0 and getattr(evidence, "shadow", None))):
             evidence.record(panel, pos, tile.tobytes, n, at=at, item=name, reason=issue,
                             match=score, paired=True, signature=digest, layout=layout)
         if issue:
