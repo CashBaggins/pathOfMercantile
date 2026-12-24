@@ -10,9 +10,11 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
 import currency_tab as ct
 import currency_validation
+from capture_evidence import Evidence
 import dedicated_tabs as tabs
 import inventory_value
 import session_review
@@ -25,6 +27,15 @@ FIRE = "Greater Essence of Flames"
 OMEN = "Omen of Bartering"
 RUNE = "Ancient Rune of Animosity"
 DIV = "Divine Orb"
+IRE = "Diluted Liquid Ire"
+
+
+def draw_grid(frame, expanded=False):
+    for x, y in (tabs.EXPANDED if expanded else tabs.SLOTS["essence"]):
+        left = x - int(x in (61, 133, 205, 282, 762))
+        for i, shade in zip((-1, 0, 1, 2), (60, 175, 66, 12)):
+            frame[y+12:y+56, (left+i, left+68-i)] = shade
+            frame[(y+i, y+68-i), left+12:left+56] = shade
 
 
 class Recognition(unittest.TestCase):
@@ -135,7 +146,9 @@ class Recognition(unittest.TestCase):
     def test_only_positive_omens_and_runes_on_their_own_pages(self):
         for panel, name, other in (("ritual", OMEN, RUNE), ("runes", RUNE, OMEN)):
             pos = next(iter(tabs.SLOTS[panel]))
-            read = lambda t: tabs.read_slot(self.reader, panel, pos, t)[:3]
+            def read(t):
+                return tabs.read_slot(self.reader, panel, pos, t)[:3]
+
             self.assertEqual(read(self.tile(name, 3)), (name, 3, None))
             self.assertTrue(read(self.tile(other, 1))[2])
             dark = np.full((68, 68, 3), 28, np.uint8)
@@ -145,30 +158,80 @@ class Recognition(unittest.TestCase):
     def test_personal_tab_and_same_frame_inventory_with_unknown_and_auxiliary(self):
         frame = np.full((1440, 2560, 3), 28, dtype=np.uint8)
         for i in (0, 3, 4):
-            l, t, r, b = ct.ANCHORS[i]
-            frame[t:b, l:r] = self.reader.anchors[i]
+            ct.crop(frame, ct.ANCHORS[i])[:] = self.reader.anchors[i]
+        draw_grid(frame)
         blank = tabs._stamp(frame[:60, :60])
         refs = {k or f"{x},{y}": blank for (x,y), k in tabs.SLOTS["essence"].items()}
         marks = [(box, tabs._stamp(ct.crop(frame, box))) for box,_ in tabs.LAYOUT["essence"]["marks"]]
         self.enterContext(patch.dict(ct.VACANCIES, bag=[blank]))
         self.enterContext(patch.dict(tabs.LAYOUT["essence"], marks=marks, vacant=refs))
         x, y = next(p for p, k in tabs.ESSENCE.items() if k == ICE)
-        frame[y:y+68, x:x+68] = self.tile(ICE, 2)
+        frame[y+4:y+64, x+4:x+64] = self.tile(ICE, 2)[4:64, 4:64]
         u, v = next(iter(tabs.OVERFLOW))
-        frame[v:v+68, u:u+68] = self.tile(ICE, 1)
+        frame[v+4:v+64, u+4:u+64] = self.tile(ICE, 1)[4:64, 4:64]
         a, b = ct.BAG[3]
         frame[b:b+68, a:a+68] = self.tile(OMEN, 1)
-        read = lambda: self.reader.from_image(frame)
+        def read():
+            return self.reader.from_image(frame)
         view = read()
         self.assertEqual((view.panel, view.stash[ICE], view.bag[OMEN]), ("essence", 3, 1))
         self.assertFalse(view.warnings)
         self.assertEqual(view.stash[FIRE], 0)
-        frame[y:y+68, x:x+68] = 35
+        frame[y+4:y+64, x+4:x+64] = 35
         view = read()
         self.assertIn(ICE, view.unknown)
         self.assertNotIn(ICE, view.stash)
         frame[marks[0][0][1], marks[0][0][0]] = 255
+        self.assertEqual(read().panel, "essence")
+        frame[y, x+20] = 0
         self.assertIsNone(read())
+
+    def test_miscellaneous_stacks_and_fixed_slots_stay_separate(self):
+        for name in (IRE, "Ancient Diluted Liquid Ire", "Diluted Liquid Greed", DIV):
+            tile = self.tile(name, 2)
+            pos = next(iter(tabs.OVERFLOW))
+            self.assertEqual(tabs.read_slot(self.reader, "essence", pos, tile)[:3], (name, 2, None))
+            fixed = next(iter(tabs.ESSENCE))
+            self.assertIsNone(tabs.read_slot(self.reader, "essence", fixed, tile)[1])
+            self.assertIsNone(tabs.read_slot(self.reader, "essence", (375, 922), tile, layout=2)[1])
+            compact = self.tile(name, "")
+            compact[20:] = 28
+            compact[26:58, 11:59] = self.reader.compact_icons[name]
+            self.assertIsNone(tabs.read_slot(self.reader, "essence", pos, compact)[1])
+            compact[10:23, 10:15][self.reader.digits["1"]] = 255
+            self.assertEqual(tabs.read_slot(self.reader, "essence", pos, compact)[:3], (name, 1, None))
+
+    def test_shifted_specials_keep_the_layout_in_replay(self):
+        place = (375, 760)
+        for version, name in ((1, "Essence of Hysteria"), (2, "Essence of Delirium")):
+            meta = dict(source="essence", origin=place, layout=version)
+            t = self.tile(name, 3)
+            self.assertEqual(currency_validation._replay(self.reader, meta, t), (name, 3, None))
+            self.assertIsNone(currency_validation._replay(self.reader, dict(meta, layout=3-version), t)[1])
+
+    def test_masked_diagnostics_on_blocked_expanded_grid(self):
+        frame = np.full((1440, 2560, 3), 28, dtype=np.uint8)
+        for i in (0, 4):
+            ct.crop(frame, ct.ANCHORS[i])[:] = self.reader.anchors[i]
+        draw_grid(frame, expanded=True)
+        tab, pack = ct.crop(frame, ct.TAB), ct.crop(frame, ct.PACK)
+        self.assertEqual(tabs.inspect(tab)[:2], ("essence", 2))
+        frame[679, 410] = 0
+        self.assertIsNone(tabs.detect(tab))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", POM_CAPTURE_EVIDENCE="1"):
+            with Evidence(tmp, "currency") as writer:
+                for i in range(5):
+                    with patch("capture_evidence.time.monotonic", return_value=100+i):
+                        self.assertIsNone(self.reader.read(tab, pack, evidence=writer, at="test"))
+            paths = list((Path(tmp)/"live/capture-evidence/dedicated-layout").glob("*.png"))
+            self.assertEqual(len(paths), 2)
+            with Image.open(paths[0]) as im:
+                meta = json.loads(im.info["observation"])
+                masked = np.array(im)
+            self.assertEqual((meta["reason"], meta["panel"]), ("unconfirmed", "essence"))
+            self.assertFalse(masked[:100].any())
+            self.assertFalse(ct.crop(masked, (390, 280, 490, 450), ct.TAB).any())
+            self.assertEqual(tabs.inspect(masked), tabs.inspect(tab))
 
 
 def view(panel, stash, bag=None, unknown=()):
@@ -259,6 +322,54 @@ class Balances(unittest.TestCase):
         self.assertEqual(self.check(view("currency", {DIV:1, ICE:0}))[ICE], 5)
         self.assertEqual(self.check(view("essence", {ICE:7}))[ICE], 7)
         self.assertFalse(self.sync.coverage["overlap"])
+
+    def test_portable_liquid_withdrawal_deposit_and_hidden_owner(self):
+        first = self.check(view("essence", {ICE: 0, IRE: 3}, {IRE: 2}))
+        self.assertEqual(first[IRE], 5)
+        self.assertEqual(self.sync.audit["opening"], {IRE: 3})
+        self.assertEqual(self.check(view("currency", {DIV: 1, IRE: 0}, {IRE: 2})), first)
+        self.assertNotIn(IRE, scope.funding_counts(first, scope.latest(self.root)))
+        self.sync = ct.BalanceSync(self.root)
+        self.assertEqual(self.check(view("essence", {ICE: 0}, {IRE: 5})), first)
+        self.assertNotIn(IRE, self.sync.coverage["held"])
+        self.assertEqual(self.check(view("currency", {DIV: 1, IRE: 5})), first)
+        self.assertEqual(self.check(view("essence", {ICE: 0, IRE: 5})), first)
+        self.assertIn(IRE, self.sync.coverage["overlap"])
+        self.assertNotIn("opening", self.sync.audit)
+        self.assertEqual(self.check(view("currency", {DIV: 1, IRE: 0})), first)
+        self.assertEqual(self.check(view("essence", {ICE: 0})), first)
+        self.assertNotIn(IRE, scope.funding_counts(first, self.sync.coverage))
+        self.assertIsNone(scope.observed(self.sync.coverage["views"], "delirium", IRE))
+
+    def test_auxiliary_is_not_authority_to_reduce_other_holdings(self):
+        for item in (IRE, OMEN, "Orb of Alchemy"):
+            saved = {item: 12}
+            balance, stash, _, cov, opening = scope.reconcile(
+                view("essence", {item: 3}, {item: 1}), saved, {}, "one")
+            self.assertEqual(balance, saved)
+            self.assertEqual((stash, opening), ({}, {}))
+            self.assertNotIn(item, scope.funding_counts(balance, cov))
+            balance, _, _, cov, _ = scope.reconcile(
+                view("currency", {item: 0}), saved, cov, "two")
+            self.assertEqual(balance, saved)
+            self.assertNotIn(item, scope.funding_counts(balance, cov))
+            balance, _, _, cov, _ = scope.reconcile(
+                view("essence", {item: 7}, {item: 5}), saved, cov, "three")
+            self.assertEqual(scope.funding_counts(balance, cov), saved)
+
+    def test_missing_bag_part_of_portable_stack_is_unresolved(self):
+        start = self.check(view("essence", {IRE: 3}, {IRE: 2}))
+        after = self.check(view("currency", {IRE: 0, DIV: 1}))
+        self.assertEqual(start, after)
+        self.assertEqual(self.sync.coverage["held"], [IRE])
+        self.assertNotIn(IRE, scope.funding_counts(after, self.sync.coverage))
+
+    def test_portable_balance_remains_a_single_lower_bound_on_three_pages(self):
+        first = self.check(view("ritual", {OMEN: 3}))
+        for panel in ("currency", "essence", "ritual", "currency", "essence"):
+            self.assertEqual(self.check(view(panel, {OMEN: 3})), first)
+            self.assertNotIn("opening", self.sync.audit)
+        self.assertIn(OMEN, self.sync.coverage["overlap"])
 
     def test_legacy_checks_migrate_without_zeroes(self):
         with closing(sqlite3.connect(self.db, isolation_level=None)) as db:

@@ -214,6 +214,7 @@ class Reading:
     diagnostics: tuple = ()
     panel: str = "currency"
     unknown: tuple = ()
+    layout: int = 1
 
     def combined(self, saved):
         """One-frame preview without assuming anything about hidden tabs."""
@@ -390,22 +391,25 @@ def chroma(pixels):
     return rgb - rgb.mean(axis=2, keepdims=True)
 
 
-def empty_features(core):
+def empty_features(core, *, inset=16):
     """Describe a reviewed empty 60 px interior without storing a screenshot."""
     blocks = core.reshape(6, 10, 6, 10, 3)
     # Preserve the exact embossed centre and the brightest level in *every*
     # 10 px block, including the count band, corners and tier marker.
-    signature = blake2b(core[16:44, 16:44].tobytes(), digest_size=16)
+    signature = blake2b(core[inset:-inset, inset:-inset].tobytes(), digest_size=16)
     signature.update(blocks.max(axis=(1, 3, 4)).tobytes())
     return signature.hexdigest(), blocks.sum(axis=(1, 3), dtype=np.int32)
 
 
 def empty_silhouette(core, fixed):
     """Extra proof for minor shading changes around a known fixed vacancy."""
-    reference = VACANCIES.get("silhouettes", {}).get(fixed)
+    return matches_silhouette(core, VACANCIES.get("silhouettes", {}).get(fixed))
+
+
+def matches_silhouette(core, reference, *, inset=16):
     if reference is None or core.shape != (60, 60, 3):
         return False
-    signature, colors = empty_features(core)
+    signature, colors = empty_features(core, inset=inset)
     if signature != reference["signature"]:
         return False
     # At most half a level of mean drift in any block/channel, with a
@@ -577,7 +581,7 @@ class Reader:
                                 matches.append(value)
         return matches[0] if len(matches) == 1 else None
 
-    def read_count(self, tile, name=None, *, panel=None, exact=False):
+    def read_count(self, tile, name=None, *, panel=None, exact=False, raw=None):
         groups = [(x, y, glyph, self.read_group(glyph, exact=exact)
                    if y > 0 and x+glyph.shape[1] < 65 else None)
                   for x, y, glyph in sorted(ink_regions(tile), key=lambda group: group[0])]
@@ -591,7 +595,7 @@ class Reader:
         if exact and any(not digits or x < 4 for x, _, _, digits in groups):
             return None, "digits"
         base = stack_marks.TIERS.get(name, (name, 1))[0]
-        value = self._integer(tile, base, panel, groups)
+        value = self._integer(tile, base, panel, groups, raw=raw)
         if value is None and not exact:
             value = self.reflected_suffix(tile, base, panel, groups)
         if value is None:
@@ -600,7 +604,7 @@ class Reader:
             return None, f"over limit {value}/{stack_marks.LIMITS[name]}"
         return value, None
 
-    def _integer(self, tile, name, panel, groups):
+    def _integer(self, tile, name, panel, groups, *, raw=None):
         """Reject gaps, unknown glyphs and leading zeroes instead of guessing digits."""
         text = ""
         end = 0
@@ -622,9 +626,11 @@ class Reader:
             strokes.append((x,y,glyph))
         if not text or text[0] == "0":
             return None
-        # Dedicated readers can mask reflections before handing us their
-        # strokes. Only test raw currency cells for occlusion.
-        if panel in ("tab", "bag") and (covered_suffix(tile, end) or trailing_outline(tile, end)):
+        # Check original pixels even when a verified crystal reflection
+        # was blanked out for glyph segmentation.
+        original = tile if raw is None else raw
+        if (panel in ("tab", "bag", "essence", "ritual", "runes")
+                and (covered_suffix(original, end) or trailing_outline(original, end))):
             return None
         # Match one alignment for the entire count. Never combine a glint
         # from one view with a background from another. Offline callers can
@@ -768,9 +774,15 @@ class Reader:
             return None
         original = all(self.matches(crop(tab, ANCHORS[i], TAB), i) for i in (1, 2))
         if not original:
-            panel = dedicated_tabs.detect(tab)
+            panel, layout, hint = dedicated_tabs.inspect(tab)
+            record = getattr(evidence, "record_dedicated", None)
             if panel:
-                return dedicated_tabs.scan(self, panel, tab, pack, evidence, at)
+                result = dedicated_tabs.scan(self, panel, tab, pack, evidence, at, layout=layout)
+                if record and (not result or result.warnings or result.unknown):
+                    record(tab, dict(panel=panel, layout=layout), "slot-hold", at=at)
+                return result
+            if record and hint:
+                record(tab, hint, "unconfirmed", at=at)
 
         grid = currency_layout.inspect(tab, TAB)
         # Preserve the original two-anchor layout. If the current grid is

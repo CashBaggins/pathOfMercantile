@@ -78,7 +78,7 @@ def _replay(reader, meta, tile):
 
     xy = tuple(meta["origin"])
     if meta["source"] in ct.dedicated_tabs.SLOTS:
-        return ct.dedicated_tabs.read_slot(reader, meta["source"], xy, tile)[:3]
+        return ct.dedicated_tabs.read_slot(reader, meta["source"], xy, tile, layout=meta.get("layout", 1))[:3]
     bag = meta["source"] == "bag"
     fixed = None
     if meta["source"] == "tab":

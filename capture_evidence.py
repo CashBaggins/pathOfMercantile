@@ -83,13 +83,14 @@ class Evidence:
         match=None,
         paired=None,
         signature=None,
+        layout=None,
     ):
         """Only the selected crop is copied, synchronously, before queuing bytes."""
         if not self.enabled:
             return
         try:
             now = time.monotonic()
-            key = source, xy
+            key = (source, xy) if layout is None else (source, layout, xy)
             state = item, value, reason
             old = self.previous.get(key)
             changed_failure = bool(reason and signature and signature != self.rejected_pixels.get(key))
@@ -140,6 +141,8 @@ class Evidence:
                 trigger=trigger,
                 previous=old,
             )
+            if layout is not None:
+                meta["layout"] = layout
             if self.writer == "currency":
                 meta.update(reader=self.reader_revision, skipped=self.skipped, failed=self.failed)
             self._enqueue(size, data, meta)
@@ -184,6 +187,29 @@ class Evidence:
         except Exception as exc:
             self._error(exc)
 
+    def record_dedicated(self, tab, hint, reason, *, at):
+        """A separate bounded ring keeps failed identification out of the Currency controls."""
+        if not self.enabled or self.writer != "currency":
+            return
+        try:
+            from dedicated_tabs import private_pixels
+
+            panel = hint["panel"]
+            key = panel, reason
+            now = time.monotonic()
+            count, last = self.layouts.get(key, (0, -1))
+            if count >= 2 or now - last < .65 or self.queue.qsize() >= 6:
+                return
+            if tab.shape != (940, 847, 3) or tab.dtype.name != "uint8":
+                raise ValueError("Unexpected dedicated tab crop")
+            data = private_pixels(tab, panel)
+            meta = dict(version=VERSION, reader=self.reader_revision, session=self.session,
+                        source="dedicated-layout", utc=at, origin=(20, 70), reason=reason, **hint)
+            self._enqueue(None, data, meta)
+            self.layouts[key] = count + 1, now
+        except Exception as exc:
+            self._error(exc)
+
     def _error(self, exc):
         self.failed += 1
         if self.failed == 1:
@@ -203,7 +229,7 @@ class Evidence:
                 folder, slots, limit = self.folder, self.slots, self.max_bytes
                 if size is None:
                     size = (847, 940)
-                    folder = self.folder.with_name("currency-layout")
+                    folder = self.folder.with_name(meta["source"])
                     slots, limit = LAYOUT_LIMIT
                 if folder not in indices:
                     folder.mkdir(parents=True, exist_ok=True)
@@ -235,7 +261,7 @@ if __name__ == "__main__":
     from ascan_settings import PROFILE
 
     root = PROFILE / "live" / "capture-evidence"
-    for name in (*LIMITS, "currency-layout"):
+    for name in (*LIMITS, "currency-layout", "dedicated-layout"):
         files = sorted(
             (root / name).glob("*.png"),
             key=lambda p: p.stat().st_mtime_ns,

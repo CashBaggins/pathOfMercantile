@@ -44,7 +44,7 @@ def observed(views, panel, item):
         return None
     if item in view["stacks"]:
         return view["stacks"][item]
-    if panel == "essence" and dedicated_page(item) == panel and view.get("layout") == 1:
+    if panel == "essence" and dedicated_page(item) == panel and view.get("layout") in (1, 2):
         return 0
     if panel == "currency" and dedicated_page(item):
         return 0
@@ -58,10 +58,23 @@ def reconcile(reading, saved, prior, at):
     views = prior.get("views", {})
     held = set(prior.get("held", ()))
     overlap = set(prior.get("overlap", ()))
-    current = dict(at=at, stacks={k: n for k, n in reading.stash.items() if n and dedicated_page(k)},
-                   bag={k: n for k, n in reading.bag.items() if n and dedicated_page(k)})
+    # A general-purpose Essence cell is a third possible location alongside
+    # Currency and the item's owner page. Remember that risk across restarts,
+    # even for ordinary currencies without a dedicated owner.
+    portable = set(prior.get("portable", ()))
     if panel == "essence":
-        current.update(layout=1, unknown=sorted(GROUPS[panel].difference(reading.stash)))
+        portable.update(k for k, n in reading.stash.items() if n and k not in GROUPS[panel])
+    current = dict(at=at, stacks={k: n for k, n in reading.stash.items()
+                                  if n and (k in portable or dedicated_page(k))},
+                   bag={k: n for k, n in reading.bag.items() if n and (k in portable or dedicated_page(k))})
+    visible_stash = reading.stash.copy()
+    if panel == "essence":
+        current.update(layout=reading.layout, unknown=sorted(GROUPS[panel].difference(reading.stash)))
+        # A clean view proves the four auxiliary cells only. Reconcile a
+        # withdrawal with the same-frame bag, never with a prior bag.
+        if not reading.warnings:
+            for item in portable:
+                visible_stash.setdefault(item, 0)
     elif panel != "currency":
         # Positive-only pages can lose a stack without proving a zero.
         for item in views.get(panel, {}).get("stacks", {}):
@@ -69,12 +82,32 @@ def reconcile(reading, saved, prior, at):
                 held.add(item)
     updated = saved.copy()
     stash, bag, opening = {}, {}, {}
-    for item, count in reading.stash.items():
+    for item, count in visible_stash.items():
         carried = reading.bag.get(item, 0)
         visible = count + carried
         old = saved.get(item, 0)
         owner = dedicated_page(item)
-        if owner:
+        if item in portable:
+            # A positive observation is a lower bound. It can establish a
+            # larger total but a smaller one may simply mean a hidden stack.
+            # Never add another page's saved sighting, even if it reappears.
+            overlap.discard(item)
+            hidden = max((view.get("stacks", {}).get(item, 0) for key, view in views.items()
+                          if key != panel), default=0)
+            if hidden and count:
+                overlap.add(item)
+            if visible < old:
+                if visible or hidden != old or views.get(panel, {}).get("stacks", {}).get(item):
+                    held.add(item)
+                continue
+            if not visible:
+                continue
+            if panel == "essence" and observed(views, panel, item) is None:
+                discovery = min(count, visible - old)
+                if discovery:
+                    opening[item] = discovery
+            held.discard(item)
+        elif owner:
             other = owner if panel == "currency" else "currency"
             hidden = observed(views, other, item)
             previously = observed(views, panel, item)
@@ -114,6 +147,8 @@ def reconcile(reading, saved, prior, at):
     held.update(k for k in reading.unknown if saved.get(k))
     coverage = dict(panel=panel, views={**views, panel: current}, held=sorted(held),
                     overlap=sorted(overlap))
+    if portable:
+        coverage["portable"] = sorted(portable)
     if panel == "currency":
         coverage["deferred"] = sorted(k for k in reading.stash if k not in stash and saved.get(k))
         coverage["paired_items"] = sorted(k for k in stash if dedicated_page(k))

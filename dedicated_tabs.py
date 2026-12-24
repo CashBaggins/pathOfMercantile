@@ -34,6 +34,14 @@ ESSENCE.update({
                                 "the Abyss", "the Breach"))
 })
 OVERFLOW = {(x, y): None for x in (375, 447) for y in (517, 598)}
+# In the expanded grid the six original special crystals moved up one
+# row. The two new bottom cells have verified vacancies but no identity
+# calibration. Never route them through the general-purpose matcher.
+UNMAPPED = {(375, 922): None, (447, 922): None}
+EXPANDED = {
+    **{(x, y-81 if x in (375, 447) else y): item for (x, y), item in ESSENCE.items()},
+    **OVERFLOW, **UNMAPPED,
+}
 # Only single-cell exchangeable stacks. Skip the gear well, header, wide
 # invitation and other subpages. Coordinates are 68 px tile origins.
 RITUAL = {
@@ -76,15 +84,77 @@ def _matches(image, ref):
             cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] > .89)
 
 
-def detect(tab):
+def _probes():
+    # The rim rounds one pixel left of some tile origins. Sample all four
+    # sides of each socket independently of the icon, ink and ornaments.
+    offsets = np.arange(12, 56)
+    probes = []
+    for x, y in (*SLOTS["essence"], (375, 679), (447, 679)):
+        left = x - int(x in (61, 133, 205, 282, 762))
+        row, col = y + offsets, left + offsets
+        probes.append([[(left+i+0*row, row), (left+68-i+0*row, row),
+                        (col, y+i+0*col), (col, y+68-i+0*col)] for i in (-1, 0, 1, 2)])
+    return np.asarray(probes).transpose(3, 1, 0, 2, 4)
+
+
+_X, _Y = _probes()
+
+
+def _socket_count(tab, origin, panel):
+    # Ritual and Augments have only scaled recording references. Approximate
+    # rim positions can request evidence but cannot authorize a page alone.
+    xy = np.array(list(SLOTS[panel])) - np.array(origin[:2])
+    x, y = (xy + 34).T[..., None, None]
+    v, distance = np.arange(-18, 19, 3), np.arange(34, 42)[:, None]
+    edges = np.array([tab[y+v, x-distance, 1], tab[y+v, x+distance, 1],
+                      tab[y-distance, x+v, 1], tab[y+distance, x+v, 1]], dtype=np.int16)
+    strength = (edges[:, :, 2:] - edges[:, :, :-2]).mean(axis=3).max(axis=2)
+    return int((strength >= 20).all(axis=0).sum())
+
+
+def inspect(tab):
+    """Return accepted panel, layout version and optional diagnostic hint."""
     from currency_tab import TAB, crop
-    if all(_stamp(crop(tab, box, TAB)) == expected
-           for box, expected in LAYOUT["essence"]["marks"]):
-        return "essence"
+    outer, rim, bevel, seam = tab[_Y-TAB[1], _X-TAB[0], 1].astype(np.int16)
+    native = ((rim-outer >= 35) & (rim-bevel >= 45) & (rim-seam >= 90)).all(axis=2)
+    common, extra = int(native[:-2].sum()), int(native[-2:].sum())
+    if common == 344 and extra == 8:
+        return "essence", 2, None
+    marks = [_stamp(crop(tab, box, TAB)) == expected
+             for box, expected in LAYOUT["essence"]["marks"]]
+    # The old spacer proves the extra row is genuinely absent. A covered
+    # new row must never shift the mapping of every special essence.
+    if common == 344 and not extra and marks[1]:
+        return "essence", 1, None
+    probable = ((rim-seam).mean(axis=2) > 35).all(axis=1).sum()
+    if probable >= 55 or sum(marks) >= 2:
+        return None, 0, dict(panel="essence", edges=common, extra=extra, marks=sum(marks))
     for panel in ("ritual", "runes"):
-        if all(_matches(crop(tab, box, TAB), ref) for box, ref in LAYOUT[panel]):
-            return panel
-    return None
+        sockets = _socket_count(tab, TAB, panel)
+        count = sum(_matches(crop(tab, box, TAB), ref) for box, ref in LAYOUT[panel])
+        if count == len(LAYOUT[panel]) and sockets >= .8 * len(SLOTS[panel]):
+            return panel, 1, None
+        if count >= 2 or sockets >= .6 * len(SLOTS[panel]):
+            return None, 0, dict(panel=panel, sockets=sockets, marks=count)
+    return None, 0, None
+
+
+def detect(tab):
+    return inspect(tab)[0]
+
+
+def private_pixels(tab, panel):
+    """Only slot grids, rims and calibration controls, excluding headers and gear."""
+    from currency_tab import TAB, crop
+    result = np.zeros_like(tab)
+    slots = EXPANDED if panel == "essence" else SLOTS[panel]
+    margin = 3 if panel == "essence" else 8
+    for x, y in slots:
+        box = (x-margin, y-margin, x+69+margin, y+69+margin)
+        crop(result, box, TAB)[:] = crop(tab, box, TAB)
+    for box, _ in (LAYOUT["essence"]["marks"] if panel == "essence" else LAYOUT[panel]):
+        crop(result, box, TAB)[:] = crop(tab, box, TAB)
+    return result.tobytes()
 
 
 def _color(rgb):
@@ -159,31 +229,83 @@ def _crystal_count(reader, name, tile):
         # rescue a short prefix when a damaged suffix changed those pixels.
         if not any(x + glyph.shape[1] > right for x, _, glyph in ink_regions(clean)):
             return None, "digits"
-    return reader.read_count(clean, name, panel="essence", exact=True)
+    return reader.read_count(clean, name, panel="essence", exact=True, raw=tile)
 
 
-def read_slot(reader, panel, pos, tile):
-    fixed = SLOTS[panel][pos]
+def _miscellaneous(reader, tile):
+    """Compete the entire catalog at both scales, only on a changed auxiliary cell."""
+    full, full_score = reader.identify(tile, None)
+    if getattr(reader, "compact_icons", None) is None:
+        reader.compact_icons = {
+            k: cv2.resize(icon, (48, 32), interpolation=cv2.INTER_AREA)
+            for k, icon in reader.icons.items()
+        }
+    region = tile[21:65, 4:65]
+    scores = []
+    for name, template in reader.compact_icons.items():
+        _, shape, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(
+            region, template, cv2.TM_CCOEFF_NORMED))
+        if shape < .85:
+            continue
+        color = float(_unit(_color(region[y:y+32, x:x+48])) @ _unit(_color(template)))
+        scores.append((shape, name, color))
+    if not scores:
+        return full, full_score
+    scores.sort(reverse=True)
+    shape, name, color = scores[0]
+    if full:
+        # A badge is already verified at native full size by Reader.identify.
+        if shape >= .89 and name != stack_marks.TIERS.get(full, (full, 1))[0]:
+            return None, shape
+        return full, full_score
+    if shape < .89 or name in stack_marks.FAMILIES:
+        # Compact II/III marks lack a native calibration. Never infer base tier.
+        return None, shape
+    if len(scores) > 1 and shape - scores[1][0] < .018:
+        # Closely related liquids share the bottle. Require the same shape
+        # leader and a distinct chroma winner at each icon's own alignment.
+        if color < .89 or color - max(v[2] for v in scores[1:]) < .018:
+            return None, shape
+        shape = min(shape, color)
+    return name, shape
+
+
+def read_slot(reader, panel, pos, tile, *, layout=1):
+    expanded = panel == "essence" and layout == 2
+    if layout not in (1, 2) or (layout == 2 and not expanded):
+        raise ValueError("Unknown dedicated layout")
+    fixed = (EXPANDED if expanded else SLOTS[panel])[pos]
+    misc = panel == "essence" and pos in OVERFLOW
     core = tile[4:64, 4:64]
     if panel == "essence":
         key = fixed or f"{pos[0]},{pos[1]}"
-        if _stamp(core) == LAYOUT["essence"]["vacant"].get(key):
+        stamp = _stamp(core)
+        variant = LAYOUT["essence"]["expanded_vacant"].get(f"{pos[0]},{pos[1]}")
+        if stamp == LAYOUT["essence"]["vacant"].get(key) or (expanded and stamp == variant):
+            return None, 0, None, None
+        if expanded and pos in UNMAPPED:
+            return None, None, "unmapped special slot", None
+        # Compact crystal silhouettes have a smaller stable centre than
+        # Currency. Never transfer an empty proof to a different item.
+        from currency_tab import matches_silhouette
+        if core.max() < 160 and matches_silhouette(
+                core, LAYOUT["essence"]["silhouettes"].get(key), inset=20):
             return None, 0, None, None
         if core.max() < 136:
             return fixed, None, "unverified vacancy", None
-        if reader.crystals is None:
-            reader.crystals = Crystals(reader.icons)
-        name, score = reader.crystals.identify(tile, fixed)
-        if not name and not fixed:
-            # The auxiliary slots can render a full-sized icon.
-            name, score = reader.identify(tile, None)
+        if misc:
+            name, score = _miscellaneous(reader, tile)
+        else:
+            if reader.crystals is None:
+                reader.crystals = Crystals(reader.icons)
+            name, score = reader.crystals.identify(tile, fixed)
     else:
         # Ritual category medallions overlap the upper left of empty cells.
         # Only check for artwork inside the socket, below the printed label.
         if tile[20:61, 13:61].max() < 140:
             return None, None, None, None  # no positive evidence, never a zero
         name, score = reader.identify(tile, None)
-    if name not in GROUPS[panel]:
+    if not name or (not misc and name not in GROUPS[panel]):
         return fixed, None, "icon", score
     n, issue = reader.read_count(tile, name, panel=panel)
     if panel == "essence" and fixed and issue == "digits":
@@ -193,7 +315,7 @@ def read_slot(reader, panel, pos, tile):
     return name, n, issue, score
 
 
-def scan(reader, panel, tab, pack, evidence, at):
+def scan(reader, panel, tab, pack, evidence, at, *, layout=1):
     from currency_tab import Reading, TAB, crop
     bag = reader._scan(pack, evidence=evidence, at=at, paired=True)
     if bag is None:
@@ -201,24 +323,26 @@ def scan(reader, panel, tab, pack, evidence, at):
     totals = Counter()
     warnings, details = list(bag.warnings), list(bag.diagnostics)
     unknown = []
-    for pos, fixed in SLOTS[panel].items():
+    slots = EXPANDED if panel == "essence" and layout == 2 else SLOTS[panel]
+    for pos, fixed in slots.items():
         x, y = pos
         tile = crop(tab, (x, y, x+68, y+68), TAB)
-        key = panel, pos
+        key = panel, layout, pos
         digest = _stamp(tile)
         cached = reader.dedicated_cache.get(key)
         if not cached or cached[0] != digest:
-            cached = reader.dedicated_cache[key] = digest, read_slot(reader, panel, pos, tile)
+            cached = reader.dedicated_cache[key] = digest, read_slot(reader, panel, pos, tile, layout=layout)
         name, n, issue, score = cached[1]
         if evidence is not None and (issue or n):
             evidence.record(panel, pos, tile.tobytes, n, at=at, item=name, reason=issue,
-                            match=score, paired=True, signature=digest)
+                            match=score, paired=True, signature=digest, layout=layout)
         if issue:
             details.append(f"{panel} {pos} {fixed or name or 'stack'} {issue}")
             if fixed and issue in ("unverified vacancy", "digits"):
                 unknown.append(fixed)
             else:
-                warnings.append(f"Tab ({fixed or name or panel})")
+                label = fixed or name or (f"Extra {pos}" if pos in OVERFLOW else f"{panel} {pos}")
+                warnings.append(f"Tab ({label})")
         elif n:
             totals[name] += n
         elif fixed and n == 0:
@@ -229,4 +353,4 @@ def scan(reader, panel, tab, pack, evidence, at):
         totals.pop(name, None)
     if panel == "essence" and not totals and not warnings:
         return None
-    return Reading(dict(totals), bag.bag, tuple(warnings), tuple(details), panel, tuple(unknown))
+    return Reading(dict(totals), bag.bag, tuple(warnings), tuple(details), panel, tuple(unknown), layout)
