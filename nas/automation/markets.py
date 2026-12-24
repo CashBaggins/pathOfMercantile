@@ -1,6 +1,7 @@
 """Public hourly collector, isolated from PostgreSQL, wallets and game input."""
 import time
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import requests
@@ -16,6 +17,44 @@ else:
 
 CATALOG = "https://repoe-fork.github.io/poe2/base_items.json"
 AGENT = "OAuth pathofmercantile/1.0.0 (contact: https://github.com/CashBaggins/pathOfMercantile/issues)"
+
+
+def unavailable(response, slot, previous, at):
+    """A first request seconds after close can precede CDN publication."""
+    attempts = previous.get("attempts", 0) + 1
+    minutes = 1440
+    if response.status_code == 404 and at.timestamp() - slot < 24 * HOUR:
+        minutes = (5, 15, 60)[min(attempts - 1, 2)]
+    retry = at + timedelta(minutes=minutes)
+    hint = response.headers.get("Retry-After", "")
+    if isinstance(hint, str) and hint:
+        try:
+            until = at + timedelta(seconds=int(hint)) if hint.isdecimal() else parsedate_to_datetime(hint)
+            retry = max(retry, until)
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return dict(error="History unavailable", status=response.status_code, attempts=attempts,
+                last_attempt=at.isoformat(), retry=retry.isoformat())
+
+
+def publish(folder, config, hours, missing, session, at, state, clock):
+    end = hours.stop
+    gaps = [t for t in missing if t >= end - 24 * HOUR]
+    state.pop("partial", None)
+    if len(hours) < 24 or len(gaps) > 1 or end - HOUR in gaps:
+        return
+    gap = gaps[0] if gaps else None
+    kind = "partial" if gaps else "forecasts"
+    board = folder / kind / f"{end}.json.gz"
+    if not board.is_file():
+        catalog = labels(folder, session, at, state)
+        save_once(folder, forecast(folder, config, end, catalog, clock, gap=gap))
+    if gap is not None:
+        state["partial"] = dict(slot=end, missing_hours=gaps, observed_hours=23)
+    elif state.get("forecast") != end:
+        report = load(board)
+        state.update(forecast=end, published=report["seen"], signals=len(report["rows"]),
+                     unknown=len({r["item"] for r in report["rows"] if not r["name"]}))
 
 
 def labels(folder, session, at, state):
@@ -46,12 +85,14 @@ def tick(root, config, session, clock=now, sleep=time.sleep, batch=12):
     state.update(league=config["league"], heartbeat=at.isoformat(), expected=len(hours))
     save(path, state)
     missing = [t for t in hours if not (folder / "hours" / f"{t}.json.gz").is_file()]
+    delayed = state.setdefault("deferred", {})
+    for key in delayed.keys() - {str(t) for t in missing}:
+        del delayed[key]  # A verified file may have arrived outside this worker.
     try:
         if not hours or (state.get("retry_at") and datetime.fromisoformat(state["retry_at"]) > at):
             return
         # Catch up recent hours first. A pruned historical page must never pin
         # the cursor and starve current collection or later recoverable gaps.
-        delayed = state.setdefault("deferred", {})
         due = [t for t in reversed(missing) if str(t) not in delayed or
                at >= datetime.fromisoformat(delayed[str(t)]["retry"])]
         for index, t in enumerate(due[:batch]):
@@ -59,7 +100,7 @@ def tick(root, config, session, clock=now, sleep=time.sleep, batch=12):
                 sleep(2)
             response = session.get(API + str(t), timeout=(5, 25))
             if response.status_code in (404, 410):
-                delayed[str(t)] = dict(error="History unavailable", retry=(at + timedelta(days=1)).isoformat())
+                delayed[str(t)] = unavailable(response, t, delayed.get(str(t), {}), clock())
                 break
             response.raise_for_status()
             try:
@@ -76,17 +117,7 @@ def tick(root, config, session, clock=now, sleep=time.sleep, batch=12):
             state.update(heartbeat=clock().isoformat(), last_download=t)
             save(path, state)
         state.update(error=None, retry_at=None)
-        if len(hours) >= 24 and not any(t >= hours.stop - 24 * HOUR for t in missing):
-            end = hours.stop
-            board = folder / "forecasts" / f"{end}.json.gz"
-            if not board.is_file():
-                catalog = labels(folder, session, at, state)
-                result = forecast(folder, config, end, catalog, clock)
-                save_once(folder, result)
-            if state.get("forecast") != end:
-                report = load(board)
-                state.update(forecast=end, published=report["seen"], signals=len(report["rows"]),
-                             unknown=len({r["item"] for r in report["rows"] if not r["name"]}))
+        publish(folder, config, hours, missing, session, at, state, clock)
     except Exception as error:
         state.update(error=str(error), retry_at=cooldown(error, clock()))
         print("Market research retry", state["retry_at"], error)

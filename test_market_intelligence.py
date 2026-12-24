@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import requests
 
 import automation
+import market_discovery
 import market_study as study
 from archive_wire import read, save
 from market_signals import CHAOS, DIV, EX, gaps, metrics, project
@@ -114,13 +115,85 @@ class MarketTests(unittest.TestCase):
         bad = self.reply(str(T))
         bad.status_code = 410
         self.session.get.side_effect = [bad]
-        self.tick()
+        first = self.tick()
+        self.assertEqual(first["deferred"][str(T + 25 * HOUR)]["retry"],
+                         (self.at + timedelta(days=1)).isoformat())
         self.session.get.side_effect = self.reply
         self.at += timedelta(hours=1)
         state = self.tick(batch=28)
         self.assertEqual(state["missing"], 1)
         self.assertEqual(state["latest"], stamp(T + 27 * HOUR))
         self.assertNotIn("forecast", state)
+        self.assertEqual(state["partial"]["observed_hours"], 23)
+
+    def test_history_retry_respects_age_and_http_date(self):
+        fresh = T + 25 * HOUR
+        response = self.reply(str(fresh))
+        response.status_code, response.headers = 404, {}
+        old = markets.unavailable(response, T, {}, self.at)
+        self.assertEqual(old["retry"], (self.at + timedelta(days=1)).isoformat())
+        hourly = markets.unavailable(response, fresh, dict(attempts=3), self.at)
+        self.assertEqual(hourly["retry"], (self.at + timedelta(hours=1)).isoformat())
+        later = self.at + timedelta(hours=2)
+        response.headers["Retry-After"] = later.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        self.assertEqual(markets.unavailable(response, fresh, {}, self.at)["retry"], later.isoformat())
+
+    def test_transient_not_found_retries_and_promotes_partial_without_overwriting(self):
+        gap = T + 25 * HOUR
+        bad = self.reply(str(gap))
+        bad.status_code, bad.headers = 404, {}
+        self.session.get.side_effect = [bad]
+        first = self.tick()
+        error = first["deferred"][str(gap)]
+        self.assertEqual(error["status"], 404)
+        self.assertEqual(error["retry"], (self.at + timedelta(minutes=5)).isoformat())
+        self.assertNotIn("partial", first)  # Latest hour is essential.
+        self.at += timedelta(minutes=1)
+        self.session.get.side_effect = self.reply
+        self.tick(batch=26)
+        self.assertNotIn("partial", read(self.state))
+        self.at += timedelta(hours=1)
+        self.session.get.side_effect = [self.reply(str(gap + HOUR)), bad]
+        state = self.tick()
+        self.assertEqual(state["deferred"][str(gap)]["attempts"], 2)
+        self.assertEqual(state["partial"]["missing_hours"], [gap])
+        with self.assertRaises(ValueError):
+            market_discovery.research(self.folder, CFG, self.at)
+        warnings = []
+        partial = market_discovery.research(self.folder, CFG, self.at, notices=warnings)
+        self.assertIn("23/24", warnings[0])
+        self.assertEqual(partial["kind"], "partial")
+        self.assertEqual(partial["rows"][0]["hours"], 23)
+        self.assertEqual(partial["rows"][0]["recent_hours"], 5)
+        self.assertNotIn("share_ratio", partial["rows"][0])
+        vectors = [p for a, b, paths in partial["network"]["via"] for p in paths.values()]
+        self.assertTrue(vectors and all(p[-2] is None and p[-1] for p in vectors))
+        self.assertFalse((self.folder / "forecasts").exists())
+        self.at += timedelta(minutes=15)
+        self.session.get.side_effect = self.reply
+        state = self.tick()
+        self.assertNotIn("partial", state)
+        self.assertFalse(state["deferred"])
+        self.assertEqual(state["missing"], 0)
+        full = market_discovery.research(self.folder, CFG, self.at)
+        self.assertEqual(full["rows"][0]["hours"], 24)
+        self.assertEqual(load(self.folder / "partial" / f"{full['slot']}.json.gz"), partial)
+
+    def test_retry_hint_multiple_gaps_and_out_of_band_recovery(self):
+        self.tick(batch=26)
+        gaps = (T + 21 * HOUR, T + 22 * HOUR)
+        for t in gaps:
+            (self.folder / "hours" / f"{t}.json.gz").unlink()
+        self.at += timedelta(hours=1)
+        bad = self.reply(str(gaps[-1]))
+        bad.status_code, bad.headers = 404, {"Retry-After": "3600"}
+        self.session.get.side_effect = [self.reply(str(T + 26 * HOUR)), bad]
+        state = self.tick()
+        self.assertEqual(state["deferred"][str(gaps[-1])]["retry"], (self.at + timedelta(hours=1)).isoformat())
+        self.assertNotIn("partial", state)
+        save_once(self.folder, observation(CFG, gaps[-1], page(gaps[-1]), self.at))
+        self.session.get.side_effect = self.reply
+        self.assertFalse(self.tick()["deferred"])
 
     def test_direction_scale_and_missing_data(self):
         links = project(observation(CFG, T, page(T), self.at)["pairs"])

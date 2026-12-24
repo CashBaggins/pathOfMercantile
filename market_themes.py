@@ -443,8 +443,8 @@ def build(
     return plan
 
 
-def suggest(themes, *, profile=PROFILE, settings=None, **options):
-    """Read current inputs once. No forecast, watch, library or live configuration writes."""
+def context(profile, settings, *, full_history=False):
+    """One read-only research snapshot shared by themes and next-search comparisons."""
     settings = settings or get_settings()
     config = read_json(profile / "league.json")
     notices = []
@@ -461,18 +461,17 @@ def suggest(themes, *, profile=PROFILE, settings=None, **options):
 
     through = previous()
     folder = series(settings.archive_share / "automation" / "markets", config)
-    board = attempt("Research", lambda: discovery.research(folder, config, discovery.now()), None)
+    board = attempt("Research", lambda: discovery.research(folder, config, discovery.now(), notices=notices), None)
     wallet, marks, balances = attempt("Wallet", lambda: discovery.resources(profile), ({}, {}, {}))
 
     def accepted():
-        count = len(evidence.plan_files(profile, through)) if options.get("strategy") == "revisit" else 4
+        count = len(evidence.plan_files(profile, through)) if full_history else 4
         return evidence.history(profile, settings.league_share, through, notices, count=count)
 
     history = attempt("Books", accepted, [])
-    outcomes = attempt("Trade history", lambda: discovery.outcomes(profile)[1], {})
+    verified, outcomes = attempt("Trade history", lambda: discovery.outcomes(profile), ({}, {}))
     selectors, _ = desk.coverage()
-    result = build(
-        themes,
+    inputs = dict(
         catalog=read_json(ROOT / "currency_extras.json"),
         selectors=selectors,
         fees=read_json(ROOT / "currency_gold_lookup.json"),
@@ -483,18 +482,28 @@ def suggest(themes, *, profile=PROFILE, settings=None, **options):
         capital=balances.get("capital"),
         gold=balances.get("gold"),
         outcomes=outcomes,
-        **options,
     )
-    if previous() != through:
-        raise ValueError("A new scan finished. Refresh the suggestions.")
-    return dict(
-        result,
+    meta = dict(
         previous=through,
         notices=notices,
         resources=balances,
         observations=[s["scan"] for s in history],
         league=config["league"],
     )
+    return inputs, meta, verified
+
+
+def check_previous(profile, through):
+    if discovery.read(profile / "live" / "last_processed.json").get("last_processed_id", -1) != through:
+        raise ValueError("A new scan finished. Refresh the suggestions.")
+
+
+def suggest(themes, *, profile=PROFILE, settings=None, **options):
+    """Read current inputs once. No forecast, watch, library or live configuration writes."""
+    inputs, meta, _ = context(profile, settings, full_history=options.get("strategy") == "revisit")
+    result = build(themes, **inputs, **options)
+    check_previous(profile, meta["previous"])
+    return dict(result, **meta)
 
 
 def main():

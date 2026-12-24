@@ -98,6 +98,8 @@ def relationships(hours, labels):
     marks = defaultdict(list)
     activity = defaultdict(lambda: dict(hours=0, units=0, anchors={}))
     for i, pairs in enumerate(hours):
+        if pairs is None:
+            continue  # An unpublished hour retains its position in every path vector.
         links = project(pairs)
         traded = set()
         for x, y, vx, vy, *_ in pairs:
@@ -166,14 +168,24 @@ def relationships(hours, labels):
     return network
 
 
-def forecast(folder, config, end, labels, clock):
+def forecast(folder, config, end, labels, clock, *, gap=None):
     """Freeze one dated screen per completed window. Do not invent earlier predictions."""
+    if gap is not None and gap not in range(end - 24 * HOUR, end - HOUR, HOUR):
+        raise ValueError("Partial research needs the most recent completed hour")
     history, recent = [], []
     shares = defaultdict(lambda: [0.0] * 7)
     totals = [0.0] * 7
     full_week = True
     for i in range(168):
-        path = folder / "hours" / f"{end - (168 - i) * HOUR}.json.gz"
+        slot = end - (168 - i) * HOUR
+        path = folder / "hours" / f"{slot}.json.gz"
+        if slot == gap:
+            if path.exists():
+                raise ValueError("Gap already filled. Recheck the complete window")
+            history.append({})
+            recent.append(None)
+            full_week = False
+            continue
         if i < 144 and not path.exists():
             full_week = False
             continue
@@ -204,8 +216,8 @@ def forecast(folder, config, end, labels, clock):
         raise ValueError("Insufficient current anchor coverage")
     rows.sort(key=lambda row: (-row["priority"], -row["flow"], row["item"]))
     network = relationships(recent, labels)
-    return dict(
-        kind="forecasts",
+    result = dict(
+        kind="forecasts" if gap is None else "partial",
         version=1,
         realm=REALM,
         league=config["league"],
@@ -216,3 +228,6 @@ def forecast(folder, config, end, labels, clock):
         rows=rows,
         network=network,
     )
+    if gap is not None:
+        result.update(method="persistent-gap-v2-partial", missing_hours=[gap], observed_hours=23)
+    return result

@@ -57,14 +57,14 @@ def seconds(pairs):
 
 
 @lru_cache(maxsize=2)
-def _board(folder, slot, league, start):
+def _board(folder, slot, league, start, kind="forecasts"):
     def checked(kind, t):
         obj = load(folder / kind / f"{t}.json.gz")
         if obj["league"] != league or obj["start_utc"] != start:
             raise ValueError("Wrong market archive")
         return obj
 
-    board = checked("forecasts", slot)
+    board = checked(kind, slot)
     if "network" not in board:
         # Upgrade path for already-frozen v1 vintages. Never rewrite or backdate them.
         hours = [checked("hours", t)["pairs"] for t in range(slot - 24 * HOUR, slot, HOUR)]
@@ -73,16 +73,32 @@ def _board(folder, slot, league, start):
     return board
 
 
-def research(folder, config, at):
+def research(folder, config, at, *, notices=None):
+    """Strict by default. Only callers displaying notices may use the partial screen."""
     status = read(folder / "status.json")
     if not status or not 0 <= at.timestamp() - timestamp(status["heartbeat"]) <= 900:
         raise ValueError("Market worker offline or stale")
     slot = interval(config, at).stop
-    if status.get("forecast") != slot or status.get("league") != config["league"]:
-        raise ValueError("Waiting for the current completed exchange hour")
-    board = _board(folder, slot, config["league"], config["start_utc"])
+    if status.get("league") != config["league"]:
+        raise ValueError("Wrong market league")
+    partial = status.get("partial") or {}
+    kind = "forecasts"
+    if status.get("forecast") != slot:
+        if notices is None or partial.get("slot") != slot:
+            raise ValueError("Waiting for the current completed exchange hour")
+        kind = "partial"
+    board = _board(folder, slot, config["league"], config["start_utc"], kind)
     if timestamp(board["seen"]) > at.timestamp():
         raise ValueError("Forecast is dated in the future")
+    gaps = board.get("missing_hours", [])
+    if kind == "partial":
+        if (len(gaps) != 1 or gaps != partial.get("missing_hours") or board.get("observed_hours") != 23
+                or gaps[0] not in range(slot - 24 * HOUR, slot - HOUR, HOUR)
+                or status.get("latest") != stamp(slot)):
+            raise ValueError("Invalid partial window")
+        notices.append(f"Partial research · 23/24 hours · missing {stamp(gaps[0])} · turnover trend unavailable")
+    elif gaps:
+        raise ValueError("Waiting for the current completed exchange hour")
     return board
 
 
@@ -550,7 +566,7 @@ def suggest(*, profile=PROFILE, settings=None, record=True, include_rotation=Fal
     notices = []
     board, recent, candidates = None, [], []
     try:
-        board = research(folder, config, now())
+        board = research(folder, config, now(), notices=notices)
     except UNAVAILABLE as exc:
         notices.append(f"Research unavailable · {exc}")
     try:
@@ -578,7 +594,8 @@ def suggest(*, profile=PROFILE, settings=None, record=True, include_rotation=Fal
         previous=through,
         generated=now().isoformat(),
         resources=balances,
-        forecast=board["seen"] if board else None,
+        forecast=board["seen"] if board and board["kind"] == "forecasts" else None,
+        partial=board["seen"] if board and board["kind"] == "partial" else None,
         derived=bool(board and board.get("derived")),
         data_through=stamp(board["slot"]) if board else None,
         observations=[s["scan"] for s in recent],

@@ -135,6 +135,7 @@ def evidence(share, plan, frame, league, legacy, fees):
         raise ValueError("Duplicate physical books")
     result_file = plan.with_suffix(".result.json")
     inputs = None
+    selected = survived = None
     if result_file.is_file():
         result = read_json(result_file)
         decision = result["plan"]
@@ -151,6 +152,10 @@ def evidence(share, plan, frame, league, legacy, fees):
             if inputs["request"] != request:
                 raise ValueError("Funding inputs disagree with the plan")
             fees = inputs["fees"]
+        if request["mode"] == "refresh" and request.get("selected") == decision.get("selected"):
+            selected = request.get("selected")
+            if selected and "best_loop" in result:
+                survived = bool(result["best_loop"])
         completed = timestamp(result["timestamp"])
     elif not request.get("policy") and scan in legacy:
         # The original desk did not persist every discovery result.
@@ -178,6 +183,13 @@ def evidence(share, plan, frame, league, legacy, fees):
         first=started,
         completed=completed,
         pairs=sorted(books(pairs)),
+        pinned=(request.get("draft") or {}).get("pinned", []),
+        captures=[
+            dict(pair=[r.currency_have, r.currency_want], at=pd.to_datetime(r.timestamp_utc, utc=True).timestamp())
+            for r in rows.drop_duplicates("lot_id").itertuples()
+        ],
+        selected=selected,
+        survived=survived,
         candidates=decision.get("candidates", []),
         quotes=quotes,
         signals=list(observe(depth, fees)),
@@ -185,17 +197,26 @@ def evidence(share, plan, frame, league, legacy, fees):
     return sample, inputs, graph, captured
 
 
+@lru_cache(maxsize=1)
+def _observations(path, modified, size):
+    """Read the same CSV snapshot only once across a historical planning pass."""
+    import pandas as pd
+
+    return pd.read_csv(path)
+
+
 @lru_cache(maxsize=12)
 def _verified(plan, share, identity):
     # Evidence is immutable per desk session. Cache only research summaries,
     # never live books or orders. The prospective study revalidates separately.
-    import pandas as pd
     from ascan_settings import ROOT
 
     league, start, legacy_stamp, *_ = identity
     scan = int(plan.stem.split("-")[-1])
     legacy = {scan: dict(Timestamp=legacy_stamp)} if legacy_stamp else {}
-    frame = pd.read_csv(share / "market_data.csv")
+    path = share / "market_data.csv"
+    stat = path.stat()
+    frame = _observations(path, stat.st_mtime_ns, stat.st_size)
     sample, *_ = evidence(
         share,
         plan,

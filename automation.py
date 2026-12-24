@@ -91,6 +91,10 @@ def research_report(jobs, config, detail=False):
     print("Markets", "STALE" if stale else "CHECK" if issue else "OK",
           f"| Hours {state['downloaded']}/{state['expected']} | Forecast through",
           market_store.stamp(slot) if slot else "waiting")
+    partial = state.get("partial") or {}
+    if not stale and slot != current and partial.get("slot") == current:
+        print("  Partial discovery only | 23/24 hours through", market_store.stamp(current),
+              "| Missing", market_store.stamp(partial["missing_hours"][0]))
     if committed and committed["hours"] < state.get("downloaded", 0):
         print("  Awaiting archive import of", state["downloaded"] - committed["hours"], "hour(s)")
     print("  Archived hours", committed.get("hours", "waiting"), "| Forecasts", committed.get("forecasts", 0),

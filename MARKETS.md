@@ -2,6 +2,32 @@
 
 The hourly data help decide which markets to inspect. They cannot establish an executable price, depth, funding or successful fill. [Discovery and focused verification](ASCAN.md) stay manual. Market data never write wallet rates, trades, alerts or planner settings.
 
+## What to scan next
+
+[Sequencing](market_sequence.py) is a read-only desktop preview. Its recommendations are experimental. The existing desk, saved searches and active scanner settings are unchanged. The default preview shows three leading searches, a broader mix and a repeat when available. JSON includes all alternatives. Keep the output private.
+
+~~~powershell
+python .\market_sequence.py
+python .\market_sequence.py --theme essences --theme emotions
+python .\market_sequence.py --prefer "Omen of Light" --json
+~~~
+
+Start with the previous **accepted discovery**. A same-session candidate can warrant a focused refresh first. A failed or absent capture provides no evidence against a market. A failed refresh counts only for an exact selection from the preceding discovery in the same session. Survival means the engine still found a solution, possibly at revised terms. Only verified journal results contribute a small separate signed outcome signal. Missing executions, balances and liquidity stay unknown.
+
+For recent productive searches, try retaining the books behind the candidates and standalone size examples, including required marks and comparison books. Drop failed hypotheses from that carry-forward step and try a new material. This preference lasts one hour after analysis, an experimental research horizon. **Every proposed book is captured again.** A focused refresh and manual execution remain separate decisions. If the session is unknown, session counts and the candidate review prompt are unavailable.
+
+For fresh themes, rank eligible materials using current activity, turnover share when available, weaker-leg flow, persistent differences, exposure, saved interests, previous tests and outcomes. Recent individual captures and repeated session visits reduce priority, especially after unproductive searches. Gold and capital checks flag expensive cases at observed sizes or unit prices. They do not size or fund an order. Unknown gold is never approval to trade.
+
+Compare prefixes at every breadth using the total score divided by grouped capture seconds. This score is a research heuristic. It has no currency units and does not estimate profit or fill probability. The unrestricted mix competes separately because it can pick the leading materials across categories. Divine valuation books and eligible Exalted and Chaos comparisons are included. Vaal competes like any other material. The full theme editor remains available at any breadth.
+
+### GUI & Scans sequencing contract
+
+1. After an accepted result, call `market_sequence.recommend(session=desk_id, base=editor_doc)` off the UI thread. Supply the actual desk session, including after a refresh. Pass the complete editor document with its pins and exclusions. Without a base the most recent compatible discovery is the reference. Use `keep=True` to retain all editor books. Optional `include` lists theme IDs, `mix` supplies a custom pool and `prefer` prioritizes named materials in order. Preferences never override exclusions. Saved searches and visible manual watches give a small preference without pinning their contents.
+2. Match `schema == "market-sequence/1"`, league, session, `previous` scan index and editor revision before showing or applying the result. Discard superseded responses. Show `notices`, `data_through`, `missing_hours`, `resources`, `unavailable` and `skipped`. Recompute after a new result, research hour or resource change. Age values are relative to `generated`. Do not label an old answer current during a refresh.
+3. If present, `review` identifies a discovery for the existing candidate viewer. It is never an order or a refresh request. Show `recommendations[0]` when available, **Repeat** from `repeat`, other ranked themes, `pooled` and `saved`. Each choice has an editable `draft`, estimated `seconds`, `added` and `removed` pairs. Present the draft reason, any `pressure` and the proposed changes before replacing an editor copy. Empty lists and null choices are valid.
+4. For an incremental edit, show `additions` for whole materials or `markets` for a targeted comparison. Show all `add` pairs, including missing marks, and `extra_seconds`. Use `market_sequence.extend(result, row["add"])` to get the edited copy. Recompute group timing after combining offers. `materials` and `book_history` explain the evidence. Compare scores only within the same list. The user controls edits, saves, repeats, scan initiation, verification and trading.
+5. For offline comparisons use `sequence(inputs=..., now=..., session=...)` with only observations available at that decision. Record alternatives offered, actual selections and overrides, captured scope, duration and missing observations. Compare matched route coverage and standalone size examples separately from funded previews, surviving refreshes and verified settlements. Replaying manually chosen books cannot reveal the return of unobserved alternatives.
+
 ## Themed searches for review
 
 [Market themes](market_themes.py) prints private JSON without starting a scan, editing a preset, reserving an ID or writing a watch. The live desk keeps its current behavior. Run from the desktop checkout.
@@ -102,7 +128,7 @@ python .\market_study.py
 python .\market_study.py --retrospective
 ```
 
-- **market-report** shows completed hours and PostgreSQL receipts. Allow a maintenance cycle every five minutes for each 32 queued files. Hours reflect downloaded digests, including quiet hours. A forecast appears after 24 consecutive complete hours with sufficient anchor activity. Only the current hour boundary is displayed. A heartbeat older than 15 minutes suppresses the screen. UTC timestamps include offsets.
+- **market-report** shows completed hours and PostgreSQL receipts. Allow a maintenance cycle every five minutes for each 32 queued files. Hours reflect downloaded digests, including quiet hours. A full forecast needs 24 consecutive complete hours with sufficient anchor activity. The report shows the last full cutoff and flags any separate partial discovery screen. It lists signals only for a current full forecast. A heartbeat older than 15 minutes suppresses the screen. UTC timestamps include offsets.
 - **status** also checks the wallet, desktop queue, prices and backups. A missing market installation is informational for the other jobs. Inspect missing hours, retry times, stale status or archive errors before relying on research.
 - **market_study** reads saved exchange books on the laptop share and desktop scan records. By default it uses only forecasts recorded before the scan, allowing a 60-second navigation buffer and at most one previous hour boundary. No eligible comparisons is normal at first.
 - **--retrospective** reconstructs the prior 24 completed hours using downloaded data, ignoring when those files first arrived. This is a sensitivity study. It cannot prove that an input was available at the original decision time. It never writes historical forecasts.
@@ -127,7 +153,11 @@ The v2 forecast also compares B → X → A → Y → B using just the common ho
 
 ## Storage and recovery
 
-The NAS market worker polls every minute. It requests at most twelve missing hours per pass, newest first, with a two-second gap between requests. It keeps cooldowns across restarts and honors Retry-After. An unchanged cursor waits until the next boundary. Unavailable hours are recorded and retried later. It ignores the current incomplete hour and bounds history by the league profile. No interpolation occurs. A nonempty realm page with no entries for the league is a valid empty hour.
+The NAS market worker polls every minute. It requests at most twelve missing hours per pass, newest first, with a two-second gap between requests. It keeps cooldowns across restarts and honors Retry-After. An unchanged cursor waits until the next boundary. The worker records the HTTP status, attempt count and timestamps for missing pages. For a 404 on a slot less than a day old, it waits five minutes, then fifteen, then an hour between attempts. Older 404s and 410s retry daily. Externally restored slots clear from the deferred list on reconciliation. It ignores the current incomplete hour and bounds history by the league profile. No interpolation occurs. A nonempty realm page with no entries for the league is a valid empty hour.
+
+**Degraded discovery.** A fresh worker can publish a separate `partial` screen for exactly one missing, nonlatest slot in the trailing 24 hours. Current anchor data and the usual signal thresholds are still required. The gap retains its position even in the six-hour window. Weekly turnover-share comparisons are disabled. Only discovery callers displaying the 23/24 notice and missing UTC hour may use it. A missing latest hour, multiple gaps, a stale worker or the wrong cutoff disables hourly guidance. Manual editing and accepted scan evidence remain available.
+
+`market-report` keeps the coverage warning visible. The last complete forecast stays dated. Recovery can publish a separate full forecast for the current boundary at the actual publication time. It never substitutes a later observation for a missing hour or backdates missed forecasts. Partial files stay outside the strict archive import and prospective comparisons. Retain them on the share for audit. The worker and maintenance upgrade uses the desktop command above and requires private NAS authorization.
 
 Within the archive share, `automation/markets/<series>/` contains immutable compressed `hours` and `forecasts`, plus the name catalog and worker status. The series key includes realm, league and start. A forecast records when it was generated, even after backfill. Storage is independent of the daily reference snapshots.
 
