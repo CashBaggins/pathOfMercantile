@@ -175,6 +175,7 @@ class Integrated(unittest.TestCase):
         self.assertNotEqual(events[2][0].character, events[-1][0].character)
         c = report["counts"]
         self.assertEqual((c["confirmed"], c["recovered"], c["session_time_only"]), (1, 1, 1))
+        self.assertEqual(c["vacancy_confirmations"], len(pr.OWNERS) - 2)
         self.assertGreater(report["mean_lead_ms"], 0)
         self.assertNotIn("subsequent_same", c)
 
@@ -263,15 +264,17 @@ class Integrated(unittest.TestCase):
         self.assertEqual(events[-1][2].items[D].retained.total, 2)
         self.assertEqual(report["counts"]["reloads"], 1)
 
-    def test_global_disappearance_still_vetoes_recovery(self):
+    def test_verified_liquidations_reach_the_whole_check(self):
         self.wallet.write_bytes(pj.encode({D: 2, E: 18, "Chaos Orb": 1, "Regal Orb": 1, "Vaal Orb": 3}))
         self.start()
         self.tick(3)
-        self.assertTrue(self.sync.pending)
+        self.assertFalse(self.sync.pending)
         events, report = self.results()
-        self.assertEqual(events[-1][1].status, "failed")
-        self.assertEqual(events[-1][2].kind, "gap")
-        self.assertNotIn("confirmed", report["counts"])
+        self.assertEqual(events[-1][1].status, "full")
+        self.assertFalse(events[-1][1].veto)
+        for item in ("Chaos Orb", "Regal Orb", "Vaal Orb"):
+            self.assertEqual(events[-1][1].totals[item], 0)
+            self.assertEqual(events[-1][2].items[item].retained.total, 0)
 
     def test_queue_overflow_breaks_repeats_without_holding_the_reader(self):
         self.start()

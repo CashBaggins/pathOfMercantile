@@ -83,7 +83,13 @@ def reconcile(reading, saved, prior, at):
     updated = saved.copy()
     stash, bag, opening = {}, {}, {}
     for item, count in visible_stash.items():
-        carried = reading.bag.get(item, 0)
+        # A synthetic zero for a checked overflow cell cannot also prove a
+        # missing bag entry, e.g. after a catalog or reader change.
+        if item not in reading.bag:
+            if saved.get(item):
+                held.add(item)
+            continue
+        carried = reading.bag[item]
         visible = count + carried
         old = saved.get(item, 0)
         owner = dedicated_page(item)
@@ -149,17 +155,22 @@ def reconcile(reading, saved, prior, at):
                     overlap=sorted(overlap))
     if portable:
         coverage["portable"] = sorted(portable)
+    # A visit to an unrelated page must not restore funding for an
+    # unresolved item. Only a confirmation in scope clears its deferral.
+    deferred = set(prior.get("deferred", ())).difference(stash)
     if panel == "currency":
-        coverage["deferred"] = sorted(k for k in reading.stash if k not in stash and saved.get(k))
+        deferred.update(k for k in reading.stash if k not in stash and saved.get(k))
         coverage["paired_items"] = sorted(k for k in stash if dedicated_page(k))
     else:
         coverage["confirmed"] = sorted(stash)
+    if panel == "currency" or deferred:
+        coverage["deferred"] = sorted(deferred)
     return updated, stash, bag, coverage, opening
 
 
 def funding_counts(wallet, coverage):
     """Conservative input before outstanding orders. Never add provisional gains."""
-    held = set(coverage.get("held", ())) | set(coverage.get("manual", ()))
+    held = set().union(*(coverage.get(k, ()) for k in ("held", "manual", "overlap", "deferred")))
     return {k: n for k, n in wallet.items() if n and k not in held}
 
 

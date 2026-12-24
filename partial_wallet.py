@@ -186,7 +186,11 @@ class Shadow:
         seed: Mapping[str, Confirmed] | None = None,
         blocked: Mapping[str, str] | None = None,
         last_full_ms=None,
+        observation_policy="paired-evidence/v2",
     ):
+        if observation_policy not in ("legacy/v1", "paired-evidence/v2"):
+            raise ValueError("unknown observation policy")
+        self.legacy = observation_policy == "legacy/v1"
         self.league, self.revision = league, revision
         self.grids = {}
         for grid in grids:
@@ -298,6 +302,11 @@ class Shadow:
             if len(ids) < 3:
                 reasons[n].append("awaiting repeats")
                 continue
+            # New studies use the same currency-specific proof for increases,
+            # decreases and zero. Keep the old policy for exact journal replay.
+            if not self.legacy:
+                ready[n] = Confirmed(total, p.utc_ms, bag[n], p.character, p.session)
+                continue
             old = self.confirmed.get(n)
             if total:
                 self.disappeared.discard(n)
@@ -314,9 +323,9 @@ class Shadow:
                 ready[n] = Confirmed(total, p.utc_ms, bag[n], p.character, p.session)
 
         guard = ""
-        if len(self.disappeared) >= 3:
+        if self.legacy and len(self.disappeared) >= 3:
             guard = "multiple disappearances"
-        elif not stacks:
+        elif self.legacy and not stacks:
             guard = "empty or unreadable pair"
         if guard:
             ready.clear()
