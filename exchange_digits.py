@@ -8,21 +8,88 @@ import numpy as np
 from ocr_watchdog import SIDES, validate_book
 
 
-# The exchange shrinks long ratios. Each tuple is (width, height, ink pixels)
-# after the same threshold as DigitReader. These are exchange glyphs from the
-# saved books, independent of inventory gold and currency-stack numerals.
-COMPACT_RATIO = {
-    "0": {(12,14,83), (11,14,71), (11,13,67)},
-    "1": {(5,14,46), (6,14,33), (4,13,29)},
-    "2": {(9,14,56), (8,13,49)},
-    "3": {(8,16,60), (8,16,55)},
-    "4": {(10,16,75), (11,16,65)},
-    "5": {(8,16,58), (8,15,49)},
-    "6": {(10,15,75), (10,16,84)},
-    "7": {(8,15,43), (9,16,48)},
-    "8": {(10,15,79), (10,16,87), (9,15,75)},
-    "9": {(10,16,80), (11,16,80), (10,15,74)},
+# The three verified compact scales each have a distinct colon. Match the
+# complete thresholded ink, including both dots and the decimal, at ONE
+# scale. The 43- and 44-pixel sevens differ in several positions. Pixel
+# count alone could accept a damaged digit from another scale.
+# Keys are the row-major, big-endian packed bits of the upper colon dot.
+# Values are width, height, foreground count and packed component mask.
+COMPACT_FONTS = {
+    "dd00": {
+        "0": (12, 14, 83, "1f83fc71e60ee06e07c07e07e07e06e0670c79c3f8"),
+        "1": (5, 14, 46, "3ffe739ce739ce739c"),
+        "2": (9, 14, 56, "7e77b1c0603038181c0c0c0c0c0ffffc"),
+        "3": (8, 16, 60, "7eefc707070e1c1f07070303070e3cf8"),
+        "4": (11, 16, 65, "0300e03c0581b0660cc318631863ffffe0300600c018"),
+        "5": (8, 16, 58, "7f7f404040f87e0f07070307070e3cf8"),
+        "6": (10, 16, 84, "1f8ff70180e0380df3dec1f07c1f87e1f86738fc"),
+        "7": (9, 16, 48, "ffff80c0e060303018180c0e060703018180"),
+        "8": (10, 16, 87, "1f0ee61986719e63f0783f98f61f87e0f87738fc"),
+        "9": (11, 16, 80, "1f06718730ee0dc1f83f0779e7d80300e01c0719c3f0"),
+    },
+    "fc": {
+        "0": (11, 14, 71, "0f07f0c7307e0f81f01e03c07c0f83b867187e00"),
+        "1": (6, 14, 33, "09ef861861861861861870"),
+        "2": (9, 14, 56, "387f31d8e07038181c0c0c0c0c0ffff8"),
+        "3": (8, 16, 55, "38fec687060e181e07070707070e3cf0"),
+        "4": (10, 16, 75, "0301c0f03c1f0dc3719c6731cfffff0701c0701c"),
+        "5": (8, 15, 49, "7f4040c0e0fc0e07070707070e3cf0"),
+        "6": (10, 15, 75, "1fcf3301c07019c7fb87e1f8360dc370ce61f0"),
+        "7": (8, 15, 43, "ff7f06060e0c0c18183030706060c0"),
+        "8": (10, 15, 79, "3f1ce61986711fc3e07c2798fc1f07e1d8e3f0"),
+        "9": (10, 16, 80, "0e0fc63987e1f87e0f8371dff01c070180eef1f8"),
+    },
+    "bc": {
+        "0": (11, 13, 67, "1f07f18730ec0d81f03e07e0dc198738c3f0"),
+        "1": (4, 13, 29, "3fb33333333330"),
+        "2": (8, 13, 49, "7ceec70706060c0c183060ffff"),
+        "4": (10, 15, 59, "060380e078360d866198c63ffff81806018060"),
+        "6": (10, 15, 75, "0f07f385c0601807fbcee1f87e0d87719c63f0"),
+        "7": (8, 15, 44, "ffff06060c0c1c181830306060e0c0"),
+        "8": (9, 15, 75, "1e3f98ec3633d8f83c3f31f0783e1b1dfc"),
+        "9": (10, 15, 74, "1e0dc63b86e1f87e1d877fc660180e033bc7c0"),
+    },
 }
+COMPACT_RATIO = {
+    d: {font[d][:3] for font in COMPACT_FONTS.values() if d in font}
+    for d in "0123456789"
+}
+# Upper dot width, lower dot mask, decimal mask. The two latter marks
+# share a baseline seven pixels below the upper dot.
+COMPACT_MARKS = {"dd00": (3, "fc", "fc"), "fc": (2, "f0", "fc"), "bc": (2, "f0", "dc")}
+
+
+def verify_compact(text, spans, digits, points):
+    """Require a coherent font, full marks, unit side and uncut price."""
+    if len(points) != 3 or text.count(".") != 1:
+        raise ValueError("Incomplete compact punctuation")
+    cx, _, cy, _ = next(span for span in spans if span[3] == ":")
+    scale = next((mask for x, y, _, _, mask in points if x == cx and y == cy), None)
+    if scale not in COMPACT_MARKS:
+        raise ValueError("Unknown compact ratio scale")
+    width, lower, decimal = COMPACT_MARKS[scale]
+    dot = next(span[0] for span in spans if span[3] == ".")
+    if set(points) != {(cx, cy, width, 3, scale), (cx, cy+7, width, 2, lower),
+                       (dot, cy+7, 3, 2, decimal)}:
+        raise ValueError("Inconsistent compact ratio marks")
+    for d, y, w, h, area, mask in digits:
+        expected = COMPACT_FONTS[scale].get(d)
+        bottom = 11 if d in "34579" else 9
+        if expected != (w, h, area, mask) or y+h != cy+bottom:
+            raise ValueError("Mixed or damaged compact ratio glyph")
+    # A missing outer digit leaves no component or internal spacing error.
+    left, right = text.split(":")
+    if left == "1":
+        price = right
+        aligned = 53 <= cx <= 58 and 37 <= spans[0][0] <= 41 and 120 <= spans[-1][1] <= 129
+    elif right == "1":
+        price = left
+        aligned = 84 <= cx <= 87 and 13 <= spans[0][0] <= 21 and 102 <= spans[-1][1] <= 104
+    else:
+        raise ValueError("Missing compact unit")
+    whole, fraction = price.split(".")
+    if not aligned or not 2 <= len(whole) <= 4 or len(fraction) != 2 or whole.startswith("0"):
+        raise ValueError("Clipped or displaced compact ratio")
 
 
 # Empty exchange background at 270 x 520, keyed by row centre. Each
@@ -123,6 +190,7 @@ class DigitReader:
                    and min(heights) in (13, 14) and max(heights) <= 16)
         chars, marks = [], []
         spans = []
+        digits, points = [], []
         shapes = COMPACT_RATIO if compact else self.shapes[column]
         for label in sorted(range(1, len(stats)), key=lambda i: stats[i, 0]):
             x, y, w, h, area = stats[label]
@@ -130,6 +198,9 @@ class DigitReader:
                 continue
             if w <= 4 and h <= 7:
                 marks.append((x, w, h, area))
+                if compact:
+                    mask = labels[y:y+h, x:x+w] == label
+                    points.append((x, y, w, h, np.packbits(mask).tobytes().hex()))
                 if column == "stock" and y >= 16 and h >= 4:
                     chars.append(",")
                 elif column == "ratio" and 9 <= y <= 12:
@@ -151,13 +222,15 @@ class DigitReader:
                 raise ValueError(f"Ambiguous {column} component {x,y,w,h}")
             spans.append((x, x+w, y, "digit"))
             if compact:
-                shape = glyph_shape(labels[y:y+h, x:x+w] == label)
+                mask = labels[y:y+h, x:x+w] == label
+                shape = glyph_shape(mask)
                 scores = self.ratio_shapes @ shape
                 second, best = np.argsort(scores)[-2:]
                 if scores[best] < .85 or scores[best] - scores[second] < .095:
                     raise ValueError(f"Uncertain compact ratio digit at {x}")
                 if (w, h, area) not in shapes[str(best)]:
                     raise ValueError(f"Unexplained compact ratio ink at {x}")
+                digits.append((str(best), y, w, h, area, np.packbits(mask).tobytes().hex()))
                 chars.append(str(best))
                 continue
             region = cell[:, max(0,x-4):x+w+4]
@@ -196,6 +269,8 @@ class DigitReader:
             columns = Counter(mark[0] for mark in marks)
             if sorted(columns.values()) != [1] * text.count(".") + [2]:
                 raise ValueError("Uncertain ratio separator")
+            if compact:
+                verify_compact(text, spans, digits, points)
         return text
 
     def read(self, path):
