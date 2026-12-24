@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
 from execution_evidence import elapsed, utc
+import execution_routes as routes
 from execution_replay import (
     _orders,
     _pickups,
@@ -68,9 +69,11 @@ def _pending(report, rows, result):
     credits = []
     ignored = []
     start = result["alert_utc"]
+    closed = routes.stop_at(report["forecast"], rows)
     end = (datetime.fromisoformat(rows[-1]["at"]) + timedelta(microseconds=1)).isoformat(
         timespec="microseconds"
     )
+    seen_terms = set()
     for r in rows:
         if r["kind"] != "gold" or not r["facts"].get("net"):
             continue
@@ -81,10 +84,28 @@ def _pending(report, rows, result):
         if f["net"] > 0:
             credits.append(r)
             continue
+        if closed and r["at"] >= closed:
+            if debits and any(
+                -1 <= elapsed(r["at"], c["at"]) <= 3
+                and tuple(c["facts"].get(k) for k in routes.FIELDS) in seen_terms
+                and _terms(c, p, c["facts"].get("requested"))
+                and p["fee"] * (c["facts"].get("requested") or 0) == -f["net"] * p["requested"]
+                for c in cards
+                for p in plan
+            ):
+                # Never let a fresh identical order after a pass impersonate
+                # an outstanding one. Retain the supported prefix for review.
+                end = r["at"]
+                cards = [c for c in cards if c["at"] < end]
+                rows = [e for e in rows if e["at"] < end]
+                result.setdefault("unlinked_debits", []).append(
+                    dict(proof=r["id"], reason="post after pass")
+                )
+                break
+            ignored.append(r["id"])
+            continue
         nearby = [c for c in cards if -1 <= elapsed(r["at"], c["at"]) <= 3]
         if not debits:
-            if elapsed(start, r["at"]) > 300:
-                break
             if -f["net"] != first["fee"] or not any(
                 _terms(c, first, first["requested"])
                 and c["facts"].get("offered") in (None, first["offered"])
@@ -100,7 +121,13 @@ def _pending(report, rows, result):
         ):
             ignored.append(r["id"])
             continue
+        reason = None if debits else routes.association(report, r)
+        if reason:
+            result.setdefault("unlinked_debits", []).append(dict(proof=r["id"], reason=reason))
+            ignored.append(r["id"])
+            continue
         debits.append(r)
+        seen_terms.update(tuple(c["facts"].get(k) for k in routes.FIELDS) for c in nearby)
     if ignored:
         result["excluded_gold_ids"] = ignored
     if not debits:
@@ -109,7 +136,7 @@ def _pending(report, rows, result):
     result["first_debit_id"] = debits[0]["id"]
     try:
         orders = _orders(report, cards, debits, end, pending=True)
-    except Incomplete:
+    except Incomplete as failure:
         # A new charge with a missing transition must not erase an already
         # observed open order. Preserve the last independently supported prefix.
         for i in range(len(debits) - 1, 0, -1):
@@ -121,7 +148,28 @@ def _pending(report, rows, result):
                 break
             except Incomplete:
                 continue
-        raise
+        if not result["orders"]:
+            # One later conflicting display must not erase the first
+            # independently supported order. Never choose between peers
+            # shown at the same instant. Bound fallback work on noisy input.
+            cuts = sorted({c["at"] for c in cards if c["at"] > debits[0]["at"]})
+            for cut in list(dict.fromkeys([*cuts[-12:][::-1], *cuts[:1]])):
+                try:
+                    result["orders"] = _orders(
+                        report, [c for c in cards if c["at"] < cut], debits[:1], cut, pending=True
+                    )
+                    stop = cut
+                    break
+                except Incomplete:
+                    continue
+        if not result["orders"]:
+            raise
+        result.setdefault("unlinked_debits", []).append(
+            dict(proof=debits[-1]["id"], reason=str(failure))
+        )
+        orders = result["orders"]
+        rows = [r for r in rows if r["at"] < stop]
+        credits = [r for r in credits if r["at"] < stop]
     result["orders"] = orders
     result["status"] = "pending"
     result["confidence"] = "observed"
@@ -132,12 +180,29 @@ def _pending(report, rows, result):
         result["status"] = "cancelled" if last["state"] == "cancelled" else "awaiting_collection"
     currencies = {o[k] for o in orders for k in ("give", "take")}
     # Never bridge an unseen bag movement. Leave the prefix and order identity visible.
-    _pickups(orders, rows, currencies)
+    try:
+        _pickups(orders, rows, currencies, gaps=result.setdefault("bag_gaps", []))
+    finally:
+        for i in range(1, len(orders)):
+            reason = routes.association(report, debits[i], orders[i - 1], orders[i])
+            if reason:
+                result.setdefault("unlinked_debits", []).append(
+                    dict(proof=debits[i]["id"], reason=reason)
+                )
+                del orders[i:]
+                break
     prefix = []
     for o in orders:
         if not o["first_terminal"] or not o["pickups"]:
             break
         # An incomplete pickup must not become a fabricated full spend.
+        counts = routes.sum_pickups(o["pickups"])
+        if any(
+            (c["facts"].get(k) or 0) > counts[role]
+            for c in o["_cards"]
+            for k, role in (("buy_badge", "received"), ("sell_badge", "returned"))
+        ):
+            break
         prefix.append(dict(o))
     if not prefix:
         return
@@ -148,8 +213,10 @@ def _pending(report, rows, result):
             matched.append(c)
         else:
             result.setdefault("excluded_gold_ids", []).append(c["id"])
-    _credits(prefix, matched)
     orders[: len(prefix)] = prefix
+    # Keep separately proven withdrawals even if fee attribution fails.
+    _credits(prefix, matched)
+    require(not result["bag_gaps"], "bag change across an observation gap")
     if len(prefix) < len(orders):
         return
     last = orders[-1]
@@ -242,6 +309,13 @@ def interpret(report, now):
     start = utc(alert["timestamp"])
     now = utc(now)
     readings = sorted((r for r in report["evidence"] if r["at"] <= now), key=lambda r: r["at"])
+    unique = {}
+    duplicates = set()
+    for reading in readings:
+        rid = reading["id"]
+        if unique.setdefault(rid, reading) != reading:
+            duplicates.add(rid)
+    readings = [r for rid, r in unique.items() if rid not in duplicates]
     rows = [r for r in readings if start <= r["at"]]
     result = dict(
         schema="execution-shadow/v1",
@@ -273,12 +347,11 @@ def interpret(report, now):
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
                 result["status"] = "review"
                 result["issues"].append(str(exc))
-        if result["status"] == "awaiting_post":
-            if any(r["kind"] == "decision" and r["facts"].get("decision") == "skip" for r in rows):
-                result["status"] = "skipped"
-            elif elapsed(start, now) > 300:
-                result["status"] = "no_verified_post"
-        if result["status"] not in ("awaiting_post", "skipped"):
+        if result.get("unlinked_debits"):
+            result["status"] = "review"
+            result["issues"].extend(d["reason"] for d in result["unlinked_debits"])
+            result.pop("exchange_only", None)
+        if result["status"] != "awaiting_post":
             result["issues"].extend(strict["issues"])
     _summary(result, {r["id"]: r for r in readings})
     plan = Counter()
@@ -339,7 +412,42 @@ def interpret(report, now):
             ):
                 if condition:
                     result["issues"].append(issue)
+    if duplicates or "execution_schedule" in alert:
+        result.update(status="review", confidence="conflict", totals=None)
+        result.pop("exchange_only", None)
+        result["issues"].append(
+            "conflicting evidence id" if duplicates else "unsupported posting schedule"
+        )
+    routes.attach(result, report, rows)
+    if result.get("unassigned_cards"):
+        result["issues"].extend(strict["issues"])
+        currencies = {p[k] for p in alert["best_loop"]["orders"] for k in ("give", "take")}
+        try:
+            # Keep independently observed movements visible for audit. No
+            # postings, fee allocation or profit follow from wallet agreement.
+            result["unassigned_wallet"] = _boundaries(report, currencies)
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            pass  # The strict replay issue already records the failed join.
+    result["issues"] = list(dict.fromkeys(result["issues"]))
     return result
+
+
+def dispute(item, issue):
+    """Remove economic attribution without discarding independent observations."""
+    item.update(status="review", confidence="conflict", totals=None)
+    item.pop("exchange_only", None)
+    if route := item.get("route"):
+        if route["disposition"] == "completed":
+            route.update(
+                disposition=route.get("explicit_close")
+                or ("selected" if route["selection"] else "offered"),
+                open=not route.get("explicit_close"),
+            )
+        route["watch"] = True
+    if performance := item.get("performance"):
+        performance.update(actual=None, interrupted=None, category="attempt_unresolved")
+    if issue not in item["issues"]:
+        item["issues"].append(issue)
 
 
 def conflicts(summaries):
@@ -363,10 +471,6 @@ def conflicts(summaries):
                 collisions[aid].update(group - {aid})
     for aid, others in collisions.items():
         item = summaries[aid]
-        item.update(
-            status="review", confidence="conflict", totals=None, competing_attempts=sorted(others)
-        )
-        item.pop("exchange_only", None)
-        if "shared execution evidence" not in item["issues"]:
-            item["issues"].append("shared execution evidence")
+        item["competing_attempts"] = sorted(others)
+        dispute(item, "shared execution evidence")
     return collisions
