@@ -21,6 +21,7 @@ import wealth
 import inventory_value
 import currency_layout
 import stack_marks
+import stack_stencils
 import dedicated_tabs
 import stash_coverage
 from ascan_settings import PROFILE, read_json
@@ -94,6 +95,19 @@ def covered_suffix(tile, end):
         if (same_columns != color).any(axis=2).all(axis=1).any():
             return True
     return False
+
+
+def trailing_outline(tile, end):
+    """Veto remains of a numeral whose white ink disappeared under a tint or texture."""
+    # Native count outlines are pure black. Skip the proven digit's own
+    # two-pixel shadow. Search through the far edge of the widest possible
+    # next digit (4 px gap + 11 px). A reflection may touch that digit, so
+    # retry with the recovered full count before making a final decision.
+    strip = tile[4:25, end+2:min(65, end+16)]
+    if not strip.size:
+        return False
+    black = cv2.inRange(strip, (0, 0, 0), (0, 0, 0))
+    return bool(np.any(black[2:] & black[1:-1] & black[:-2]))
 
 
 def ink_regions(tile):
@@ -255,9 +269,10 @@ class StackArt:
         if not fixed_tab:
             return None
         # The translucent upper frame can pick up minor dark shading from
-        # the stash skin. Exclude a full extra numeral (11 px), maximum
-        # inter-digit spacing (4 px) and one more column for its outline.
-        left = max(65 - min(24, self.tail.shape[1]), end + 16)
+        # the stash skin. Keep the gap and shadow exact (4 + 2 px).
+        # Farther away only dark midtones may change, never the ink,
+        # outline or any part of the common numeral baseline.
+        left = max(65 - min(24, self.tail.shape[1]), end + 6)
         if left >= 65:
             return None
         observed = tile[:8, left:65]
@@ -266,9 +281,12 @@ class StackArt:
         if delta.max() > 2:
             return None
         changed = delta.any(axis=2)
-        if (not 0 < np.count_nonzero(changed) <= 32
-                or expected[changed].max() > 64 or observed[changed].max() > 64):
+        if not 0 < np.count_nonzero(changed) <= 32:
             return None
+        for patch in (observed, expected):
+            levels = patch[changed].max(axis=1)
+            if levels.min() < 5 or levels.max() > 64:
+                return None
         # Per-read only. Use the same alignment for the clear suffix and
         # reflection checks, without teaching later frames a new template.
         tail = self.tail.copy()
@@ -370,6 +388,30 @@ class IconIndex:
 def chroma(pixels):
     rgb = pixels.astype(np.float32)
     return rgb - rgb.mean(axis=2, keepdims=True)
+
+
+def empty_features(core):
+    """Describe a reviewed empty 60 px interior without storing a screenshot."""
+    blocks = core.reshape(6, 10, 6, 10, 3)
+    # Preserve the exact embossed centre and the brightest level in *every*
+    # 10 px block, including the count band, corners and tier marker.
+    signature = blake2b(core[16:44, 16:44].tobytes(), digest_size=16)
+    signature.update(blocks.max(axis=(1, 3, 4)).tobytes())
+    return signature.hexdigest(), blocks.sum(axis=(1, 3), dtype=np.int32)
+
+
+def empty_silhouette(core, fixed):
+    """Extra proof for minor shading changes around a known fixed vacancy."""
+    reference = VACANCIES.get("silhouettes", {}).get(fixed)
+    if reference is None or core.shape != (60, 60, 3):
+        return False
+    signature, colors = empty_features(core)
+    if signature != reference["signature"]:
+        return False
+    # At most half a level of mean drift in any block/channel, with a
+    # separate global limit so local changes cannot cancel each other.
+    delta = np.abs(colors.reshape(6, 18) - np.asarray(reference["sums"], dtype=np.int32))
+    return bool(delta.max() <= 50 and delta.sum() <= 648)
 
 
 class Reader:
@@ -488,7 +530,7 @@ class Reader:
         return self.read_count(tile, name, panel=panel)[0]
 
     def reflected_suffix(self, tile, name, panel, groups):
-        """Retry a joined highlight only with exact ink, spacing and panel artwork."""
+        """Retry a joined highlight only with independent proof of the extra pixels."""
         strokes = [(x, y, g) for x, y, g, d in groups if d]
         if not strokes or not panel:
             return None
@@ -514,8 +556,20 @@ class Reader:
                         for ref_art in arts:
                             art = ref_art and ref_art.match(
                                 tile, x+dx+dw, fixed_tab=panel == "tab" and name in FIXED)
-                            if not art or not art.exposed(tile, x, y, rest):
+                            if not art:
                                 continue
+                            if not art.exposed(tile, x, y, rest):
+                                # Before the bare strip we sometimes see one
+                                # diagonal glint in the *gap*. Never discard
+                                # a mark after a numeral or inside its box.
+                                if (panel not in ("bag", "tab") or x < end
+                                        or x >= 65 - art.tail.shape[1]
+                                        or dx != 1 or dy or w != dw+1 or h != dh
+                                        or rest.sum() != 1 or not rest[:, 0].any()
+                                        or not stack_stencils.proven(tile, digit, x+dx, y)
+                                        or not all(stack_stencils.proven(tile, d, col, row)
+                                                   for col, row, _, d in groups if d)):
+                                    continue
                             candidate = groups.copy()
                             candidate[i] = (x+dx, y+dy, ref, digit)
                             value = self._integer(tile, name, panel, candidate)
@@ -569,8 +623,8 @@ class Reader:
         if not text or text[0] == "0":
             return None
         # Dedicated readers can mask reflections before handing us their
-        # strokes. Only test raw currency cells for a rectangular occluder.
-        if panel in ("tab", "bag") and covered_suffix(tile, end):
+        # strokes. Only test raw currency cells for occlusion.
+        if panel in ("tab", "bag") and (covered_suffix(tile, end) or trailing_outline(tile, end)):
             return None
         # Match one alignment for the entire count. Never combine a glint
         # from one view with a background from another. Offline callers can
@@ -753,9 +807,12 @@ class Reader:
             return cached[1]
         stamp = blake2b(np.ascontiguousarray(core), digest_size=16).hexdigest()
         if fixed:
-            vacant = stamp in (self.empty_tiers.get(fixed), VACANCIES["fixed"].get(fixed))
-            if not vacant and not bag and position == FIXED.get(fixed, TIER_SLOTS.get(fixed)):
-                vacant = stamp in VACANCIES.get("fixed_variants", {}).get(fixed, ())
+            location = FIXED.get(fixed, TIER_SLOTS.get(fixed))
+            vacant = not bag and location is not None and position == location and (
+                stamp in (self.empty_tiers.get(fixed), VACANCIES["fixed"].get(fixed))
+                or stamp in VACANCIES.get("fixed_variants", {}).get(fixed, ())
+                or empty_silhouette(core, fixed)
+            )
         elif bag:
             # An unprinted interior cell of a multi-square weapon is also clear.
             vacant = stamp in VACANCIES["bag"] or stamp in VACANCIES["gear"]

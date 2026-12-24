@@ -17,11 +17,12 @@ import numpy as np
 import ascan
 import currency_catalog
 import stack_marks
+import stack_stencils
 import arbitrage_opportunity as arb
 from ascan_settings import PROFILE, expected_pairs, read_json
 from balance_audit import audit_rows
 from currency_tab import (ANCHORS, BAG, FIXED, FLEX, PACK, TAB, VACANCIES, WALLET_FRAME, BagTracker,
-                          BalanceSync, Reader, Reading, ScreenSource, TIER_SLOTS, crop)
+                          BalanceSync, Reader, Reading, ScreenSource, TIER_SLOTS, crop, empty_features)
 import wealth
 
 
@@ -780,6 +781,12 @@ class CurrencyTabTests(unittest.TestCase):
             self.assertEqual(read(tile), int(text))
             if name == E:
                 tile[7, 56:59, 1] -= 1
+                # Longer counts also need the alignment for suffix checks.
+                self.assertIsNotNone(art.match(tile, 46, fixed_tab=True))
+                for level in (0, 255):
+                    altered = tile.copy()
+                    altered[7, 56] = level
+                    self.assertIsNone(art.match(altered, 46, fixed_tab=True))
             else:
                 tile[1, 52:65] -= 1
             self.assertEqual(read(tile), int(text))
@@ -807,6 +814,75 @@ class CurrencyTabTests(unittest.TestCase):
                 self.assertIsNone(self.reader.read_slot(tile, pos, item, bag=bag)[1])
             tile[9, 11, 0] += 1
             self.assertIsNone(self.reader.read_slot(tile, FIXED[E], E, bag=False)[1])
+
+    def test_silhouette_needs_matching_centre_local_peaks_color_and_position(self):
+        # Synthetic embossed interior, with a stable peak in each block.
+        tile = np.full((68, 68, 3), 32, np.uint8)
+        core = tile[4:64, 4:64]
+        core[5::10, 5::10] = 95
+        core[20:40, 25:35] = 61
+        signature, sums = empty_features(core)
+        ref = dict(signature=signature, sums=sums.reshape(6, 18).tolist())
+        with patch.dict(VACANCIES, silhouettes={E: ref}, fixed_variants={}):
+            def read(a):
+                return self.reader.read_slot(a, FIXED[E], E, bag=False)[1]
+
+            tile[6, 7:59, 1] += 2
+            self.assertEqual(read(tile), 0)
+            for xy, item, bag in ((FIXED[E], None, False), (FIXED[E], E, True),
+                                  (FIXED[A], A, False), (FLEX[0], E, False)):
+                self.assertIsNone(self.reader.read_slot(tile, xy, item, bag=bag)[1])
+            for region, level in ((np.s_[31, 28], 62), (np.s_[9, 8], 96),
+                                  (np.s_[12:16, 10:12], 51), (np.s_[5:12, 5:59], 33)):
+                damaged = tile.copy()
+                damaged[region] = level
+                self.assertIsNone(read(damaged))
+            for value in (0, 50, 123, 255):
+                damaged = tile.copy()
+                damaged[9:22, 8:13][self.reader.digits["1"]] = value
+                _, count, issue, _ = self.reader.read_slot(damaged, FIXED[E], E, bag=False)
+                self.assertNotEqual(count, 0)
+                self.assertIsNotNone(issue)
+
+    def test_gap_reflection_requires_every_native_stroke_and_outline(self):
+        name = "Orb of Augmentation"
+        tail = self.reader.base_art[name].tail
+        for d, stencil in stack_stencils.STENCILS.items():
+            np.testing.assert_array_equal(stencil[1:-1, 1:-1] >= 243, self.reader.digits[d])
+        for last, row in (("1", 11), ("2", 11), ("5", 14), ("8", 21)):
+            tile = np.full((68, 68, 3), 28, np.uint8)
+            tile[:28, 65-tail.shape[1]:65] = tail
+            for digit, left in (("1", 7), ("5", 15), (last, 24)):
+                mask = stack_stencils.STENCILS[digit]
+                h, w = mask.shape
+                tile[7:7+h, left-1:left-1+w][mask != -1] = mask[mask != -1, None]
+            tile[row, 23] = 255
+            self.assertEqual(self.reader.count(tile, name, panel="tab"), int("15"+last))
+            damaged = tile.copy()
+            damaged[9, 7] = 255  # Earlier graded ink is still white in the binary mask.
+            self.assertIsNone(self.reader.count(damaged, name, panel="tab"))
+            if last == "1":
+                for y, x, level in ((8, 26, 255), (11, 24, 1), (12, 23, 255)):
+                    damaged = tile.copy()
+                    damaged[y, x] = level
+                    self.assertIsNone(self.reader.count(damaged, name, panel="tab"))
+
+    def test_outline_of_obscured_suffix_vetoes_shorter_quantity(self):
+        import cv2
+        for suffix in "0123456789":
+            tile = np.full((68, 68, 3), 41, np.uint8)
+            ink = np.zeros((68, 68), np.uint8)
+            for x, digit in ((8, "3"), (19, suffix)):
+                glyph = self.reader.digits[digit]
+                h, w = glyph.shape
+                ink[7:7+h, x:x+w] = glyph
+            tile[cv2.dilate(ink, np.ones((3, 3), np.uint8)) != 0] = 0
+            tile[ink != 0] = 255
+            for panel in ("tab", "bag"):
+                self.assertEqual(self.reader.count(tile, panel=panel), int("3"+suffix))
+                damaged = tile.copy()
+                damaged[7:7+h, 19:19+w] //= 3
+                self.assertIsNone(self.reader.count(damaged, panel=panel), suffix)
 
     def test_bauble_glints_require_correct_panel_and_intact_suffix(self):
         import cv2

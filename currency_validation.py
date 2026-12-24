@@ -21,6 +21,7 @@ INPUTS = (
     "dedicated_layout.json",
     "stash_coverage.py",
     "stack_marks.py",
+    "stack_stencils.py",
     "currency_slot_samples.npz",
     "currency_stack_samples.npz",
     "currency_panel_art.npz",
