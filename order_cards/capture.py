@@ -41,6 +41,8 @@ class Observer:
         self.trigger = threading.Event()
         self.until = self.cooldown = 0
         self.last_signature = None
+        self.last_terms = None
+        self.edit_trigger = threading.Event()
         self.ready = self.active = False
         self.fault = None
         self.last_attempt = self.last_sample = None
@@ -193,6 +195,21 @@ class Observer:
         # Recovery never enters this path.
         tick = time.perf_counter()
         self._editor("consume", sample)
+        # A fast order may be terminal on its first card. Arm from visible
+        # changes before archive writes. Editor values never enter card OCR.
+        view = getattr(self.editor, "previous", None)
+        if (
+            self.adaptive
+            and isinstance(view, dict)
+            and view.get("observed")
+            and view.get("at") == sample["at"]
+        ):
+            terms = view["observed"]
+            if sample.get("gap") or terms != self.last_terms:
+                self.edit_trigger.set()
+            self.last_terms = terms
+        else:
+            self.last_terms = None
         self.metrics.record("exchange_editor", tick)
         start = time.perf_counter()
         seq = store.save(self.session, sample, reader.calibration)
@@ -222,6 +239,8 @@ class Observer:
             (
                 c["slot"],
                 c["label"],
+                c["take"],
+                c["give"],
                 c["requested"],
                 c["offered"],
                 c["buy_badge"],
@@ -255,9 +274,18 @@ class Observer:
                 sampler.poll(t, eligible, None, None)
                 sampler.next_at = 0
                 self.until = 0
+                self.trigger.clear()
+                self.edit_trigger.clear()
                 self.active = False
             return
         self.active = True
+        pending = sampler.out.qsize()
+        if self.edit_trigger.is_set():
+            self.edit_trigger.clear()
+            if t >= self.cooldown and pending < 2:
+                self.until, self.cooldown = t + 2.5, t + 3
+                self.bursts += 1
+                sampler.next_at = min(sampler.next_at, self.last_probe + 0.25)
         if self.trigger.is_set():
             self.trigger.clear()
             if t >= self.cooldown:
@@ -294,7 +322,7 @@ class Observer:
         self.metrics.record("exchange_capture", start)
         # Carry the target deadline forward, avoiding cumulative tick jitter.
         # Never catch up missed work with a queue of rapid successive grabs.
-        interval = 0.25 if t < self.until else 0.5
+        interval = 0.25 if t < self.until and pending < 2 else 0.5
         sampler.next_at = max(
             t + 0.25,
             (scheduled if scheduled and t - scheduled < 0.25 else t) + interval,

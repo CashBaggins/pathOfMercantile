@@ -174,7 +174,9 @@ class Feed:
         try:
             at = sample["at"]
             validate_crop(sample)
-            view = self.reader.decode(reference(sample["pixels"]))
+            view = self.reader.decode(
+                reference(sample["pixels"]), pixels=sample["pixels"]
+            )
             with self.lock:
                 current = now()
                 if self.invalid_before and age(at, self.invalid_before) > 0:

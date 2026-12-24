@@ -1,5 +1,6 @@
 """Opt-in, foreground-only wallet observer. No game input or market dependencies."""
 import argparse
+from hashlib import blake2b
 import json
 from collections import deque
 import os
@@ -191,6 +192,18 @@ class Ledger:
         return True
 
 
+_WALLET_BANDS = bytes((v >= 145) + (v >= 174) + (v >= 230) for v in range(256))
+
+
+def wallet_failure_signature(rgb):
+    """Ignore low-contrast background changes in the inventory number strip."""
+    digest = blake2b(digest_size=12)
+    for y in range(20, 46):
+        start = y * BOX[2] * 3
+        digest.update(rgb[start+38*3:start+138*3].translate(_WALLET_BANDS))
+    return digest.digest()
+
+
 def observe(db, session, stop=None, merchant=None):
     import ctypes
     import mss
@@ -349,7 +362,8 @@ def observe(db, session, stop=None, merchant=None):
                     # Only when the coin was recognized. Never save a hidden UI.
                     evidence.record("wallet", (x, y), lambda: raw, last_value,
                                     at=stamp.isoformat(),
-                                    reason="digits" if last_value is None else None)
+                                    reason="digits" if last_value is None else None,
+                                    signature=wallet_failure_signature(raw) if last_value is None else None)
                 if probe:
                     try:
                         panel, map_gold = probe.poll(now, context, visibility == "visible", capture)
@@ -435,6 +449,11 @@ def observe(db, session, stop=None, merchant=None):
                     except Exception as exc:
                         print(f"Merchant evidence paused. Gold continues. {exc}",flush=True)
                         merchant = None
+                # A hidden inventory or unreadable gold must not throttle
+                # the guarded ticks used by a short exchange burst.
+                if (merchant is not None and focus == "foreground"
+                        and (panel == "exchange" or getattr(probe, "candidate", None) == "exchange")):
+                    delay = min(delay, .10)
                 time.sleep(delay)
 
 

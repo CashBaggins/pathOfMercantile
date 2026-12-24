@@ -1,6 +1,7 @@
 """2560 x 1440 English inventory. Only 150 x 60 RGB crops enter this module."""
 import re
 from PIL import Image
+from wallet_compact import read_compact
 
 BOX = (1694, 1140, 150, 60)
 # Width, height and 5 x 7 densities from the inventory font at 2560 x 1440.
@@ -55,6 +56,11 @@ def has_wallet_icon(crop):
 def read_balance(crop):
     if not has_wallet_icon(crop):
         return None
+    balance = _standard(crop)
+    return balance if balance is not None else read_compact(crop)
+
+
+def _standard(crop):
     mask = _ink(crop)
     rows = [bytes(mask(x,y) for x in range(40,138)) for y in range(20,46)]
     if any(row[0] or row[-1] for row in rows):

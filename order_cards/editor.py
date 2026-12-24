@@ -1,5 +1,6 @@
 """Read the editor within a guarded exchange sample. No opportunity or journal inputs."""
 from fractions import Fraction
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -8,6 +9,7 @@ import cv2 as cv
 import numpy as np
 
 from .reader import best, gray, normalize, similarity
+from . import native
 
 # 1080p reference space relative to the same 758 x 764 exchange crop as the cards.
 ROWS = {
@@ -117,6 +119,43 @@ def valid_number(key, text):
     return bool(re.fullmatch(r"[1-9]\d{0,6}", text))
 
 
+@lru_cache(maxsize=8)
+def _tier_labels(base):
+    """Reuse only registered full names. Never infer tier from shared art."""
+    import exchange_labels
+
+    result = {}
+    for name, (family, _) in native.TIERS.items():
+        if base != family:
+            continue
+        slug = name.lower().replace(" ", "_")
+        path = Path(__file__).resolve().parents[1] / "templates" / f"label_{slug}.png"
+        if path.is_file():
+            try:
+                result[name] = exchange_labels.reference(name, path)
+            except (ValueError, OSError, cv.error):
+                continue
+    return result
+
+
+def _tier(g, dx, names, icons):
+    import exchange_labels
+
+    scores = {}
+    for name, score in zip(names, icons):
+        scores[name] = max(scores.get(name, -1), float(score))
+    base, score = best(scores, 0.84, 0.15)
+    if base not in native.FAMILIES:
+        return None, 0.0
+    band = exchange_labels.lettering(g[63:105, dx + 63 : dx + 240])
+    candidates = [
+        name
+        for name, target in _tier_labels(base).items()
+        if next(exchange_labels.matches(band, target), None) is not None
+    ]
+    return (candidates[0], score) if len(candidates) == 1 else (None, 0.0)
+
+
 class Reader:
     def __init__(self, pack):
         self.calibration = sha256(Path(pack).read_bytes()).hexdigest()
@@ -150,9 +189,11 @@ class Reader:
         name, score = best(scores, 0.86, 0.09)
         if name == "empty":
             return None, score, "unselected"
+        if not name:
+            name, score = _tier(g, dx, self.names, matches[0])
         return name, score, None if name else "unknown_or_covered"
 
-    def number(self, im, key):
+    def number(self, im, key, pixels=None):
         items, err = parts(region(im, ROWS[key]), key, self.coin)
         if err:
             return None, 0.0, err
@@ -162,6 +203,7 @@ class Reader:
         conf = 1.0
         vectors = normalize(np.stack([glyph(c) for start, stop, c in items]))
         scores = np.einsum("ij,kj->ik", vectors, bank)
+        exact = None
         for (start, stop, c), values in zip(items, scores):
             ranked = {}
             for d, v in zip(labels, values - 0.035 * np.abs(widths - (stop - start))):
@@ -169,8 +211,17 @@ class Reader:
             label, score = best(ranked, 0.88 if key == "fee" else 0.82, 0.05)
             conf = min(conf, score)
             if label is None:
-                return None, conf, "ambiguous_glyph"
+                # Only after passing the original line, colour, editing and
+                # spacing guards. Require a whole second print, no guessing.
+                exact = exact or native.editor_text(pixels, key)
+                if not exact or len(exact) != len(items):
+                    return None, conf, "ambiguous_glyph"
+                label = exact[len(text)]
             text += label
+        if exact is not None:
+            if text != exact:
+                return None, 0.0, "ambiguous_glyph"
+            conf = 1.0
         if not valid_number(key, text):
             return None, conf, "format"
         if key == "market":
@@ -184,7 +235,7 @@ class Reader:
                     return None, conf, "punctuation"
         return text if key == "market" else int(text.replace(",", "")), conf, None
 
-    def decode(self, im):
+    def decode(self, im, *, pixels=None):
         g = gray(im)
         heading = min(similarity(region(g, b), ref) for b, ref in zip(HEAD, self.head))
         ok = heading >= 0.80
@@ -195,7 +246,7 @@ class Reader:
             elif key in SIDES:
                 value, score, reason = self.currency(g, SIDES[key])
             else:
-                value, score, reason = self.number(im, key)
+                value, score, reason = self.number(im, key, pixels)
             readings[key] = dict(
                 value=value,
                 confidence=round(max(0.0, min(score, 1.0)), 4),

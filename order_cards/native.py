@@ -1,0 +1,254 @@
+"""Native proofs for currency cards. No editor, wallet or order inputs."""
+from hashlib import sha256
+
+import cv2 as cv
+import numpy as np
+
+from stack_marks import FAMILIES, TIERS
+
+
+# Connected, pure-white cores in the 1440p face. The same type is printed
+# over the centre parchment and inside outlined badges. No fuzzy match.
+# Other digits still require the independent calibrated reader.
+_CORES = {
+    (12, 15, "2962e40e56dcf6"): "0",
+    (6, 15, "f06bbaf1f8cd73"): "1",
+    (9, 15, "057dfaa86e1d16"): "2",
+    (11, 17, "d85893e87683ec"): "4",
+    (9, 17, "55e7e81ac1de71"): "5",
+    (10, 17, "24c768d4462a5b"): "8",
+}
+PROVEN = frozenset(_CORES.values())
+
+# Editor uses a different face from the card. Each fingerprint describes
+# a single connected component, never a whole amount or a currency.
+_FEE = {
+    "94a09b77042c4a": ",",
+    "4afe37da2aa730": "0",
+    "4f81c925623d57": "1",
+    "9183dcc027ec3d": "2",
+    "db9feb6bc68f30": "3",
+    "03bf2c7b39ee41": "4",
+    "b28fee82bac14a": "5",
+    "067b167933026e": "6",
+    "e5edba34f4ded2": "7",
+    "9cdd22c704d122": "8",
+    "ee6a98ec44bd79": "9",
+}
+_QUANTITY = {
+    "b119648c13511b": "0",
+    "f53fb3d75cb398": "1",
+    "426bf4628d3eec": "2",
+    "e9277baf2dc07f": "4",
+    "6905d450e1e283": "5",
+    "09dc6a0cd6a4cc": "8",
+}
+
+
+def editor_text(pixels, key):
+    if (
+        pixels is None
+        or pixels.shape[:2] not in ((1019, 1010), (1019, 1011))
+        or key not in ("fee", "offered", "requested")
+    ):
+        return None
+    fee = key == "fee"
+    if fee:
+        blue, green, red = cv.split(pixels[165:193, 414:608])
+        mask = (
+            (red > 175) & (green > 156) & (blue < 170) & (cv.subtract(red, blue) > 65)
+        )
+    else:
+        x = 335 if key == "requested" else 578
+        mask = cv.inRange(pixels[97:133, x : x + 102], (255,) * 3, (255,) * 3)
+    _, labels, stats, _ = cv.connectedComponentsWithStats(mask.astype(np.uint8))
+    marks = []
+    for i, (x, y, w, h, _) in enumerate(stats[1:], 1):
+        core = labels[y : y + h, x : x + w] == i
+        marks.append((x, y, w, h, sha256(core).hexdigest()[:14]))
+    start = 0
+    if fee:
+        # Locate the right edge of the coin independently of text length.
+        ends = [
+            x + w
+            for x, y, w, h, code in marks
+            if code == "c58abeee6c4589" and (y, w, h) == (16, 12, 6)
+        ]
+        if len(ends) != 1:
+            return None
+        start = ends[0]
+    end = 0
+    text = ""
+    for x, y, w, h, code in sorted(marks):
+        if x + w <= start:
+            continue
+        digit = (_FEE if fee else _QUANTITY).get(code)
+        if not digit or x < start or not 3 <= w <= 13 or not 5 <= h <= 18:
+            return None
+        if text and not 0 <= x - end <= 5:
+            return None
+        text += digit
+        end = x + w
+    return text or None
+
+
+def _print(strip):
+    mask = cv.inRange(strip, (255,) * 3, (255,) * 3)
+    _, labels, stats, _ = cv.connectedComponentsWithStats(mask)
+    found = []
+    for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        if not (6 <= w <= 12 and 15 <= h <= 17):
+            continue
+        ink = labels[y : y + h, x : x + w] == i
+        digit = _CORES.get((w, h, sha256(ink).hexdigest()[:14]))
+        if digit:
+            found.append((int(x), int(y), int(w), int(h), digit))
+            mask[labels == i] = 0
+    return sorted(found), mask
+
+
+def _string(marks):
+    baseline = end = 0
+    word = ""
+    for x, y, w, h, digit in marks:
+        line = y + (2 if digit in "68" else 0)
+        if word and (line != baseline or not 0 <= x - end <= 4):
+            return None
+        baseline, end = line, x + w
+        word += digit
+    return word if word and (len(word) == 1 or word[0] != "0") else None
+
+
+def term(tile, center):
+    band = tile[36:63, center - 33 : center + 33]
+    marks, residue = _print(band)
+    word = _string(marks)
+    if not word or word == "0" or residue.any():
+        return None
+    x0, x1 = marks[0][0], marks[-1][0] + marks[-1][2]
+    if (
+        abs(x0 + x1 - 66) > 5
+        or x0 < 2
+        or x1 > 64
+        or any(not 2 <= y <= 7 for _, y, _, _, _ in marks)
+    ):
+        return None
+    return int(word)
+
+
+def _corr(a, b):
+    return float(cv.matchTemplate(a, b, cv.TM_CCOEFF_NORMED)[0, 0])
+
+
+def badge(tile, left, strip, tails, prior=(None, 0.0)):
+    """Additional positive route. Prove glyphs AND the exposed artwork.
+
+    The tail is the independently calibrated, count-free area in reference
+    space. A short prefix must explain all remaining columns as bare art.
+    """
+    band = tile[33:58, left - 2 : left + 66]
+    marks, _ = _print(band)
+    word = _string(marks)
+    if not word or not 1 <= marks[0][0] <= 4 or len(word) > 5:
+        return None
+    end = marks[-1][0] + marks[-1][2]
+    if end > 52 or any(not 2 <= y <= 7 for _, y, _, _, _ in marks):
+        return None
+    # Neutral outline and shading distinguish print from specular glints.
+    black = cv.inRange(band, (0,) * 3, (0,) * 3)
+    for x, y, w, h, _ in marks:
+        area = black[y - 1 : y + h + 1, x - 1 : x + w + 1]
+        if np.count_nonzero(area) < 2 * h or not area[0].any() or not area[-1].any():
+            return None
+    if word == "0":
+        # Grey zero art can itself contain neutral outline colours. Require
+        # the old full-tail, zero and saturation checks as well as this core.
+        return prior if prior[0] == 0 else None
+    tail = band[2:24, end + 1 :]
+    if any(
+        cv.countNonZero(cv.inRange(tail, (k,) * 3, (k,) * 3))
+        for k in (0, 183, 216, 243)
+    ):
+        return None
+    if any(
+        np.max(np.ptp(tail[:, k : k + 5], axis=(0, 1))) < 6
+        for k in range(min(10, tail.shape[1] - 4))
+    ):
+        return None
+    available = 50 - round(0.75 * (end - 1))
+    gray = cv.cvtColor(strip, cv.COLOR_BGR2GRAY)
+    fit = 0.0
+    for t in tails:
+        width = min(available, t.shape[1])
+        if width < max(11, available - 2):
+            continue
+        ref = cv.cvtColor(t[:, -width:], cv.COLOR_BGR2GRAY)
+        part = gray[:, -width:]
+        if _corr(part[:, :10], ref[:, :10]) >= 0.75:
+            fit = max(fit, _corr(part, ref))
+    return (int(word), fit) if fit >= 0.87 else None
+
+
+def currency(name, score, tile, left, sprite):
+    """The art is shared across tiers, including grey zero-count icons."""
+    if name not in FAMILIES:
+        return name, score
+    # Relative to a 68px square. A valid III or II has full-height
+    # strokes on a six-pixel pitch. One stem or a fragment is uncertain.
+    area = tile[33:101, left : left + 68]
+    if area.shape[:2] != (68, 68):
+        return None, 0.0
+    corner = area[42:62, 45:65]
+    ink = cv.inRange(corner, (250,) * 3, (255,) * 3)
+    suspect = cv.inRange(corner, (218,) * 3, (255,) * 3)
+    bars = []
+    for x, y, w, h, n in cv.connectedComponentsWithStats(ink)[2][1:]:
+        if h < 6:
+            continue
+        if not (2 <= w <= 3 and 13 <= h <= 15 and 1 <= y <= 5 and n >= 0.88 * w * h):
+            return None, 0.0
+        bars.append((int(x), int(y), int(h)))
+    bars.sort()
+    if bars and (
+        len(bars) not in (2, 3)
+        or not 14 <= bars[-1][0] <= 16
+        or any((x - 6 * i, y, h) != bars[0] for i, (x, y, h) in enumerate(bars))
+    ):
+        return None, 0.0
+    # Verify exposed base art where a hidden higher tier could have been.
+    if len(bars) < 3:
+        stop = bars[0][0] - 1 if bars else 16
+        gray = cv.cvtColor(area, cv.COLOR_BGR2GRAY)
+        _, fit, _, (dx, dy) = cv.minMaxLoc(
+            cv.matchTemplate(gray, sprite, cv.TM_CCOEFF_NORMED)
+        )
+        if fit < 0.62 or abs(dx - 7) > 2 or abs(dy - 24) > 2:
+            return None, 0.0
+        width = min(53, 45 + stop - dx)
+        ref = sprite[22:35, 40:width]
+        patch = gray[dy + 22 : dy + 35, dx + 40 : dx + width]
+        # A flat cover across an entire stem cannot certify its absence.
+        if any(gray[45:59, x : x + 3].std() < 4 for x in ([48] if bars else [48, 54])):
+            return None, 0.0
+        # A bright streak in desaturated art can resemble a damaged mark.
+        # Require the exposed art itself to account for it.
+        threshold = (
+            0.97 if np.count_nonzero(suspect[:, :stop], axis=0).max() >= 6 else 0.41
+        )
+        if (
+            width < 45
+            or ref.std() < 5
+            or patch.std() < 5
+            or _corr(patch, ref) < threshold
+        ):
+            return None, 0.0
+    if not bars:
+        return name, score
+    return next((s for s, v in TIERS.items() if v == (name, len(bars))), None), score
+
+
+def reduced_tier_suspect(card, left):
+    """At recording resolution a thin or merged Roman mark is not proof of base."""
+    # Both a partial stroke and a complete mark require native validation.
+    corner = card[58:69, left + 36 : left + 49]
+    return bool((corner.min(axis=2) > 178).sum(axis=0).max() >= 7)
