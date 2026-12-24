@@ -18,7 +18,7 @@ import wealth
 from gold_activities import map_scene
 from gold_sessions import iso, period_starts, periods
 from monitor_xp import XP
-from session_review import differences, epoch, partition_receipts, timeline
+from session_review import differences, epoch, observed_states, partition_receipts, timeline
 
 SHORT = ("Session", "15 min", "30 min", "1 hour", "2 hours")
 LONG = ("Today", "24 hours", "3 days", "7 days", "League")
@@ -538,7 +538,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
         live.update(focus=None, wallet_state=None)
         if source:
             live.update({k: source[-1][k] for k in ("focus", "wallet_state", "area", "scene")})
-        states = list(timeline(source, start, seen))
+        states = observed_states(source, start, seen)
         if states:
             board.place = place(states[-1])
             if states[-1]["scene"] == "Atlas":

@@ -40,6 +40,27 @@ def epoch(stamp):
     return value.timestamp()
 
 
+def observed_states(rows, start, end):
+    """Keep already delivered late frames on a final zero-duration heartbeat.
+
+    The recorder publishes a new tick before it accrues time. Only the
+    evidence list may be carried back, and only across a verified boundary.
+    The probe index validates source UTC and seed independently.
+    """
+    spans = list(timeline(rows, start, end))
+    if not spans or not rows or rows[-1]["start"] != end or rows[-1]["stop"] != end:
+        return spans
+    last, tail = spans[-1], rows[-1]
+    if tail["focus"] != "foreground" or last["focus"] != "foreground":
+        return spans
+    context = inventory_value.add_context({}, tail.get("trace"))
+    if (context.get("inventory_probe_v1") and not context.get("login")
+            and not context.get("entry") and not context.get("unreliable")
+            and tail["area"] == last["code"] and context.get("seed") == last.get("seed")):
+        last.setdefault("inventory_probe_v1", []).extend(context["inventory_probe_v1"])
+    return spans
+
+
 def timeline(rows, start, end):
     """Complete a half-open partition, including time before the first heartbeat."""
     cursor = start
@@ -657,7 +678,7 @@ def review(db, folder, session_id=None, *, enriched=True):
         "SELECT * FROM gold_states WHERE session=? ORDER BY start", (s["id"],)
     )
     state_rows = list(map(dict, state_rows))
-    states = list(timeline(state_rows, start, end))
+    states = observed_states(state_rows, start, end)
     rows = cur.execute(
         "SELECT * FROM gold_events WHERE session=? ORDER BY observed_utc, seq",
         (s["id"],),

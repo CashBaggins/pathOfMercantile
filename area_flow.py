@@ -8,7 +8,8 @@ from bisect import bisect_right
 from collections import defaultdict
 import json
 
-from area_evidence import _wallet_at, opening_for
+from area_evidence import _wallet_at, opening_for, reopened_at_home
+from area_probe import ProbeRun, compatible
 from inventory_value import covered
 
 FIELD = {"map", "unique map", "trial area"}
@@ -20,16 +21,34 @@ def _view(s):
         return json.loads(s["bag"])
 
 
-def _observations(span, item, points, returns, runs, native):
-    """Deduplicate by capture time across legacy and v1. Never add cells."""
+def _observations(span, item, points, returns, runs, native, end):
+    """Use one independent source of repeat support per visit and count.
+
+    A probe and a wallet poll can see the same stack milliseconds apart.
+    Keep the better supported series, never pool their votes. A different
+    quantity remains visible to the conservation and reversal checks.
+    """
     by_time = {}
     segments = {}
+    probe = defaultdict(lambda: defaultdict(set))
+    primary = defaultdict(set)
+    visit = 0
+    previous = None
     # A guard break cannot turn two singleton grabs into a repeat.
     # Preserve independently supported legacy frames and distinct visits.
     legacy = set()
     for s in span:
+        place = s["code"], s.get("seed")
+        if place != previous or s.get("entry"):
+            visit += 1
+        previous = place
         key = s["a"], item
-        if key not in points and key not in returns and key not in runs and s["a"] not in native:
+        if (
+            key not in points
+            and key not in returns
+            and key not in runs
+            and s["a"] not in native
+        ):
             continue
         hits = list(returns.get(key, ()))
         hits.extend(native.get(s["a"], ()))
@@ -37,13 +56,35 @@ def _observations(span, item, points, returns, runs, native):
             n, at = points[key]
             hits.append((at, n, False))
         legacy.update(at for at, _, _ in hits)
-        for at, seq, _ in runs.get(key, ()):
-            segments.setdefault((s["code"], s.get("seed")), {}).setdefault(seq, set()).add(at)
-        hits.extend((at, n, False) for at, _, n in runs.get(key, ()))
+        for at, n, vendor in hits:
+            if not vendor:
+                primary[visit, n].add(at)
+        for at, seq, n in runs.get(key, ()):
+            if at > end:
+                continue
+            if isinstance(seq, ProbeRun):
+                probe[visit, n][seq].add(at)
+            else:
+                segments.setdefault(place, {}).setdefault(seq, set()).add(at)
+                primary[visit, n].add(at)
+            hits.append((at, n, False))
         for at, n, vendor in hits:
             if not n or at in by_time and by_time[at][1:] != (n, vendor):
                 return None
             by_time[at] = s, n, vendor
+    if probe:
+        # Test every pre-transfer clue before selecting repeat support.
+        transfer = next((s["a"] for s in span if s.get("panel") == "stash"), float("inf"))
+        if not compatible((t, n) for t, (_, n, _) in by_time.items() if t < transfer):
+            return None
+    for key, series in probe.items():
+        ordinary = primary[key]
+        # Prefer the earliest series on a tie. A gap or reopening must
+        # not turn two isolated points into two independent confirmations.
+        options = [*series.values(), ordinary]
+        best = max(options, key=lambda times: (len(times), -min(times, default=0)))
+        for t in set().union(*options) - best:
+            del by_time[t]
     for visits in segments.values():
         if len(visits) > 1 and any(not times <= legacy for times in visits.values()):
             return None
@@ -170,6 +211,11 @@ def _part(span, hits, peak, timed, full, left, right, corroborated):
         hits = [hit for hit in hits if hit[0] < stash]
         if not hits or max(hit[2] for hit in hits) < peak:
             return "possible withdrawal"
+    # A lower positive before any deposit might be a split, spending,
+    # or an independent replacement. A return to the peak cannot settle it.
+    amounts = [left, *(n for _, _, n, _ in hits)]
+    if any(a > b for a, b in zip(amounts, amounts[1:])):
+        return "stack reversal before transfer"
     field = [(t, n) for t, s, n, v in hits if s["kind"] in FIELD and not v]
     home = [(t, n) for t, s, n, v in hits if s["kind"] in HOME and not v]
     exact = [(t, s, v) for t, s, n, v in hits if n == peak]
@@ -182,6 +228,8 @@ def _part(span, hits, peak, timed, full, left, right, corroborated):
         s.get("entry") and s["kind"] in HOME and first_field < s["a"] <= exact[0][0] for s in span
     ):
         return "missing return boundary"
+    if exact[0][1]["kind"] in HOME and reopened_at_home(span, exact[0][0]):
+        return "later inventory opening at home"
     if vendor is not None and exact[0][0] >= vendor:
         # Even a field stack might originate at an earlier vendor.
         return "insufficient pre-interaction evidence"
@@ -275,7 +323,7 @@ def _explain(span, item, group, before, after, points, returns, runs, full, chai
         elif last and right != after:
             return {}, "closing contradiction"
         part = span[start : i + 1]
-        seen = _observations(part, item, points, returns, runs, native)
+        seen = _observations(part, item, points, returns, runs, native, group[0]["confirmed"])
         if seen is None:
             return {}, "conflicting point"
         amounts = [n for _, _, n, _ in seen]
@@ -405,6 +453,8 @@ def _group(states, starts, full, item, end, group, anchors, checks, points, retu
         or (first and first["counts"].get(item, 0) != before)
         or origin.get("login")
         or origin.get("unreliable")
+        or any(a < at <= end and (qty is None or qty > before)
+               for at, _, qty in runs.get((origin["a"], item), ()))
         or any(
             c.get("item") == item
             for frame in origin.get("bag_cells", ())
@@ -564,6 +614,11 @@ def reconcile(states, rows, anchors, checks, points, returns, runs, diagnostics,
                 if diagnostics is not None:
                     diagnostics[i] = reason
                 continue
+            for part in pieces:
+                at = part["observed_at"]
+                start = starts[bisect_right(starts, at) - 1]
+                if any(t == at and isinstance(run, ProbeRun) for t, run, _ in runs.get((start, name), ())):
+                    part["basis"] += " (inventory probe)"
             names = {p["area"]: p["scene"] for p in pieces}
             row.update(
                 inferred=True,

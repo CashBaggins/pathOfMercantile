@@ -62,6 +62,39 @@ Link existing records by ID instead of copying whole panels or creating a second
 3. A transfer needs evidence for both sides or a later compatible combined check. Keep unmatched disappearances pending. Stash and vendor presence cannot supply zeros. Identify changes while a currency is on the cursor as in transit until the action resolves.
 4. Break the evidence chain at a login, character change, ambiguous seed change, session boundary, unobserved interval or scanner discontinuity. Preserve known focus breaks separately. Never assign the previous instance from a matching area name alone.
 
+## Recorder supplement
+
+The board and session review pass the optional `inventory_probe_v1` list to
+the same projection. See [the producer contract](INVENTORY_EVIDENCE.md#recorder-supplement).
+`area_probe.index` reads original capture UTC within the session, even for
+frames delivered after a close or an already published final heartbeat of
+zero duration. No time is added. It requires agreement with the source
+span, foreground continuity and the producer's area and instance hints.
+A lost or unbracketed frame cannot be recovered from the receipt context.
+
+- Compare each signed movement against the prior wallet comparison covering
+  that item. A price refresh or confirmation of an unrelated tab does not
+  reset inventory. Never extend a search behind a conflicting item check.
+- A probe supplies positive stack evidence only. Ignore ground labels,
+  near-pointer candidates and omitted cells. Hold an ambiguous same-item
+  count. Preserve exact readings of unrelated items.
+- Keep a continuous opening separate from other openings and disrupted
+  runs. Do not pool repeat votes across sources. Check for contradictions
+  before choosing the strongest series. A decline and rebound before transfer
+  can indicate consumption or rearrangement. A later opening at home can
+  contain salvage. Neither establishes field earnings.
+- A wallet-confirmed increase may receive an inferred location or a
+  documented split across visits. A return without a field sighting needs
+  pre-interaction evidence and remains an estimate. Keep unresolved units
+  unplaced. Use the existing focused-time denominators and original economic
+  timestamps. No probe authorizes a wallet, journal or pricing update.
+
+Compare projections on the same held-out trace with and without the optional
+list. Keep the original trace intact. Check the first naturally occurring
+returns, queue gaps and the time from capture to attribution. Sessions
+without probe events use the existing evidence. Never synthesize historical
+events from saved images.
+
 ## Reconciliation and validation
 
 Group by item and confirmation interval. Subtract already timed quantities exactly once, retain their original valuation and timestamps, and reconcile only the residual. For a shared check, require mutually exclusive visit subtotals with supported intervening clearances or a corroborated carry and increase. A net change can hide spending. Show a separate gross bridge only with independent action evidence. Internal moves cancel, returned principal is not loot, and fees and refunds stay separate. Do not turn an arithmetic remainder into a drop.
@@ -75,4 +108,4 @@ Group by item and confirmation interval. Subtract already timed quantities exact
 | No subsequent wallet confirmation | Preserve sightings and unresolved candidates. Add no settled gain. |
 | Unknown, interrupted or background-covered return | Never use silence as zero. Report evidence gaps separately from economic differences. |
 
-Run `python -B -m unittest test_area_flow test_area_attribution test_gui_evidence test_inventory_value test_monitor_data test_history_replay` offline. Validate new evidence on held-out ordinary gameplay by locking candidate quantities and instance IDs before reviewing frames. Count false credits, missed and duplicate units, unresolved value, coverage by reason and time to settlement. Require identical movement identities, quantities, valuation, economic times, session totals and interval rows. Keep provided recordings optional and private.
+Run `python -B -m unittest test_area_probe test_inventory_probe test_area_flow test_area_attribution test_gui_evidence test_inventory_value test_monitor_data test_history_replay` offline. Validate new evidence on held-out ordinary gameplay by locking candidate quantities and instance IDs before reviewing frames. Count false credits, missed and duplicate units, unresolved value, coverage by reason and time to settlement. Require identical movement identities, quantities, valuation, economic times, session totals and interval rows. Keep provided recordings optional and private.

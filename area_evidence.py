@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 import math
 
+import area_probe
 from currency_status import CurrencyFeed
 from inventory_value import covered
 from stash_coverage import dedicated_page
@@ -125,6 +126,23 @@ def point_index(states, *, returns=None):
     return points
 
 
+def reopened_at_home(spans, at):
+    """A later opening can contain salvage or other unobserved hub proceeds."""
+    closed = False
+    for s in reversed(spans):
+        if s["a"] > at:
+            continue
+        if s["kind"] not in ("town", "hideout"):
+            break
+        if s["focus"] == "foreground":
+            if closed and s["wallet"] in ("visible", "unreadable"):
+                return True
+            closed |= s["wallet"] == "hidden"
+        if s.get("entry"):
+            break
+    return False
+
+
 def candidate(spans, item, before, delta, *, receipt, recovered=None, points=None):
     """Only one possible field visit, with intact collection and no economic action.
 
@@ -198,6 +216,8 @@ def candidate(spans, item, before, delta, *, receipt, recovered=None, points=Non
                     and visible.get(item) == target
                     and s["wallet"] == "visible"
                 ):
+                    if reopened_at_home(spans, s["a"]):
+                        return
                     return *origin, "return inventory", s["a"]
                 if view and visible.get(item, 0) != base:
                     return
@@ -456,7 +476,8 @@ def _inventory_runs(states):
     return output
 
 
-def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None):
+def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None,
+              lower=None, upper=None):
     """Locate existing units. A paired bag split and a later clear are distinct.
 
     A narrow field-to-wallet comparison can end with units still in the bag.
@@ -479,6 +500,8 @@ def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None
         bag = json.loads(s["bag"]) if s.get("bag") else None
         qty, at = points.get((s["a"], name), (0, None))
         extra = runs.get((s["a"], name), ())
+        if extra and lower is not None:
+            extra = [r for r in extra if lower < r[0] <= upper]
         counts = {n for _, _, n in extra}
         if qty is None or None in counts or len(counts) > 1 or (qty and counts and qty not in counts):
             return
@@ -501,7 +524,7 @@ def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None
             if n:
                 return
             continue
-        samples.append((s, full, qty, at, n, stash))
+        samples.append((s, full, qty, at, n, stash, extra))
     if not samples:
         return
 
@@ -514,7 +537,7 @@ def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None
     opening_stash = paired_start
     peak = 0
     remainder = total
-    for s, full, qty, at, n, stash in samples:
+    for s, full, qty, at, n, stash, extra in samples:
         panel = s.get("panel")
         key = s["code"], s.get("seed")
         hub = s["kind"] in home
@@ -570,7 +593,6 @@ def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None
             if (full is not None or n) and n < peak:
                 return
             peak = max(peak, n)
-            extra = runs.get((s["a"], name), ())
             for stamp, segment, count in extra:
                 if count == total:
                     by_run[segment].add(stamp)
@@ -644,8 +666,12 @@ def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None
     # visit, a focus break on return or an unexplained disappearance.
     if not reentered and not return_break and window[-1].get("panel") in (None, "stash"):
         # Never add the legacy and v1 counts. They may describe one grab.
-        if any(len(times) >= 2 for times in by_run.values()) and len(field) < 2:
-            return visit[0], scene, "repeated guarded map sightings and wallet", levels
+        for run, times in by_run.items():
+            if len(times) >= 2 and len(field) < 2:
+                basis = ("repeated probe map sightings and wallet"
+                         if isinstance(run, area_probe.ProbeRun)
+                         else "repeated guarded map sightings and wallet")
+                return visit[0], scene, basis, levels
         if (not cleared or paired_start or not (arrival or full_return)) and len(field) >= 2:
             return visit[0], scene, "repeated map sightings and wallet", levels
     if not cleared or paired_start:
@@ -654,7 +680,8 @@ def _map_trip(window, name, total, points, closing_bag, runs, *, first_read=None
     # grab times, and corroborate across both sides of a hub focus break.
     if field and (arrival or full_return) and (len(field) >= 2 or not interrupted):
         return visit[0], scene, "map stack before deposit", levels
-    if not field and not interrupted and len(arrival) >= 2 and full_return:
+    if (not field and not interrupted and len(arrival) >= 2 and full_return
+            and not reopened_at_home(window, min(arrival))):
         return visit[0], scene, "return bag before deposit", levels
 
 
@@ -689,7 +716,8 @@ def _first_trip(states, row, check, points, runs):
     if prior and source:
         window = [s for s in states if prior["a"] <= s["a"] <= end]
         if window[-1]["b"] >= end and window[-1]["kind"] in ("town", "hideout"):
-            return _map_trip(window, name, total, points, 0, runs, first_read=at)
+            return _map_trip(window, name, total, points, 0, runs, first_read=at,
+                             lower=prior["a"], upper=end)
 
 
 def _wallet_at(anchors, since, at):
@@ -746,7 +774,8 @@ def _map_deposits(states, rows, anchors, points, checks, runs, between):
         if (not window or window[0]["a"] > start[0] or window[-1]["b"] < end
                 or window[-1]["kind"] not in ("town", "hideout")):
             continue
-        match = _map_trip(window, name, total, points, check[2].get(name, 0), runs)
+        match = _map_trip(window, name, total, points, check[2].get(name, 0), runs,
+                          lower=start[0], upper=end)
         if not match or len({r["t"] for r in group}) != len(group):
             continue
         code, scene, basis, levels = match
@@ -769,6 +798,10 @@ def classify(states, moves, anchors, *, recovery=None, diagnostics=None):
         return rows
     between, crossed_login = _windows(states)
     counts = Counter((m["confirmed"], m["item"]) for m in rows)
+    probes = area_probe.index(states)
+    runs = _inventory_runs(states)
+    for key, values in probes.items():
+        runs.setdefault(key, []).extend(values)
     returns = defaultdict(list)
     points = point_index(states, returns=returns)
     # Conflicting checks at one instant block that comparison. Do not
@@ -809,6 +842,9 @@ def classify(states, moves, anchors, *, recovery=None, diagnostics=None):
         if receipt and exchange_interval(window, name, before.get(name, 0) + m["delta"]):
             m["non_field"] = "exchange interval"
             continue
+        if probes and not area_probe.bracket(probes, window, name, t, m["t"],
+                                             before.get(name, 0), m["delta"], points, runs):
+            continue
         if check and receipt and m["confirmed"] == m["t"]:
             deposit = _field_deposit(window, name, m["delta"], opening, check, points)
             if deposit:
@@ -839,7 +875,6 @@ def classify(states, moves, anchors, *, recovery=None, diagnostics=None):
         if match:
             m["area"], m["scene"], m["basis"], m["observed_at"] = match
             m["inferred"] = True
-    runs = _inventory_runs(states)
     _map_deposits(states, rows, anchors, points, closing, runs, between)
     from area_flow import reconcile
 

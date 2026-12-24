@@ -182,6 +182,8 @@ def add_context(s, trace):
                 s["bag_cells"] = data["bag_cells"]
             if isinstance(data.get("inventory_v1"), list):
                 s["inventory_v1"] = data["inventory_v1"]  # location evidence only
+            if isinstance(data.get("inventory_probe_v1"), list):
+                s["inventory_probe_v1"] = data["inventory_probe_v1"]
             if data.get("panels") is False or data.get("log") is False:
                 s["unreliable"] = True
             kinds = {e["kind"] for e in data.get("events", [])}
