@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import currency_tab as ct
+import inventory_evidence
 import paired_cells as pc
 from bag_objects import Objects
 from partial_consumer import Consumer
@@ -93,6 +94,7 @@ def _calibration(objects):
     h = sha256(revision().encode())
     for name in (
         "paired_cells.py",
+        "inventory_evidence.py",
         "bag_objects.py",
         "partial_runtime.py",
         "partial_journal.py",
@@ -352,10 +354,10 @@ def create_source(profile, scanner, sync, evidence):
     root = directory(profile)
     _local(root)
     if not scanner or not getattr(evidence, "enabled", True) or not (root / "enabled.json").is_file():
-        return ct.ScreenSource(evidence)
+        return inventory_evidence.ScreenSource(evidence)
     config = json.loads((root / "enabled.json").read_bytes())
     if config != ENABLE or config["enabled"] is not True:
-        return ct.ScreenSource(evidence)
+        return inventory_evidence.ScreenSource(evidence)
     try:
         objects = Objects.load(root / PACK)
     except Exception as exc:

@@ -217,6 +217,12 @@ def observe(db, session, stop=None, merchant=None):
         bag_feed = CurrencyFeed(PROFILE.name)
     except OSError as exc:
         print(f"Bag evidence unavailable. Gold tracking continues. {exc}", flush=True)
+    inventory = None
+    try:
+        from inventory_feed import Recorder
+        inventory = Recorder(PROFILE.name)
+    except Exception as exc:
+        print(f"Inventory evidence unavailable ({type(exc).__name__}).", flush=True)
     try:
         from activity_reader import Probe, signatures
         signatures()
@@ -389,6 +395,16 @@ def observe(db, session, stop=None, merchant=None):
                             trace["bag_cells"] = cells
                     except Exception as exc:
                         print(f"Skipping bag cell evidence. {exc}", flush=True)
+                if inventory is not None:
+                    try:
+                        guarded = (not interrupted and trace["log"] and
+                                   visibility in ("visible", "hidden", "unreadable"))
+                        points = inventory.take(key if guarded else None, context.code, context.seed,
+                                                panel, visibility)
+                        if points:
+                            trace["inventory_v1"] = points
+                    except Exception as exc:
+                        print(f"Skipping inventory evidence ({type(exc).__name__}).", flush=True)
                 if play is not None:
                     valid = context.code and visibility in ("visible", "hidden", "unreadable")
                     play_key = key if valid else None

@@ -112,7 +112,9 @@ class Integrated(unittest.TestCase):
 
     def test_opt_in_and_real_start_hook(self):
         source = pr.create_source(self.root, "desk", ct.BalanceSync(self.root), None)
-        self.assertIs(type(source), ct.ScreenSource)
+        self.assertIs(type(source), pr.inventory_evidence.ScreenSource)
+        self.assertIsInstance(source, ct.ScreenSource)
+        self.assertFalse(hasattr(source, "sink"))
         source.close()
         (self.dir / "enabled.json").write_bytes(pj.encode(pr.ENABLE))
         ui = SimpleNamespace(poll_reader=Mock())

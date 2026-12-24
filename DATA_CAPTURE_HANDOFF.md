@@ -4,6 +4,8 @@ Data Capture now owns currency identification, artwork, OCR, stack counts and de
 
 ## Inventory point observations
 
+For area research prefer [inventory_v1](INVENTORY_EVIDENCE.md) when present. It includes guarded first views, held pairs, per-cell coverage and explicit gaps. The original positive-only path below is still available. Both can describe the same frame.
+
 The normal session starts the currency publisher, recorder and display together. All three use the v3 Windows currency mapping. Reload them together at a session boundary. No recording or separate worker is required.
 
 The [standalone bag reader](currency_tab.py) emits individually readable stacks even when the complete bag fails. The [feed](currency_status.py) carries up to four recent changes for 1.25 seconds. The [recorder](campaign_gold.py) appends them to the existing JSON in `gold_states.trace` as optional `bag_cells`. Each entry contains the following fields.

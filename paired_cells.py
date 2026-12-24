@@ -16,6 +16,7 @@ import numpy as np
 
 import currency_tab as ct
 import dedicated_tabs as tabs
+import inventory_evidence
 
 
 SHARED = json.loads(Path(__file__).with_name("currency_catalog_exceptions.json")
@@ -175,7 +176,7 @@ class _Frame:
         return [dict(capture=capture, **self.cells[key]) for key in keys]
 
 
-class TappedReader(ct.Reader):
+class TappedReader(inventory_evidence.Reader):
     """Observe the original pre-counter decisions. No hook in read_bag."""
 
     frame = None
