@@ -28,7 +28,16 @@ def load_or_initialize_scan_id():
         return -1
 
 def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
+    resumable = checkpoint is not None
     checkpoint = [] if checkpoint is None else checkpoint
+
+    def select(name, side):
+        try:
+            nav.select_currency(name, side)
+        except ActionFailedException as exc:
+            if resumable:
+                raise nav.FocusLost(f"Selection stopped at {name}: {exc}") from exc
+            sys.exit(f"Could not select {name}. Capture stopped: {exc}")
 
     # --- Phase 1: Open Trade Window (Once per cycle) ---
     try:
@@ -46,17 +55,14 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
 
         print(f"\n--- Starting Trade Session: Base Currency = {base_currency} ---")
 
-        try:
-            nav.select_currency(base_currency, "currency_have_window")
-            print(f"[SUCCESS] Base currency '{base_currency}' selected.")
-        except ActionFailedException as e:
-            sys.exit(f"Could not select I Have '{base_currency}'. Capture stopped: {e}")
+        select(base_currency, "currency_have_window")
+        print(f"[SUCCESS] Base currency '{base_currency}' selected.")
 
         # --- Data Collection for the current session ---
         for target_currency in target_currencies:
             print(f"\n--- Processing Pair: {target_currency} vs. {base_currency} ---")
             try:
-                nav.select_currency(target_currency, "currency_want_window")
+                select(target_currency, "currency_want_window")
                 nav.human_like_delay(0.35, 0.50)
                 nav.capture_market_data(
                     scan_id=current_scan_id,

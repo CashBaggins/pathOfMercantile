@@ -14,7 +14,8 @@ import numpy as np
 
 HAVE = "currency_have_window"
 WANT = "currency_want_window"
-# All coordinates below are at the normalized resolution.
+NAME_LANE = 220  # Client pixels between icon and favourite gutter.
+# Geometry below is at the normalized resolution.
 COLUMNS = (778, 1001, 1224)
 TOP, BOTTOM = 171, 912
 WIDTH, HEIGHT = 171, 37
@@ -188,9 +189,17 @@ def shaded_all(before, frame, highlight):
             and cv2.matchTemplate(word, ref, cv2.TM_CCOEFF_NORMED)[0, 0] >= .8)
 
 
-def icon_point(center):
-    """Aim eight normalized pixels into the 40px icon preceding the name."""
-    return center[0] - (WIDTH // 2 + 32) * 4 // 3, center[1]
+def stationary(before, after, column, center_y, half_height):
+    """Detect displacement or covering of a previously identified result.
+
+    Compare the same interior pixels, never locate a second result on hover.
+    Exclude the cursor, favourite control, outer rules and icon glow. Check
+    both added and missing strokes so a shared prefix cannot hide a change.
+    """
+    box = (column, center_y - half_height, column + NAME_LANE, center_y + half_height)
+    old, new = (lettering(np.asarray(frame.crop(box).convert("L"))) for frame in (before, after))
+    return (_explained(old, new) and _explained(new, old)
+            and _local_agreement(old, new))
 
 
 def selected(frame, target, side):

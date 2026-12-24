@@ -18,13 +18,17 @@ class Unverified(ValueError):
     """No publishable evidence in this frame."""
 
 
-def _ink(gray):
+def _letter_bounds(gray):
     # White text, excluding the gray favourite star and the stone background.
     _, pixels, stats, _ = cv2.connectedComponentsWithStats((gray > 206).astype(np.uint8))
     # Ignore isolated highlights and horizontal cell rules behind tall names.
     letters = (stats[:, cv2.CC_STAT_HEIGHT] >= 4) & (stats[:, cv2.CC_STAT_AREA] >= 5)
     letters[0] = False
-    x, y, w, h = cv2.boundingRect(letters[pixels].astype(np.uint8))
+    return cv2.boundingRect(letters[pixels].astype(np.uint8))
+
+
+def _ink(gray):
+    x, y, w, h = _letter_bounds(gray)
     if not w or not h:
         return None
     return labels.lettering(gray[y:y+h, x:x+w])
@@ -34,7 +38,13 @@ def _row_ink(name, gray):
     # Original full-resolution picker cells have differing icon margins.
     left = 30 if name in ("Perfect Exalted Orb", "Omen of Homogenising Exaltation") else 25
     margin = 1 if gray.shape[0] > 65 else 3
-    return _ink(gray[margin:-margin, left:-2])
+    # Wide references extend into the favourite gutter and the right hover
+    # rule. Keep the lettering lane (including any tier or suffix) only.
+    lane = gray[margin:-margin, left:-2][:, :labels.NAME_LANE]
+    x, y, w, h = _letter_bounds(lane)
+    if not w or not h:
+        return None, None
+    return labels.lettering(lane[y:y+h, x:x+w]), left + x
 
 
 @lru_cache(maxsize=64)
@@ -45,7 +55,7 @@ def _native(name, path):
     gray = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if gray is None:
         raise ValueError(f"Missing selector for {name}")
-    target = _row_ink(name, gray)
+    target, _ = _row_ink(name, gray)
     if target is None or target.size < 200:
         raise ValueError(f"Invalid selector for {name}")
     return target
@@ -59,9 +69,11 @@ def _same_name(sample, target):
 
 
 def native_row(frame, location, name, path):
+    """Return the observed first text pixel's screen x for an exact name."""
     x, y, w, h = location
     gray = np.asarray(frame.crop((x, y, x+w, y+h)).convert("L"))
-    return _same_name(_row_ink(name, gray), _native(name, path))
+    mask, start = _row_ink(name, gray)
+    return x + start if _same_name(mask, _native(name, path)) else None
 
 
 def selected(frame, side, name, path):

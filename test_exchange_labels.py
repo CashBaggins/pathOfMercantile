@@ -233,7 +233,7 @@ class WorkflowTests(unittest.TestCase):
         side = labels.WANT
         for changed in (opened(SIMILAR, side), opened(PERFECT, side, light=100),
                         opened(PERFECT, labels.HAVE)):
-            self.screenshot.side_effect = [opened(PERFECT, side), changed]
+            self.screenshot.side_effect = [opened(PERFECT, side)] + [changed] * 4
             with self.assertRaises(nav.FocusLost):
                 nav.select_currency(PERFECT, side)
         self.mouseDown.assert_not_called()
