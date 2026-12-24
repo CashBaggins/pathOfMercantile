@@ -144,6 +144,8 @@ Each writer refills at one crop per second, allowing bursts of 40 currency tiles
 
 ## What counts as evidence
 
+**In-area deposits** can support an estimated location for a confirmed increase. The item must be absent from a complete field inventory, appear in repeated independent stack observations and reconcile exactly at a stash in that same instance. A background interval with continuous area tracking can be crossed. A missing interval, changed instance, interfering transaction or conflicting amount blocks the estimate. Only the location changes. The receipt amount and time remain intact.
+
 - The first reading in each new session establishes its baseline. Resuming an existing session retains its prior balance. A later focus break marks the next difference as interrupted. No wallet means no reading. A short opening or fast intermediate purchase can be missed.
 - `net` is the balance difference since the previous confirmed sample. `previous_utc` is the prior confirmation time, including unchanged samples. A `gap` can simply mean the wallet was hidden or unreadable. An `interrupted` read follows a break such as a focus loss. Neither flag alone establishes an unobserved gap in the session clock.
 - The observer reads area codes and scene labels from the client log. Town, hideout, campaign area and Conquerors describe location. A transition between readings marks the interval mixed. Location alone cannot resolve a sale, exchange fee, purchase or pickup. Do not treat a whole zone visit as active combat time.

@@ -281,6 +281,63 @@ def _lost_before_stash(window, observed, item, target):
     return False
 
 
+def _field_deposit(window, name, delta, opening, closing, points):
+    """Location estimate for a delayed receipt at an in-area stash.
+
+    An earlier exchange or another visit invalidates whole-window inference.
+    Start a narrower comparison only from a confirmed absence in a full
+    field bag. Require repeated independent sightings, followed by the exact
+    deposit in that instance. This never creates or retimes a transaction.
+    """
+    if (opening[1] is None or closing[1] is None or opening[2].get(name)
+            or closing[2].get(name) or name not in opening[1]
+            or closing[1].get(name, 0) - opening[1][name] != delta):
+        return
+    last = window[-1]
+    key = last["code"], last.get("seed")
+    if (not all(key) or last["kind"] in HUBS | UNRESOLVED or not last.get("scene")
+            or last["scene"] == "Atlas" or not last.get("bag")
+            or not json.loads(last["bag"])["stash"]):
+        return
+    sightings = set()
+    deposited = False
+    previous = None
+    for s in window:
+        bag = json.loads(s["bag"]) if s.get("bag") else None
+        qty, at = points.get((s["a"], name), (0, None))
+        partial = s.get("bag_items", {}).get(name, 0)
+        if previous is None:
+            # A prior sighting could be the same units moved between tabs.
+            if qty is None or qty or partial or (bag and bag["counts"].get(name)):
+                return
+            if (not bag or bag["stash"] or s["focus"] != "foreground"
+                    or s["wallet"] != "visible" or s.get("panel") or s.get("unreliable")
+                    or (s["code"], s.get("seed")) != key):
+                continue
+            previous = s["b"]
+            continue
+        if (s["a"] > previous or (s["code"], s.get("seed")) != key or s.get("entry")
+                or s.get("unreliable") or s["kind"] != last["kind"]
+                or s.get("panel") not in (None, "stash")):
+            return
+        previous = s["b"]
+        if (s["focus"] == "background" and qty == 0
+                and not (bag or s.get("panel") or deposited or partial)):
+            continue
+        if s["focus"] != "foreground" or qty not in (0, delta) or partial not in (0, delta):
+            return
+        if s.get("panel") == "stash" or (bag and bag["stash"]):
+            if len(sightings) < 2:
+                return
+            deposited = True
+        elif deposited or (bag and bag["counts"].get(name, 0) != (delta if sightings or qty else 0)):
+            return
+        elif qty == delta and s["wallet"] == "visible" and at is not None:
+            sightings.add(at)
+    if deposited:
+        return key[0], last["scene"], "field sightings before deposit", min(sightings)
+
+
 def classify(states, moves, anchors, *, recovery=None):
     """Return independent area projections plus the evidence behind the totals."""
     rows = [dict(m) for m in moves]
@@ -310,6 +367,12 @@ def classify(states, moves, anchors, *, recovery=None):
         if receipt and exchange_interval(window, name, before.get(name, 0) + m["delta"]):
             m["non_field"] = "exchange interval"
             continue
+        if check and receipt and m["confirmed"] == m["t"]:
+            deposit = _field_deposit(window, name, m["delta"], opening, check, points)
+            if deposit:
+                m["area"], m["scene"], m["basis"], m["observed_at"] = deposit
+                m["inferred"] = True
+                continue
         if any(s.get("panel") in {"exchange", "market", "merchant", "purchase", "buyback"} for s in window):
             continue
         clues = points if check and receipt and m["confirmed"] == m["t"] else None

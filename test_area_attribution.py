@@ -222,6 +222,48 @@ class PointAttribution(unittest.TestCase):
         self.assertEqual(project(states)["area"], "A")
 
 
+class FieldDeposit(unittest.TestCase):
+    @staticmethod
+    def run_states():
+        def sighting(t):
+            cell = dict(item=ITEM, row=4, column=6, quantity=1, icon_score=.99)
+            frame = dict(utc=datetime.fromtimestamp(t-.5, timezone.utc).isoformat(),
+                         cursor_filtered=True, items=[cell])
+            return span(t, bag_cells=[frame])
+
+        return [home(0, panel="exchange"), span(1, code="Earlier"), span(2, bag=bag()),
+                span(3, focus="background", wallet="unknown"), span(4), sighting(5),
+                sighting(6), span(7), span(8, bag=json.dumps(dict(stash=True, counts={})))]
+
+    def test_late_same_instance_stash_uses_local_full_baseline_and_repeated_points(self):
+        original = move(t=8.5, confirmed=8.5)
+        result = project(self.run_states(), movement=original)
+        self.assertTrue(result["inferred"])
+        self.assertEqual((result["area"], result["observed_at"]), ("A", 4.5))
+        self.assertEqual(result["basis"], "field sightings before deposit")
+        self.assertIsNone(original["area"])
+        for key in ("item", "delta", "div", "t", "confirmed"):
+            self.assertEqual(original[key], result[key])
+
+    def test_incomplete_or_conflicting_local_evidence_stays_unplaced(self):
+        for index, change in [
+            (0, dict(bag=bag(1))), (2, dict(bag=None)), (2, dict(bag=bag(1))),
+            (3, dict(focus="unobserved")), (3, dict(unreliable=True)), (4, dict(seed=100)),
+            (4, dict(entry=True)), (4, dict(a=4.2)), (4, dict(panel="vendor")),
+            (4, dict(panel="stash")), (5, dict(bag_cells=[])), (6, dict(bag_cells=[])),
+            (7, dict(bag=bag())), (7, dict(login=True)), (7, dict(panel="exchange")),
+            (8, dict(bag=bag())), (8, dict(kind="hideout")), (8, dict(code="B")),
+        ]:
+            with self.subTest(index=index, change=change):
+                rows = self.run_states()
+                rows[index].update(change)
+                self.assertIsNone(project(rows)["area"])
+        for opening, closing in [(OPEN, (8.5, {ITEM: 4}, {})), (OPEN, (8.5, None, {})),
+                                 (OPEN, (8.5, {ITEM: 3}, {ITEM: 1})), ((.5, {}, {}), CLOSE),
+                                 (OPEN, (*CLOSE[:3], dict(panel="currency", held=[ITEM])))]:
+            self.assertIsNone(project(self.run_states(), anchors=[opening, closing])["area"])
+
+
 class NativeRecovery(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
