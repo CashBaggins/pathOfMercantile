@@ -15,7 +15,7 @@ class Control:
     """Optional consumer-side companion to an unchanged paired-cells/v1 input."""
 
     capture: str
-    status: str  # sampling, failed, full, deferred, manual, unknown
+    status: str  # start, sampling, failed, full, deferred, manual, unknown, closed
     totals: dict[str, int] = field(default_factory=dict)
     at_ms: int | None = None
     veto: str = ""
@@ -133,7 +133,9 @@ class Evaluation:
         context = [
             p.league,
             p.session,
-            p.character,
+            # Opaque visits never establish a character. A clean panel close
+            # can preserve *session wait time* only, never an item comparison.
+            "unattributed" if p.character.startswith("visit/") else p.character,
             p.scanner,
             p.calibration,
             p.revision,
@@ -154,7 +156,11 @@ class Evaluation:
             c["gaps"] += 1
             # A known veto still tells us the official check failed. Keep its
             # timeline. A genuine evidence gap cannot prove which success was next.
-            if not (p.guarded and (p.veto or control.veto) and control.status in ("failed", "sampling")):
+            if control.status == "closed":
+                c["closed_waits"] += len(self.pending)
+                self.pending = [[row[0], row[1], "time only"] for row in self.pending]
+            elif not (p.guarded and (p.veto or control.veto)
+                      and control.status in ("failed", "sampling", "start")):
                 self.censor()
         fresh = {k: v.retained.total for k, v in r.items.items() if v.status != "stale"}
         if control.status == "failed":
@@ -184,7 +190,7 @@ class Evaluation:
             for name in (control.totals.keys() & r.items.keys()) - fresh.keys():
                 _inc(self.items, name, "control_only")
                 c["control_only"] += 1
-            for at, observed in self.pending:
+            for at, observed, *flags in self.pending:
                 delay = control.at_ms - at
                 if delay < 0 or not (observed.keys() & control.totals.keys()):
                     c["censored"] += 1
@@ -195,13 +201,19 @@ class Evaluation:
                 for name in observed.keys() & control.totals.keys():
                     x = self.items[name]
                     x["lead_ms"] = x.get("lead_ms", 0) + delay
-                self._compare(control.totals, observed, "subsequent")
+                if flags:
+                    c["session_time_only"] += 1
+                else:
+                    self._compare(control.totals, observed, "subsequent")
             self.pending.clear()
 
     def report(self):
         c = self.counts
         return dict(
             counts=dict(c),
+            recovery_scope="conditional visible pair",
+            account_confirmed=0,
+            account_basis="No exclusive account inventory supplied by paired-cells/v1",
             items=self.items,
             clutter=self.clutter,
             blockers=dict(self.blockers),

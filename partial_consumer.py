@@ -1,4 +1,4 @@
-"""Unwired, single-producer shadow sink for serialized paired-cells/v1 facts."""
+"""Single-producer shadow sink for serialized paired-cells/v1 facts."""
 from __future__ import annotations
 
 from collections import deque
@@ -44,14 +44,28 @@ class Consumer:
                 not isinstance(revised_plan, bytes) or len(revised_plan) > MAX_INPUT
             ):
                 raise ValueError("invalid replacement plan")
+        except (TypeError, ValueError, AttributeError):
+            self.pending_loss += 1
+            self.dropped += 1
+            return False
+        return self._submit(data, control, revised_plan)
+
+    def _submit(self, data, control=None, revised_plan=None):
+        try:
             self.queue.put_nowait((data, control, self.pending_loss, perf_counter_ns(), revised_plan))
-        except (Full, TypeError, ValueError, AttributeError):
+        except Full:
             self.pending_loss += 1
             self.dropped += 1
             return False
         self.peak = max(self.peak, self.queue.qsize())
         self.pending_loss = 0
         return True
+
+    def _prepare(self, data, control, revision, lost):
+        return data, control, revision
+
+    def _notify(self):
+        """Optional worker-side health output."""
 
     def _run(self):
         journal = None
@@ -61,6 +75,7 @@ class Consumer:
         try:
             journal = Journal(self.root, json.loads(self.plan), self.mode)
             self.status = {"state": "waiting", "committed": 0}
+            self._notify()
             self.ready.set()
             while True:
                 try:
@@ -77,6 +92,7 @@ class Consumer:
                     break
                 data, control, lost, start, revision = job
                 tick = perf_counter_ns()
+                data, control, revision = self._prepare(data, control, revision, lost)
                 if revision is not None:
                     journal.replan(json.loads(revision))
                 r = journal.append(data, control, lost)
@@ -106,6 +122,8 @@ class Consumer:
                     service_ms=tuple(times),
                     latency_ms=tuple(latencies),
                 )
+                self._notify()
+                del data, job
         except Exception as exc:
             self.status = dict(self.status, state="failed", error=type(exc).__name__)
         else:
@@ -115,6 +133,7 @@ class Consumer:
             self.ready.set()
             if journal is not None:
                 journal.close()
+            self._notify()
 
     def health(self):
         return dict(

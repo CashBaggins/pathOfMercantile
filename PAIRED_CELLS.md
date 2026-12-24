@@ -1,7 +1,8 @@
 # Paired inventory evidence
 
-This is an opt-in producer for the **private partial-wallet shadow**. Nothing
-imports it in normal startup. It cannot save a balance, resolve a transfer,
+This is an opt-in producer for the **private partial-wallet shadow**.
+[Desktop integration](PARTIAL_CONSUMER.md) runs through the normal wallet poll
+on approved local profiles. It cannot save a balance, resolve a transfer,
 credit earnings or fund a trade. No video, additional launch, second screen
 copy or additional OCR pass is required. The existing panel guards and
 `BalanceSync` remain authoritative.
@@ -11,7 +12,8 @@ copy or additional OCR pass is required. The existing panel guards and
 The wire format remains `paired-cells/v1` as defined in `PARTIAL_WALLET.md`
 at 2c4d287. The companion control and worker belong to `PARTIAL_CONSUMER.md`
 at 8ccf53b. No new fields, plan inference or reducer changes are required.
-The following is a wiring example for a future coordinated activation.
+The following is the synchronous offline equivalent. The desktop adapter in
+`partial_runtime.py` hands detached frames to a single background worker.
 
 ```python
 from bag_objects import Objects
@@ -49,8 +51,10 @@ if packet is not None:
   diagnostic can have panel `unknown`. Omit these idle records from exports.
   An abandoned tick consumes a sequence number. Reused readers never bridge
   gaps by returning the previous pair.
-- Require actual session, character and scanner IDs. If identity is unresolved,
-  interrupt the stream. Include the reader, object pack (or its absence) and
+- Require actual session and scanner IDs. Character attribution requires real
+  character evidence. For visible-only evaluation an opaque `visit/` token
+  occupies the character field and expires at the next interruption. It
+  cannot certify account ownership or link two characters. Include the reader, object pack (or its absence) and
   layout calibration in the calibration ID. Supply the consumer's immutable
   seed/ownership revision separately. Use `producer.revise(scope)` between ticks
   on the same scanner to preserve unique IDs. Supply a revised plan with its

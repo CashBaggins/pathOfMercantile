@@ -1,6 +1,18 @@
 # Partial wallet shadow consumer
 
-**Offline only.** The production reader, wallet, session, UI, history and funding paths have no dependency on this code. The [cell and ownership contract](PARTIAL_WALLET.md) is unchanged. No screen access, OCR pass, video, network service or label input is needed. The files and examples below are for development and review. No gameplay commands are required.
+**Passive evaluation only.** The [cell and ownership contract](PARTIAL_WALLET.md) is unchanged. Desktop startup can enroll a private profile after approval. There is no second screen reader, OCR pass, recording dependency, UI, financial output or extra launch.
+
+## Normal session
+
+`session.py start` already starts desktop ascan. In its wallet window, `partial_runtime.create_source` checks for a local `live/partial-wallet/enabled.json` containing exactly `{"schema":"partial-wallet-shadow/v1","enabled":true}` in the active league profile. Keep the pinned private `objects-reviewed.npz` beside it. The pack is checked once at startup. Missing or mismatched bytes disable exclusions. An absent opt-in, disabled diagnostic collection, missing scanner ID or startup exception leaves the ordinary source in place. Provision only after approval, with both files on fixed local disk. Removing the opt-in from the active path before a future authorized startup disables the shadow.
+
+The existing guarded read supplies the [raw decisions](PAIRED_CELLS.md). After BalanceSync, feed publication and the independent quantity diagnostic callback, the adapter transfers a detached frame, a copy of any eligible bag tiles, and a snapshot of the check outcome. No desktop images or tiles are journaled. The worker queue holds at most six jobs. The worker verifies a unique open recorder session with a heartbeat within five seconds of capture, checks complete object footprints, serializes the packet and replays the same reducer used offline. A missing heartbeat or failed publication produces a gap. The worker has no reference to the live reader, balance writer, quantity study, GUI or trading code. Shutdown waits at most 750 ms for this worker.
+
+Each uninterrupted visit uses a private `visit/` identifier. The configured character watch supplies no proof of who owns the bag. A clean close resets repeats and permits only a session-level measure of the delay to the next overlapping complete check. No cross-visit quantity attribution follows. Uncertain gaps, queue losses, scanner or session changes and manual edits censor timing. The companion control uses `start` for the first repeat and `closed` for a clean departure. Both are outside the attempt denominator. Only an actual unchanged or changed third check produces a full control. Other dedicated checks can be deferred.
+
+The desktop plan asks what could be confirmed **within Currency plus the simultaneous bag** for the 37 locked names. It includes the 14 flexible locations. Known conflicts, portability, manual edits, other pages and deferred holdings subtract specific names. Unresolved free objects can block the pair. The previous positive wallet amount is a floor with no assumed time or bag split. An edit can start a new revision and hold affected names. A revision or restart never establishes movement. No location census or exclusive storage certificate exists in this protocol. Account confirmations therefore remain zero even if a recorded total agrees with the conditional read.
+
+Inspect the private `health.json` for scanner, session, pack status, committed pairs, last control, interruptions, queue peak and drops. A waiting worker has seen no pair. Health updates on events and shutdown, with sampling updates throttled. Expect silence while the tab is closed. After shutdown run `python -B partial_report.py <private-journal-folder>` to verify stored receipts. The report has latest-revision counters and retained session counts across revisions. Evicted records cannot be independently adjudicated. Compare against fresh native visits outside the reference set before any promotion.
 
 ## Producer boundary
 
@@ -8,7 +20,7 @@ The consumer expects immutable UTF-8 bytes for one existing `partial-wallet-plan
 
 The companion `whole-wallet-control/v1` belongs to the **consumer**. It is an optional, separate argument. The paired schema does not encode what BalanceSync decided. A failed attempt cannot be inferred from a missing wallet write. A successful unchanged read can have no write and a dedicated read may already defer items.
 
-Illustrative wiring for a future approved integration, with all exceptions isolated from gameplay and the wallet:
+For offline reproduction with producer bytes, the consumer API is
 
 ```python
 from partial_consumer import Consumer
@@ -24,7 +36,7 @@ sink.offer(next_paired_bytes, next_control, revised_plan=next_plan_bytes)
 drained = sink.close(timeout=2)
 ```
 
-- Coordinate the post-publication tap with the owner of the capture code. Do not reuse the quantity study's buffers, cohort assignment, labels or work queue. Never feed a return value back into production. A failed enqueue is evidence loss. Avoid waiting or retrying on the UI thread.
+- Do not reuse the quantity study's buffers, cohort assignment, labels or work queue. Never feed a return value back into production. A failed enqueue is evidence loss. Avoid waiting or retrying on the UI thread.
 - Use one submitting thread and close from it. Take previous_stamp before the existing observation. Only the third matching view gets an attempt outcome. Later ticks are sampling. Accurate omissions, loss of focus and interruptions must break the evidence sequence. No attempt is fabricated for a closed panel. Do not enqueue idle frames. A lost control, source discontinuity, changed character/session/layout or worker reload censors pending timing comparisons.
 - Full compares only the visible audited Currency split matching checked amounts and excludes known unresolved ownership. Deferred, manual, unknown and sampling are separate. Additional whole-check safeguards veto the proposed observation. Manual review or a revision mismatch freezes the old projection. Resend the certified replacement on a new poll if a plan handoff was dropped. Reusing a revision with another seed is an error. Carry protected and missing baselines conservatively. Creating a new revision starts new statistics. Earlier retained revisions can still be replayed.
 - Use a dedicated directory on fixed local storage. Separate enrollment modes and leagues. An automatic stream must contain only machine observations. Reconstructed, simulated or reviewed inputs belong in their own directories. This provenance is a caller responsibility. An ownership plan is a claim by the producer, never inferred by the consumer from the last view.
@@ -57,6 +69,6 @@ A recovered attempt is a failed whole check with at least one independently conf
 
 For offline adjudication only, `--labels` accepts a private JSON array. Each `wallet-independent-label/v1` entry needs poll_digest (digest of the parsed Poll), exact item name including tier, quantity, reviewer, source reference and independent set to true. Link only genuinely independent evidence with the same scope and time. Assisted exclusions, later balances and workload fixtures cannot certify accuracy. Duplicate labels are rejected. Missing labels yield null accuracy. No labels are consumed during observation.
 
-## Activation gate
+## Promotion gate
 
-Review an actual producer export covering both art layouts where available, clutter, unknown and positive exclusions, visible and hidden ownership, transfers, manual edits and a scanner restart. Test the companion against real successful unchanged and held checks, confirm the same capture IDs and veto policy, and verify queue and storage behavior on the target desktop. The plan handshake, byte serialization, explicit non-currency evidence and treatment of unguarded gaps need joint review. Only after approval attach this observer to the existing lifecycle for a private canary. Keep the old reader authoritative throughout. Require separate decisions for any display, accounting, settlement or funding use.
+Verify native visits with clutter, unknown and positive exclusions, transfers, manual edits and reloads. Check for false releases as well as missed recoveries. Review the simultaneous official check and retained blockers by item. Require independent evidence of storage scope before proposing an account balance. Keep the existing reader authoritative throughout. Require separate decisions for any display, accounting, settlement or funding use.

@@ -65,7 +65,9 @@ def _check_control(c, p):
     if (
         c.schema != "whole-wallet-control/v1"
         or c.capture != p.capture
-        or c.status not in ("failed", "full", "manual", "deferred", "unknown", "sampling")
+        or c.status not in ("failed", "full", "manual", "deferred", "unknown", "sampling", "closed", "start")
+        or (c.status == "closed" and (p.guarded or p.cells or p.veto != "panels closed"
+                                      or c.totals or c.at_ms is not None or c.veto))
         or not isinstance(c.veto, str)
         or len(c.veto) > 128
         or not isinstance(c.totals, dict)
@@ -224,6 +226,8 @@ class Study:
         if poll.revision != s.revision or poll.league != s.league or control.status == "manual":
             self.invalidated = True
         veto = "requires new plan" if self.invalidated else poll.veto or control.veto
+        if control.status == "start":
+            s.streaks.clear()
         receipt = s.observe(replace(poll, veto=veto))
         self.metrics.add(poll, receipt, control, interrupted=bool(discontinuity))
         return receipt
@@ -257,7 +261,7 @@ def _segment(db, key, visit=None):
     return study, count
 
 
-def verify(root, visit=None):
+def verify(root, visit=None, *, all_revisions=False):
     """Read-only replay after close. Prior evicted evidence is explicitly outside validation."""
     path = _local(root)
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
@@ -277,7 +281,8 @@ def verify(root, visit=None):
                     raise ValueError("discontinuous checkpoints")
             else:
                 revision_retained = 0
-            study, n = _segment(db, key, visit if header["plan"] == current["plan"] else None)
+            included = all_revisions or header["plan"] == current["plan"]
+            study, n = _segment(db, key, visit if included else None)
             previous = study
             retained += n
             revision_retained += n

@@ -731,7 +731,13 @@ class WealthTrackerWindow(tk.Toplevel):
             from capture_evidence import Evidence
             self.bag_tracker = BagTracker()
             self.sync = BalanceSync(PROFILE)
-            self.source = ScreenSource(Evidence(PROFILE, "currency", shadow=True))
+            evidence = Evidence(PROFILE, "currency", shadow=True)
+            try:
+                from partial_runtime import create_source
+                self.source = create_source(PROFILE, SETTINGS.session, self.sync, evidence)
+            except Exception as exc:
+                print(f"Partial wallet unavailable ({type(exc).__name__}).", flush=True)
+                self.source = ScreenSource(evidence)
         except Exception as exc:
             print(f"Currency reader unavailable. F5 manual entry remains available. {exc}", flush=True)
             return
@@ -740,11 +746,14 @@ class WealthTrackerWindow(tk.Toplevel):
 
     def poll_reader(self):
         previous_stamp = self.sync.last_read
+        interruption, saved = "", False
         bag = None
         sightings = cells = None
         delay = 750
         try:
             paused = self.audit_window is not None and self.audit_window.winfo_exists()
+            if paused:
+                interruption = "audit open"
             reading = None if paused else self.source.poll()
             saved = self.sync.observe(reading)
             # A held pair must never reach the passive bag feed as a split.
@@ -777,6 +786,7 @@ class WealthTrackerWindow(tk.Toplevel):
                 print(f"{reading.panel.title()} tab {status} {datetime.now():%H:%M:%S}."
                       f" {', '.join(self.sync.audit['warnings'][:4])}", flush=True)
         except Exception as exc:
+            interruption = "poll interrupted"
             self.sync.observe(None)
             self.bag_tracker.observe(None)
             reading = None
@@ -798,6 +808,7 @@ class WealthTrackerWindow(tk.Toplevel):
                 self.currency_feed.publish(self.report, status, self.sync.last_read, bag=bag,
                                            sightings=sightings, tabs=tabs, cells=cells)
             except (OSError, ValueError, TypeError) as exc:
+                interruption = "feed unavailable"
                 print(f"Currency status display paused. {exc}", flush=True)
         # Diagnostics run after publication and outside the recognition error
         # path. A missing or broken observer cannot reset the wallet or bag.
@@ -806,6 +817,12 @@ class WealthTrackerWindow(tk.Toplevel):
                 evidence.finish_poll(reading, self.sync, previous_stamp)
         except Exception as exc:
             print(f"Quantity diagnostics skipped: {exc}", flush=True)
+        try:
+            if handoff := getattr(self.source, "after_publication", None):
+                handoff(reading, self.sync, previous_stamp, saved,
+                        interruption or ("" if self.currency_feed else "feed unavailable"))
+        except Exception as exc:
+            print(f"Partial wallet diagnostics skipped ({type(exc).__name__})", flush=True)
         self.after(delay, self.poll_reader)
 
     def open_audit(self):

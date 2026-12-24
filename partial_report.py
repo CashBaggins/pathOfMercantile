@@ -76,11 +76,26 @@ def report(root, labels=()):
             raise ValueError("ambiguous independent adjudication")
         pending[key] = row
     stats = Counter()
+    sessions = {}
     errors = []
 
     def score(study, p, c, r):
+        summary = sessions.setdefault(p.session, Counter())
+        summary["polls"] += 1
+        summary[c.status] += 1
         if c.status != "failed":
             return
+        visible = {name: d for name, d in r.items.items() if d.status != "stale"}
+        if any(d.retained.total for d in visible.values()):
+            summary["conditional_recoveries"] += 1
+            summary["confirmed_visible"] += len(visible)
+            for d in visible.values():
+                if not d.previous:
+                    summary["no_prior_total"] += 1
+                elif d.retained.total == d.previous.total:
+                    summary["same_as_prior"] += 1
+                else:
+                    summary["different_from_prior"] += 1
         ref = digest(p)
         for name, d in r.items.items():
             if d.status == "stale":
@@ -101,7 +116,8 @@ def report(root, labels=()):
                     )
                 )
 
-    result = verify(root, score)
+    result = verify(root, score, all_revisions=True)
+    result["retained_sessions"] = {k: dict(v) for k, v in sessions.items()}
     reviewed = stats["independently_reviewed"]
     result["accuracy"] = dict(
         retained_item_checks=stats["retained_item_checks"],
