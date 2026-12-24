@@ -241,7 +241,7 @@ class ManualScanTests(unittest.TestCase):
 
         def research(profile, settings, base):
             self.assertEqual(settings.session, SESSION)
-            row = market_sequence.sequence(inputs=inputs, session=SESSION, now=T+100, base=base,
+            row = market_sequence.sequence(inputs=inputs, session=SESSION, now=T+100, base=base, policy="adaptive",
                                            include=["explore"], prefer=[A, V] if base is None else [V])
             return dict(row, league="L", previous=self.desk.previous, resources={}, notices=[])
 
@@ -660,6 +660,7 @@ class ManualScanTests(unittest.TestCase):
             row = dict(draft=draft, added=draft["pairs"], removed=[], seconds=2)
             report = dict(
                 schema="market-sequence/1",
+                policy="adaptive",
                 session=SESSION,
                 league="L",
                 previous=-1,

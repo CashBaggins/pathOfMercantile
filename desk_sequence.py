@@ -11,6 +11,7 @@ import scan_planner as planner
 import scan_protocol as protocol
 
 DEFAULT = "Intelligent"
+POLICY = "adaptive"
 MODES = (DEFAULT, "Broad", "Last discovery", planner.LEGACY_BASKET)
 HOUR = 3600
 SLOW_AFTER = 8
@@ -41,12 +42,17 @@ def checked(doc, desk):
 def name(row):
     kind = row.get("kind")
     if kind and kind != "continue":
-        return {"craft": "Crafting", "explore": "Broad"}.get(kind, kind.replace("_", " ").title())
+        return {
+            "craft": "Crafting", "explore": "Open catalog", "Open catalog": "Open catalog",
+            "expand": "Broad", "lean": "Shorter", "probe": "Explore",
+        }.get(kind, kind.replace("_", " ").title())
     return row["draft"]["title"]
 
 
 def selected_title(doc):
     title = doc["title"]
+    if title == "Broader research":
+        return "Broad"
     return name(dict(kind=title[7:], draft=doc)) if title.startswith("Next · ") else title
 
 
@@ -98,6 +104,8 @@ def local_last(profile, league, through):
 def brief(row):
     reason = row["draft"]["reason"]
     parts = reason.split(" · ")
+    if len(parts) >= 4 and parts[2].endswith(" qualifying hours"):
+        return "   ·   ".join((parts[0], parts[2], parts[3]))
     if len(parts) >= 4 and "hour" in parts[1] and parts[-1].endswith(" untested"):
         new = parts[-1].split()[0]
         count = f"{new} untested " + ("material" if new == "1" else "materials")
@@ -117,20 +125,18 @@ def timestamp(value):
 
 
 def broad(report):
-    """The provider owns cross-theme breadth, including an exploration-only result."""
-    if not report:
-        return None
-    return report.get("pooled") or next(
-        (row for row in report["recommendations"] if row.get("kind") == "explore"), None
-    )
+    """Open catalog competes on efficiency. Only the provider's expansion is Broad."""
+    return report.get("pooled") if report else None
 
 
 def choices(report):
     if not report:
         return []
+    ranked = report["recommendations"]
     return [
-        *report["recommendations"],
-        *([report["pooled"]] if report.get("pooled") else []),
+        *ranked[:1],
+        *(report[key] for key in ("lean", "pooled", "exploration", "related", "revisit") if report.get(key)),
+        *ranked[1:],
         *([report["repeat"]] if report.get("repeat") else []),
         *report["saved"],
     ]
@@ -179,7 +185,7 @@ def research(profile, settings, base):
     import market_sequence
 
     return market_sequence.recommend(
-        profile=profile, settings=settings, session=settings.session, base=base
+        profile=profile, settings=settings, session=settings.session, base=base, policy=POLICY
     )
 
 
@@ -429,6 +435,7 @@ class Feed:
             return False
         if (
             report["schema"] != "market-sequence/1"
+            or report.get("policy") != POLICY
             or (report["league"], report["session"], report["previous"]) != self.context[:3]
         ):
             return False

@@ -125,12 +125,12 @@ def strip(p, d):
             right=True,
             limit=220,
         )
-        p.text(26, 265, seq.brief(row), 16, TEXT, BOLD)
+        p.text(26, 265, seq.brief(row), 16, TEXT, BOLD, limit=748)
         flags = row.get("pressure")
-        why = counts(row) + " vs " + r["editor"]["title"]
+        why = "Adaptive   ·   " + counts(row) + " vs " + r["editor"]["title"]
         if flags:
             why += "    ·    Check budget for " + ", ".join(map(planner.label, flags))
-        p.text(26, 289, why, 14, AMBER if flags else MUTED)
+        p.text(26, 289, why, 14, AMBER if flags else MUTED, limit=748)
     else:
         state = (
             "No eligible new search"
@@ -193,11 +193,42 @@ def options(report, group):
     return report["additions" if group == "Materials" else "markets"]
 
 
+def diagnostics(card):
+    """Keep the provider's evidence below the draft, changes and warnings."""
+    def display(value):
+        if value is None:
+            return "—"
+        if isinstance(value, bool):
+            return "yes" if value else "no"
+        if isinstance(value, (list, tuple)):
+            return ", ".join(map(display, value)) or "—"
+        if isinstance(value, dict):
+            return "  ·  ".join(f"{k} {display(v)}" for k, v in value.items())
+        return str(value)
+
+    def fields(record):
+        for key, value in record.items():
+            if key != "anchors":
+                yield key.replace("_", " ").capitalize() + "   " + display(value)
+
+    best = card["comparison"]
+    for comparison in ([best] if best else []) + [c for c in card["comparisons"] if c != best]:
+        title = "Leading" if comparison == best else "Other"
+        yield title + " comparison  ·  " + " / ".join(comparison["anchors"])
+        yield from fields(comparison)
+    yield "Prior outcomes"
+    yield from fields(card["policy_history"])
+
+
 def detail(report, rows, doc):
     if rows and "draft" in rows[0]:
         row = rows[0]
         if row is seq.broad(report):
-            yield "Broad compares materials across themes. The mix and size follow current research."
+            yield "Broad combines the leading searches and any exploration with shared books counted once."
+        if row.get("role") == "exploration":
+            yield "Exploratory search  ·  Check fresh books before considering a route."
+        if row.get("omitted"):
+            yield "Omitted comparisons  ·  " + pair_list(row["omitted"])
         yield doc["reason"] or "Repeat the accepted discovery using fresh books."
         pressure = row.get("pressure", [])
     else:
@@ -234,6 +265,11 @@ def detail(report, rows, doc):
             yield f"\n{title} ({len(delta)})\n" + pair_list(delta)
     yield "\nResearch evidence"
     yield from audit(report)
+    for name in sorted(set().union(*new) & report.get("materials", {}).keys()):
+        card = report["materials"][name]
+        if "policy_history" in card:
+            yield f"\n{name}  ·  Adaptive evidence"
+            yield from diagnostics(card)
 
 
 class Review(tk.Frame):
@@ -362,9 +398,15 @@ class Review(tk.Frame):
             if group == "Searches":
                 _, count, t = seq.checked(row["draft"], self.d)
                 title = seq.name(row)
+                if row is self.report.get("related"):
+                    title = "Follow-up  ·  " + title
+                elif row is self.report.get("exploration"):
+                    title = "Explore  ·  " + ", ".join(row["items"])
                 summary = f"{count}  ·  {duration(t)}"
             else:
                 title = row.get("item") or pair_list([row["pair"]])
+                if row.get("role") in ("watch", "exploration"):
+                    title += "  ·  " + ("Watch" if row["role"] == "watch" else "Explore")
                 summary = f"+{row['extra_seconds']}s"
             self.list.insert("end", f"{summary}    {title}")
         if self.rows:

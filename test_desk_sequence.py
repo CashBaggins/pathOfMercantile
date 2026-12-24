@@ -68,7 +68,8 @@ class Discovery(TestCase):
         self.d.previous = number
         files.write(self.root / "live" / "last_processed.json", dict(last_processed_id=number))
 
-    def report(self, *, profile, settings, session, base):
+    def report(self, *, profile, settings, session, base, policy="adaptive"):
+        self.assertEqual(policy, "adaptive")
         self.assertEqual((profile, settings, session), (self.root, self.settings, SESSION))
         answer = engine.sequence(
             inputs=self.inputs,
@@ -76,6 +77,7 @@ class Discovery(TestCase):
             session=session,
             base=base,
             include=["craft"],
+            policy=policy,
             prefer=sorted(self.pool),
         )
         return dict(answer, league="Test", previous=self.d.previous, notices=[], resources={})
@@ -114,13 +116,75 @@ class Discovery(TestCase):
         ):
             self.tick(2)
         inputs.assert_called_once_with(self.root, self.settings, full_history=True)
+        self.assertEqual(self.api.call_args.kwargs["policy"], "adaptive")
         self.assertEqual(self.feed.error, "")
         report = self.feed.report
+        self.assertEqual(report["policy"], "adaptive")
         self.assertEqual(report["saved"][0]["draft"]["title"], self.doc["title"])
         self.assertIn("Partial", panel.sources(report))
         self.assertIn("Hourly observation missing", list(panel.audit(report)))
         self.assertEqual(self.feed.until, T + 220)
         self.assertEqual(self.d.draft, panel.primary(self.feed)["draft"])
+
+    def test_adaptive_alternatives_reach_the_real_desktop_worker(self):
+        from test_market_policy import receipt
+        from test_market_discovery import FEES
+
+        inputs = dict(self.inputs, samples=[], selectors=ITEMS, fees=FEES, gold=50000,
+                      capital=10, marks={A: .1, V: .1, N: .1})
+        for row in inputs["board"]["rows"]:
+            if row["name"] in (A, V, N):
+                row.update(flow=1 if row["name"] == A else 40, priority=.04, share_ratio=1)
+        meta = dict(league="Test", previous=7, notices=[], resources={})
+        self.api.side_effect = self.recommend
+        with (
+            patch.object(market_themes, "context", return_value=(inputs, meta, {})),
+            patch("market_discovery.now", return_value=datetime.fromtimestamp(T + 100, timezone.utc)),
+            patch("trade_log.history", return_value=[receipt()]),
+        ):
+            self.tick(2)
+        self.assertFalse(self.feed.error)
+        report = self.feed.report
+        top = panel.primary(self.feed)
+        self.assertEqual(seq.name(top), "Open catalog")
+        self.assertEqual(panel.selected_title(self.d.draft), "Open catalog")
+        self.assertIsNot(seq.broad(report), top)
+        self.assertIsNone(seq.broad(dict(report, pooled=None)))
+        self.assertEqual(self.d.draft, top["draft"])
+        offered = panel.options(report, "Searches")
+        for key, label in (("lean", "Shorter"), ("pooled", "Broad"),
+                           ("exploration", "Explore"), ("revisit", "Revisit")):
+            row = report[key]
+            self.assertIn(row, offered)
+            self.assertEqual(seq.name(row), label)
+            draft, n, _ = seq.checked(row["draft"], self.d)
+            self.assertEqual(n, len(draft["pairs"]))
+            view = "\n".join(panel.detail(report, [row], draft))
+            self.assertIn("Prior outcomes", view)
+            if key == "lean":
+                self.assertIn("Omitted comparisons", view)
+                self.assertLess(n, len(self.d.request["pairs"]))
+            if key == "pooled":
+                self.assertGreater(n, len(self.d.request["pairs"]))
+        broken = deepcopy(report)
+        broken["lean"]["draft"]["pairs"].append([D, "Uninstalled"])
+        with self.assertRaises(ValueError):
+            seq.validate_choices(broken, self.d)
+        self.assertFalse(self.d.active)
+        self.assertFalse((self.root / "run_state.json").exists())
+
+    def test_optional_follow_up_keeps_the_ranked_plan(self):
+        for row in self.inputs["board"]["rows"]:
+            if row["name"] in (A, V, N):
+                row.update(flow=40, priority=0 if row["name"] == A else .04, share_ratio=1)
+        self.inputs["samples"] = [dict(observation(hit=True), session=SESSION)]
+        report = engine.sequence(inputs=self.inputs, now=T+100, session=SESSION, policy="adaptive")
+        self.assertIsNotNone(report["related"])
+        self.assertIn(report["related"], panel.options(report, "Searches"))
+        self.assertIs(panel.primary(SimpleNamespace(report=report, automatic=None)), report["recommendations"][0])
+        self.assertNotIn(A, report["recommendations"][0]["items"])
+        self.assertIn(A, report["related"]["items"])
+        self.assertFalse(self.d.active)
 
     def test_real_provider_waits_for_current_hour_and_recovers_without_a_trigger(self):
         from test_market_discovery import CONFIG, save, save_once, series, stamp
@@ -225,7 +289,8 @@ class Discovery(TestCase):
                     include=["craft", "explore"],
                     prefer=sorted(materials),
                 )
-                report["pooled"] = answer["pooled"]
+                pooled = answer["pooled"]
+                report["pooled"] = dict(pooled, kind="expand", draft=dict(pooled["draft"], title="Broader research"))
                 self.api.side_effect = None
                 self.api.return_value = report
                 self.tick(2)
@@ -323,6 +388,7 @@ class Discovery(TestCase):
         for key, value in (
             ("league", "Other"),
             ("schema", "old"),
+            ("policy", "classic"),
             ("session", "desk-other"),
             ("previous", 8),
             ("generated", "2020-01-01T00:00:00+00:00"),
