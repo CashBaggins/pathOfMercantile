@@ -19,6 +19,7 @@ from PIL import Image
 
 import wealth
 import inventory_value
+import currency_layout
 import stack_marks
 import dedicated_tabs
 import stash_coverage
@@ -65,9 +66,34 @@ WALLET_FRAME = (TAB[0], TAB[1], PACK[2], PACK[3])
 
 
 def crop(array, box, origin=(0, 0)):
-    l, t, r, b = box
+    left, t, r, b = box
     x, y = origin[:2]
-    return array[t-y:b-y, l-x:r-x]
+    return array[t-y:b-y, left-x:r-x]
+
+
+def covered_suffix(tile, end):
+    """An opaque rectangle can erase a whole final digit without any ink fragments."""
+    # Look in the possible next digit's footprint, including a clipped
+    # leading edge. Require a solid patch at least as wide as a narrow 1
+    # through the common numeral baseline, interrupting distinct artwork
+    # above or below those same columns. A uniform background extending
+    # across both margins of the printed text is normal.
+    band = tile[9:21, end:min(65, end+12)]
+    if band.shape[1] < 5:
+        return False
+    flat = (band == band[:1]).all(axis=(0, 2))
+    if flat.sum() < 5:
+        return False
+    for start in range(len(flat)-4):
+        color = band[0, start]
+        if not flat[start:start+5].all() or not (band[0, start:start+5] == color).all():
+            continue
+        if (tile[9:21, 3:6] == color).all():
+            continue
+        same_columns = tile[:28, end+start:end+start+5]
+        if (same_columns != color).any(axis=2).all(axis=1).any():
+            return True
+    return False
 
 
 def ink_regions(tile):
@@ -513,6 +539,10 @@ class Reader:
             strokes.append((x,y,glyph))
         if not text or text[0] == "0":
             return None
+        # Dedicated readers can mask reflections before handing us their
+        # strokes. Only test raw currency cells for a rectangular occluder.
+        if panel in ("tab", "bag") and covered_suffix(tile, end):
+            return None
         # Match one alignment for the entire count. Never combine a glint
         # from one view with a background from another. Offline callers can
         # omit the panel when the pixels themselves identify a unique view.
@@ -620,13 +650,55 @@ class Reader:
                 name = ("Greater " if tier == 2 else "Perfect ") + name
         return name, best
 
+    def _currency_landmarks(self, tab):
+        """Last resort for diagnostics when even the slot borders have changed."""
+        def present(name):
+            x, y = FIXED[name]
+            region = crop(tab, (x+2, y+20, x+67, y+67), TAB)
+            score = cv2.matchTemplate(region, self.icons[name], cv2.TM_CCOEFF_NORMED)
+            return cv2.minMaxLoc(score)[1] >= .89
+
+        return all(any(present(name) for name in group) for group in (
+            ("Orb of Transmutation", "Regal Orb"),
+            ("Vaal Orb", "Divine Orb"),
+            ("Armourer's Scrap", "Glassblower's Bauble"),
+            ("Chance Shard", "Regal Shard"),
+        ))
+
+    def _layout_evidence(self, tab, grid, evidence, reason, at):
+        record = getattr(evidence, "record_layout", None)
+        if not record or not evidence.enabled:
+            return
+        if not grid.candidate and not self._currency_landmarks(tab):
+            return
+        errors = [round(float(cv2.absdiff(crop(tab, ANCHORS[i], TAB),
+                                         self.anchors[i]).mean()), 3) for i in (1, 2)]
+        record(tab, TAB, ANCHORS[1:3], grid, reason, errors, at=at)
+
     def read(self, tab, pack, *, evidence=None, at=None):
-        if not self.matches(crop(tab, ANCHORS[0], TAB), 0):
+        if (tab.shape != (TAB[3]-TAB[1], TAB[2]-TAB[0], 3)
+                or pack.shape != (PACK[3]-PACK[1], PACK[2]-PACK[0], 3)
+                or not self.matches(crop(tab, ANCHORS[0], TAB), 0)
+                or not self.matches(crop(pack, ANCHORS[4], PACK), 4)):
             return None
-        if not all(self.matches(crop(tab, ANCHORS[i], TAB), i) for i in (1, 2)):
+        original = all(self.matches(crop(tab, ANCHORS[i], TAB), i) for i in (1, 2))
+        if not original:
             panel = dedicated_tabs.detect(tab)
-            return dedicated_tabs.scan(self, panel, tab, pack, evidence, at) if panel else None
-        return self._scan(pack, tab, evidence=evidence, at=at)
+            if panel:
+                return dedicated_tabs.scan(self, panel, tab, pack, evidence, at)
+
+        grid = currency_layout.inspect(tab, TAB)
+        # Preserve the original two-anchor layout. If the current grid is
+        # visible, a damaged edge is a veto even with both ornaments intact.
+        if not grid.confirmed and (not original or grid.candidate):
+            self._layout_evidence(tab, grid, evidence, "unconfirmed", at)
+            return None
+        if not original:
+            self._layout_evidence(tab, grid, evidence, "structural", at)
+        result = self._scan(pack, tab, evidence=evidence, at=at)
+        if original and result and any(s.startswith(("Tab", "Extra")) for s in result.warnings):
+            self._layout_evidence(tab, grid, evidence, "slot-hold", at)
+        return result
 
     def read_bag(self, pack, *, evidence=None, at=None):
         """A clear bag may be empty. An uncertain bag is never a zero balance."""
@@ -752,7 +824,7 @@ def cell_evidence(cells, pointers, started, at):
 
 
 class ScreenSource:
-    """Check a small title crop first. Never open panels, move the cursor or retain frames."""
+    """Check small title crops first. Never send input or retain full frames."""
 
     def __init__(self, evidence=None):
         import mss
@@ -783,8 +855,8 @@ class ScreenSource:
         left, top = win.ClientToScreen(hwnd, (0, 0))
 
         def grab(box):
-            l, t, r, b = box
-            frame = self.screen.grab((l+left, t+top, r+left, b+top))
+            x, t, r, b = box
+            frame = self.screen.grab((x+left, t+top, r+left, b+top))
             return cv2.cvtColor(np.asarray(frame), cv2.COLOR_BGRA2RGB)
 
         def clear(boxes, pointers=None):
@@ -794,15 +866,15 @@ class ScreenSource:
             x, y = win32api.GetCursorPos()
             if pointers is not None:
                 pointers.append((x-left, y-top))
-            for l, t, r, b in boxes:
+            for start, t, r, b in boxes:
                 # The pointer may rest on the tab selector while browsing.
                 # Still require the entire item grid and the bag to be clear.
-                over_names = (l, t, r, b) == TAB and 126 <= y-top < 157
-                if l <= x-left <= r and t <= y-top <= b and not over_names:
+                over_names = (start, t, r, b) == TAB and 126 <= y-top < 157
+                if start <= x-left <= r and t <= y-top <= b and not over_names:
                     self.status = "Move cursor"
                     if pointers is None:
                         return False
-                for px in (l, (l+r)//2, r-1):
+                for px in (start, (start+r)//2, r-1):
                     for py in (t, (t+b)//2, b-1):
                         if win.WindowFromPoint((left+px, top+py)) != hwnd:
                             self.status = "Covered"
@@ -817,13 +889,18 @@ class ScreenSource:
                 self.status = "Open inventory"
             return None
         stash = self.reader.matches(grab(ANCHORS[0]), 0)
-        boxes = (TAB, PACK) if stash else (PACK,)
+        # A missing title must never authorize a stash read. A narrow rim
+        # probe can route the frame to masked diagnostics instead of treating
+        # it as a standalone inventory when both panels are actually open.
+        suspect = (not stash and getattr(self.evidence, "enabled", False)
+                   and currency_layout.rail_hint(grab(currency_layout.RAIL)))
+        boxes = (TAB, PACK) if stash or suspect else (PACK,)
         # Only a standalone bag can supply evidence away from a hovered cell.
         # Paired reads retain the strict whole-panel pointer guard.
-        pointers = None if stash else []
+        pointers = None if stash or suspect else []
         if not clear(boxes, pointers):
             return None
-        if not stash:
+        if not stash and not suspect:
             started = time.monotonic()
             pack = grab(PACK)
             at = datetime.now(timezone.utc).isoformat()
@@ -844,21 +921,25 @@ class ScreenSource:
         # A deposit between two separate grabs could omit or duplicate a stack.
         # One desktop copy, only while both panels are open. Convert just the two
         # grids to RGB and discard the intervening pixels before recognition.
-        l, t, r, b = WALLET_FRAME
-        frame = np.asarray(self.screen.grab((l+left, t+top, r+left, b+top)))
+        x, t, r, b = WALLET_FRAME
+        frame = np.asarray(self.screen.grab((x+left, t+top, r+left, b+top)))
         at = datetime.now(timezone.utc).isoformat()
         if not clear(boxes):
             return None
 
-        def panel(box):
-            return cv2.cvtColor(crop(frame, box, WALLET_FRAME), cv2.COLOR_BGRA2RGB)
+        def panel(pixels, box):
+            return cv2.cvtColor(crop(pixels, box, WALLET_FRAME), cv2.COLOR_BGRA2RGB)
 
-        if not self.reader.matches(panel(ANCHORS[3]), 3):
+        if not self.reader.matches(panel(frame, ANCHORS[3]), 3):
             self.status = "Check panels"
             return None
-        tab, pack = panel(TAB), panel(PACK)
+        tab, pack = panel(frame, TAB), panel(frame, PACK)
         del frame
-        if not self.reader.matches(crop(tab, ANCHORS[0], TAB), 0):
+        if suspect or not self.reader.matches(crop(tab, ANCHORS[0], TAB), 0):
+            if suspect and self.reader.matches(crop(pack, ANCHORS[4], PACK), 4):
+                grid = currency_layout.inspect(tab, TAB)
+                if grid.candidate:
+                    self.reader._layout_evidence(tab, grid, self.evidence, "stash-heading", at)
             self.status = "Check panels"
             return None
         reading = self.reader.read(tab, pack, evidence=self.evidence, at=at)

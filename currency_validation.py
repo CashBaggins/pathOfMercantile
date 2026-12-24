@@ -16,6 +16,7 @@ from archive_wire import atomic, digest, now, read, save
 ROOT = Path(__file__).resolve().parent
 INPUTS = (
     "currency_tab.py",
+    "currency_layout.py",
     "dedicated_tabs.py",
     "dedicated_layout.json",
     "stash_coverage.py",

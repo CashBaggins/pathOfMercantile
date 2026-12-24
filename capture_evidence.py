@@ -16,6 +16,8 @@ LIMITS = {"currency": (1024, 16 * 1024), "gold": (512, 32 * 1024)}
 CURRENCY_SOURCES = ("bag", "tab", "essence", "ritual", "runes")
 SIZES = {**dict.fromkeys(CURRENCY_SOURCES, (68, 68)), "wallet": (150, 60), "map": (136, 40)}
 VERSION = "native-1"
+# Separate from the currency ring of individually replayable 68px cells.
+LAYOUT_LIMIT = (8, 1536 * 1024)
 
 
 class Evidence:
@@ -35,6 +37,7 @@ class Evidence:
         self.tick = self.next_sample = time.monotonic()
         self.enabled = os.getenv("POM_CAPTURE_EVIDENCE", "1") != "0"
         self.reader_revision = None
+        self.layouts = {}
         if self.enabled and writer == "currency":
             # Read once at startup, never in the polling loop. Diagnostics
             # must not disable the reader on a partially updated checkout.
@@ -139,12 +142,7 @@ class Evidence:
             )
             if self.writer == "currency":
                 meta.update(reader=self.reader_revision, skipped=self.skipped, failed=self.failed)
-            if self.thread is None:
-                self.thread = Thread(
-                    target=self._write, daemon=True, name="ocr-evidence"
-                )
-                self.thread.start()
-            self.queue.put_nowait((size, data, meta))
+            self._enqueue(size, data, meta)
             self.tokens -= 1
             self.previous[key] = state
             if reason and signature:
@@ -153,6 +151,36 @@ class Evidence:
                 self.rejected_pixels.pop(key, None)
             if trigger == "control" or self.next_sample <= now:
                 self.next_sample = now + random.uniform(45, 90)
+        except Exception as exc:
+            self._error(exc)
+
+    def _enqueue(self, size, data, meta):
+        if self.thread is None:
+            self.thread = Thread(target=self._write, daemon=True, name="ocr-evidence")
+            self.thread.start()
+        self.queue.put_nowait((size, data, meta))
+
+    def record_layout(self, tab, origin, anchors, grid, reason, errors, *, at):
+        """Two time-separated controls per failure mode per launch, on the existing writer."""
+        if not self.enabled or self.writer != "currency":
+            return
+        try:
+            from currency_layout import private_pixels
+
+            now = time.monotonic()
+            count, last = self.layouts.get(reason, (0, -1))
+            if count >= 2 or now - last < .65 or self.queue.qsize() >= 6:
+                return
+            if tab.shape != (940, 847, 3) or tab.dtype.name != "uint8":
+                raise ValueError("Unexpected currency tab crop")
+            data = private_pixels(tab, origin, anchors)
+            meta = dict(
+                version=VERSION, reader=self.reader_revision, session=self.session,
+                source="currency-layout", utc=at, origin=origin[:2], reason=reason,
+                edges=grid.edges, native_edges=grid.native_edges, anchor_mae=errors,
+            )
+            self._enqueue(None, data, meta)
+            self.layouts[reason] = count + 1, now
         except Exception as exc:
             self._error(exc)
 
@@ -165,34 +193,40 @@ class Evidence:
             )
 
     def _write(self):
-        index = None
+        indices = {}
         while self.enabled or not self.queue.empty():
             packet = self.queue.get()
             if packet is None:
                 return
             try:
-                if index is None:
-                    self.folder.mkdir(parents=True, exist_ok=True)
+                size, data, meta = packet
+                folder, slots, limit = self.folder, self.slots, self.max_bytes
+                if size is None:
+                    size = (847, 940)
+                    folder = self.folder.with_name("currency-layout")
+                    slots, limit = LAYOUT_LIMIT
+                if folder not in indices:
+                    folder.mkdir(parents=True, exist_ok=True)
                     latest = max(
-                        self.folder.glob("[0-9][0-9][0-9][0-9].png"),
+                        folder.glob("[0-9][0-9][0-9][0-9].png"),
                         key=lambda p: p.stat().st_mtime_ns,
                         default=None,
                     )
-                    index = (int(latest.stem) + 1) % self.slots if latest else 0
-                size, data, meta = packet
+                    indices[folder] = (int(latest.stem) + 1) % slots if latest else 0
+                index = indices[folder]
                 info = PngImagePlugin.PngInfo()
                 info.add_itxt("observation", json.dumps(meta, separators=(",", ":")))
                 buf = io.BytesIO()
                 Image.frombytes("RGB", size, data).save(
                     buf, "PNG", pnginfo=info, compress_level=1
                 )
-                if buf.tell() > self.max_bytes:
+                if buf.tell() > limit:
                     raise ValueError("Oversize OCR evidence")
-                tmp = self.folder / "pending.tmp"
+                tmp = folder / "pending.tmp"
                 tmp.write_bytes(buf.getbuffer())
-                tmp.replace(self.folder / f"{index:04d}.png")
+                tmp.replace(folder / f"{index:04d}.png")
                 self.written += 1
-                index = (index + 1) % self.slots
+                indices[folder] = (index + 1) % slots
             except Exception as exc:
                 self._error(exc)
 
@@ -201,7 +235,7 @@ if __name__ == "__main__":
     from ascan_settings import PROFILE
 
     root = PROFILE / "live" / "capture-evidence"
-    for name in LIMITS:
+    for name in (*LIMITS, "currency-layout"):
         files = sorted(
             (root / name).glob("*.png"),
             key=lambda p: p.stat().st_mtime_ns,
