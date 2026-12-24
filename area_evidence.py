@@ -1,6 +1,6 @@
 """Read-only location estimates. Never change a ledger movement's amount or observed time."""
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime
 import json
 import math
@@ -106,7 +106,12 @@ def point_index(states):
                 continue
             for name, n in _positive_cells(cells).items():
                 key = (source["a"], name)
-                if key not in points or n is None or (points[key][0] is not None and n > points[key][0]):
+                # A merged span can contain several grabs. Do not silently
+                # choose the largest of two incompatible stack counts.
+                prior = points.get(key)
+                if prior is not None and prior[0] != n:
+                    points[key] = (None, t)
+                elif prior is None or t < prior[1]:
                     points[key] = (n, t)
     return points
 
@@ -265,20 +270,35 @@ def exchange_interval(spans, item, target):
     return seen
 
 
-def _lost_before_stash(window, observed, item, target):
-    """Missing evidence is fine. A complete inventory that lost the item is not."""
+def _conflict_after(window, observed, item, target, points):
+    """An early match must survive contradictory evidence later in the interval."""
+    stash = cleared = False
     for s in window:
         if s["a"] <= observed:
             continue
-        if s.get("panel") == "stash":
-            break
-        if s.get("bag"):
-            bag = json.loads(s["bag"])
-            if bag["stash"]:
-                break
-            if bag["counts"].get(item, 0) < target:
+        bag = json.loads(s["bag"]) if s.get("bag") else None
+        qty, _ = points.get((s["a"], item), (0, None))
+        if qty is None:
+            return True
+        full = bag["counts"].get(item, 0) if bag else None
+        seen = max(qty, s.get("bag_items", {}).get(item, 0), full or 0)
+        if seen > target or (cleared and seen):
+            return True
+        stash |= s.get("panel") == "stash" or bool(bag and bag["stash"])
+        if full is not None and full < target:
+            if not stash:
                 return True
+            cleared = True
     return False
+
+
+def _panel_sighting(s, name):
+    """A cell delivered during an interaction can veto a clean start, never prove a gain."""
+    return s.get("panel") and any(
+        name in _positive_cells(frame["items"])
+        for frame in s.get("bag_cells", ())
+        if isinstance(frame, dict) and isinstance(frame.get("items"), list)
+    )
 
 
 def _field_deposit(window, name, delta, opening, closing, points):
@@ -295,59 +315,256 @@ def _field_deposit(window, name, delta, opening, closing, points):
         return
     last = window[-1]
     key = last["code"], last.get("seed")
+    final = json.loads(last["bag"]) if last.get("bag") else None
     if (not all(key) or last["kind"] in HUBS | UNRESOLVED or not last.get("scene")
-            or last["scene"] == "Atlas" or not last.get("bag")
-            or not json.loads(last["bag"])["stash"]):
+            or last["scene"] == "Atlas" or not final or not final["stash"]
+            or final["counts"].get(name)
+            or last["wallet"] != "visible" or last.get("bag_items", {}).get(name)):
         return
     sightings = set()
     deposited = False
-    previous = None
+    baseline = False
+    end = window[0]["a"]
     for s in window:
+        if s["a"] != end:
+            return
+        end = s["b"]
         bag = json.loads(s["bag"]) if s.get("bag") else None
         qty, at = points.get((s["a"], name), (0, None))
         partial = s.get("bag_items", {}).get(name, 0)
-        if previous is None:
+        if s.get("login") or s["focus"] == "unobserved" or s.get("unreliable"):
+            return
+        if not baseline:
             # A prior sighting could be the same units moved between tabs.
-            if qty is None or qty or partial or (bag and bag["counts"].get(name)):
+            if qty is None or qty or partial or (bag and bag["counts"].get(name)) or _panel_sighting(s, name):
                 return
             if (not bag or bag["stash"] or s["focus"] != "foreground"
                     or s["wallet"] != "visible" or s.get("panel") or s.get("unreliable")
                     or (s["code"], s.get("seed")) != key):
                 continue
-            previous = s["b"]
+            baseline = True
             continue
-        if (s["a"] > previous or (s["code"], s.get("seed")) != key or s.get("entry")
-                or s.get("unreliable") or s["kind"] != last["kind"]
+        if ((s["code"], s.get("seed")) != key or s.get("entry")
+                or s["scene"] == "Atlas" or s["kind"] != last["kind"]
                 or s.get("panel") not in (None, "stash")):
             return
-        previous = s["b"]
-        if (s["focus"] == "background" and qty == 0
+        if (s["focus"] == "background" and not sightings and qty == 0
                 and not (bag or s.get("panel") or deposited or partial)):
             continue
         if s["focus"] != "foreground" or qty not in (0, delta) or partial not in (0, delta):
             return
         if s.get("panel") == "stash" or (bag and bag["stash"]):
-            if len(sightings) < 2:
+            if (len(sightings) < 2 or (bag and bag["counts"].get(name, 0) not in (0, delta))
+                    or (deposited and (qty or partial or (bag and bag["counts"].get(name))))):
                 return
             deposited = True
         elif deposited or (bag and bag["counts"].get(name, 0) != (delta if sightings or qty else 0)):
             return
-        elif qty == delta and s["wallet"] == "visible" and at is not None:
+        elif (qty == delta and s["wallet"] == "visible" and at is not None
+              and opening[0] < at < closing[0]):
             sightings.add(at)
     if deposited:
         return key[0], last["scene"], "field sightings before deposit", min(sightings)
 
 
+def _map_trip(window, name, total, points):
+    """Bracket a single visit using complete negatives, never missing cells.
+
+    Return the first time each quantity was actually supported. A later
+    deposit may settle this and several unrelated visits at the same time.
+    """
+    home = {"town", "hideout"}
+    samples = []
+    previous = window[0]["a"]
+    started = positive = False
+    for s in window:
+        if (s["a"] != previous or s.get("login") or s.get("unreliable")
+                or s["focus"] not in ("foreground", "background")):
+            return
+        previous = s["b"]
+        bag = json.loads(s["bag"]) if s.get("bag") else None
+        qty, at = points.get((s["a"], name), (0, None))
+        if qty is None:
+            return
+        full = bag["counts"].get(name, 0) if bag else None
+        n = max(qty, s.get("bag_items", {}).get(name, 0), full or 0)
+        if (n > total or (full is not None and n != full)
+                or (not positive and _panel_sighting(s, name))):
+            return
+        stash = s.get("panel") == "stash" or (bag and bag["stash"])
+        # The last complete, standalone empty reading before the first
+        # sighting can narrow a multi-map interval. Never reset past a sighting.
+        if (not positive and full == 0 and not stash and not s.get("panel")
+                and s["kind"] in home and s["focus"] == "foreground"
+                and s["wallet"] == "visible" and s.get("seed")):
+            samples.clear()
+            started = True
+        positive |= bool(n)
+        if not started:
+            if n:
+                return
+            continue
+        samples.append((s, full, qty, at, n, stash))
+    if not samples:
+        return
+
+    visit = returned = scene = None
+    interrupted = stashing = cleared = full_return = reentered = False
+    field, arrival, levels = set(), set(), {}
+    peak = 0
+    for s, full, qty, at, n, stash in samples:
+        panel = s.get("panel")
+        key = s["code"], s.get("seed")
+        hub = s["kind"] in home
+        if cleared:
+            if n or _panel_sighting(s, name) or panel in {"exchange", "merchant", "purchase", "market", "buyback"}:
+                return
+            continue
+        if not all(key):
+            return
+        if visit is None and hub:
+            if n or panel or stash or (s is not samples[0][0] and s.get("entry")):
+                return
+            interrupted |= s["focus"] == "background"
+            continue
+        if not hub:
+            if (s["kind"] != "map" or s["focus"] != "foreground" or panel or stash
+                    or (visit and key != visit)):
+                return
+            if returned:
+                # A portal back to the same instance after stashing is
+                # compatible only with no further sightings of this item.
+                if not stashing or n or not field:
+                    return
+                returned = None
+                reentered = True
+            elif visit and s.get("entry"):
+                return
+            visit = key
+            if s["scene"] and s["scene"] != "Atlas":
+                scene = s["scene"]
+            if stashing:
+                if n:
+                    return
+                continue
+            if (full is not None or n) and n < peak:
+                return
+            peak = max(peak, n)
+            if n:
+                levels.setdefault(n, at if qty == n else s["a"])
+            if qty == total:
+                field.add(at)
+            continue
+
+        if returned and (returned != key or s.get("entry")):
+            return
+        returned = key
+        if panel not in (None, "vendor", "stash"):
+            return
+        if s["focus"] != "foreground":
+            if not field or panel or n or full is not None:
+                return
+            interrupted = True
+            continue
+        if stash:
+            if not (field or arrival):
+                return
+            stashing = True
+        if stashing:
+            # Opening a stash is not itself a transfer. The unchanged
+            # stack may remain in the bag across several open/close cycles.
+            if n and (reentered or n != total):
+                return
+            if full == 0:
+                cleared = True
+            continue
+        if (full is not None or n) and n < peak:
+            return
+        if panel:
+            # A vendor cannot establish a stack's origin.
+            if not field or n > peak:
+                return
+        elif n == total:
+            if qty == total:
+                arrival.add(at)
+            if full is not None:
+                full_return = True
+            levels.setdefault(n, at if qty == total else s["a"])
+        peak = max(peak, n)
+    if not (cleared and visit and returned and scene):
+        return
+    # Repeated full-bag ticks may all describe one read. Require distinct
+    # grab times, and corroborate across both sides of a hub focus break.
+    if field and (arrival or full_return) and (len(field) >= 2 or not interrupted):
+        return visit[0], scene, "map stack before deposit", levels
+    if not field and not interrupted and len(arrival) >= 2 and full_return:
+        return visit[0], scene, "return bag before deposit", levels
+
+
+def _map_deposits(states, rows, anchors, points, checks):
+    # A full inventory may already have timed part of a gain. Reconcile the
+    # entire item at one check before annotating any of its component rows.
+    groups = defaultdict(list)
+    for r in rows:
+        if r["confirmed"] is not None:
+            groups[r["confirmed"], r["item"]].append(r)
+    for (end, name), group in groups.items():
+        if any(r["area"] or r.get("non_field") or r["delta"] <= 0
+               or r["seen"] == "Edit" or r["t"] > end for r in group):
+            continue
+        check = checks.get(end)
+        start = opening_for(anchors, end, name)
+        if (not check or not start or not check[1] or check[2] is None or start[2] is None
+                or check[2].get(name) or start[2].get(name)
+                or not covered({name}, check[3] if len(check) > 3 else None)
+                or any(r["t"] <= start[0] for r in group)):
+            continue
+        # Unchanged paired checks store a split but no new wallet. Recover
+        # units from the session ledger, never from an earlier session.
+        wallet = next((a[1] for a in reversed(anchors)
+                       if states[0]["a"] <= a[0] <= start[0] and a[1] is not None), None)
+        total = sum(r["delta"] for r in group)
+        if not wallet or name not in wallet or check[1].get(name, 0) - wallet[name] != total:
+            continue
+        window = [s for s in states if s["b"] > start[0] and s["a"] <= end]
+        if (not window or window[0]["a"] > start[0] or window[-1]["b"] < end
+                or window[-1]["kind"] not in ("town", "hideout")):
+            continue
+        match = _map_trip(window, name, total, points)
+        if not match or len({r["t"] for r in group}) != len(group):
+            continue
+        code, scene, basis, levels = match
+        qty, times = 0, []
+        for r in sorted(group, key=lambda r: r["t"]):
+            qty += r["delta"]
+            if (r["seen"] not in ("Wallet check", scene) or qty not in levels
+                    or not start[0] < levels[qty] <= r["t"]):
+                break
+            times.append((r, levels[qty]))
+        else:
+            for r, at in times:
+                r.update(area=code, scene=scene, basis=basis, observed_at=at, inferred=True)
+
+
 def classify(states, moves, anchors, *, recovery=None):
     """Return independent area projections plus the evidence behind the totals."""
     rows = [dict(m) for m in moves]
+    if not states:
+        return rows
     counts = Counter((m["confirmed"], m["item"]) for m in rows)
     points = point_index(states)
-    closing = {a[0]: a for a in anchors}
+    # Conflicting checks at one instant block that comparison. Do not
+    # silently pick the last one or suppress unrelated wallet intervals.
+    closing = {}
+    for anchor in anchors:
+        t = anchor[0]
+        closing[t] = (t, {}, None, None) if t in closing else anchor
+    anchors = list(closing.values())
     for m in rows:
-        if m["area"] or m["delta"] <= 0 or m["seen"] == "Edit":
+        if m["area"] or m.get("non_field") or m["delta"] <= 0 or m["seen"] == "Edit":
             continue
-        if m["confirmed"] is None or counts[m["confirmed"], m["item"]] != 1:
+        if (m["confirmed"] is None or not m["t"] <= m["confirmed"] <= states[-1]["b"]
+                or counts[m["confirmed"], m["item"]] != 1):
             continue
         # A different stash page doesn't confirm this item's balance.
         name = m["item"]
@@ -364,6 +581,9 @@ def classify(states, moves, anchors, *, recovery=None):
         check = closing.get(m["confirmed"])
         if check and (check[2] is None or not covered({name}, check[3] if len(check) > 3 else None)):
             continue
+        if (check and receipt and opening[1] is not None and check[1] is not None
+                and check[1].get(name, 0) - opening[1].get(name, 0) != m["delta"]):
+            continue
         if receipt and exchange_interval(window, name, before.get(name, 0) + m["delta"]):
             m["non_field"] = "exchange interval"
             continue
@@ -372,6 +592,10 @@ def classify(states, moves, anchors, *, recovery=None):
             if deposit:
                 m["area"], m["scene"], m["basis"], m["observed_at"] = deposit
                 m["inferred"] = True
+                continue
+            if window[-1]["kind"] not in HUBS:
+                # Do not fall back to a weaker first-sighting rule after a
+                # contradictory or incomplete in-instance deposit.
                 continue
         if any(s.get("panel") in {"exchange", "market", "merchant", "purchase", "buyback"} for s in window):
             continue
@@ -386,12 +610,13 @@ def classify(states, moves, anchors, *, recovery=None):
         if (
             match
             and match[3] is not None
-            and _lost_before_stash(window, match[3], name, before.get(name, 0) + m["delta"])
+            and _conflict_after(window, match[3], name, before.get(name, 0) + m["delta"], points)
         ):
             continue
         if match:
             m["area"], m["scene"], m["basis"], m["observed_at"] = match
             m["inferred"] = True
+    _map_deposits(states, rows, anchors, points, closing)
     return rows
 
 

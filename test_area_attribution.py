@@ -264,6 +264,147 @@ class FieldDeposit(unittest.TestCase):
             self.assertIsNone(project(self.run_states(), anchors=[opening, closing])["area"])
 
 
+    def test_single_map_cannot_fall_through_when_deposit_is_rejected(self):
+        for index, change in (
+            (6, dict(bag_cells=[])), (7, dict(focus="background")),
+            (7, dict(bag_items={ITEM: 2})), (7, dict(panel="merchant")),
+            (7, dict(login=True)), (7, dict(bag=bag())), (8, dict(bag_items={ITEM: 1})),
+            (8, dict(bag=None)),
+            (8, dict(bag=json.dumps(dict(stash=True, counts={ITEM: 1})))),
+        ):
+            with self.subTest(index=index, change=change):
+                states = self.run_states()
+                # No unrelated exchange, visit or pause to block the old first-hit rule.
+                states[0], states[1], states[3] = home(0), span(1), span(3)
+                states[index].update(change)
+                self.assertIsNone(project(states)["area"])
+
+    def test_duplicate_replay_or_differing_count_cannot_corroborate(self):
+        states = self.run_states()
+        first = states[5]["bag_cells"][0]
+        states[6]["bag_cells"] = [first]
+        self.assertIsNone(project(states)["area"])
+        states = self.run_states()
+        states[5]["bag_cells"].append(dict(first, items=[dict(first["items"][0], quantity=2)]))
+        self.assertIsNone(project(states)["area"])
+
+
+def frame(at, n):
+    return dict(utc=datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                cursor_filtered=False,
+                items=[dict(item=ITEM, row=2, column=6, quantity=n, icon_score=.99)])
+
+
+class MapSettlement(unittest.TestCase):
+    @staticmethod
+    def trip():
+        # Earlier unrelated trading and a second trip share this wallet interval.
+        return [
+            home(0, panel="exchange"), home(1, bag=bag()),
+            span(2, entry=True), span(3, bag_cells=[frame(2.5, 1)]),
+            span(4, bag_cells=[frame(3.5, 1)]), home(5, entry=True),
+            home(6, bag_cells=[frame(5.5, 1)]), home(7, panel="stash"),
+            home(8, bag=bag()), span(9, code="B", entry=True),
+            home(10, entry=True), home(11, panel="stash"),
+        ]
+
+    @staticmethod
+    def apply(states, moves=None, start=OPEN, end=None, extra=()):
+        return ae.classify(states, moves or [move(t=11.5, confirmed=11.5)],
+                           [start, *extra, end or (11.5, {ITEM: 3}, {}, None)])
+
+    def test_shared_confirmation_is_item_specific_and_does_not_create_income(self):
+        gains = [move(t=11.5, confirmed=11.5), move(t=11.5, confirmed=11.5, item="Other")]
+        states = self.trip()
+        a, b = self.apply(states, gains, extra=[(.9, None, {}, None)])
+        self.assertEqual((a["area"], a["basis"], a["observed_at"]), ("A", "map stack before deposit", 2.5))
+        self.assertTrue(a["inferred"])
+        self.assertIsNone(gains[0]["area"])
+        self.assertEqual({k: a[k] for k in gains[0] if k not in ("area", "scene")},
+                         {k: v for k, v in gains[0].items() if k not in ("area", "scene")})
+        self.assertEqual(b, gains[1])
+
+    def test_require_distinct_return_grabs_full_read_and_clean_visit(self):
+        states = self.trip()
+        states[3], states[4] = span(3), span(4)
+        states[5]["bag"] = states[6]["bag"] = bag(1)
+        self.assertIsNone(self.apply(states)[0]["area"])
+        states[7]["bag_cells"] = [frame(6.5, 1)]
+        # Delivery while a stash is open is not independent evidence.
+        self.assertIsNone(self.apply(states)[0]["area"])
+        states[7]["panel"] = None
+        states[8].update(panel="stash", bag=json.dumps(dict(stash=True, counts={})))
+        self.assertEqual(self.apply(states)[0]["basis"], "return bag before deposit")
+        for index, change in [(3, dict(focus="background")), (4, dict(code="C")),
+                              (5, dict(panel="vendor")), (6, dict(panel="exchange"))]:
+            with self.subTest(index=index):
+                altered = list(states)
+                altered[index] = dict(states[index], **change)
+                self.assertIsNone(self.apply(altered)[0]["area"])
+
+    def test_partial_inventory_and_delayed_remainder_preserve_both_times(self):
+        states = self.trip()
+        states[4]["bag_cells"] = [frame(3.5, 2)]
+        states[6]["bag_cells"] = [frame(5.5, 2)]
+        gains = [move(t=3, confirmed=11.5, seen="A"), move(t=11.5, confirmed=11.5)]
+        def assign(rows):
+            return self.apply(states, rows, end=(11.5, {ITEM: 4}, {}, None))
+        result = assign(gains)
+        self.assertEqual([(m["t"], m["confirmed"], m["observed_at"]) for m in result],
+                         [(3, 11.5, 2.5), (11.5, 11.5, 3.5)])
+        self.assertEqual(ae.summary(result)["inferred_gross"], .62)
+        for change in [dict(t=11.5), dict(t=1), dict(delta=-1), dict(seen="Edit"),
+                       dict(seen="B"), dict(area="A"), dict(non_field="exchange interval")]:
+            modified = [dict(gains[0], **change), gains[1]]
+            self.assertEqual(assign(modified), modified)
+        states[3]["bag_cells"] = []
+        self.assertEqual(assign(gains), gains)
+
+    def test_unchanged_stack_during_stash_access_and_same_instance_portal(self):
+        states = self.trip()
+        states[7]["bag"] = json.dumps(dict(stash=True, counts={ITEM: 1}))
+        states[8]["bag"] = bag(1)
+        states[9] = span(9, entry=True)
+        states[10]["bag"] = bag()
+        self.assertEqual(self.apply(states)[0]["area"], "A")
+        states[9]["bag"] = bag(1)
+        self.assertIsNone(self.apply(states)[0]["area"])
+        states[9] = span(9, entry=True, seed=100)
+        self.assertIsNone(self.apply(states)[0]["area"])
+
+    def test_first_hit_does_not_win_after_clear_and_reappearance(self):
+        states = self.trip()
+        states[0]["panel"] = None
+        self.assertEqual(self.apply(states)[0]["area"], "A")
+        states[10].update(bag_cells=[frame(9.5, 1)], entry=False, kind="map",
+                          code="B", scene="B")
+        self.assertIsNone(self.apply(states)[0]["area"])
+
+    def test_conflicts_are_not_resolved_by_picking_last_map(self):
+        for index, change in (
+            (0, dict(bag=bag(1))), (0, dict(bag_cells=[frame(.75, 1)])),
+            (1, dict(bag=None)), (1, dict(panel="vendor")),
+            (2, dict(focus="unobserved")), (3, dict(unreliable=True)),
+            (3, dict(panel="exchange")), (3, dict(focus="background")), (3, dict(seed=111)),
+            (3, dict(a=3.1)), (4, dict(panel="purchase")), (5, dict(bag=bag())),
+            (5, dict(panel="market")), (6, dict(panel="merchant")), (7, dict(panel="buyback")),
+            (8, dict(bag=None)), (9, dict(bag=bag(1))), (10, dict(login=True)),
+            (10, dict(panel="exchange")), (11, dict(bag=bag(1))),
+        ):
+            with self.subTest(index=index, change=change):
+                states = self.trip()
+                states[index].update(change)
+                self.assertIsNone(self.apply(states)[0]["area"])
+        for kw in (dict(start=(-.5, {ITEM: 2}, {}, None)), dict(extra=[OPEN]),
+                   dict(start=(.5, {ITEM: 2}, {ITEM: 1}, None)),
+                   dict(end=(11.5, {ITEM: 3}, {ITEM: 1}, None)),
+                   dict(end=(11.5, {ITEM: 2}, {}, None)),
+                   dict(end=(11.5, {ITEM: 3}, {}, dict(panel="currency", held=[ITEM]))),
+                   dict(extra=[(.8, None, {}, dict(panel="currency", deferred=[ITEM]))])):
+            with self.subTest(options=kw):
+                self.assertIsNone(self.apply(self.trip(), **kw)[0]["area"])
+
+
 class NativeRecovery(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
