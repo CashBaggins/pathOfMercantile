@@ -145,7 +145,7 @@ class DeskIntegration(unittest.TestCase):
         d.prepare()
         active = copy.deepcopy(d.request)
         record = copy.deepcopy(d.record)
-        for name in ("ideas", "journal", "posting", "exits", "sizes"):
+        for name in ("journal", "posting", "exits", "sizes"):
             d.action(("page", name))
             self.assertIsNone(d.start())
         d.action(("model", 0))
@@ -167,7 +167,7 @@ class DeskIntegration(unittest.TestCase):
 
     def test_pages_and_cancel_only_interrupted_view(self):
         d = self.d
-        for name in ("main", "depth", "ideas", "journal", "sizes", "model"):
+        for name in ("main", "depth", "journal", "sizes", "model"):
             d.view = name
             im, hits = scan_desk.render(d, T)
             self.assertEqual(im.size, (800, 366))

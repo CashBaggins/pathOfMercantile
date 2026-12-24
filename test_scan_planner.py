@@ -187,6 +187,10 @@ class ManualScanTests(unittest.TestCase):
         self.desk.poll(self.root, self.root, protocol.read(self.alert, {}), None, None, False)
 
     def capture(self):
+        # This fixture calls Queue.poll without the laptop's two-second heartbeat thread.
+        # Each simulated capture starts with its own live pulse, even on a slow test host.
+        pulse = self.root / "ocr_status.json"
+        protocol.write(pulse, dict(protocol.read(pulse), at=time.time()))
         request = self.desk.start()
         self.assertIsNone(self.desk.start())
         scan = request["previous"] + 1
@@ -587,13 +591,43 @@ class ManualScanTests(unittest.TestCase):
                     self.assertEqual(editor.pins,{(C,A)})
                     editor.first=V
                     editor.asset("exclude")
-                    editor.rotate()
-                    self.assertEqual(editor.chosen,{(C,A)})
+                    rotation = next(k for k in editor.docs if k.startswith("Rotate  /"))
+                    editor.menu.set(rotation)
+                    editor.open_doc(None)
+                    self.assertFalse(any(V in pair for pair in editor.chosen))
                     editor.asset("reset")
-                    editor.rotate()
+                    editor.menu.set(rotation)
+                    editor.open_doc(None)
                     self.assertIn((C,A),editor.pins)
                     self.assertIn((D,V),editor.chosen)
                     launch.assert_not_called()
+            # Exercise the optional provider without running research or touching a saved preset.
+            from types import SimpleNamespace
+
+            base = market_search.document("Pinned",[(C,E)],[(C,E)])
+            editor.load(base)
+            steps = [dict(item=n,extra_seconds=20,estimated_seconds=s) for n,s in [(A,64),(V,84)]]
+            def prefix(report,count,crosses=()):
+                return market_search.document("Theme",[(C,E),*[(E,x["item"]) for x in report["steps"][:count]],
+                                                        *crosses],[(C,E)])
+            report = dict(steps=steps, draft=prefix(dict(steps=steps),2), optional_crosses=[dict(pair=[A,V])])
+            editor.theme_provider = SimpleNamespace(prefix=prefix)
+            editor.answers.put(("Expansion",("Test",base,report),None))
+            while not editor.answers.empty():
+                editor.check()
+            preview=editor.review
+            self.assertEqual(preview.options,[[A,V]])
+            preview.crosses.selection_set(0)
+            preview.price()
+            self.assertIn("1 extra",preview.time.cget("text"))
+            preview.materials.selection_clear(0,"end")
+            preview.materials.selection_set(0)
+            preview.resize()
+            self.assertEqual(preview.options,[])
+            preview.confirm.invoke()
+            self.assertEqual(editor.chosen,{(C,E),(E,A)})
+            self.assertEqual(editor.pins,{(C,E)})
+            launch.assert_not_called()
             editor.load(market_search.document("Custom",[(C,A)]))
             editor.first,editor.second = E,A
             editor.change("add")

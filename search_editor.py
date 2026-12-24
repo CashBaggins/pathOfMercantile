@@ -4,6 +4,7 @@ from threading import Thread
 import tkinter as tk
 from tkinter import ttk
 
+import theme_review
 import market_search as library
 import scan_planner as planner
 import scan_protocol as protocol
@@ -18,6 +19,7 @@ class Editor(tk.Frame):
         self.docs, self.saved, self.items = {}, {}, []
         self.answers = Queue()
         self.busy = set()
+        desk.refresh_coverage()
         self.catalog = desk.selectors | desk.fees | set(desk.wallet)
         try:
             for entries in protocol.read(planner.ROOT / "currency_extras.json").values():
@@ -88,9 +90,11 @@ class Editor(tk.Frame):
         self.menu.bind("<<ComboboxSelected>>", self.open_doc)
         button(343, 9, 65, "New", lambda: self.load(library.document("Untitled", [])))
         button(415, 9, 66, "Clone", self.clone)
-        self.suggestion=None
-        self.recommend=button(488, 9, 96, "Ideas", self.ideas)
-        button(593, 9, 192, "Next experiment", self.rotate)
+        button(488, 9, 161, "Refresh suggestions", self.ideas)
+        self.themes = ttk.Combobox(self, state="disabled", font=("Segoe UI", -14))
+        self.themes.set("Add theme")
+        self.themes.place(x=656, y=9, width=129, height=28)
+        self.themes.bind("<<ComboboxSelected>>", self.expand)
         self.name = entry(14, 45, 322)
         button(343, 45, 138, "Save / rename", self.save)
         self.time = label(488, 48, 301, color=TEAL)
@@ -126,10 +130,9 @@ class Editor(tk.Frame):
         self.reload_saved()
         self.previous = library.history(profile)
         self.append("History", self.previous)
-        self.rotations = library.rotations(desk.supported, self.previous)
-        self.append("Rotate", self.rotations)
-        self.load(desk.proposal or desk.draft or library.document("Discovery", desk.crosses))
-        desk.proposal = None
+        self.append("Rotate", library.rotations(desk.supported, self.previous))
+        self.load(desk.draft or library.document("Discovery", desk.crosses))
+        self.background("Themes", self.provider)
         self.background("History", lambda: library.history(profile, shared))
         self.after(140, self.check)
         self.query.focus_set()
@@ -141,13 +144,56 @@ class Editor(tk.Frame):
         except (OSError, ValueError) as exc:
             self.info.config(text=str(exc))
 
+    @staticmethod
+    def provider():
+        import market_themes
+        return market_themes
+
+    def expand(self, _):
+        theme = self.themes.get()
+        self.themes.set("Loading…")
+        self.themes.config(state="disabled")
+        profile = self.profile
+        try:
+            base = self.document()
+        except ValueError as exc:
+            self.theme_done(str(exc))
+            return
+        self.info.config(text="Checking theme coverage and timing…")
+        provider = self.theme_provider
+        self.background("Expansion", lambda: (theme, base, provider.suggest([theme], profile=profile, base=base)))
+
+    def check_theme(self, base, report):
+        if self.document() != base:
+            raise ValueError("Draft changed. Add the theme again to keep these edits.")
+        theme_review.check_origin(self.profile, report)
+
+    def accept_theme(self, base, report, doc):
+        self.review.destroy()
+        self.theme_done(None)
+        self.info.config(text="Original search retained")
+        if doc is not None:
+            try:
+                self.check_theme(base, report)
+                self.desk.refresh_coverage()
+                self.catalog.update(self.desk.selectors | self.desk.fees)
+                self.load(doc)
+            except (OSError, ValueError) as exc:
+                self.info.config(text=str(exc))
+
+    def theme_done(self, error):
+        self.themes.config(state="readonly")
+        self.themes.set("Add theme")
+        if error:
+            self.info.config(text=error)
+
     def append(self, group, docs):
         prefix = group + "  /  "
         self.docs = {k: v for k, v in self.docs.items() if not k.startswith(prefix)}
         for d in docs:
             self.docs[prefix + d["title"]] = d
         self.menu.config(values=sorted(self.docs,key=lambda k: not k.startswith("Ideas  /")))
-        self.menu.set("Open preset, history or idea")
+        self.menu.set("Search list · Suggestions, presets and history")
 
     def background(self, group, fn):
         if group in self.busy:
@@ -169,41 +215,47 @@ class Editor(tk.Frame):
             pass
         else:
             self.busy.discard(group)
+            if group in ("Themes", "Expansion"):
+                if group == "Themes":
+                    if error or not getattr(docs, "THEMES", ()):
+                        self.themes.set("Themes offline")
+                    else:
+                        self.theme_provider = docs
+                        self.themes.config(values=list(docs.THEMES), state="readonly")
+                else:
+                    if not error:
+                        theme, base, report = docs
+                        try:
+                            self.check_theme(base, report)
+                            self.review = theme_review.Review(
+                                self, self.theme_provider, theme, base, report,
+                                lambda doc: self.accept_theme(base, report, doc),
+                            )
+                        except (OSError, TypeError, KeyError, ValueError) as exc:
+                            error = str(exc)
+                    if error:
+                        self.theme_done(error)
+                self.after(180, self.check)
+                return
             notice = ""
             if group == "Ideas" and not error:
                 docs, notice, prefs, rotations = docs
                 if prefs != self.preferences():
-                    self.info.config(text="Filters changed · Refresh Ideas")
+                    self.info.config(text="Filters changed · Refresh suggestions")
                     self.after(180, self.check)
                     return
                 if rotations:
-                    self.rotations = rotations
                     self.append("Rotate", rotations)
             if not error:
                 self.append(group, docs)
             if group == "Ideas":
-                msg = (
-                    "Ideas unavailable · Manual editing works"
-                    if error
-                    else ("Open the list to choose an idea" if docs else "No new ideas available")
-                )
-                if notice:
-                    msg += " · " + notice
-                if docs:
-                    self.suggestion=docs[0],prefs
-                    self.recommend.config(text="Review idea", bg=TEAL, fg=BG)
-                    msg = "Suggested · " + docs[0]["title"] + " · Other ideas in list"
-                self.info.config(text=msg)
+                msg = ("Research offline · Rotations and manual editing available" if error else
+                       "Choose a suggestion from the search list above" if docs else "No new suggestions")
+                self.info.config(text=msg + (" · " + notice if notice else ""))
         self.after(180, self.check)
 
     def ideas(self):
-        if self.suggestion:
-            doc, filters = self.suggestion
-            self.suggestion = None
-            self.recommend.config(text="Ideas", bg=RULE, fg=TEXT)
-            if filters == self.preferences():
-                self.offer(doc)
-                return
+        self.append("Ideas", [])
         profile = self.profile
         prefs = self.preferences()
         supported, previous = self.desk.supported, self.previous
@@ -252,17 +304,6 @@ class Editor(tk.Frame):
             self.load(adjusted)
         except ValueError as exc:
             self.info.config(text=str(exc))
-
-    def rotate(self):
-        for _ in range(len(self.rotations)):
-            doc = self.rotations.pop(0)
-            self.rotations.append(doc)
-            adjusted = library.adapt(doc, self.preferences())
-            pairs = planner.normalize(adjusted["pairs"])
-            if pairs != self.chosen and len(pairs & planner.normalize(doc["pairs"])) == len(doc["pairs"]):
-                self.load(adjusted)
-                return
-        self.info.config(text="No further full rotations fit these exclusions · Use Ideas or edit manually")
 
     def asset(self, op):
         if op == "reset":
@@ -460,6 +501,10 @@ class Editor(tk.Frame):
     def use(self):
         if self.apply["state"] == "normal":
             try:
+                self.desk.refresh_coverage()
+                self.redraw()
+                if self.apply["state"] != "normal":
+                    return
                 self.close(self.document())
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
                 self.info.config(text=str(exc))

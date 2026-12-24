@@ -3,7 +3,6 @@ from collections import namedtuple
 from datetime import datetime
 
 import desk_journal
-import market_search
 import portfolio
 import scan_planner as planner
 from wallet_panel import TEXT, MUTED, HEADER, GOLD, TEAL, AMBER, BLUE, BOLD
@@ -54,67 +53,6 @@ class Paint(namedtuple("Paint", "text button rule draw hits")):
             self.button(692, 320, 82, "More", ("offset", at + limit) if at + limit < total else None)
 
 
-def journal_label(d):
-    if not d.journal:
-        return "Order journal"
-    v = d.journal[d.journal_index()]
-    return {
-        "listed": "Listed",
-        "partial": "Part filled",
-        "awaiting_collection": "Collect",
-        "recovery": "Recovery",
-        "cancelled": "Cancelled",
-        "review": "Review",
-        "reconciled": "Journal",
-    }.get(v["status"], "Journal") + f"  ·  {v['scan']}"
-
-
-def idea(p, d):
-    p.button(665, 84, 109, "Back", ("page", "main"))
-    if not d.rotations:
-        p.text(26, 102, "No complete rotation · Build a search in Markets", 17, AMBER)
-        return
-    i = d.suggested
-    doc = d.rotations[i]
-    adjusted = market_search.adapt(doc, market_search.preferences(d.draft or {}))
-    pairs, marks, pins = planner.draft_pairs(adjusted) if adjusted["pairs"] else (set(), set(), set())
-    groups = planner.ordered_groups(pairs | marks, pins)
-    p.line(
-        100,
-        [
-            (26, 365, ("Suggested   /   " if i == 0 else "Experiment   /   ") + doc["title"], TEAL, 19),
-            (-642, 222, f"{len(pairs|marks)} books    ·    ~{planner.estimate(groups)}s", TEXT, 16),
-        ],
-    )
-    p.text(26, 133, doc["reason"], 16, TEXT, limit=745)
-    p.rule(156)
-    for j, (key, left, right) in enumerate(
-        (
-            ("Core", "Div / Ex    ·    Div / Chaos    ·    Chaos / Ex", "3 books"),
-            ("Control", "Vaal against Div, Ex and Chaos", "3 books"),
-            ("Test", doc["title"].split(" + ", 1)[-1] + " against Div and Ex", "2 books"),
-        )
-    ):
-        y = 179 + j * 37
-        p.line(y, [(26, 104, key, GOLD, 16), (143, 505, left, TEXT, 16), (-771, 106, right, MUTED)])
-    p.rule(274)
-    edited = adjusted["pairs"] != doc["pairs"]
-    p.text(
-        26,
-        296,
-        "Base basket above · Count includes your pins and exclusions. Review the final list in Markets."
-        if edited
-        else "Markets › Ideas checks recent scans, trading history and hourly signals. Editing works offline.",
-        15,
-        MUTED,
-    )
-    p.button(26, 319, 109, "Previous", ("suggested", (i - 1) % len(d.rotations)))
-    p.button(143, 319, 109, "Next", ("suggested", (i + 1) % len(d.rotations)))
-    p.text(277, 335, f"{i+1} / {len(d.rotations)}", 15, MUTED)
-    p.button(390, 319, 190, "Check market signals", "signal_idea")
-    p.button(591, 319, 183, "Review and edit", "edit_idea" if pairs else None, bool(pairs))
-
-
 def nav(p, d, age, expired):
     for x, w, key, label in (
         (26, 116, "main", "Orders"),
@@ -135,6 +73,11 @@ def nav(p, d, age, expired):
 
 
 def forecast(p, d, now, age, expired):
+    if d.view == "main":
+        import desk_orders
+        import time
+
+        return desk_orders.draw(p, d, now, age, expired, time.monotonic() < d.notice_until)
     nav(p, d, age, expired)
     if d.view == "depth":
         return depth(p, d, now)
@@ -142,95 +85,6 @@ def forecast(p, d, now, age, expired):
         return sizes(p, d)
     if d.view == "model":
         return model(p, d)
-    r = d.record
-    w = r["best_loop"]
-    change = d.evidence.get("change", {})
-    reports = d.evidence.get("reports")
-    risk = reports[0] if reports else {}
-    short = any(v["margin"] < 0 for v in risk.get("depth", []))
-    label = change.get("label", "Focused quote · Original comparison unavailable")
-    if change and change.get("failed") is not None and w["profit_benchmark"] < change["profit"] - 1e-9:
-        label += f"    ·    Down from {change['profit']:.4f} Div"
-    if expired or not age:
-        label = "Older or undated quotes · Recheck before posting"
-    elif short:
-        label = "Insufficient stock at the posted limit · Recheck"
-    elif not risk or risk["failed"] is None:
-        label = "Depth needs verification"
-    elif d.model:
-        label = "Comparison staged · Ctrl+Shift+F8 rechecks the route"
-    prev = change.get("failed")
-    note = f"{prev} / {change['count']} prior legs short" if prev else "Check terms in game"
-    p.line(
-        134,
-        [
-            (26, 525, label, AMBER if short or expired or not risk or prev else TEAL, 17),
-            (-773, 207, note, MUTED),
-        ],
-    )
-    net = (
-        amounts(w.get("surplus", {}))
-        if not w.get("funding_orders")
-        else f"Prep {w['funding_gold']:,} gold included"
-    )
-    p.line(
-        161,
-        [
-            (26, 256, net, TEXT, 18),
-            (-415, 145, f"{w['profit_benchmark']:.4f} Div", BLUE, 17),
-            (-595, 166, f"{w['gold_cost']:,} gold", GOLD, 17),
-            (-772, 164, f"{w['efficiency']:.2f} Div/M", TEAL, 17),
-        ],
-    )
-    orders = w["orders"]
-    if d.offset >= len(orders):
-        d.offset = 0
-    priority = risk.get("inspect_first", [None])[0]
-    p.line(
-        188,
-        [
-            (26, 68, "STEP"),
-            (100, 184, "GIVE"),
-            (301, 183, "REQUEST"),
-            (-610, 102, "OUT / IN"),
-            (-772, 138, "FEE"),
-        ],
-    )
-    for i, o in enumerate(orders[d.offset : d.offset + 4], d.offset):
-        y = 212 + 28 * (i - d.offset)
-        chosen = d.leg == i
-        p.row(y, i, ("leg", i), chosen, 28)
-        lead = "Prep" if i < w.get("funding_orders", 0) else str(i + 1)
-        p.line(
-            y,
-            [
-                (28, 65, lead + ("   !" if i == priority else ""), AMBER if i == priority else MUTED),
-                (100, 180, f"{o['offered']:,} {planner.label(o['give'])}", TEXT),
-                (301, 188, f"{o['requested']:,} {planner.label(o['take'])}", TEXT),
-                (-610, 102, f"{o['requested']/o['offered']:.5g}", TEXT),
-                (-772, 137, quantity(o["fee"]), GOLD),
-            ],
-        )
-    bottom = d.tested
-    if not bottom and priority is not None and "at" in risk:
-        o = orders[priority]
-        depthrow = risk["depth"][priority]
-        bottom = (
-            f"Check {planner.label(o['give'])} → {planner.label(o['take'])}    ·    "
-            f"{quantity(depthrow['stock'])} qualify    ·    {quantity(depthrow['margin'])} spare    ·    "
-            + duration(now - risk["at"][priority])
-            + " old"
-        )
-    p.button(26, 323, 147, f"Check step {d.leg+1}", "check_entry")
-    p.text(
-        190,
-        339,
-        bottom or "Select an order to check entry",
-        15,
-        AMBER if short else MUTED,
-        limit=400 if len(orders) > 4 else 580,
-    )
-    p.page(len(orders), d.offset, 4)
 
 
 def depth(p, d, now, discovery=False):
@@ -344,8 +198,8 @@ def sizes(p, d):
             (27, 141, "OBJECTIVE"),
             (-273, 100, "GIVE → ASK"),
             (-360, 80, "QUALIFY"),
-            (-459, 92, "NET"),
-            (-555, 89, "DIV"),
+            (-459, 92, "QUOTED NET"),
+            (-555, 89, "QUOTE · DIV"),
             (-665, 103, "GOLD"),
             (-772, 100, "DIV / M"),
         ],
@@ -354,7 +208,7 @@ def sizes(p, d):
         y = 188 + 31 * i
         o = m["terms"][leg]
         p.row(y, i, ("model", i))
-        label = " / ".join(x.capitalize() for x in m["objectives"])
+        label = " / ".join("Highest quote" if x.lower() == "profit" else x.capitalize() for x in m["objectives"])
         net = amounts(m["delta"]) if len(m["delta"]) <= 1 else "Mixed"
         p.line(
             y,
@@ -377,7 +231,7 @@ def sizes(p, d):
     p.text(
         26,
         320,
-        f"Trade {w['profit_benchmark']:.4f} Div    ·    {funding}    ·    Inputs {amounts(portfolio.external(w['orders']))}",
+        f"Quote {w['profit_benchmark']:.4f} Div    ·    {funding}    ·    Inputs {amounts(portfolio.external(w['orders']))}",
         16,
         TEXT,
         limit=744,
@@ -385,7 +239,7 @@ def sizes(p, d):
     p.text(
         26,
         345,
-        "Net shows the wallet change. Div measures trade profit. Recheck any different terms.",
+        "Modeled at scanned prices. Fills and final earnings are unknown. Recheck changed terms.",
         15,
         MUTED,
     )
@@ -405,7 +259,7 @@ def model(p, d):
         166,
         [
             (26, 480, "Inputs   ·   " + amounts(portfolio.external(terms)), TEXT),
-            (-772, 253, "Net   " + amounts(m["delta"]), BLUE),
+            (-772, 253, "Quoted net   " + amounts(m["delta"]), BLUE),
         ],
     )
     for i, o in enumerate(terms[d.offset : d.offset + 4], d.offset):

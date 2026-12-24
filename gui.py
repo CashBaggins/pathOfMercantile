@@ -25,6 +25,7 @@ import wealth
 import trade_log
 import alert_panel
 import scan_desk
+import desk_observer
 import scan_planner
 import wallet_panel
 from currency_status import CurrencyFeed
@@ -200,7 +201,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.history_button = action("Trade history", lambda: self.open_trades(self.saved_trade))
             self.history_button.pack(side=tk.LEFT)
         if self.desk:
-            self.markets_button = action("Markets", lambda: self.desk_action("markets"))
+            self.markets_button = action("Edit search", lambda: self.desk_action("markets"))
             self.markets_button.pack(side=tk.LEFT, padx=(8, 0))
             self.mode_button = action("Discovery", lambda: self.desk_action(
                 0 if self.desk.model or self.desk.offer_refresh() else "discover"))
@@ -214,7 +215,26 @@ class ArbitrageOverlay(tk.Toplevel):
         self.update_actions()
 
         # --- Start Polling ---
+        if self.desk:
+            self.desk.editor_feed = desk_observer.EditorPoll(PROFILE)
+            self.bind("<Destroy>", self.stop_editor_poll, add="+")
+            self.after(100, self.poll_editor)
         self.update_loop()
+
+    def stop_editor_poll(self, event):
+        if event.widget is self:
+            self.desk.editor_feed.stop.set()
+
+    def poll_editor(self):
+        """Retire comparisons on their capture clock even between regular GUI polls."""
+        try:
+            key = desk_observer.editor_key(self.desk)
+            self.desk.editor_feed.select(key)
+            check = desk_observer.compare(self.desk, time.time()) if key else None
+            if self.desk.rendered_check != check:
+                self.update_display()
+        finally:
+            self.after(100, self.poll_editor)
 
     def desk_target(self, event):
         for (l, t, r, b), target in self.desk_hits:
@@ -230,18 +250,12 @@ class ArbitrageOverlay(tk.Toplevel):
         signals = target == "signal_idea"
         if signals:
             target = "markets"
-        if target == "edit_idea":
-            import market_search
-
-            idea = self.desk.rotations[self.desk.suggested]
-            self.desk.proposal = market_search.adapt(idea, market_search.preferences(self.desk.draft or {}))
-            target = "markets"
-        if target == "check_entry" and not self.editor:
+        if isinstance(target, tuple) and target[0] == "check_entry" and not self.editor:
             from entry_check import Entry
 
             self.desk.edit = set()
             self.editor = Entry(
-                self.canvas, self.desk.record, self.desk.leg, lambda: self.desk_action("cancel")
+                self.canvas, self.desk.record, target[1], lambda: self.desk_action("cancel")
             )
             self.editor.place(x=0, y=0, relwidth=1, relheight=1)
             self.update_actions()
@@ -331,7 +345,8 @@ class ArbitrageOverlay(tk.Toplevel):
         import scan_protocol as protocol
         code = self.scan_process.poll()
         if code is None:
-            self.scan_status.config(text="Scan active. Keep PoE 2 focused.")
+            self.scan_status.config(text="Paused · Resume or cancel" if self.desk and self.desk.pause
+                                    else "Scan active. Keep PoE 2 focused.")
             self.after(250, self.poll_capture)
             return
         self.scan_process = None
@@ -366,7 +381,9 @@ class ArbitrageOverlay(tk.Toplevel):
             if self.scan_process is None and not self.quit_until:
                 self.scan_status.config(text="Finish selection" if editing else
                                         "Waiting for result" if self.desk.progress else
-                                        "Scan unavailable" if self.desk.block else "Ctrl+Shift+F8 to scan")
+                                        "Scan unavailable" if self.desk.block else
+                                        "Ctrl+Shift+F8 to recheck" if desk_observer.showing_orders(self.desk)
+                                        else "Manual scan")
             if editing or self.desk.progress or self.desk.review_only:
                 if not editing and not self.desk.progress:
                     self.scan_status.config(text="Review only   ·   Return to scan")
@@ -447,6 +464,9 @@ class ArbitrageOverlay(tk.Toplevel):
             self.update_display()
 
     def update_display(self):
+        if self.desk and self.desk.editor_feed:
+            self.desk.rendered_check = None
+            self.desk.editor_feed.select(desk_observer.editor_key(self.desk))
         if self.editor:
             self.desk_hits = []
             return
@@ -481,7 +501,7 @@ class ArbitrageOverlay(tk.Toplevel):
             steps = self.current_alert_data.get('steps', [])
             efficiency = self.current_alert_data.get('efficiency', 0)
 
-            summary = f"Estimated{scan_id_text} +{profit_div:,.4f} DIV ({efficiency:,.2f} Div/1M gold)\n"
+            summary = f"Quote{scan_id_text} {profit_div:,.4f} DIV ({efficiency:,.2f} Div/1M gold)\n"
             surplus = self.current_alert_data.get("surplus")
             if surplus:
                 units = ", ".join(f"+{n:,} {currency}" for currency, n in surplus.items())
@@ -502,14 +522,14 @@ class ArbitrageOverlay(tk.Toplevel):
         elif self.dismissed_timestamp:
             display_text = f"Skipped{scan_id_text}." if SETTINGS.profile else f"Dismissed{scan_id_text}."
         elif self.alert_record.get("over_budget"):
-            display_text = (f"No profitable route within {self.alert_record['gold_cap']:,} gold"
+            display_text = (f"No positive quote within {self.alert_record['gold_cap']:,} gold"
                             f"{scan_id_text}.")
         elif self.last_alert_timestamp:
             dt_utc = datetime.fromisoformat(self.last_alert_timestamp)
             central_tz = pytz.timezone("America/Chicago")
             dt_central = dt_utc.astimezone(central_tz)
             formatted__dt = dt_central.strftime("%m/%d %H:%M")
-            display_text = f"[{formatted__dt}] No Profit Found{scan_id_text}."
+            display_text = f"[{formatted__dt}] No positive quote{scan_id_text}."
 
         else: # Default before any file is read
             display_text = f"Monitoring...{scan_id_text}"

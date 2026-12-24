@@ -68,7 +68,7 @@ def render(alert, row=None, *, now=None):
         text(36, 26, "!", 15, color, BOLD)
     else:
         draw.line((38, 21, 38, 27, 42, 29), fill=color, width=2)
-    title = TITLES.get(status, "Execution review · Verified" if alert.get("plan") else "Trade opportunity")
+    title = TITLES.get(status, "Focused quote" if alert.get("plan") else "Trade quote")
     if row:
         clock = datetime.fromisoformat(row["UpdatedUTC"]).astimezone().strftime("%H:%M:%S")
         label = f"Scan {row['ScanID']}    ·    Saved {clock}"
@@ -105,7 +105,7 @@ def render(alert, row=None, *, now=None):
 
     loop = alert["best_loop"]
     projected = amounts(loop["surplus"]) if loop.get("surplus") else f"{loop['profit_benchmark']:+.4f} Div"
-    text(28, 75, "Net    " + projected, 19, TEXT, BOLD, limit=325)
+    text(28, 75, "Quoted net    " + projected, 19, TEXT, BOLD, limit=325)
     text(772, 75, f"{loop['gold_cost']:,.0f} gold    ·    {loop['profit_benchmark']:+.4f} Div"
          f"    ·    {loop['efficiency']:.2f} Div/M gold", 16, GOLD, BOLD, right=True, limit=399)
     orders = loop["orders"]
