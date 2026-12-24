@@ -405,6 +405,155 @@ class MapSettlement(unittest.TestCase):
                 self.assertIsNone(self.apply(self.trip(), **kw)[0]["area"])
 
 
+class Acquisition(unittest.TestCase):
+    """A late confirmation localizes existing units, never an inferred deposit."""
+
+    @staticmethod
+    def trip():
+        # A previous interval had other activity. Zero at home, idle time,
+        # then two partial field grabs. The first return arrives on a vendor
+        # tick. The first standalone zero is AFTER the settled wallet.
+        return [
+            home(0, panel="exchange"), home(1, bag=bag()), home(2, focus="background"),
+            span(3, entry=True), span(4, bag_cells=[frame(3.5, 1)]),
+            span(5, bag_cells=[frame(4.5, 1)]), home(6, entry=True),
+            home(7, panel="vendor", bag_cells=[frame(6.5, 1)]),
+            home(8, panel="stash"), home(9, panel="stash", bag=bag()),
+        ]
+
+    def test_origin_unchanged_by_clear_before_after_or_no_clear(self):
+        states = self.trip()
+        for tail in (states, states[:-1], states[:8] + [home(8, panel="stash", bag=bag())]):
+            for held in (0, 1):
+                if held and tail[-1]["a"] == 8 and tail[-1].get("bag"):
+                    continue
+                end = (8.5, {ITEM: 3}, {ITEM: 1} if held else {}, None)
+                before = move(t=8.5, confirmed=8.5)
+                result = project(tail, anchors=(OPEN, end), movement=before)
+                self.assertEqual((result["area"], result["observed_at"]), ("A", 3.5))
+                self.assertTrue(result["inferred"])
+                self.assertEqual({k: result[k] for k in before if k not in ("area", "scene")},
+                                 {k: v for k, v in before.items() if k not in ("area", "scene")})
+
+    def test_exact_split_can_be_the_only_opening_and_deposit_can_be_partial(self):
+        states = self.trip()
+        states[:3] = [home(0, panel="stash"), home(1), home(2)]
+        states[4]["bag_cells"] = [frame(3.5, 2)]
+        states[5]["bag_cells"] = [frame(4.5, 2)]
+        states[7]["bag_cells"] = [frame(6.5, 2)]
+        # Late vendor delivery is not an extra vote. No full bag on any tick.
+        end = (8.5, {ITEM: 4}, {ITEM: 1}, None)
+        result = project(states[:-1], anchors=(OPEN, end), movement=move(t=8.5, confirmed=8.5, delta=2))
+        self.assertEqual(result["area"], "A")
+        self.assertTrue(result["inferred"])
+        states[8]["bag"] = bag(1)
+        self.assertIsNone(project(states, anchors=(OPEN, (8.5, {ITEM: 4}, {ITEM: 2}, None)),
+                                  movement=move(t=8.5, confirmed=8.5, delta=2))["area"])
+
+    def test_local_origin_rejects_replay_carry_spend_and_competing_sources(self):
+        for index, change in (
+            (1, dict(bag=bag(1))), (1, dict(bag=None)),
+            (3, dict(seed=None)), (3, dict(kind="unknown")), (3, dict(focus="background")),
+            (4, dict(panel="purchase")), (4, dict(panel="craft")), (4, dict(unreliable=True)),
+            (4, dict(bag_cells=[frame(3.5, 2)])), (5, dict(entry=True)),
+            (5, dict(seed=44)), (5, dict(bag_cells=[frame(3.5, 1)])),
+            (5, dict(bag_cells=[])), (5, dict(bag_cells=[], bag=bag())),
+            (6, dict(focus="background")), (6, dict(login=True)), (6, dict(bag=bag())),
+            (7, dict(panel="merchant")), (7, dict(panel="exchange")), (7, dict(panel="buyback")),
+            (7, dict(bag=bag(2))), (8, dict(panel="purchase")),
+        ):
+            with self.subTest(index=index, change=change):
+                states = self.trip()
+                states[index].update(change)
+                self.assertIsNone(project(states)["area"])
+        for anchors in ((OPEN,), (CLOSE,), (OPEN, OPEN, CLOSE),
+                        (OPEN, (8.5, {ITEM: 2}, {}, None)),
+                        (OPEN, (8.5, {ITEM: 3}, {ITEM: 2}, None)),
+                        ((.5, {ITEM: 2}, {ITEM: 1}, None), CLOSE),
+                        (OPEN, (8.5, {ITEM: 3}, {}, dict(panel="currency", held=[ITEM])))):
+            self.assertIsNone(project(self.trip(), anchors=anchors)["area"])
+
+    def test_early_shortcut_checks_unchanged_opening_against_ledger(self):
+        states = self.trip()
+        states[:3] = [home(0), home(1), home(2)]
+        unchanged = (1.5, None, {}, None)
+        self.assertEqual(project(states, anchors=(OPEN, unchanged, CLOSE))["area"], "A")
+        for start in ((.5, {ITEM: 3}, {}, None), (.5, {ITEM: 1}, {}, None)):
+            self.assertIsNone(project(states, anchors=(start, unchanged, CLOSE))["area"])
+        self.assertIsNone(project(states, anchors=(unchanged, CLOSE))["area"])
+
+    def test_early_shortcut_cannot_cross_uncleared_second_map(self):
+        states = self.trip()
+        states[:3] = [home(0), home(1), home(2)]
+        states[7] = span(7, code="B", entry=True)
+        self.assertIsNone(project(states)["area"])
+        states[7] = span(7, entry=True, seed=123)
+        self.assertIsNone(project(states)["area"])
+
+    def test_native_gain_before_first_wallet_requires_independent_corroboration(self):
+        states = self.trip()
+        states[4]["bag"] = bag(1)
+        states[6]["bag"] = bag(1)
+        states[8]["bag"] = bag()
+        movement = move(t=4, confirmed=8.5, seen="A")
+        def run(items):
+            return project(items, anchors=(CLOSE,), movement=movement)
+        result = run(states)
+        self.assertEqual((result["area"], result["observed_at"], result["confirmed"]), ("A", 4, 8.5))
+        for index, change in ((1, dict(bag=None)), (4, dict(bag=None)), (5, dict(bag_cells=[])),
+                              (5, dict(seed=77)), (6, dict(bag=None)), (8, dict(bag=None))):
+            altered = list(states)
+            altered[index] = dict(states[index], **change)
+            self.assertIsNone(run(altered)["area"])
+        self.assertIsNone(project(states, anchors=(CLOSE,))["area"])
+
+
+class GuardedPoints(unittest.TestCase):
+    @staticmethod
+    def event(at, seq, **change):
+        row = dict(id=f"publisher/{seq}", receipt=at + .25, repeated=seq - 1,
+                   utc=datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                   guard="Bag unclear", panel="bag", held=False, cursor=False,
+                   area="A", seed=99, panel_at_receipt=None, visibility_at_receipt="visible",
+                   mask="+" + "?" * 59, items=[[0, ITEM, 1, .99]])
+        return dict(row, **change)
+
+    def pair(self, *events):
+        states = Acquisition.trip()
+        states[4].pop("bag_cells")
+        states[5].pop("bag_cells")
+        iv.add_context(states[4], json.dumps(dict(seed=99, inventory_v1=list(events))))
+        return states
+
+    def test_two_bracketed_frames_in_one_tick_ignore_unrelated_unknown_slots(self):
+        first = self.event(3.25, 1)
+        second = self.event(3.65, 2)
+        states = self.pair(first, second)
+        self.assertEqual((project(states)["area"], project(states)["observed_at"]), ("A", 3.25))
+        self.assertEqual(project(states)["basis"], "repeated guarded map sightings and wallet")
+        self.assertFalse(list(iv.replay(states, OPEN[1], [CLOSE], live=True)))
+        self.assertEqual(ae.classify(states, [], [OPEN, CLOSE]), [])
+        self.assertIsNone(project(states, anchors=[OPEN])["area"])
+
+    def test_duplicate_or_ambiguous_capture_is_not_a_second_witness(self):
+        first = self.event(3.25, 1)
+        second = self.event(3.65, 2)
+        for altered in (first, dict(first, id="publisher/3"), dict(second, id=first["id"]),
+                        dict(second, area=None, seed=None), dict(second, seed=88),
+                        dict(second, panel_at_receipt="vendor"), dict(second, held=True),
+                        dict(second, receipt=6), dict(second, mask="." * 60),
+                        dict(second, items=[[0, ITEM, None, .99]], mask="q" + "?" * 59),
+                        dict(second, items=[[0, ITEM, 2, .99]]), dict(second, items=None),
+                        dict(second, panel="other_stash"), dict(second, cursor=True)):
+            with self.subTest(altered=altered):
+                self.assertIsNone(project(self.pair(first, altered))["area"])
+        for gap in ("Watching", "overrun", "source restarted"):
+            self.assertIsNone(project(self.pair(first, dict(gap=gap), second))["area"])
+        states = self.pair(first)
+        states[4]["bag_cells"] = [frame(3.25, 1)]
+        self.assertIsNone(project(states)["area"])
+
+
 class ProjectionAccounting(unittest.TestCase):
     """Replay the actual accounting and display helpers without starting any live process."""
 

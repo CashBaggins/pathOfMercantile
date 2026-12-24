@@ -1,6 +1,6 @@
 # Passive area attribution · evidence handoff
 
-The approved location estimator reads existing session states, settled movements and wallet anchors. Its inputs stay compatible with [gold reporting](GOLD.md). There is no recording, new startup step, service, migration or producer dependency. This document describes the next evidence to collect. None of the proposed extensions is required or consumed by the approved estimator.
+The location estimator reads existing session states, settled movements and wallet anchors. Its inputs stay compatible with [gold reporting](GOLD.md). No recording, new startup step, service, migration or producer upgrade is required. The board and historical review both use `area_evidence.project`. The result is a projection. Reprocessing a session never writes back to the wallet.
 
 ## Boundaries
 
@@ -8,9 +8,25 @@ The approved location estimator reads existing session states, settled movements
 - Historical Analytics owns instance grouping, candidate allocations, duplicate suppression and reconciliation. Keep location, first observation, economic time and settlement time separate. An inventory observation can locate existing units. It does not book income.
 - The wallet and trade ledgers remain authoritative. Use the existing [per-currency protocol](PARTIAL_WALLET.md) and [control outcomes](PARTIAL_CONSUMER.md) for paired checks. A conditional amount or unchanged balance is insufficient to prove acquisition. Never promote a partial view to a whole check.
 
-## Minimum observations for the next reader
+## What earns a location
 
-Keep the current `bag_cells` feed compatible. Extend a versioned private evidence stream for the additional fields. Link existing records by ID instead of copying whole panels or creating a second wallet. A bag-only observation must remain distinguishable from a `paired-cells/v1` poll.
+- Preserve direct assignments and their existing time and value. All additional locations are inferred. The wallet and inventory ledger supply the unit count and confirmation. `observed_at` is a sighting, not a drop time.
+- Start with an item-covered, empty bag split and reconcile the combined wallet change in units, including unchanged intervening checks. A clean standalone home zero can narrow an interval only before the first positive. A covered opening split can also serve alone on an uninterrupted departure. No unrelated slot has to become readable in the field.
+- Two distinct exact field grabs in one focused, identified map and a reconciled check on the return can locate a gain. The closing bag may still hold some or all of it. A vendor view can contradict a previously established stack but cannot establish one. Repeated sightings never increase the booked quantity.
+- When crossing another visit, retain the stronger clearance and continuity rules. A smaller complete post-stash remainder bounds subsequent quantities. A smaller partial stack may simply be one of several stacks. A disappearance before any stash access, a later conflicting increase, or a competing economic action blocks the inference. Never split a shared wallet amount by proximity.
+- Before the first session check, only an already timed, settled inventory delta can qualify. Require a clean full home zero, an exact full field read at the economic timestamp, independent field sightings, a full return and clearance. Never carry the previous session's balance into this exception.
+- Auditing an unresolved row should start with its signed siblings at the same check, opening and closing coverage, and possible economic actions. Then inspect the departure, field and return sequence by instance. Multiple failed conditions can describe the same money. Report a single decisive blocker per movement when totaling reasons.
+
+## Optional capture stream and remaining needs
+
+`inventory_value.add_context` passes `gold_states.trace.inventory_v1` to the location reader only. The producer contract is documented in `INVENTORY_EVIDENCE.md` when installed. The legacy `bag_cells` feed remains supported. Both feeds can describe the same poll. Never combine their vote counts.
+
+- Use the original UTC and unique producer ID within a session. Require two separate frame times within the same uninterrupted evidence run for the new stream. Preserve the bracketed area code and seed, delivery time, panel and foreground continuity. Unbracketed samples remain in raw history. A gap ends a run. Skipped sequence numbers alone do not imply loss.
+- Only a guarded single `+` for a name can supply an exact point. An unknown quantity for that name or a second stack cannot prove the match. Other unreadable slots do not veto it. The 60-slot mask alone cannot certify a wallet or pickup. Keep publishing unchanged paired splits with item-level scope, including when only the bag side changes.
+- Highest priority for portal ambiguity is a final certified item balance **after** stash interaction or synchronized stash and bag deltas up to departure. A zero while the stash is still open leaves room for withdrawal. Preserve the first same-seed return, the first bag **before** vendor interaction, then the earliest stable post-action sample. If only a vendor frame exists, retain its original capture time and separately bracket the vendor opening.
+- For consecutive maps, emit stable capture IDs on paired checks and panel transitions so a quantity can be reconciled through partial deposits, crafting and collection. Preserve negative evidence and any unobserved interval. For split receipts we need supported per-visit units and a way to show those allocations without duplicating one financial row. Matched sale, purchase, exchange and consumption records should veto competing interpretations.
+
+Link existing records by ID instead of copying whole panels or creating a second wallet. A bag-only observation must remain distinguishable from a `paired-cells/v1` poll.
 
 | Evidence | Required meaning |
 |---|---|
