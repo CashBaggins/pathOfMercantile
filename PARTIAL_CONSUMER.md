@@ -1,0 +1,62 @@
+# Partial wallet shadow consumer
+
+**Offline only.** The production reader, wallet, session, UI, history and funding paths have no dependency on this code. The [cell and ownership contract](PARTIAL_WALLET.md) is unchanged. No screen access, OCR pass, video, network service or label input is needed. The files and examples below are for development and review. No gameplay commands are required.
+
+## Producer boundary
+
+The consumer expects immutable UTF-8 bytes for one existing `partial-wallet-plan/v1` followed by separate `paired-cells/v1` objects. Use one scanner-specific sequence and a distinct ID on reload. The initial plan supplies the complete owner perimeter, revision, immutable seed and prior coverage. Send all outcomes for each guarded pair including missing cells and positive gear exclusions. An ignored object is insufficient. Unsupported scope, missing evidence, unobserved tabs, unresolved identities, declines and global guards retain the conservative behavior of the pilot.
+
+The companion `whole-wallet-control/v1` belongs to the **consumer**. It is an optional, separate argument. The paired schema does not encode what BalanceSync decided. A failed attempt cannot be inferred from a missing wallet write. A successful unchanged read can have no write and a dedicated read may already defer items.
+
+Illustrative wiring for a future approved integration, with all exceptions isolated from gameplay and the wallet:
+
+```python
+from partial_consumer import Consumer
+from partial_evaluation import whole_check
+
+sink = Consumer(private_local_directory, plan_bytes, mode="automatic")
+# After the existing guarded poll and official publication, using the same reading
+control = whole_check(capture_id, reading, sync, previous_stamp)
+sink.offer(paired_bytes, control)
+# A changed authoritative seed, ownership assertion or edit requires a fresh revision
+sink.offer(next_paired_bytes, next_control, revised_plan=next_plan_bytes)
+# At normal shutdown, outside the UI callback
+drained = sink.close(timeout=2)
+```
+
+- Coordinate the post-publication tap with the owner of the capture code. Do not reuse the quantity study's buffers, cohort assignment, labels or work queue. Never feed a return value back into production. A failed enqueue is evidence loss. Avoid waiting or retrying on the UI thread.
+- Use one submitting thread and close from it. Take previous_stamp before the existing observation. Only the third matching view gets an attempt outcome. Later ticks are sampling. Accurate omissions, loss of focus and interruptions must break the evidence sequence. No attempt is fabricated for a closed panel. Do not enqueue idle frames. A lost control, source discontinuity, changed character/session/layout or worker reload censors pending timing comparisons.
+- Full compares only the visible audited Currency split matching checked amounts and excludes known unresolved ownership. Deferred, manual, unknown and sampling are separate. Additional whole-check safeguards veto the proposed observation. Manual review or a revision mismatch freezes the old projection. Resend the certified replacement on a new poll if a plan handoff was dropped. Reusing a revision with another seed is an error. Carry protected and missing baselines conservatively. Creating a new revision starts new statistics. Earlier retained revisions can still be replayed.
+- Use a dedicated directory on fixed local storage. Separate enrollment modes and leagues. An automatic stream must contain only machine observations. Reconstructed, simulated or reviewed inputs belong in their own directories. This provenance is a caller responsibility. An ownership plan is a claim by the producer, never inferred by the consumer from the last view.
+
+## Limits and recovery
+
+`Consumer.offer` is a bounded nonblocking handoff. Default capacity is 12 jobs. Inputs and optional revised plans are capped at 192 KiB each. Startup plan limit is 2 MiB. Pressure drops the incoming frame. The next accepted event carries the loss count and clears the streak. Closing records trailing drops where possible. A crash can lose uncommitted jobs. On reopen a reload boundary prevents the pre-crash streak or stopwatch continuing.
+
+One worker owns the local SQLite journal. Each transaction saves compressed, versioned poll facts, control, decision receipt and transport status. Every 32 events and after reopen or revision change a segment starts with its own plan, manifest, ownership holds, prior confirmations, streaks and evaluation state. Retention evicts whole segments in the same transaction as the new event. The limit is 16 MiB of compressed payloads and 8,192 database pages (32 MiB with default 4 KiB pages), plus a transient rollback journal. A storage failure stops this observer. Never relax limits to keep a broken stream alive.
+
+Use `sink.health()` for queue pressure, drops, worker state, last commit and recent service and enqueue-to-commit times. A live thread alone does not establish coverage. Check the poll, unknown, failed, full, invalid, rejected, gap and recovery counters. A quiet stream between tab visits is expected. Inspect the producer alongside a worker reporting only gaps or unscored observations. No live GUI connection is provided.
+
+## Offline tests and reports
+
+Run from the isolated checkout. Use private local input paths and keep terminal output private.
+
+```powershell
+python -B -m unittest test_partial_wallet test_partial_consumer
+$env:POM_PAIRED_EXPORT = $PrivateProducerJsonl
+python -B -m unittest test_partial_consumer.Pilot.test_capture_export
+python -B partial_report.py $PrivateProducerJsonl --controls $PrivateControlJsonl
+python -B partial_report.py $ClosedJournalDirectory
+```
+
+The optional producer fixture starts with the plan and contains at least three newline-terminated polls. The check requires a full guarded manifest, explicit missing positions, distinct IDs, matching versions and valid receipt boundaries. The optional parallel controls file contains one `Control` per poll in order. A producer-only run leaves comparisons unscored. Do not infer a change in either shared contract from a rejected export.
+
+The journal report replays each retained segment, checks digests and compares rebuilt receipts. Counts cover the latest revision including its checkpoint history. Independent grading only covers retained failed-check evidence for that revision. Rotated evidence cannot be graded. Read the closed journal locally. Copy only a consistent closed snapshot to private durable storage if authorized.
+
+A recovered attempt is a failed whole check with at least one independently confirmed positive amount in the same poll. Report the number of confirmed item observations separately from distinct names. Breakdowns show stale and carried observations, unresolved classes, clutter and comparable control-only amounts. For each recovered attempt, measure time until the next complete authoritative Currency check with overlapping coverage. Pending attempts beyond 64 are censored. Lead times can overlap and cannot be summed as saved playtime. Agreement and differences, simultaneous or subsequent, are comparisons. Changes alone cannot identify an OCR error or transaction.
+
+For offline adjudication only, `--labels` accepts a private JSON array. Each `wallet-independent-label/v1` entry needs poll_digest (digest of the parsed Poll), exact item name including tier, quantity, reviewer, source reference and independent set to true. Link only genuinely independent evidence with the same scope and time. Assisted exclusions, later balances and workload fixtures cannot certify accuracy. Duplicate labels are rejected. Missing labels yield null accuracy. No labels are consumed during observation.
+
+## Activation gate
+
+Review an actual producer export covering both art layouts where available, clutter, unknown and positive exclusions, visible and hidden ownership, transfers, manual edits and a scanner restart. Test the companion against real successful unchanged and held checks, confirm the same capture IDs and veto policy, and verify queue and storage behavior on the target desktop. The plan handshake, byte serialization, explicit non-currency evidence and treatment of unguarded gaps need joint review. Only after approval attach this observer to the existing lifecycle for a private canary. Keep the old reader authoritative throughout. Require separate decisions for any display, accounting, settlement or funding use.

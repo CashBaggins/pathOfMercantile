@@ -2,6 +2,8 @@
 
 This is a replay experiment. Nothing in the live application imports it. Receipts cannot be booked or spent. Keep all inputs and output private. Run the checks from this checkout with `python -B -m unittest test_partial_wallet`. The CLI reads one UTF-8 JSON object per line on stdin and emits one shadow receipt per poll on stdout.
 
+The [passive consumer and evaluation guide](PARTIAL_CONSUMER.md) covers the unwired worker, local retention, comparison with confirmed outcomes, producer acceptance tests and remaining integration gates.
+
 ```powershell
 Get-Content -Encoding utf8 $PrivateReplay | python -B .\partial_replay.py
 ```
