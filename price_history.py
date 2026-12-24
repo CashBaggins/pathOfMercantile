@@ -57,9 +57,10 @@ def import_log(db, path, start, end):
                            (int(row["scan_id"]), row["currency"], stamp.astimezone(timezone.utc).isoformat(), rate))
 
 
-def confirmed_rows(path, league):
+def confirmed_rows(path, league, profile=None):
     """Only use complete, pixel-checked books for current-league backfills."""
     import pandas as pd
+    import discovery_coverage as coverage
     from arbitrage_opportunity import validated_books, check_captures
 
     raw = pd.read_csv(path)
@@ -69,16 +70,28 @@ def confirmed_rows(path, league):
                 raise ValueError("Invalid scan id")
             # The selected pairs can change between scans. Each historical
             # book needs both sides, independently of today's active preset.
-            pairs = set(zip(frame["currency_have"], frame["currency_want"]))
+            history = coverage.historical_plan(profile, int(scan))
+            if history:
+                saved, report = history
+                pairs = set(map(tuple, saved["request"]["pairs"]))
+                if report:
+                    for outcome in report["markets"]:
+                        lot = frame[frame.lot_id == outcome["lot_id"]]
+                        if (coverage.depth_id(lot) != outcome["depth"]
+                                or not lot.timestamp_utc.eq(outcome["utc"]).all()):
+                            raise ValueError("Historical depth changed")
+            else:
+                pairs = set(zip(frame["currency_have"], frame["currency_want"]))
             rows, _ = validated_books(frame, pairs)
-            check_captures(rows, int(scan), path.parent, league)
-        except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+            check_captures(rows, int(scan), path.parent, league,
+                           session=saved["session"] if history else None)
+        except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
             print(f"Held scan {scan} out of price history: {error}")
             continue
         yield from rows.to_dict("records")
 
 
-def import_scans(db, path, start, end, *, league=None):
+def import_scans(db, path, start, end, *, league=None, profile=None):
     """Rebuild benchmark inputs from saved OCR rows, even if the watcher was offline."""
     from arbitrage_opportunity import BENCHMARK_CURRENCY as base, build_robust_benchmark_rates
 
@@ -88,7 +101,7 @@ def import_scans(db, path, start, end, *, league=None):
         with path.open(encoding="utf-8-sig", newline="") as raw:
             yield from csv.DictReader(raw)
 
-    source = legacy_rows() if league is None else confirmed_rows(path, league)
+    source = legacy_rows() if league is None else confirmed_rows(path, league, profile)
     for row in source:
         if row["currency_have"] != base or row["trade_type"] != "competing_trades":
             continue
@@ -204,7 +217,7 @@ def backfill(folder, shared, api, *, legacy=False):
                 if file.is_file():
                     if file == source and not legacy:
                         verify_league(folder, shared)
-                        import_scans(db, file, start, end, league=league)
+                        import_scans(db, file, start, end, league=league, profile=folder)
                     else:
                         importer(db, file, start, end)
                 else:

@@ -603,7 +603,7 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
         os.rename(screenshot_path + ".part", screenshot_path)
         print(f"  [SUCCESS] Screenshot saved to {screenshot_path}")
         if not min(depth):
-            print("  [INCOMPLETE] Confirmed empty side. Scan retained for history only.")
+            print("  [INCOMPLETE] Confirmed empty side. This market is excluded and its capture preserved.")
 
         human_like_delay(0.6, 1.05)
     finally:

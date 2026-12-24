@@ -1,5 +1,6 @@
 """Desktop discovery evidence. A market is one physical book, in both directions."""
 from datetime import datetime, timezone
+from hashlib import sha256
 import math
 import time
 
@@ -19,6 +20,8 @@ def terminal(shared, state, config, league, request):
     done = protocol.read(shared / "ocr_complete.json")
     if not discovery(request) or done.get("status") != "incomplete":
         protocol.verify_result(shared, state, config, league)
+        if protocol.read(shared / "ocr_complete.json") != done:
+            raise ValueError("OCR result changed during verification.")
         return done
     pairs = protocol.pairs(config)
     if (state.get("phase") != "finished" or state.get("league") != league
@@ -47,9 +50,63 @@ def reason(error):
         return "Capture identity mismatch"
     if "duplicate" in message:
         return "Duplicate depth"
+    if "visible levels" in message:
+        return "Depth count mismatch"
     if "capture" in message:
         return "Image and rows disagree"
     return "Invalid market rows"
+
+
+class Arrivals:
+    """Pre-read completed discovery images only. Never size or publish here.
+
+    The terminal pass still verifies the entire request, metadata, clocks,
+    CSV and both sides. Only the digit read of identical bytes can be reused.
+    """
+    def __init__(self):
+        self.identity = None
+        self.checked = {}
+        self.tried = set()
+
+    @staticmethod
+    def key(state):
+        return (state["session"], state["last_scan_id"], state["service"], state["capture_id"])
+
+    def advance(self, shared, state, reader_factory):
+        identity = self.key(state)
+        if identity != self.identity:
+            self.identity = identity
+            self.checked.clear()
+            self.tried.clear()
+        folder = shared / "completed"
+        prefix = f"scan_{state['last_scan_id']:06d}_"
+        ready = {p.stem for p in folder.glob(prefix + "*.json")} - self.tried
+        if not ready:
+            return
+        reader = reader_factory()
+        for lot in sorted(ready)[:2]:
+            self.tried.add(lot)
+            path = folder / (lot + ".png")
+            before = sha256(path.read_bytes()).digest()
+            levels = reader.read(path)
+            if before == sha256(path.read_bytes()).digest():
+                self.checked[path] = (before, levels)
+
+    def finish(self, state, reader):
+        if not state.get("capture_id") or self.key(state) != self.identity:
+            return reader
+        verified = self.checked
+        self.checked = {}
+        self.identity = None
+
+        class CheckedReader:
+            def read(self, path):
+                prior = verified.get(path)
+                if prior and prior[0] == sha256(path.read_bytes()).digest():
+                    return prior[1]
+                return reader.read(path)
+
+        return CheckedReader()
 
 
 def _lot(rows, item, state, shared, check, reader):
@@ -59,6 +116,7 @@ def _lot(rows, item, state, shared, check, reader):
     if not meta.is_file():
         failed = protocol.read(shared / "failed" / name, {})
         if (failed.get("lot_id") == lot and failed.get("session") == state["session"]
+                and failed.get("scan_id") == state["last_scan_id"] and failed.get("league") == state["league"]
                 and [failed.get("currency_have"), failed.get("currency_want")] == item["pair"]):
             item["utc"] = failed.get("timestamp_utc")
             item["reason"] = "No two-sided depth" if failed.get("status") == "no_depth" else "OCR failed"
@@ -73,10 +131,12 @@ def _lot(rows, item, state, shared, check, reader):
         raise ValueError("Capture metadata does not match the requested pair")
     for col in ("row_num", "ratio", "stock"):
         rows[col] = pd.to_numeric(rows[col], errors="coerce")
-    if (not rows.row_num.isin(range(1, 6)).all() or not rows.stock.gt(0).all()
-            or not rows.stock.mod(1).eq(0).all() or not rows.ratio.gt(0).all()
-            or not rows.ratio.map(math.isfinite).all()):
+    if not rows.row_num.isin(range(1, 6)).all():
         raise ValueError("Malformed depth")
+    if not rows.stock.gt(0).all() or not rows.stock.mod(1).eq(0).all():
+        raise ValueError("Invalid stock")
+    if not rows.ratio.gt(0).all() or not rows.ratio.map(math.isfinite).all():
+        raise ValueError("Invalid ratio")
     sides = {"available_trades", "competing_trades"}
     if set(rows.trade_type) != sides:
         raise ValueError("Missing or unexpected depth side")
@@ -84,11 +144,21 @@ def _lot(rows, item, state, shared, check, reader):
         raise ValueError("Duplicate depth")
     if rows.timestamp_utc.nunique(dropna=False) != 1:
         raise ValueError("Inconsistent timestamp")
-    stamp = datetime.strptime(str(item["utc"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    try:
+        stamp = datetime.strptime(str(item["utc"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise ValueError("Invalid timestamp") from exc
     if not int(state["started"]) <= stamp.timestamp() <= time.time():
         raise ValueError("Capture clock outside this scan")
     check(rows, state["last_scan_id"], shared, state["league"], session=state["session"], reader=reader)
+    # A later balance retry must reproduce the actual depth, not just the counts.
+    item["depth"] = depth_id(rows)
     item["status"] = "verified"
+
+
+def depth_id(rows):
+    levels = sorted((r.trade_type, int(r.row_num), float(r.ratio), int(r.stock)) for r in rows.itertuples())
+    return sha256(repr(levels).encode()).hexdigest()
 
 
 def inspect(frame, state, done, shared, check, reader):
@@ -170,3 +240,35 @@ def empty_result(evidence, request):
 
 def partial(record):
     return (record.get("coverage") or {}).get("status") == "partial"
+
+
+def require_complete(plan, saved):
+    """Historical imports cannot promote a partial capture after an OCR change."""
+    report = protocol.read(plan.with_suffix(".coverage.json"), {})
+    if not report and not saved.get("coverage_required"):
+        return  # Historical plans predate explicit coverage.
+    if report.get("status") == "partial":
+        raise ValueError(f"Partial discovery: {report['verified']}/{report['requested']} verified")
+    pairs = saved["request"]["pairs"]
+    if (report.get("status") != "complete" or report["session"] != saved["session"]
+            or report["scan_id"] != saved["scan_id"] or report["requested"] != len(pairs)
+            or report["usable"] != len(pairs) or report["verified"] != len(pairs)
+            or [m["pair"] for m in report["markets"]] != pairs
+            or usable_pairs(report) != set(map(tuple, pairs))):
+        raise ValueError("No matching, complete market verification")
+    return report
+
+
+def historical_plan(profile, scan):
+    """Use the saved request, even when some requested pairs have no rows."""
+    if profile is None:
+        return
+    paths = list((profile / "live" / "plans").glob(f"desk-*-{scan}.json"))
+    if not paths:
+        return
+    if len(paths) != 1:
+        raise ValueError("Ambiguous historical scan")
+    saved = protocol.read(paths[0])
+    if saved["scan_id"] != scan or paths[0].stem != f"{saved['session']}-{scan}":
+        raise ValueError("Mismatched historical scan")
+    return saved, require_complete(paths[0], saved)

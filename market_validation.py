@@ -210,8 +210,15 @@ def audit(profile, share):
             scan, session, request = saved["scan_id"], saved["session"], saved["request"]
             row.update(scan=scan, session=session, mode=request["mode"], pairs=request["pairs"])
             result = read(path.with_suffix(".result.json"))
+            report = read(path.with_suffix(".coverage.json")) or result.get("coverage") or {}
+            if report:
+                row["coverage"] = {k: report[k] for k in ("status", "requested", "verified", "usable")}
             if scan > latest:
                 row["unobserved"] = "No processed result yet"
+            elif report.get("status") == "partial":
+                row["unobserved"] = "Partial discovery excluded from complete samples"
+                row["gaps"] = [m for m in report["markets"] if m["status"] != "verified"]
+                row["independent_candidates"] = result.get("plan", {}).get("candidates", [])
             elif not result or result.get("problem"):
                 row["unobserved"] = result.get("problem") or "No saved decision"
             else:

@@ -124,9 +124,11 @@ def plan_files(profile, through):
 def evidence(share, plan, frame, league, legacy, fees):
     """Require an accepted desktop observation, exact planned coverage and original pixels."""
     import arbitrage_opportunity as engine
+    import discovery_coverage as coverage
     import pandas as pd
 
     saved = read_json(plan)
+    coverage.require_complete(plan, saved)
     session, scan, request = saved["session"], saved["scan_id"], saved["request"]
     if plan.stem != f"{session}-{scan}" or request["previous"] != scan - 1:
         raise ValueError("Plan identity mismatch")
@@ -138,6 +140,8 @@ def evidence(share, plan, frame, league, legacy, fees):
     selected = survived = None
     if result_file.is_file():
         result = read_json(result_file)
+        if coverage.partial(result):
+            raise ValueError("Partial discovery excluded from complete samples")
         decision = result["plan"]
         if (
             result.get("problem")
@@ -251,7 +255,8 @@ def history(profile, share, through, notices, count=4):
                 if scan == through:
                     notices.append(f"Scan {scan} has no accepted result")
                 continue
-            files = (plan, result, plan.with_suffix(".input.json"), ROOT / "currency_gold_lookup.json")
+            files = (plan, result, plan.with_suffix(".input.json"), plan.with_suffix(".coverage.json"),
+                     ROOT / "currency_gold_lookup.json")
             sample = _verified(
                 plan,
                 share,

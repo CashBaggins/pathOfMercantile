@@ -78,7 +78,7 @@ def _keep_comparisons(candidate, scanned):
     comparisons = {book(x, y) for x in sources for y in outputs if x != y}
     extra = (comparisons & scanned) - dependencies(candidate)
     if extra:
-        candidate["comparisons"] = [list(pair) for pair in sorted(extra)]
+        candidate["comparisons"] = [list(pair) for pair in sorted(extra | normalize(candidate.get("comparisons", [])))]
 
 
 def ordered_groups(pairs, pinned=(), exit_pair=None):
@@ -387,14 +387,18 @@ def bind(profile, shared, session, scan, request):
         if (not matches_run(record, state, session)
                 or request["selected"] not in record["plan"]["candidates"]):
             raise ValueError("Refresh target superseded. Review the current scan.")
+        prior = path(profile, session, previous)
         coverage = record.get("coverage") or {}
-        if coverage.get("status") == "partial":
+        saved = protocol.read(prior.with_suffix(".coverage.json"), {})
+        if coverage.get("status") == "partial" or saved.get("status") == "partial":
+            if saved != coverage or record != protocol.read(prior.with_suffix(".result.json")):
+                raise ValueError("Partial discovery verification changed. Rescan.")
             original = snapshot(profile, session, previous)
-            saved = protocol.read(path(profile, session, previous).with_suffix(".coverage.json"))
             usable = {book(*m["pair"]) for m in saved["markets"] if m["status"] == "verified"}
             candidate = dict(request["selected"])
             _keep_comparisons(candidate, normalize(original["pairs"]))
-            if (saved != coverage or original["mode"] != "discovery"
+            if (original["mode"] != "discovery" or saved["session"] != session or saved["scan_id"] != previous
+                    or [m["pair"] for m in saved["markets"]] != original["pairs"]
                     or not dependencies(candidate) <= usable
                     or not dependencies(candidate) <= normalize(request["pairs"])):
                 raise ValueError("Incomplete route evidence. Repair missing markets first.")
@@ -404,7 +408,7 @@ def bind(profile, shared, session, scan, request):
             raise ValueError(f"Missing selector or fee for {name}")
     target = path(profile, session, scan)
     target.parent.mkdir(parents=True, exist_ok=True)
-    protocol.write(target, dict(session=session, scan_id=scan, request=request))
+    protocol.write(target, dict(session=session, scan_id=scan, request=request, coverage_required=True))
     return config
 
 

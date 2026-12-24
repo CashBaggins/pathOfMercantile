@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import arbitrage_opportunity as arb
+import discovery_coverage
 import scan_planner
 import wealth
 from ascan_settings import PRESETS, PROFILE, ROOT, read_json, expected_pairs, verify_league
@@ -19,6 +20,7 @@ from ocr_watchdog import transform_and_save_data
 
 
 def replay(scan_id, source, profile=PROFILE, preset=None):
+    discovery_coverage.historical_plan(profile, scan_id)
     captures = sorted(source.glob(f"scan_{scan_id:06d}_*.png"))
     if not captures:
         raise ValueError(f"No PNGs for scan {scan_id} in {source}")
@@ -145,10 +147,11 @@ def replay(scan_id, source, profile=PROFILE, preset=None):
 
 def record_wealth(scan_id, profile=PROFILE):
     """Opt in to one historical estimate using the wallet saved with a completed replay."""
+    discovery_coverage.historical_plan(profile, scan_id)
     folder = profile / "replays" / f"scan_{scan_id:06d}"
     verify_league(profile, folder)
     result = read_json(folder / "result.json")
-    if result.get("scan_id") != scan_id or result.get("replay") is not True:
+    if discovery_coverage.partial(result) or result.get("scan_id") != scan_id or result.get("replay") is not True:
         raise ValueError("Expected a completed offline replay")
     checklist = expected_pairs(read_json(folder / "trade_config.json"))
     df = arb.load_and_filter_data(folder / "market_data.csv", scan_id)

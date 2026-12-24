@@ -215,11 +215,16 @@ def benchmarks(db, profile, shared, config, at, status):
         status["book"] = "Laptop offline, will retry"
         return
     signature = f"{stat.st_mtime_ns}/{stat.st_size}"
+    # Desktop verification can finish after the last CSV append. Check again
+    # on that transition without changing the raw book signature for tracking.
+    reports = (profile / "live" / "plans").glob("desk-*.coverage.json")
+    verified = max((p.stat().st_mtime_ns for p in reports), default=0)
+    revision = f"{signature}/{verified}"
     db.execute("CREATE TABLE IF NOT EXISTS nas_books (id INTEGER PRIMARY KEY, signature TEXT)")
-    if db.execute("SELECT signature FROM nas_books WHERE id=1").fetchone() != (signature,):
-        price_history.import_scans(db, book, start, end, league=config["league"])
+    if db.execute("SELECT signature FROM nas_books WHERE id=1").fetchone() != (revision,):
+        price_history.import_scans(db, book, start, end, league=config["league"], profile=profile)
         with db:
-            db.execute("INSERT OR REPLACE INTO nas_books VALUES (1,?)", (signature,))
+            db.execute("INSERT OR REPLACE INTO nas_books VALUES (1,?)", (revision,))
     status["book"] = signature
 
 

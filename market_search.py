@@ -11,8 +11,12 @@ def repair(report):
     gaps = [item["pair"] for item in report["markets"] if item["status"] != "verified"]
     if report["status"] != "partial" or not gaps:
         raise ValueError("No missing markets to repair.")
-    return document(f"Repair scan {report['scan_id']}", gaps,
-                    reason="Recapture missing and dependent markets with fresh Divine prices.")
+    # Keep original direct-sale alternatives between repair currencies. Otherwise
+    # repairing two gaps together could accidentally drop the sale benchmark.
+    names = {name for pair in gaps for name in pair} | {planner.DIV}
+    supporting = [m["pair"] for m in report["markets"] if set(m["pair"]) <= names]
+    return document(f"Repair scan {report['scan_id']}", supporting,
+                    reason="Recapture missing markets, affected crosses and their price comparisons.")
 
 
 def document(title, pairs, pinned=(), reason="", excluded=(), exclude_pairs=()):

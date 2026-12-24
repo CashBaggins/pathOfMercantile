@@ -40,6 +40,7 @@ ROBUST_RATES_LOG_FILE = LOG_DIR / 'robust_rates_log.csv'
 
 BENCHMARK_CURRENCY = "Divine Orb"
 POLL_INTERVAL_SECONDS = 3 # How often to check for the flag file
+_arrivals = coverage.Arrivals()
 # Define the investment fractions to test for optimal sizing
 # 1.0 = 100% of calculated capital
 # INVESTMENT_SCALES = [0.2, 0.4, 0.6, 0.8, 1.0] 
@@ -559,6 +560,9 @@ def check_captures(rows, scan_id, shared, league, *, session=None, reader=None):
             raise ValueError(f"Unconfirmed capture {lot}: {error}") from error
         if set(book) != {"available_trades", "competing_trades"} or not all(book.values()):
             raise ValueError(f"Incomplete capture for {lot}")
+        counts = [len(book[k]) for k in ("available_trades", "competing_trades")]
+        if meta.get("status") == "no_depth" or meta.get("visible_levels", counts) != counts:
+            raise ValueError(f"Visible levels disagree for capture {lot}")
         for side, levels in book.items():
             shown = group[group.trade_type == side].sort_values("row_num")
             if list(shown.row_num) != list(range(1, len(levels)+1)):
@@ -609,6 +613,8 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
     if partial:
         if not coverage.discovery(request):
             raise ValueError("Partial evidence is for discovery only")
+        if request["pairs"] != [m["pair"] for m in inputs["coverage"]["markets"]]:
+            raise ValueError("Original discovery coverage changed")
         usable = coverage.usable_pairs(inputs["coverage"])
         if usable != {(x, y) for x in books for y in books[x]}:
             raise ValueError("Unverified market supplied to discovery")
@@ -638,6 +644,8 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
                           if cash.get(k, 0) < n})
     if partial:
         # Do not run alternative models or publish execution instructions on a subset.
+        if winner is not None or plan.get("selected") or plan["mode"] != "discovery":
+            raise ValueError("A partial discovery cannot authorize orders")
         result["coverage"] = inputs["coverage"]
         return result
     # Older portfolio snapshots replay without the advisory comparison.
@@ -739,11 +747,18 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
             done = coverage.terminal(SHARED, state, checklist, league, request)
             df = load_and_filter_data(DATA_FILE, scan_id)
             limits = checklist.get("trade_limits")
-            if coverage.discovery(request):
+            if (request or {}).get("policy") == scan_planner.POLICY:
                 from exchange_digits import DigitReader
-                evidence, df = coverage.inspect(df, state, done, SHARED, check_captures, DigitReader())
+                discovery = coverage.discovery(request)
+                reader = _arrivals.finish(state, DigitReader()) if discovery else DigitReader()
+                evidence, df = coverage.inspect(df, state, done, SHARED, check_captures, reader)
                 base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
                 report = base.with_suffix(".coverage.json")
+                if not discovery and evidence["status"] != "complete":
+                    failed = next(m for m in evidence["markets"] if m["status"] != "verified")
+                    if not balance_retry:
+                        protocol.write(report, dict(evidence, status="rejected"))
+                    raise ValueError(f"Unconfirmed {' / '.join(failed['pair'])}: {failed['reason']}. Rescan.")
                 if balance_retry and protocol.read(report) != evidence:
                     raise ValueError("Market evidence changed during balance retry. Rescan.")
                 if df is not None:
@@ -1163,6 +1178,20 @@ def _check_capture(state):
             time.sleep(delay)
 
 
+def _read_arrivals(state):
+    if (not state.get("capture_id") or state.get("phase") != "capturing"
+            or not scan_planner.planned(state.get("session"))):
+        return
+    try:
+        request = scan_planner.snapshot(PROFILE, state["session"], state["last_scan_id"])
+        if coverage.discovery(request) and request["pairs"] == state["pairs"]:
+            from exchange_digits import DigitReader
+            _arrivals.advance(SHARED, state, DigitReader)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ImportError) as exc:
+        # Pre-reading is optional. The final pass must retry the original image.
+        print(f"[WATCHER] Deferring image verification until completion: {exc}")
+
+
 def poll_scan():
     """Retire orphaned live requests once, even if the laptop never comes back."""
     previous = get_last_processed_scan()
@@ -1190,6 +1219,7 @@ def poll_scan():
                     if protocol.service_id(SHARED, state["league"]) != state["service"]:
                         raise ValueError("OCR restarted. Wait for recovery and rescan.")
                     _check_capture(state)
+                    _read_arrivals(state)
                 except ValueError as error:
                     reject_scan(current, error)
                     set_last_processed_scan(current)
