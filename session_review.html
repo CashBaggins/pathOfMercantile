@@ -1079,11 +1079,14 @@
           hint: "≈ marks an inferred area. Stack sightings help locate a wallet change without moving its counted time. Exchange intervals indicate hub activity. They do not prove a fill. Opening differences stay under Currency. Div uses closing prices.",
           headers: ["Counted", reviewed ? "Assignment" : "Area credited", "Evidence", "Quantity", "Closing Div", "Confirmed"],
           list: D.earnings.map((m, i) => {
-            const loc = D.locations?.[i];
+            const loc = D.area_reconstruction?.[i] || D.locations?.[i];
+            const parts = loc?.allocation;
+            const route = parts?.map(p => p.scene + (parts.length > 1 ? " × " + p.units : "")).join(" / ");
+            const grade = parts?.some(p => p.estimate) ? "Estimate · " : "";
             const match = reviewed && D.enrichment.groups.find(g => g.rows.includes(i));
             const area = match ? (match.confidence === "estimated" ? "≈ " : "") + match.source :
-              loc?.non_field ? "Exchange interval" : loc?.basis ? "≈ " + loc.scene : m.scene;
-            const source = loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
+              loc?.non_field ? "Exchange interval" : loc?.basis ? "≈ " + (route || loc.scene) : m.scene;
+            const source = parts ? grade + parts.map(p => p.basis + " · " + time(p.observed_at) + (p.tab_at ? " → tab " + time(p.tab_at) : "")).join(" / ") : loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
             return {
               t: m.t,
               group: m.confirmed == null ? "Estimated" : m.t === m.confirmed ? "At check" : "Earlier inventory",
@@ -1191,9 +1194,13 @@
           values.forEach((v,j)=>el(i ? "td":"th",v,j ? "num" : null,tr));
         }
       }
-      if (!reviewed && D.area_rates?.length) {
+      if (D.area_rates?.length) {
         const areaBox = $("areaRates");
         areaBox.hidden = false;
+        if (reviewed) el("p", "Wallet and inventory evidence only. Reviewed activity assignments appear separately below.", "note", areaBox);
+        if (D.archived_locations?.length) el("p", "Includes " + D.archived_locations.length + " archived locations verified against the original review.", "note", areaBox);
+        if (Object.values(D.area_reconstruction || {}).some(x => x.allocation.some(p => p.estimate)))
+          el("p", "Includes estimates from returns or intervening activity. Currency timing shows the evidence and split quantities.", "note", areaBox);
         if (D.area_rates.some(r => r.partial))
           el("p", "Partial coverage. Unplaced or unpriced increases are excluded from area totals.", "note", areaBox);
         const amount = v => v == null ? "—" : v > 0 && v < .0005 ? "<0.001" : v.toFixed(3);

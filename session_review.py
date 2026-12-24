@@ -584,6 +584,60 @@ def area_performance(states, projected, *, settled):
                  inferred=r.div_estimated, partial=r.div_partial) for r in rows]
 
 
+def area_projection(states, projected, *, settled):
+    """Keep the old location input stable for checksum-bound reviews."""
+    locations, reconstructed = {}, {}
+    for i, m in enumerate(projected):
+        if m.get("allocation"):
+            reconstructed[str(i)] = {k: m[k] for k in ("scene", "basis", "observed_at", "allocation")}
+        elif m.get("inferred") or m.get("non_field"):
+            locations[str(i)] = {k: m[k] for k in ("scene", "basis", "observed_at", "non_field") if k in m}
+    return dict(locations=locations, area_reconstruction=reconstructed,
+                area_rates=area_performance(states, projected, settled=settled))
+
+
+def _recover_locations(data, path, envelope, projected):
+    """Restore only lost corroboration bound by the original enrichment.
+
+    The diagnostic ring overwrites old crops. Never trust an older page's
+    template, rates, amounts, or other model fields. The caller still
+    validates the entire packet and recomputes the historical statement.
+    """
+    from history_enrichment import identity
+
+    if identity(data) == envelope["original"]:
+        return data
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 32 * 1024 * 1024:
+        return data
+    marker = b'<script id="data" type="application/json">'
+    payload = path.read_bytes().partition(marker)[2].partition(b"</script>")[0]
+    try:
+        saved = json.loads(payload)["locations"]
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return data
+    current = data["locations"]
+    if (not isinstance(saved, dict) or not current.keys() < saved.keys()
+            or any(saved[k] != v for k, v in current.items())
+            or identity(dict(data, locations=saved)) != envelope["original"]):
+        return data
+    rows = list(projected)
+    for key in saved.keys() - current.keys():
+        loc = saved[key]
+        at = loc.get("observed_at")
+        if (set(loc) != {"observed_at", "scene", "basis"} or at is None or not loc.get("basis")
+                or not key.isdecimal() or int(key) >= len(rows)):
+            return data
+        i = int(key)
+        s = next((s for s in data["states"] if s["a"] <= at < s["b"]), None)
+        if (not s or not s["code"] or s["scene"] != loc["scene"] or rows[i].get("area")
+                or rows[i].get("allocation") or rows[i]["delta"] <= 0):
+            return data
+        rows[i] = dict(rows[i], area=s["code"], inferred=True, **loc)
+    return dict(data, **area_projection(data["states"], rows, settled=True),
+                archived_locations=sorted(saved.keys() - current.keys()))
+
+
+
 def review(db, folder, session_id=None, *, enriched=True):
     cur = db.cursor()
     cur.row_factory = sqlite3.Row
@@ -636,17 +690,13 @@ def review(db, folder, session_id=None, *, enriched=True):
             warnings.append("Inventory timing unavailable. Confirmed wallet entries are unchanged.")
     # Preserve the original economic timeline. Only the Timing display and
     # its archived rendering need the separate location evidence.
-    locations = {}
-    area_rates = []
+    projection = dict(locations={}, area_rates=[], area_reconstruction={})
+    projected = []
     if earnings:
         try:
             _, anchors = inventory_value.anchors(db, receipts, start, end, states)
             projected = area_evidence.project(folder, session_id, start, states, earnings, anchors)
-            area_rates = area_performance(states, projected, settled=s["ended"] is not None)
-            locations = {
-                str(i): {k: m[k] for k in ("scene", "basis", "observed_at", "non_field") if k in m}
-                for i, m in enumerate(projected) if m.get("inferred") or m.get("non_field")
-            }
+            projection = area_projection(states, projected, settled=s["ended"] is not None)
         except BAD_DATA:
             warnings.append("Area estimates unavailable. Confirmed wallet entries are unchanged.")
     if len(evidence) != sum(len(m.get("links", [])) for m in markers):
@@ -712,8 +762,7 @@ def review(db, folder, session_id=None, *, enriched=True):
         changes=changes,
         currency=markers,
         earnings=earnings,
-        locations=locations,
-        area_rates=area_rates,
+        **projection,
         timing_available=timing_available,
         between_sessions=[dict(t=t, items=items) for t, items in between.items()],
         bag=movements,
@@ -736,7 +785,9 @@ def review(db, folder, session_id=None, *, enriched=True):
                 )
 
             try:
-                return apply(json.loads(path.read_text("utf-8")), data, project)
+                envelope = json.loads(path.read_text("utf-8"))
+                restored = _recover_locations(data, root / (s["id"] + ".html"), envelope, projected)
+                return apply(envelope, restored, project)
             except BAD_DATA:
                 warnings.append("Historical evidence is stale or invalid. Showing the original review.")
     return data

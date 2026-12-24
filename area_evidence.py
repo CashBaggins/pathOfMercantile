@@ -65,7 +65,7 @@ def _positive_cells(cells):
     return by_item
 
 
-def point_index(states):
+def point_index(states, *, returns=None):
     """Index positive stack sightings at grab time, never at the delivery tick.
 
     The producer filters the cursor and accepts individual icons and counts.
@@ -93,16 +93,25 @@ def point_index(states):
             if j < 0 or t >= states[j]["b"]:
                 continue
             source = states[j]
+            spans = states[j : i + 1]
             if any(
                 s["focus"] != "foreground"
-                or s.get("panel")
                 or s.get("unreliable")
                 or s.get("login")
                 or s["code"] != source["code"]
                 or s.get("seed") != source.get("seed")
                 or (k > j and (s.get("entry") or s["a"] > states[k - 1]["b"]))
-                for k, s in enumerate(states[j : i + 1], j)
+                for k, s in enumerate(spans, j)
             ):
+                continue
+            # A clean grab can arrive one tick into a vendor interaction.
+            # Keep these separate from standalone points. A grab made while
+            # selling can corroborate a carried stack but cannot locate it.
+            if any(s.get("panel") for s in spans):
+                if (returns is not None and source["kind"] in ("town", "hideout")
+                        and all(s.get("panel") in (None, "vendor") for s in spans)):
+                    for name, n in _positive_cells(cells).items():
+                        returns[source["a"], name].append((t, n, bool(source.get("panel"))))
                 continue
             for name, n in _positive_cells(cells).items():
                 key = (source["a"], name)
@@ -689,16 +698,30 @@ def _wallet_at(anchors, since, at):
                  if since <= stamp <= at and wallet is not None), None)
 
 
-def _map_deposits(states, rows, anchors, points, checks):
+def _windows(states):
+    """Index the ordered, disjoint timeline once for all settled items."""
+    starts = [s["a"] for s in states]
+    stops = [s["b"] for s in states]
+    logins = [s["a"] for s in states if s.get("login")]
+
+    def between(left, right):
+        return states[bisect_right(stops, left):bisect_right(starts, right)]
+
+    def crossed_login(left, right):
+        return bisect_right(logins, right) > bisect_right(logins, left)
+
+    return between, crossed_login
+
+
+def _map_deposits(states, rows, anchors, points, checks, runs, between):
     # A full inventory may already have timed part of a gain. Reconcile the
     # entire item at one check before annotating any of its component rows.
-    runs = _inventory_runs(states)
     groups = defaultdict(list)
     for r in rows:
         if r["confirmed"] is not None:
             groups[r["confirmed"], r["item"]].append(r)
     for (end, name), group in groups.items():
-        if any(r["area"] or r.get("non_field") or r["delta"] <= 0
+        if any(r["area"] or r.get("allocation") or r.get("non_field") or r["delta"] <= 0
                or r["seen"] == "Edit" or r["t"] > end for r in group):
             continue
         check = checks.get(end)
@@ -719,7 +742,7 @@ def _map_deposits(states, rows, anchors, points, checks):
         total = sum(r["delta"] for r in group)
         if not wallet or name not in wallet or check[1].get(name, 0) - wallet[name] != total:
             continue
-        window = [s for s in states if s["b"] > start[0] and s["a"] <= end]
+        window = between(start[0], end)
         if (not window or window[0]["a"] > start[0] or window[-1]["b"] < end
                 or window[-1]["kind"] not in ("town", "hideout")):
             continue
@@ -739,13 +762,15 @@ def _map_deposits(states, rows, anchors, points, checks):
                 r.update(area=code, scene=scene, basis=basis, observed_at=at, inferred=True)
 
 
-def classify(states, moves, anchors, *, recovery=None):
+def classify(states, moves, anchors, *, recovery=None, diagnostics=None):
     """Return independent area projections plus the evidence behind the totals."""
     rows = [dict(m) for m in moves]
     if not states:
         return rows
+    between, crossed_login = _windows(states)
     counts = Counter((m["confirmed"], m["item"]) for m in rows)
-    points = point_index(states)
+    returns = defaultdict(list)
+    points = point_index(states, returns=returns)
     # Conflicting checks at one instant block that comparison. Do not
     # silently pick the last one or suppress unrelated wallet intervals.
     closing = {}
@@ -754,7 +779,7 @@ def classify(states, moves, anchors, *, recovery=None):
         closing[t] = (t, {}, None, None) if t in closing else anchor
     anchors = list(closing.values())
     for m in rows:
-        if m["area"] or m.get("non_field") or m["delta"] <= 0 or m["seen"] == "Edit":
+        if m["area"] or m.get("allocation") or m.get("non_field") or m["delta"] <= 0 or m["seen"] == "Edit":
             continue
         if (m["confirmed"] is None or not m["t"] <= m["confirmed"] <= states[-1]["b"]
                 or counts[m["confirmed"], m["item"]] != 1):
@@ -765,10 +790,10 @@ def classify(states, moves, anchors, *, recovery=None):
         if not opening or opening[2] is None:
             continue
         t, _, before = opening[:3]
-        window = [s for s in states if s["b"] > t and s["a"] <= m["t"]]
+        window = between(t, m["t"])
         if not window or window[0]["a"] > t or window[-1]["b"] < m["t"]:
             continue
-        if any(s.get("login") for s in states if t < s["a"] <= m["confirmed"]):
+        if crossed_login(t, m["confirmed"]):
             continue
         receipt = m["seen"] == "Wallet check"
         check = closing.get(m["confirmed"])
@@ -814,7 +839,12 @@ def classify(states, moves, anchors, *, recovery=None):
         if match:
             m["area"], m["scene"], m["basis"], m["observed_at"] = match
             m["inferred"] = True
-    _map_deposits(states, rows, anchors, points, closing)
+    runs = _inventory_runs(states)
+    _map_deposits(states, rows, anchors, points, closing, runs, between)
+    from area_flow import reconcile
+
+    reconcile(states, rows, anchors, closing, points, returns, runs, diagnostics,
+              getattr(recovery, "samples", None))
     return rows
 
 
@@ -825,6 +855,20 @@ def project(folder, session, start, states, moves, anchors):
     return classify(states, moves, anchors, recovery=area_recovery.lookup(folder, session, start, anchors))
 
 
+def area_parts(moves):
+    """Only area aggregation expands a shared settlement. No new ledger rows."""
+    for m in moves:
+        parts = m.get("allocation")
+        if not parts or m["area"]:
+            yield m
+            continue
+        if sum(part["units"] for part in parts) != m["delta"]:
+            raise ValueError("Unbalanced area allocation")
+        for part in parts:
+            value = None if m["div"] is None else m["div"] * part["units"] / m["delta"]
+            yield dict(m, area=part["area"], scene=part["scene"], div=value, delta=part["units"])
+
+
 def summary(moves):
     def gross(group):
         ups = [m["div"] for m in group if m["delta"] > 0]
@@ -833,7 +877,7 @@ def summary(moves):
     hub = [m for m in moves if m.get("non_field")]
     inferred = [m for m in moves if m.get("inferred")]
     direct = [m for m in moves if m["area"] and not m.get("inferred")]
-    missing = [m for m in moves if not m["area"] and not m.get("non_field")]
+    missing = [m for m in moves if not m["area"] and not m.get("allocation") and not m.get("non_field")]
     positive = [m for m in missing if m["delta"] > 0]
     priced = [m for m in positive if m["div"] is not None]
     return dict(

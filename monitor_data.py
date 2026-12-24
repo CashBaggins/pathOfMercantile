@@ -189,6 +189,7 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
             row.add_time(kind, s["focus"], s["b"] - s["a"])
     recent = list(rows.items())[::-1][:limit]
     compared = {code for code, equal in area_evidence.observations(states) if equal}
+    moves = list(area_evidence.area_parts(moves))
     unplaced = any(not m["area"] and not m.get("non_field") and m.get("delta", 1) > 0 for m in moves)
     for code, row in recent:
         gold = [

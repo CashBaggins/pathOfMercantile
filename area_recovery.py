@@ -11,7 +11,7 @@ from capture_evidence import LIMITS, VERSION
 from inventory_value import covered
 
 
-def _read(path, session, start, end):
+def _read(path, session, start, end, *, reread=None):
     with path.open("rb") as stream:
         data = stream.read(LIMITS["currency"][1] + 1)
     if len(data) > LIMITS["currency"][1]:
@@ -24,9 +24,6 @@ def _read(path, session, start, end):
     if (
         meta["version"] != VERSION
         or meta["session"] not in (None, session)
-        or meta["reason"] is not None
-        or not isinstance(meta["value"], int)
-        or isinstance(meta["value"], bool)
         or not meta.get("reader")
         or meta["source"] not in ("bag", "tab")
         or not isinstance(meta["paired"], bool)
@@ -35,19 +32,27 @@ def _read(path, session, start, end):
     at = datetime.fromisoformat(meta["utc"])
     if at.utcoffset() is None or not start <= at.timestamp() <= end:
         return
+    if reread is not None and meta["reason"] == "digits" and meta["value"] is None:
+        meta = reread(data, meta)
+    if meta["reason"] is not None or type(meta["value"]) is not int:
+        return
     return at.timestamp(), meta
 
 
 @lru_cache(maxsize=3)
 def _samples(folder, session, start, end):
     """One bounded metadata pass per new receipt, never per display tick."""
+    return _scan(folder, session, start, end)
+
+
+def _scan(folder, session, start, end, reread=None):
     rows = []
     try:
         for path in folder.glob("[0-9][0-9][0-9][0-9].png"):
             try:
-                if row := _read(path, session, start, end):
+                if row := _read(path, session, start, end, reread=reread):
                     rows.append(row)
-            except (OSError, ValueError, KeyError, TypeError, SyntaxError, Image.DecompressionBombError):
+            except (OSError, ValueError, KeyError, AttributeError, TypeError, SyntaxError, OverflowError, Image.DecompressionBombError):
                 continue  # Missing, incomplete and rotated files give no evidence.
     except OSError:
         return ()
@@ -119,6 +124,9 @@ def lookup(folder, session, start, anchors):
     }
     through = max(checks, default=start)
 
+    def samples():
+        return _samples(ring, session, start, through)
+
     def find(spans, movement, lower):
         t, item = movement["confirmed"], movement["item"]
         if (
@@ -140,7 +148,7 @@ def lookup(folder, session, start, anchors):
         if not any(s["wallet"] == "visible" and s["kind"] == "map" for s in spans):
             return
         times = deposits(
-            _samples(ring, session, start, through),
+            samples(),
             item,
             movement["delta"],
             wallet[item],
@@ -150,4 +158,5 @@ def lookup(folder, session, start, anchors):
         )
         return min(times, default=None)
 
+    find.samples = samples
     return find

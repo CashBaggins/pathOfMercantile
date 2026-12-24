@@ -8,7 +8,7 @@ The location estimator reads existing session states, settled movements and wall
 - Historical Analytics owns instance grouping, candidate allocations, duplicate suppression and reconciliation. Keep location, first observation, economic time and settlement time separate. An inventory observation can locate existing units. It does not book income.
 - The wallet and trade ledgers remain authoritative. Use the existing [per-currency protocol](PARTIAL_WALLET.md) and [control outcomes](PARTIAL_CONSUMER.md) for paired checks. A conditional amount or unchanged balance is insufficient to prove acquisition. Never promote a partial view to a whole check.
 
-## What earns a location
+## First pass for individual visits
 
 - Preserve direct assignments and their existing time and value. All additional locations are inferred. The wallet and inventory ledger supply the unit count and confirmation. `observed_at` is a sighting, not a drop time.
 - Start with an item-covered, empty bag split and reconcile the combined wallet change in units, including unchanged intervening checks. A clean standalone home zero can narrow an interval only before the first positive. A covered opening split can also serve alone on an uninterrupted departure. No unrelated slot has to become readable in the field.
@@ -16,6 +16,23 @@ The location estimator reads existing session states, settled movements and wall
 - When crossing another visit, retain the stronger clearance and continuity rules. A smaller complete post-stash remainder bounds subsequent quantities. A smaller partial stack may simply be one of several stacks. A disappearance before any stash access, a later conflicting increase, or a competing economic action blocks the inference. Never split a shared wallet amount by proximity.
 - Before the first session check, only an already timed, settled inventory delta can qualify. Require a clean full home zero, an exact full field read at the economic timestamp, independent field sightings, a full return and clearance. Never carry the previous session's balance into this exception.
 - Auditing an unresolved row should start with its signed siblings at the same check, opening and closing coverage, and possible economic actions. Then inspect the departure, field and return sequence by instance. Multiple failed conditions can describe the same money. Report a single decisive blocker per movement when totaling reasons.
+
+## Reporting interface
+
+- Both live and historical callers use `area_evidence.project(folder, session, start, states, moves, anchors)`. Reproject on later receipt of evidence. A past area's numerator can change while the wallet and period totals stay fixed. No additional collector, recording or startup step is required.
+- For isolated replay use `area_evidence.classify(states, moves, anchors, diagnostics={})`. Without recovery this uses only recorded states and anchors. A diagnostic reason is a blocking condition for a settlement, not a complete account of all missing evidence.
+- The existing classifications run first. `area_flow.reconcile` considers remaining settled increases grouped by item and wallet confirmation. It checks opening and closing coverage, net quantity, boundaries, competing economic actions and prior assignments. Partial positives can establish a lower bound. Absence in a partial reading cannot establish a decrease.
+- Full views can separate visits. Across consecutive visits without a full comparison, splitting requires positive evidence of the carried balance in the next instance before a repeated increase, with matching returns. Those results are estimates. A stable seed can link repeat visits. Multiple growing peaks alone cannot resolve a route. A background interval can weaken the comparison without losing independently established quantities. Unknown continuity and sign-in boundaries block it.
+- Guarded points follow [the inventory evidence contract](INVENTORY_EVIDENCE.md). Capture time determines context. Duplicate delivery, cell movement and a second channel reporting the same frame cannot add units. A vendor sighting alone cannot establish a source. Pre-vendor returns, growth after the last field observation and preceding stash access carry an estimate flag.
+- A retained tab sequence can corroborate a stack if steps reconcile in order to the exact balance. Retention is bounded and optional. `area_recovery` reads metadata on demand and caches it by session and wallet horizon. Evidence can rotate away. `area_replay.replay` is an explicit offline comparison using the installed reader on eligible rejected count tiles. Keep its returned observations separate from the original readings.
+
+## Output invariants
+
+Each new allocation contains positive units, area code, instance seed, scene, observation time, basis, estimate flag and, when available, the matching tab time. An observation time describes the sighting, not the pickup. Treat even a strong location match as inference.
+
+Keep one row per movement. Multiple areas on one row leave its singular area unset. Use `area_evidence.summary` for movement counts and `area_evidence.area_parts` **only** in area aggregation. The latter prorates an existing valuation by units. Missing prices stay unknown. Use the existing focused and elapsed denominators.
+
+Session reviews expose allocations in `area_reconstruction` separately from the checksum-bound `locations` input. Keep an enriched review and its original evidence envelope together. If diagnostic crops have rotated, only missing original locations that restore the exact input digest are eligible for recovery. The full historical validation still runs. Neither archived templates nor saved totals supply new calculations.
 
 ## Optional capture stream and remaining needs
 
@@ -47,7 +64,7 @@ Link existing records by ID instead of copying whole panels or creating a second
 
 ## Reconciliation and validation
 
-Group by item and confirmation interval. Subtract already timed quantities exactly once, retain their original valuation and timestamps, and reconcile only the residual. For a shared check, require mutually exclusive visit subtotals with supported intervening clearances. A net change can hide spending. Show a separate gross bridge only with independent action evidence. Internal moves cancel, returned principal is not loot, and fees and refunds stay separate. Do not turn an arithmetic remainder into a drop.
+Group by item and confirmation interval. Subtract already timed quantities exactly once, retain their original valuation and timestamps, and reconcile only the residual. For a shared check, require mutually exclusive visit subtotals with supported intervening clearances or a corroborated carry and increase. A net change can hide spending. Show a separate gross bridge only with independent action evidence. Internal moves cancel, returned principal is not loot, and fees and refunds stay separate. Do not turn an arithmetic remainder into a drop.
 
 | Scenario | Acceptance criterion |
 |---|---|
@@ -58,4 +75,4 @@ Group by item and confirmation interval. Subtract already timed quantities exact
 | No subsequent wallet confirmation | Preserve sightings and unresolved candidates. Add no settled gain. |
 | Unknown, interrupted or background-covered return | Never use silence as zero. Report evidence gaps separately from economic differences. |
 
-Run `python -B -m unittest test_area_attribution test_gui_evidence test_inventory_value test_monitor_data` offline. Validate new evidence on held-out ordinary gameplay by locking candidate quantities and instance IDs before reviewing frames. Count false credits, missed and duplicate units, unresolved value, coverage by reason and time to settlement. Require identical movement identities, quantities, valuation, economic times, session totals and interval rows. Keep provided recordings optional and private.
+Run `python -B -m unittest test_area_flow test_area_attribution test_gui_evidence test_inventory_value test_monitor_data test_history_replay` offline. Validate new evidence on held-out ordinary gameplay by locking candidate quantities and instance IDs before reviewing frames. Count false credits, missed and duplicate units, unresolved value, coverage by reason and time to settlement. Require identical movement identities, quantities, valuation, economic times, session totals and interval rows. Keep provided recordings optional and private.
