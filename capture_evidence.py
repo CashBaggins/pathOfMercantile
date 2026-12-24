@@ -12,9 +12,11 @@ from PIL import Image, PngImagePlugin
 
 # Each producer owns one independent ring. Fixed filenames bound storage across
 # restarts, including after a crash during a write.
-LIMITS = {"currency": (1024, 16 * 1024), "gold": (512, 32 * 1024)}
+LIMITS = {"currency": (1024, 16 * 1024), "gold": (512, 32 * 1024),
+          "inventory": (256, 16 * 1024), "labels": (128, 8 * 1024)}
 CURRENCY_SOURCES = ("bag", "tab", "essence", "ritual", "runes")
-SIZES = {**dict.fromkeys(CURRENCY_SOURCES, (68, 68)), "wallet": (150, 60), "map": (136, 40)}
+SIZES = {**dict.fromkeys(CURRENCY_SOURCES, (68, 68)), "wallet": (150, 60),
+         "map": (136, 40), "inventory": (68, 68), "label": (600, 64)}
 VERSION = "native-1"
 # Separate from the currency ring of individually replayable 68px cells.
 LAYOUT_LIMIT = (8, 1536 * 1024)
@@ -146,8 +148,13 @@ class Evidence:
         try:
             now = time.monotonic()
             key = (source, xy) if layout is None else (source, layout, xy)
+            # Field coordinates move continuously. The label probe has its
+            # own cooldown. Never grow the state map per screen coordinate
+            # or collapse unrelated labels displayed at the same position.
+            if source == "label":
+                key = ("label", None)
             state = item, value, reason
-            old = self.previous.get(key)
+            old = self.previous.get(key) if source != "label" else None
             changed_failure = bool(reason and signature and signature != self.rejected_pixels.get(key))
             if old == state and not changed_failure:
                 # One occasional control across this whole writer, not per slot.
@@ -175,7 +182,9 @@ class Evidence:
             if self.tokens < 1 or self.queue.full():
                 self.skipped += 1
                 return
-            if (source in CURRENCY_SOURCES) != (self.writer == "currency"):
+            if ((source in CURRENCY_SOURCES) != (self.writer == "currency")
+                    or (source == "inventory") != (self.writer == "inventory")
+                    or (source == "label") != (self.writer == "labels")):
                 raise ValueError("Wrong evidence writer")
             size = SIZES[source]
             data = rgb()
