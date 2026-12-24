@@ -7,6 +7,7 @@ import csv
 from PIL import Image, ImageDraw
 
 import alert_panel
+import desk_decision
 import desk_journal
 import desk_observer
 import desk_orders
@@ -95,7 +96,7 @@ class Desk:
 
     @property
     def review_only(self):
-        return self.view in ("journal", "posting", "exits", "model", "sizes", "coverage")
+        return self.view in ("journal", "posting", "exits", "model", "sizes", "coverage", "changes")
 
     @property
     def partial(self):
@@ -512,20 +513,27 @@ def render(desk, now=None):
         expired = not 0 <= seconds < protocol.QUOTE_TTL
         age = f"Oldest quote {desk_pages.duration(seconds)} ago" if seconds >= 0 else "Check quote clock"
     paint = desk_pages.Paint(text,button,rule,draw,hits)
+    if desk.view == "changes" and record.get("best_loop") and not desk.progress:
+        desk_orders.changes(paint, desk)
+        return image, hits
     if desk_observer.showing_orders(desk):
         desk_pages.forecast(paint,desk,current,age,expired)
         return image,hits
 
     plan = desk.active if desk.progress else desk.request
     title = ("Consolidation" if plan and plan.get("target") else
+             "Discovery results" if desk.choice is not None and not desk.progress and desk.view == "main" else
              "Focused recheck" if plan and plan["selected"] else
              sequence_panel.selected_title(desk.draft) if desk.draft else
              scope(desk.crosses)+" discovery" if desk.crosses else "Discovery")
     draw.rectangle((0, 0, WIDTH, 72), fill=HEADER)
     text(26, 24, title, 22, GOLD, SERIF, limit=278)
     if plan:
-        text(320, 25, market_label(planner.effective(plan, plan["baseline"])["trade_sessions"]),
-             16, TEXT, BOLD, limit=173)
+        markets = market_label(planner.effective(plan, plan["baseline"])["trade_sessions"])
+        if title == "Discovery results":
+            text(251, 25, "Recheck    " + markets, 15, TEXT, BOLD, limit=227)
+        else:
+            text(320, 25, markets, 16, TEXT, BOLD, limit=173)
     action = "Recheck route" if plan and plan.get("selected") else "Scan sale" if desk.target else "Start discovery"
     status = desk.block or ("Input paused" if desk.pause else "Scanning" if desk.progress else
                            "Review only" if desk.review_only else
@@ -631,6 +639,14 @@ def render(desk, now=None):
                      15,MUTED)
         text(26,343,"Verify prices manually. Conversion proceeds stay out of trade income.",15,MUTED)
         return image,hits
+    lost = bool(selected and not desk.ideas and not record.get("problem") and not record.get("profitable"))
+    if lost and not plan:
+        text(26, 101, f"Scan {number}    ·    Selected route no longer qualifies", 17, AMBER, BOLD)
+        text(26, 139, "No orders to place. Choose a discovery search.", 16, TEXT)
+        button(26, 169, 130, "Edit search", "markets", True)
+        if desk.sequence:
+            sequence_panel.strip(paint, desk)
+        return image, hits
     if desk.ideas and desk.choice is not None and desk.detail:
         if desk.evidence.get("reports"):
             desk_pages.depth(paint,desk,now if now is not None else time.time(),discovery=True)
@@ -659,14 +675,15 @@ def render(desk, now=None):
         return image,hits
     if desk.ideas and desk.choice is not None:
         label = ("Selected route lost    ·    Choose another to recheck" if selected else
-                 "Candidates    ·    Choose one to recheck before trading")
+                 "Discovery estimates    ·    Select a route to recheck")
         if report:
             gap = next(m for m in report["markets"] if m["status"] != "verified")
             label = gap["reason"] + "    ·    " + " / ".join(map(planner.label, gap["pair"]))
         text(26, 98, f"Scan {number}    /    {label}", 17, AMBER if expired or selected or report else TEAL,
              BOLD, limit=530)
-        text(774,98,age,15,AMBER if expired else MUTED,right=True)
-        for x, label in ((26, "CANDIDATE"), (456, "START"), (563, "QUOTE · DIV"), (666, "GOLD"), (770, "DIV / 1M")):
+        text(774,98,age,15,AMBER if expired else MUTED,right=True,limit=210)
+        for x, label in ((26, "CANDIDATE"), (456, "START"), (563, "QUOTE · DIV"),
+                         (666, "GOLD"), (770, "DIV / M GOLD")):
             text(x, 136, label, 13, MUTED, BOLD, right=x > 26)
         rule(151)
         for i, c in enumerate(desk.ideas):
@@ -677,17 +694,30 @@ def render(desk, now=None):
             hits.append((box, i))
             route = c["route"]
             funding = f"   ·   {c['funding']} prep" if c.get("funding") else ""
-            text(29, y, ("●    " if active else "○    ")+names(route + route[:1])+funding, 17,
-                 TEAL if active else TEXT, BOLD, limit=325)
-            for x, v, color in ((456, f"{c['investment']:,} {planner.label(route[0])}", TEXT),
-                                (563, f"{c['profit']:.4f}", BLUE), (666, f"{c['gold']:,.0f}", GOLD),
-                                (770, f"{c['efficiency']:.3f}", TEXT)):
+            path = ("●    " if active else "○    ")+names(route + route[:1])+funding
+            ink = TEAL if active else TEXT
+            if desk_decision.fits(path, 325):
+                text(29, y, path, 17, ink, BOLD, limit=325)
+            else:
+                first, *rest = desk_decision.split_lines(path, 325)
+                text(29, y-9, first, 13, ink, BOLD, limit=325)
+                text(29, y+8, " ".join(rest), 13, ink, BOLD, limit=325)
+            start = f"{c['investment']:,} {planner.label(route[0])}"
+            if desk_decision.fits(start, 93):
+                text(456, y, start, 16, TEXT, BOLD, right=True, limit=93)
+            else:
+                # First currency is already named by the route.
+                text(456, y, f"{c['investment']:,}", 16, TEXT, BOLD, right=True, limit=93)
+            for x, v, color in ((563, desk_decision.figure(c["profit"], 6), BLUE),
+                                (666, f"{c['gold']:,.0f}", GOLD),
+                                (770, desk_decision.figure(c["efficiency"], 3), TEXT)):
                 text(x, y, v, 16, color, BOLD, right=True, limit=93)
         rule(290)
         risk, color = desk_orders.risk_line(desk.evidence, desk.choice, time.time() if now is None else now)
-        text(26, 309, risk, 15, color, BOLD, limit=590)
+        text(26, 309, risk, 15, color, BOLD, limit=596)
         if plan:
-            text(26, 340, "Recheck    ·    " + compact(plan["pairs"]), 16, limit=590)
+            ex = desk_decision.equivalent(desk.ideas[desk.choice]["profit"], (record.get("rates") or {}).get(planner.EX))
+            text(26, 340, f"Estimate only    ·    {ex} Ex equivalent    ·    Recheck before trading", 15, MUTED, limit=590)
             if plan["selected"] and result.get("previews"):
                 button(634,307,140,"Quote details" if report else "Order details","detail")
     elif plan:
@@ -697,7 +727,7 @@ def render(desk, now=None):
             note = f"Scan {number}    ·    " + ("Partial discovery" if desk.ideas else
                     "No independent candidate in the verified markets")
         elif result and not desk.ideas:
-            note = f"Scan {number}    ·    " + ("Selected route no longer pays" if selected else
+            note = f"Scan {number}    ·    " + ("Selected route lost. No orders to place. Choose a new discovery." if lost else
                     "No positive quote within available gold" if record.get("over_budget") else "No positive quote")
         else:
             note = desk.note or "Ready for your first discovery"
@@ -715,7 +745,7 @@ def render(desk, now=None):
                         else "Edit search to change markets, pins or exclusions")
                 if feed.automatic and desk.draft == feed.automatic[1] and not desk.source:
                     hint = "Startup selection   ·   " + hint
-            text(26, 91, hint or note, 15, AMBER if feed.note or record.get("problem") else MUTED, BOLD)
+            text(26, 91, note if lost else hint or note, 15, AMBER if lost or feed.note or record.get("problem") else MUTED, BOLD)
             if sequence_panel.coverage(paint, plan["pairs"]):
                 sequence_panel.strip(paint, desk)
                 return image, hits

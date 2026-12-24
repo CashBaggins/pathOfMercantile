@@ -86,7 +86,8 @@ def nav(p, d, age, expired):
         (150, 131, "depth", "Depth"),
         (289, 138, "sizes", "Compare"),
     ):
-        p.button(x, 80, w, label, ("page", key), d.view == key or (key == "sizes" and d.view == "model"))
+        if key != "sizes" or d.evidence.get("models"):
+            p.button(x, 80, w, label, ("page", key), d.view == key or (key == "sizes" and d.view == "model"))
     p.text(
         774,
         96,
@@ -111,7 +112,7 @@ def forecast(p, d, now, age, expired):
     if d.view == "sizes":
         return sizes(p, d)
     if d.view == "model":
-        return model(p, d)
+        return model(p, d, now)
 
 
 def depth(p, d, now, discovery=False):
@@ -176,7 +177,7 @@ def depth(p, d, now, discovery=False):
     elif leg.get("assessment") == "rounding_sensitive":
         txt += "    ·    Display rounding can change coverage"
     elif row["margin"] < 0:
-        txt += f"    ·    Single-limit ceiling {row['max_request']:,} {unit}"
+        txt += f"    ·    Single order up to {row['max_request']:,} at a revised price"
     else:
         txt += f"    ·    {leg['best']:.5g} best    ·    {leg['top_stock']:,} at best"
     prior = d.evidence.get("change", {}).get("prior", [])
@@ -188,15 +189,16 @@ def depth(p, d, now, discovery=False):
     shocks = d.evidence.get("shocks", [])
     note = "Without top price    ·    Stock at the same limit and revised ceiling, in requested units."
     if j < len(shocks):
+        from desk_decision import figure
         shock = shocks[j]
         impact = (
             "Cannot cover route"
             if not shock["covered"]
             else "Needs additional float"
             if not shock["available"]
-            else f"Wallet mark {shock['portfolio_change']:.4f} Div    ·    {quantity(shock['gold'])} gold"
+            else f"Wallet mark {figure(shock['portfolio_change'], 4)} Div    ·    {quantity(shock['gold'])} gold"
         )
-        note = f"Without top price    ·    Ask {shock['requested']:,} {unit}    ·    {impact}"
+        note = f"Stress test only    ·    Without top price, ask {shock['requested']:,} {unit}    ·    {impact}"
         if shock.get("extra_units"):
             note += "   ·   Extra " + amounts(shock["extra_units"])
     p.text(26, 338, note, 15, AMBER, limit=561 if len(risk["legs"]) > 4 else 746)
@@ -231,10 +233,10 @@ def sizes(p, d):
             (-772, 100, "DIV / M"),
         ],
     )
-    for i, m in enumerate(rows[:4]):
+    for i, m in enumerate(rows[d.offset:d.offset+4]):
         y = 188 + 31 * i
         o = m["terms"][leg]
-        p.row(y, i, ("model", i))
+        p.row(y, i, ("model", d.offset + i))
         label = " / ".join("Highest quote" if x.lower() == "profit" else x.capitalize() for x in m["objectives"])
         net = amounts(m["delta"]) if len(m["delta"]) <= 1 else "Mixed"
         p.line(
@@ -242,7 +244,7 @@ def sizes(p, d):
             [
                 (27, 141, label, TEXT),
                 (-273, 100, f"{o['offered']:,} → {o['requested']:,}", TEXT),
-                (-360, 80, quantity(m["depth"][leg]["stock"]), TEAL),
+                (-360, 80, quantity(m["depth"][leg]["stock"]), PINK if m["depth"][leg]["margin"] < 0 else TEAL),
                 (-459, 92, net, TEXT),
                 (-555, 89, f"{m['profit_div']:.4f}", BLUE),
                 (-665, 103, quantity(m["gold"]), GOLD),
@@ -266,45 +268,46 @@ def sizes(p, d):
     p.text(
         26,
         345,
-        "Modeled at scanned prices. Fills and final earnings are unknown. Recheck changed terms.",
+        "Models only. Recheck the route before changing orders.",
         15,
         MUTED,
+        limit=556,
     )
+    p.page(len(rows), d.offset, 4)
 
 
-def model(p, d):
+def model(p, d, now):
+    from desk_orders import grid
+    from desk_decision import figure, split_lines
+
     m = d.evidence["models"][d.leg]
-    terms = m["terms"]
-    p.line(
-        138,
-        [
-            (26, 410, "Modeled   /   " + " · ".join(m["objectives"]), AMBER, 17),
-            (-772, 328, f"{m['capital_div']:.4f} Div funded   ·   {m['gold']:,} gold", GOLD, 16),
-        ],
-    )
-    p.line(
-        166,
-        [
-            (26, 480, "Inputs   ·   " + amounts(portfolio.external(terms)), TEXT),
-            (-772, 253, "Quoted net   " + amounts(m["delta"]), BLUE),
-        ],
-    )
-    for i, o in enumerate(terms[d.offset : d.offset + 4], d.offset):
-        y = 196 + 29 * (i - d.offset)
-        p.row(y, i, h=29)
-        p.line(
-            y,
-            [
-                (27, 57, "Prep" if i < m["funding_orders"] else str(i + 1), MUTED),
-                (97, 180, f"{o['offered']:,} {planner.label(o['give'])}", TEXT),
-                (302, 180, f"{o['requested']:,} {planner.label(o['take'])}", TEXT),
-                (-600, 103, f"{o['requested']/o['offered']:.5g}", TEXT),
-                (-770, 144, f"{o['fee']:,} gold", GOLD),
-            ],
-        )
+    orders = m["terms"]
+    clocks = d.evidence["clocks"]
+    report = dict(at=[clocks[o["give"], o["take"]] for o in orders],
+                  legs=orders, depth=m["depth"])
+    net = list(split_lines("Net if filled    " + amounts(m["delta"]), 742))
+    if d.offset >= len(orders):
+        first = d.offset - len(orders)
+        for i, line in enumerate(net[first:first+5]):
+            p.text(26, 143 + i*32, line, 16, TEXT, BOLD)
+        p.button(26, 320, 158, "Back to model", ("offset", 0))
+        if first:
+            p.button(606, 320, 78, "Previous", ("offset", d.offset - 5))
+        if first + 5 < len(net):
+            p.button(692, 320, 82, "More", ("offset", d.offset + 5))
+        return
+    grid(p, d, orders, m["funding_orders"], report, now, model=True)
+    p.line(262, [(26, 228, "Model only    ·    " + " / ".join(m["objectives"]), AMBER, 17),
+                 (-436, 173, f"{figure(m['capital_div'], 4)} Div funded", TEXT),
+                 (-609, 153, f"{figure(m['profit_div'], 6)} Div", BLUE, 17),
+                 (-774, 155, f"{quantity(m['gold'])} gold", GOLD, 17)])
+    if len(net) > 2:
+        p.button(26, 278, 204, "All modeled holdings", ("offset", len(orders)))
+    else:
+        for i, line in enumerate(net):
+            p.text(26, 284 + 19*i, line, 15, TEXT, BOLD)
     p.button(26, 320, 155, "Stage recheck", "recheck", True)
-    p.text(198, 336, "Ctrl+Shift+F8 checks the route. Sizing can differ.", 15, MUTED)
-    p.page(len(terms), d.offset, 4)
+    p.text(198, 336, "Rechecks the original route. Sizing can differ.", 15, MUTED, limit=398)
 
 
 def journal(p, d, now, age, expired):

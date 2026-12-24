@@ -460,13 +460,17 @@ class ArbitrageOverlay(tk.Toplevel):
                 self.editor=None
                 self.desk.edit=None
                 editing=False
+            focused = desk_observer.showing_orders(self.desk)
+            self.markets_button.pack_forget()
+            if not focused:
+                self.markets_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
             self.markets_button.config(state=tk.DISABLED if editing or self.desk.progress else tk.NORMAL)
             if self.scan_process is None and not self.quit_until:
                 self.scan_status.config(text="Finish selection" if editing else
                                         "Waiting for result" if self.desk.progress else
                                         "Scan unavailable" if self.desk.block else
                                         "Choose a search" if not self.desk.request else
-                                        "Ctrl+Shift+F8 to recheck" if desk_observer.showing_orders(self.desk)
+                                        "Ctrl+Shift+F8 to recheck" if focused
                                         else "Manual scan")
             if editing or self.desk.progress or self.desk.review_only:
                 if not editing and not self.desk.progress:
@@ -477,7 +481,8 @@ class ArbitrageOverlay(tk.Toplevel):
                 self.mode_button.pack(side=tk.LEFT,before=self.scan_status,padx=(8,0))
                 return
             if self.desk.target or self.desk.source or self.desk.ideas:
-                self.mode_button.config(text="Refresh" if self.desk.offer_refresh() else "Discovery")
+                self.mode_button.config(text="Review quote" if self.desk.offer_refresh() and self.desk.record.get("profitable")
+                                        else "Candidates" if self.desk.offer_refresh() else "Discovery")
                 self.mode_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
         if SETTINGS.profile:
             label = "Trade history"

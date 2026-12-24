@@ -1,40 +1,13 @@
 """At-a-glance quote evidence. Only the engine's focused orders are instructions."""
 import desk_observer
-from desk_pages import PINK, amounts, duration
+import desk_decision as decision
+from desk_pages import PINK, amounts, duration, quantity
 from scan_planner import label
 from wallet_panel import AMBER, BLUE, BOLD, GOLD, HEADER, MUTED, SERIF, TEAL, TEXT
 
 
 def terms(order):
-    return (
-        f"{order['offered']:,} {label(order['give'])} → " f"{order['requested']:,} {label(order['take'])}"
-    )
-
-
-def changed(evidence, winner):
-    before = evidence.get("change")
-    if not before:
-        return "Original estimate unavailable. Check all amounts."
-    old, current = before["prior"], winner["orders"]
-    if [(o["give"], o["take"]) for o in old] != [(o["give"], o["take"]) for o in current]:
-        return "Order sequence changed. Review every step."
-    updates = []
-    for i, (a, b) in enumerate(zip(old, current), 1):
-        if a == b:
-            continue
-        for k, field, verb in (("requested", "take", "request"), ("offered", "give", "give")):
-            if a[k] != b[k]:
-                updates.append(f"{i}  {verb} {b[k]:,} {label(b[field])} (was {a[k]:,})")
-                break
-        else:
-            updates.append(f"{i}  fee {b['fee']:,} (was {a['fee']:,})")
-    if not updates:
-        return "Amounts and fees unchanged. Recheck available stock."
-    return (
-        "Changed    "
-        + "    ·    ".join(updates[:3])
-        + (f"    ·    {len(updates)-3} more" if len(updates) > 3 else "")
-    )
+    return f"{order['offered']:,} {label(order['give'])} → " f"{order['requested']:,} {label(order['take'])}"
 
 
 def risk_line(evidence, index, now):
@@ -49,6 +22,10 @@ def risk_line(evidence, index, now):
     age = now - report["at"][i]
     if age < 0 or report.get("failed") is None:
         return "Unverified stock or quote time. Recheck before posting.", AMBER
+    if leg.get("assessment") in ("below_limit_needed", "sweep_short"):
+        return decision.shortfall(report, i), PINK
+    if leg.get("assessment") == "rounding_sensitive":
+        return f"Step {i+1}    Rounded price can change coverage. Recheck the order.", AMBER
     spare = depth["margin"]
     coverage = f"{abs(spare):,} short" if spare < 0 else f"{spare:,} spare"
     return (
@@ -144,10 +121,12 @@ def editor_lines(check, orders):
     i, actual = check["step"], check["actual"]
     plan = orders[i]
     if check["changed"]:
-        caption = f"STOP    ·    Step {i+1} differs    ·    Entered {terms(actual)}    ·    {actual['fee']:,} gold"
+        caption = (
+            f"STOP    ·    Step {i+1} differs    ·    Entered {terms(actual)}    ·    {actual['fee']:,} gold"
+        )
         return (
             caption,
-            f"Planned {terms(plan)}    ·    {plan['fee']:,} gold    ·    Check before posting",
+            f"Planned {terms(plan)}    ·    {plan['fee']:,} gold",
             PINK,
         )
     if check["above_display"]:
@@ -156,119 +135,227 @@ def editor_lines(check, orders):
     return f"Step {i+1} fields match    ·    {hint}    ·    Fill unconfirmed", "", MUTED
 
 
-def draw(p, d, now, age, expired, warning):
-    r = d.record
-    winner = r["best_loop"]
-    orders = winner["orders"]
-    if d.offset >= len(orders):
-        d.offset = 0
-    evidence = d.evidence
-    reports = evidence.get("reports")
-    risk = reports[0] if reports else {}
-    priority = risk.get("inspect_first", [None])[0]
-    short = any(e["margin"] < 0 for e in risk.get("depth", []))
-    stale = expired or not age
-    activity = observed(desk_observer.activity(d, now), orders)
-    check = d.rendered_check = desk_observer.compare(d, now)
-    mismatch = check["step"] if check and check.get("changed") else None
-    p.draw.rectangle((0, 0, 800, 64), fill=HEADER)
-    p.text(26, 20, f"Scan {r['scan_id']}   /   Manual orders", 21, GOLD, SERIF, limit=254)
-    surplus = amounts(winner["surplus"]) if winner.get("surplus") else ""
-    quote = (surplus + "   /   " if surplus else "") + f"{winner['profit_benchmark']:.4f} Div"
+STATES = {
+    "covered": ("Visible stock covers orders", TEAL),
+    "short": ("Unsupported order", PINK),
+    "stale": ("Stale quote", AMBER),
+    "unknown": ("Theoretical quote", AMBER),
+    "uncertain": ("Price uncertain", AMBER),
+}
+
+
+def cells(orders, prior):
+    same = [(o["give"], o["take"]) for o in orders] == [(o["give"], o["take"]) for o in prior]
+    for i, order in enumerate(orders):
+        row = []
+        for k, unit in (("offered", "give"), ("requested", "take")):
+            amount = f"{order[k]:,} {label(order[unit])}"
+            if same and order[k] != prior[i][k]:
+                amount += f"  (was {prior[i][k]:,})"
+            row.append(amount)
+        yield row
+
+
+def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=False):
+    """Reserve four lines. Long names get two lines per step, never lose a tier or quantity."""
+    values = list(cells(orders, prior))
+    size = 2 if any(not decision.fits(s, 202) for row in values for s in row) else 4
+    start = (d.offset // size) * size if d.offset < len(orders) else 0
+    if not model and 0 <= d.leg < len(orders):
+        start = (d.leg // size) * size
+    d.offset = start
     p.line(
-        21,
+        135,
         [
-            (-467, 180, "Quote    " + quote, BLUE, 16),
-            (-599, 145, f"{winner['gold_cost']:,} gold", GOLD, 16),
-            (-774, 166, age.replace("Oldest quote", "Oldest") or "Unknown age", AMBER if stale else MUTED),
-        ],
-    )
-    p.text(26, 48, changed(evidence, winner), 15, TEXT, BOLD)
-    p.line(
-        82,
-        [
-            (26, 50, "STEP"),
-            (89, 202, "GIVE"),
-            (301, 199, "REQUEST"),
+            (26, 55, "STEP"),
+            (87, 202, "GIVE"),
+            (298, 202, "REQUEST"),
             (-600, 94, "GOLD FEE"),
-            (-703, 95, "IN STOCK"),
-            (-772, 65, "AGE"),
+            (-705, 99, "AT PRICE"),
+            (-774, 62, "AGE"),
         ],
     )
-    for i, o in enumerate(orders[d.offset : d.offset + 4], d.offset):
-        y = 108 + 28 * (i - d.offset)
-        p.row(y, i, ("leg", i), mismatch is None and d.leg == i, 28)
-        if i == mismatch:
-            p.draw.rectangle((21, y - 14, 779, y + 13), fill="#392629")
-            p.draw.rectangle((21, y - 14, 24, y + 13), fill=PINK)
-        stock, clock = "—", "—"
-        if risk.get("failed") is not None and risk["at"][i] <= now:
-            stock = f"{risk['depth'][i]['stock']:,}"
-            clock = duration(now - risk["at"][i])
-        lead = f"{i+1}" + (" prep" if i < winner.get("funding_orders", 0) else "")
+    for i in range(start, min(start + size, len(orders))):
+        o = orders[i]
+        height = 100 // size
+        y = 147 + (i - start) * height + height // 2
+        p.row(y, i, None if model else ("leg", i), h=height)
+        if i == mismatch or (report and report["depth"][i]["margin"] < 0):
+            p.draw.rectangle((21, y - height // 2, 779, y - height // 2 + height - 1), fill="#392629")
+        if not model and d.leg == i:
+            p.draw.rectangle((21, y - height // 2, 23, y - height // 2 + height - 1), fill=GOLD)
+        stock, clock, color = "—", "—", MUTED
+        if report and report["at"][i] <= now:
+            clock = duration(now - report["at"][i])
+            if not report["legs"][i].get("unknown"):
+                depth = report["depth"][i]
+                stock = quantity(depth["stock"])
+                color = PINK if depth["margin"] < 0 else TEXT
+        lead = f"{i+1}" + (" prep" if i < funding else "")
         p.line(
             y,
             [
-                (
-                    28,
-                    57,
-                    lead + " !" if i == mismatch else lead,
-                    PINK if i == mismatch else GOLD if d.leg == i else MUTED,
-                ),
-                (89, 204, f"{o['offered']:,} {label(o['give'])}", TEXT, 17),
-                (301, 199, f"{o['requested']:,} {label(o['take'])}", TEXT, 17),
-                (-600, 94, f"{o['fee']:,}", GOLD, 16),
-                (-703, 96, stock, AMBER if i == priority else TEXT, 16),
-                (-772, 62, clock, MUTED),
+                (28, 55, lead, PINK if i == mismatch else MUTED),
+                (-600, 94, quantity(o["fee"]), GOLD, 15),
+                (-705, 99, stock, color),
+                (-774, 62, clock, MUTED, 14),
             ],
         )
-    message, color = risk_line(evidence, 0, now)
-    p.text(26, 219, message, 15, color, BOLD)
-    model = alternative(evidence, winner) if risk.get("failed") is not None else None
+        for x, value in zip((87, 298), values[i]):
+            if decision.fits(value, 202):
+                p.text(x, y, value, 16, TEXT, BOLD, limit=202)
+            else:
+                top, *rest = decision.split_lines(value, 202)
+                p.text(x, y - 10, top, 15, TEXT, BOLD, limit=202)
+                p.text(x, y + 10, " ".join(rest), 15, TEXT, BOLD, limit=202)
+    p.page(len(orders), start, size)
+
+
+def changes(p, d):
+    """All terms, including fee-only changes, and every residual on long routes."""
+    w = d.record["best_loop"]
+    old = d.evidence.get("change", {}).get("prior", [])
+    lines = [("Net if filled", line) for line in decision.net_lines(w.get("surplus"), w["orders"])]
+    for i in range(max(len(old), len(w["orders"]))):
+        if i < min(len(old), len(w["orders"])) and old[i] == w["orders"][i]:
+            lines.append((f"Same   {i+1}", f"{terms(old[i])}    ·    {old[i]['fee']:,} gold"))
+            continue
+        for name, orders in (("Prior", old), ("Recheck", w["orders"])):
+            if i < len(orders):
+                o = orders[i]
+                line = f"{terms(o)}    ·    {o['fee']:,} gold"
+                lines.append((f"{name}   {i+1}", line))
+    lines = [(name, part) for name, line in lines for part in decision.split_lines(line, 624)]
+    p.text(26, 24, "Holdings and order changes", 21, GOLD, SERIF)
+    p.button(640, 9, 134, "Back to quote", ("page", "main"))
+    for j, (name, line) in enumerate(lines[d.offset : d.offset + 9]):
+        y = 65 + j * 28
+        p.row(y, j, h=28)
+        p.line(y, [(27, 112, name, MUTED), (148, 624, line, BLUE if name == "Net if filled" else TEXT)])
+    p.page(len(lines), d.offset, 9)
+
+
+def draw(p, d, now, age, expired, warning):
+    r, evidence = d.record, d.evidence
+    w = r["best_loop"]
+    orders = w["orders"]
+    report = (evidence.get("reports") or [{}])[0]
+    before = evidence.get("change") or {}
+    state, i = decision.status(report, orders, now, expired or not age)
+    title, color = STATES[state]
+    view = desk_observer.activity(d, now)
+    activity = observed(view, orders)
+    settled = view and view["status"] == "reconciled"
+    check = d.rendered_check = desk_observer.compare(d, now)
+    mismatch = check["step"] if check and check.get("changed") else None
+    if settled:
+        title, color = "Wallet matched", TEAL
+    elif activity:
+        title = "Order activity   ·   " + title
+    if mismatch is not None:
+        title, color = "Check editor    ·    " + title, PINK
+    p.draw.rectangle((0, 0, 799, 100), fill=HEADER)
+    p.text(26, 19, title, 21, color, SERIF, limit=550)
     p.text(
-        26,
-        242,
-        "Old or undated quotes. Recheck before posting."
-        if stale
-        else d.tested or model or "Visible stock can change. A quote does not guarantee a fill.",
+        774,
+        19,
+        age or "Quote time unknown",
         15,
-        AMBER if stale else BLUE,
+        AMBER if expired or not age else MUTED,
         BOLD,
+        right=True,
+        limit=190,
     )
-    p.rule(257)
-    note = d.notice if warning else d.block
-    if d.model:
-        note = "Comparison staged. Ctrl+Shift+F8 rechecks the original route."
-    if short:
-        note = "Insufficient stock at this price. Recheck."
-    elif stale or risk.get("failed") is None:
-        note = note or "Press Ctrl+Shift+F8 to check the route again."
-    instruction = (
-        note or f"Check step {d.leg+1} in game. Post manually only after verifying price and stock."
-    )
-    live, detail, ink = "", "", MUTED
-    if check:
-        live, detail, ink = editor_lines(check, orders)
-    elif not activity:
-        live = "No reliable editor reading    ·    Check amounts and fee by hand"
-    if detail:
-        # A fresh discrepancy always outranks a general action or journal update.
-        first, second = (live, ink), (detail, TEXT)
+    decision.ledger(p, r, before)
+    if settled:
+        total = view["totals"]
+        note = f"Observed net    {amounts(total['net'])}    ·    {total['net_gold']:,} gold spent"
+        if not decision.fits(note, 744):
+            note = "Wallet matched. See Order activity for the full settlement."
     else:
-        first = activity or (instruction, AMBER if note else TEAL)
-        second = (
-            (live, ink)
-            if live
-            else (
-                instruction if note else "Observed only    ·    Review order activity for evidence",
-                AMBER if note else MUTED,
-            )
+        note = decision.reason(state, report, i, now)
+    p.text(26, 114, note, 16, color, BOLD)
+    grid(
+        p,
+        d,
+        orders,
+        w.get("funding_orders", 0),
+        report if state != "unknown" else {},
+        now,
+        prior=before.get("prior", ()),
+        mismatch=mismatch,
+    )
+
+    net = "     ·     ".join(decision.net_lines(w.get("surplus"), orders))
+    if not decision.fits(net, 617, 13):
+        net = f"{len(w['surplus'])} currencies    ·    See Changes for all amounts"
+    p.line(260, [(26, 118, "FORECAST" if settled else "NET IF FILLED"), (153, 617, net, TEXT, 16)])
+    p.rule(273)
+
+    models = evidence.get("models")
+    if state == "covered":
+        action = f"Check step {d.leg+1} in game. Visible stock can change before you post."
+    elif state == "short":
+        action = (
+            "Do not post as shown. Compare modeled alternatives or recheck."
+            if models
+            else "Do not post as shown. Return to discovery or recheck the route."
         )
-    p.text(26, 272, first[0], 17, first[1], BOLD)
-    p.text(26, 296, second[0], 15, second[1], BOLD)
+    else:
+        action = "Recheck the route before posting."
+    if models and state in ("covered", "uncertain") and not (d.model or d.tested):
+        suggestion = alternative(evidence, w)
+        if suggestion and decision.fits(suggestion, 742):
+            action = suggestion
+    if (
+        before
+        and [(o["give"], o["take"]) for o in before["prior"]] != [(o["give"], o["take"]) for o in orders]
+        and state == "covered"
+    ):
+        action = "Order sequence changed. Review Changes before using any amounts."
+    if d.model:
+        action = "Comparison staged. Recheck sizes the original route independently."
+    elif d.tested and state not in ("stale", "short"):
+        action = d.tested
+    if activity:
+        action = (
+            activity[0] if not settled else "Check settlement in Trade history before starting another trade."
+        )
+        if not decision.fits(action, 742):
+            action = "Check the latest posting and collections in Order activity before continuing."
+    if warning:
+        action = d.notice
+    elif d.block and not activity:
+        action = ("Do not post as shown.    " if state == "short" else "") + d.block
+    hint, detail, ink = (
+        editor_lines(check, orders)
+        if check
+        else ("Editor unavailable    ·    Check quantities and fee by hand", "", MUTED)
+    )
+    if not check:
+        if settled:
+            hint = ""
+        elif state != "covered" or activity:
+            hint = "Editor unavailable    ·    No fields verified"
+    if detail:
+        if not decision.fits(hint, 742):
+            hint = f"STOP   {mismatch+1}    Entered {terms(check['actual'])}    ·    {check['actual']['fee']:,} gold"
+        # Both sides of an actual mismatch take precedence over the normal prompts.
+        p.text(26, 286, hint, 16, ink, BOLD)
+        p.text(26, 306, detail, 15, TEXT, BOLD)
+    else:
+        p.text(26, 286, action, 16, AMBER if warning or d.block else color, BOLD)
+        p.text(26, 306, hint, 14, ink, BOLD)
+
     step = check.get("step", d.leg) if check else d.leg
-    p.button(26, 319, 136, f"Check {step+1} by hand", ("check_entry", step))
-    p.button(170, 319, 92, "Depth", ("page", "depth"))
-    p.button(270, 319, 114, "Compare", ("page", "sizes"))
-    p.button(392, 319, 166, "Order activity", ("page", "journal"))
-    p.page(len(orders), d.offset, 4)
+    x = 26
+    controls = [("Depth", ("page", "depth"), 78), ("Changes", ("page", "changes"), 91)]
+    if models and not settled:
+        controls.append(("Compare", ("page", "sizes"), 94))
+    if not settled or check:
+        position = 0 if mismatch is not None or state == "covered" else len(controls)
+        controls.insert(position, (f"Check {step+1} by hand", ("check_entry", step), 130))
+    controls.append(("Order activity", ("page", "journal"), 126))
+    for name, target, width in controls:
+        p.button(x, 322, width, name, target, target == ("page", "journal") and bool(activity))
+        x += width + 8

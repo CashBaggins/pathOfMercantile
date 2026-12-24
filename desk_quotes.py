@@ -136,6 +136,11 @@ def comparison(result, prior, exchange, clocks):
         count=len(original),
         prior=original,
         profit=result["plan"]["selected"]["profit"],
+        gold=result["plan"]["selected"].get("gold"),
+        efficiency=result["plan"]["selected"].get("efficiency"),
+        scan=prior["scan_id"],
+        mode=prior["plan"].get("mode"),
+        ex_rate=(prior.get("rates") or {}).get(scan_planner.EX),
     )
 
 

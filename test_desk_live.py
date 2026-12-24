@@ -83,9 +83,13 @@ class OperationalDesk(TestCase):
         self.assertIn("300 Ex → 1 Div", expected)
         image, targets = scan_desk.render(d, T)
         self.assertIn(("check_entry", 2), [v for _, v in targets])
-        flagged = image.getpixel((22, 164))
-        self.assertNotEqual(flagged, image.getpixel((22, 108)))
-        self.assertNotEqual(flagged, scan_desk.render(d, T + 1)[0].getpixel((22, 164)))
+        def row_pixel(i):
+            x, top, _, bottom = next(box for box, action in targets if action == ("leg", i))
+            return x + 1, (top + bottom) // 2
+
+        flagged = image.getpixel(row_pixel(2))
+        self.assertNotEqual(flagged, image.getpixel(row_pixel(0)))
+        self.assertNotEqual(flagged, scan_desk.render(d, T + 1)[0].getpixel(row_pixel(2)))
         self.assertIsNone(observer.compare(d, T + 0.851))
         self.assertIsNone(observer.compare(d, T - 0.01))
         self.assertEqual((d.leg, d.request, d.active, d.saved), (0, plan, None, None))
@@ -131,7 +135,8 @@ class OperationalDesk(TestCase):
         self.assertIn("1,625 more Ex", alt)
         self.assertNotIn("profit", alt)
         self.assertIn("Need 346 Ex, 357 shown", orders.risk_line(ctx, 0, T)[0])
-        self.assertIn("346 Ex (was 362)", orders.changed(ctx, winner))
+        rows = list(orders.cells(winner["orders"], ctx["change"]["prior"]))
+        self.assertEqual(rows[1][1].split(), "346 Ex (was 362)".split())
         ctx["models"][0]["depth"][0]["margin"] = -1
         self.assertIsNone(orders.alternative(ctx, winner))
         self.assertIsNone(orders.alternative({}, winner))
