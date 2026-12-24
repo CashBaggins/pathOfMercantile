@@ -4,7 +4,7 @@ The hourly data help decide which markets to inspect. They cannot establish an e
 
 ## What to scan next
 
-[Sequencing](market_sequence.py) is a read-only desktop preview. Its recommendations are experimental. The existing desk, saved searches and active scanner settings are unchanged. The default preview shows three leading searches, a broader mix and a repeat when available. JSON includes all alternatives. Keep the output private.
+[Arbitrage Alert](ASCAN.md#active-checklist-and-available-presets) uses [sequencing](market_sequence.py) for read-only discovery advice. The [desktop worker](desk_sequence.py) requests an initial recommendation and updates it after accepted results, editor changes, new hours and resource changes. The [comparison panel](sequence_panel.py) stages only editable searches. Ranking remains experimental. The CLI preview below shows three leading searches, a broader mix and a repeat when available. JSON includes all alternatives. Keep the output private.
 
 ~~~powershell
 python .\market_sequence.py
@@ -72,7 +72,7 @@ python .\market_discovery.py --selectors
 python .\market_validation.py
 ~~~
 
-The [recommender](market_discovery.py) returns editable physical book sets. The GUI can call `market_discovery.suggest(profile=profile)` on a background thread. Each suggestion has a title, reason, pairs, estimated seconds and incremental seconds. An optional evidence block exposes the factors. Show notices and refresh after another scan completes. Apply a draft through the ordinary desk checks. Accepting a suggestion does not authorize a scan. Use focused verification before considering an order.
+The earlier [recommender](market_discovery.py) returns editable physical book sets through `market_discovery.suggest(profile=profile)`. Each suggestion has a title, reason, pairs, estimated seconds and incremental seconds. An optional evidence block exposes the factors. The desk now uses the sequencing contract above. Accepting a suggestion does not authorize a scan. Use focused verification before considering an order.
 
 - Use repeated **--pin**, **--pin-pair**, **--exclude** and **--exclude-pair** flags for one question. Their Python counterparts are **pinned**, **pin_pairs**, **excluded** and **exclude_pairs**. A pinned currency adds its anchor books. A pair adds that market and required Divine marks. Contradictory requirements fail explicitly. Use the desk editor for an arbitrary book set.
 - Use **--watch "Currency A" "Currency B" "Currency C" --note "Reason"** to remember a hypothesis, even without selectors. List each currency once. A single item also works. **--forget ID** hides a watch. **--dry-run** makes no changes. Dated recommendations and manually or automatically watched ideas stay in the private league folder under **live/discovery**. They reserve no scan ID and cannot modify the desk request.

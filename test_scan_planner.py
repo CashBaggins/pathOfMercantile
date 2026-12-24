@@ -567,43 +567,83 @@ class ManualScanTests(unittest.TestCase):
         with patch.object(gui.ArbitrageOverlay, "update_loop"):
             w = gui.ArbitrageOverlay(root)
             w.withdraw()
+
+        def ready(check_only=False):
+            feed = w.desk.sequence
+            feed.token = object()
+            feed.running = True
+            base = feed.context.base or market_search.document("Previous", [])
+            draft = market_search.document("Candidate", [(C, A)], reason="Liquidity")
+            row = dict(draft=draft, added=draft["pairs"], removed=[], seconds=2)
+            report = dict(
+                schema="market-sequence/1",
+                session=SESSION,
+                league="L",
+                previous=-1,
+                editor=base,
+                recommendations=[row],
+                saved=[],
+                repeat=None,
+                pooled=None,
+                additions=[],
+                markets=[],
+                generated=datetime.now(timezone.utc).isoformat(),
+                resources={},
+                missing_hours=[],
+                data_through=None,
+            )
+            feed.jobs.put((feed.token, "key", report, None))
+
+        self.enterContext(patch.object(w.desk.sequence, "run", side_effect=ready))
+        self.enterContext(patch("search_editor.Editor.background"))
         with patch.object(gui.subprocess, "Popen") as launch:
             w.sync_desk()
+            w.sync_desk()
+            seq_button = next(
+                t for _, t in w.desk_hits if isinstance(t, tuple) and t[:2] == ("sequence", "use")
+            )
+            w.desk_action(seq_button)
+            self.assertEqual(len(w.desk.request["pairs"]), 3)
+            self.assertEqual(w.desk.draft["title"], "Candidate")
+            launch.assert_not_called()
+            w.sync_desk()
+            w.sync_desk()
+            w.desk_action(
+                next(t for _, t in w.desk_hits if isinstance(t, tuple) and t[:2] == ("sequence", "open"))
+            )
+            w.trigger_scan()
+            launch.assert_not_called()
+            w.editor.finish(None, False)
+
             w.markets_button.invoke()
             editor = w.editor
             self.assertIsNotNone(editor)
-            report = dict(suggestions=[dict(title="Candidate",reason="Liquidity",
-                                            pairs=[[C,A]],estimated_seconds=2)],notices=["Check coverage"])
-            with patch("market_discovery.suggest", return_value=report):
-                with patch.object(editor,"background",side_effect=lambda name,fn:
-                                  editor.answers.put((name,fn(),None))):
-                    editor.ideas()
-                    while not editor.answers.empty():
-                        editor.check()
-                    editor.menu.set("Ideas  /  Candidate")
-                    editor.open_doc(None)
-                    self.assertEqual(editor.chosen,{(C,A)})
-                    self.assertIn("3 markets",editor.time.cget("text"))
-                    self.assertNotIn("~2s",editor.time.cget("text"))
-                    self.assertEqual(editor.info.cget("text"),"No hourly feed · Liquidity")
-                    editor.first=C
-                    editor.asset("pin")
-                    self.assertEqual(editor.pins,{(C,A)})
-                    editor.first=V
-                    editor.asset("exclude")
-                    rotation = next(k for k in editor.docs if k.startswith("Rotate  /"))
-                    editor.menu.set(rotation)
-                    editor.open_doc(None)
-                    self.assertFalse(any(V in pair for pair in editor.chosen))
-                    editor.asset("reset")
-                    editor.menu.set(rotation)
-                    editor.open_doc(None)
-                    self.assertIn((C,A),editor.pins)
-                    self.assertIn((D,V),editor.chosen)
-                    launch.assert_not_called()
+            editor.ideas()
+            w.sync_desk()
+            w.sync_desk()
+            self.assertIsNotNone(editor.recommendations)
+            editor.recommendations.apply.invoke()
+            self.assertIsNone(editor.recommendations)
+            self.assertEqual(editor.chosen, {(C, A)})
+            self.assertIn("3 markets", editor.time.cget("text"))
+            self.assertNotIn("~2s", editor.time.cget("text"))
+            self.assertEqual(editor.info.cget("text"), "Liquidity")
+            editor.first = C
+            editor.asset("pin")
+            self.assertEqual(editor.pins, {(C, A)})
+            editor.first = V
+            editor.asset("exclude")
+            rotation = next(k for k in editor.docs if k.startswith("Rotate  /"))
+            editor.menu.set(rotation)
+            editor.open_doc(None)
+            self.assertFalse(any(V in pair for pair in editor.chosen))
+            editor.asset("reset")
+            editor.menu.set(rotation)
+            editor.open_doc(None)
+            self.assertIn((C, A), editor.pins)
+            self.assertIn((D, V), editor.chosen)
+            launch.assert_not_called()
             # Exercise the optional provider without running research or touching a saved preset.
-            from types import SimpleNamespace
-
             base = market_search.document("Pinned",[(C,E)],[(C,E)])
             editor.load(base)
             steps = [dict(item=n,extra_seconds=20,estimated_seconds=s) for n,s in [(A,64),(V,84)]]
