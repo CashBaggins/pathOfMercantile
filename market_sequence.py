@@ -7,6 +7,7 @@ from collections import Counter
 import market_coverage
 import market_discovery as discovery
 import market_evidence as evidence
+import market_policy
 import market_search as search
 import market_themes as themes
 import scan_planner as desk
@@ -70,7 +71,7 @@ def _age(pair, now, last, visits):
     )
 
 
-def _cards(inputs, rows, allowed, blocked, now, session, verified, prefer, interests):
+def _cards(inputs, rows, allowed, blocked, now, session, verified, prefer, interests, adaptive):
     board = inputs.get("board")
     samples = inputs["samples"]
     last, visits, candidates, tests, good, lost = _index(samples, now, session)
@@ -94,29 +95,38 @@ def _cards(inputs, rows, allowed, blocked, now, session, verified, prefer, inter
         scope = bundle | {p for p in themes.CORE - blocked if set(p) <= allowed}
         hist = themes._past(scope, bundle, prior)
         reads = [_age(p, now, last, visits) for p in sorted(bundle)]
-        recently = sum(1 / (1 + x["age_s"] / HOUR) for x in reads if x["age_s"] is not None) / len(reads)
-        same_session = sum(min(x["session_reads"], 3) for x in reads) / len(reads)
         gold, capital = inputs.get("gold"), inputs.get("capital")
         price = row["price"] or row["median_hourly_div"]
-        costly = None if capital is None or not price else not row["units"] and price > capital
-        pressure = None if gold is None else max(hist["example_gold"] or 0, row["fee"]) > gold
-        # One score per material. More cyclic permutations of the same books
-        # should not dominate the value of a new question.
-        repeat = (recently + same_session / 2) / (1 + int(bool(hist["example_gold"] or good[n])))
-        factors = dict(
-            activity=max(0, row["score"]),
-            joint_flow=row["overlap"] / 24 * min(1, math.log1p(row["weaker_flow"]) / math.log(501)),
-            sized=math.log1p(standalone[n]),
-            candidates=candidates[n] / (1 + tests[n]),
-            refresh=(good[n] - lost[n]) / (1 + good[n] + lost[n]),
-            verified=0.2 * max(-2, min(2, realized[n])),
-            novelty=0.6 / (1 + hist["tested"]),
-            recent=0.5 if hist["example_gold"] else -0.35 if hist["tested"] else 0,
-            repeat=-2 * repeat,
-            resources=-(2 if costly else 0) - (2 if pressure else 0),
-            preference=2 if n in prefer else 0,
-            saved=0.25 if n in interests else 0,
-        )
+        if adaptive:
+            # Only preferences, identities and raw evidence cross into the alternate policy.
+            # The size of an old example is not the minimum fee for a new trade.
+            costly = None if capital is None or not price else price > capital
+            pressure = None if gold is None else row["fee"] > gold
+            factors = dict(preference=n in prefer, saved=n in interests)
+        else:
+            recently = sum(1 / (1 + x["age_s"] / HOUR) for x in reads if x["age_s"] is not None) / len(
+                reads
+            )
+            same_session = sum(min(x["session_reads"], 3) for x in reads) / len(reads)
+            costly = None if capital is None or not price else not row["units"] and price > capital
+            pressure = None if gold is None else max(hist["example_gold"] or 0, row["fee"]) > gold
+            # One score per material. More cyclic permutations of the same books
+            # should not dominate the value of a new question.
+            repeat = (recently + same_session / 2) / (1 + int(bool(hist["example_gold"] or good[n])))
+            factors = dict(
+                activity=max(0, row["score"]),
+                joint_flow=row["overlap"] / 24 * min(1, math.log1p(row["weaker_flow"]) / math.log(501)),
+                sized=math.log1p(standalone[n]),
+                candidates=candidates[n] / (1 + tests[n]),
+                refresh=(good[n] - lost[n]) / (1 + good[n] + lost[n]),
+                verified=0.2 * max(-2, min(2, realized[n])),
+                novelty=0.6 / (1 + hist["tested"]),
+                recent=0.5 if hist["example_gold"] else -0.35 if hist["tested"] else 0,
+                repeat=-2 * repeat,
+                resources=-(2 if costly else 0) - (2 if pressure else 0),
+                preference=2 if n in prefer else 0,
+                saved=0.25 if n in interests else 0,
+            )
         cards[n] = dict(
             item=n,
             pairs=sorted(bundle),
@@ -140,7 +150,7 @@ def _cards(inputs, rows, allowed, blocked, now, session, verified, prefer, inter
     return cards, last, visits
 
 
-def _markets(board, original, allowed, blocked, pins, last, visits, now, samples, cards):
+def _markets(board, original, allowed, blocked, pins, last, visits, now, samples, cards, adaptive=False):
     """One observed comparison per proposal, including the cost of all missing marks."""
     out = []
     before = themes.seconds(original, pins)
@@ -148,6 +158,9 @@ def _markets(board, original, allowed, blocked, pins, last, visits, now, samples
     prior = themes._samples([s for s in samples if s["mode"] == "discovery"])
     for row in themes._crosses(original, blocked, pins, indexed, prior):
         row.update(read=_age(row["pair"], now, last, visits), add=[row["pair"]], kind="cross")
+        if adaptive:
+            value = market_policy.cross_value(row["pair"], original, indexed, cards, board)
+            row["per_second"] = round(value / max(1, row["extra_seconds"]), 6)
         out.append(row)
     questions = {}
     for r in board["rows"] if board else ():
@@ -170,7 +183,11 @@ def _markets(board, original, allowed, blocked, pins, last, visits, now, samples
                 continue
             extra = themes.seconds(original | scope, pins) - before
             past = themes._past(original | scope, {pair}, prior)
-            value = (themes._strength(r) if r else 0) + past["sized"] / (2 + past["tested"])
+            if adaptive:
+                material = next(n for n in pair if n in cards)
+                value = market_policy.question(cards[material], r)
+            else:
+                value = (themes._strength(r) if r else 0) + past["sized"] / (2 + past["tested"])
             out.append(
                 dict(
                     kind="anchor",
@@ -190,9 +207,21 @@ def _markets(board, original, allowed, blocked, pins, last, visits, now, samples
         factor = 1 if age is None else 1 - 0.75 / (1 + age / HOUR)
         row["pressure"] = [n for n in names if cards[n]["check_gold"] or cards[n]["check_capital"]]
         row["preferred"] = any(cards[n]["factors"]["preference"] for n in names)
+        if adaptive:
+            # Direct material crosses do not have comparable three-anchor fee estimates.
+            row["role"] = (
+                "watch"
+                if row["pressure"]
+                else "exploration"
+                if not board or row["kind"] == "cross" or not row["per_second"]
+                else "regular"
+            )
+            continue
         row["per_second"] = round(row["per_second"] * factor * (0.25 if row["pressure"] else 1), 6)
     distinct = {}
-    for row in sorted(out, key=lambda x: (not x["preferred"], -x["per_second"], x["pair"])):
+    for row in sorted(
+        out, key=lambda x: (not x["preferred"], market_policy.order(x), -x["per_second"], x["pair"])
+    ):
         distinct.setdefault(row["pair"], row)
     return list(distinct.values())
 
@@ -254,8 +283,12 @@ def sequence(
     include=(),
     mix=(),
     keep=False,
+    policy="classic",
 ):
     """Rank fresh drafts from one point-in-time input. No stored prices become orders."""
+    if policy not in ("classic", "adaptive"):
+        raise ValueError("Unknown discovery policy")
+    adaptive = policy == "adaptive"
     board, samples = inputs.get("board"), inputs["samples"]
     if board and (board["slot"] != int(now) // HOUR * HOUR or evidence.timestamp(board["seen"]) > now):
         raise ValueError("Market research is stale or future dated")
@@ -298,14 +331,22 @@ def sequence(
     saved = list(saved)
     interests = {n for doc in saved for p in doc["pairs"] for n in p} | set(inputs.get("watched", ()))
     cards, last, visits = _cards(
-        inputs, rows, allowed, blocked, now, session, verified or {}, prefer, interests
+        inputs, rows, allowed, blocked, now, session, verified or {}, prefer, interests, adaptive
     )
+    if adaptive:
+        market_policy.assess(inputs, cards, allowed, blocked, now, _checked)
     requested = list(dict.fromkeys(prefer))
     unknown = sorted((set(requested) | set(mix)) - cards.keys())
     order = {n: i for i, n in enumerate(requested)}
 
     def priority(n):
-        return order.get(n, len(order)), -cards[n]["score"], n
+        return (
+            order.get(n, len(order)),
+            market_policy.order(cards[n]),
+            -cards[n]["score"],
+            adaptive and n not in interests,
+            n,
+        )
 
     def document(title, scope, why, custom_pins=pins, omit=excluded, deny=blocked):
         return search.document(title[:96], scope, custom_pins, why, omit, deny)
@@ -329,8 +370,20 @@ def sequence(
                 per_second=round(card["score"] / max(1, extra), 6),
             )
         )
-    additions.sort(key=lambda x: (order.get(x["item"], len(order)), -x["per_second"], x["item"]))
-    markets = _markets(board, original, allowed, blocked, pins, last, visits, now, samples, cards)
+    if adaptive:
+        for item in additions:
+            item["role"] = cards[item["item"]]["role"]
+    additions.sort(
+        key=lambda x: (
+            order.get(x["item"], len(order)),
+            market_policy.order(x),
+            -x["per_second"],
+            x["item"],
+        )
+    )
+    markets = _markets(
+        board, original, allowed, blocked, pins, last, visits, now, samples, cards, adaptive
+    )
 
     def choice(title, scope, names, kind, why):
         seconds = themes.seconds(scope, pins)
@@ -366,7 +419,10 @@ def sequence(
                 continue
             if n not in requested and n not in mix and not include:
                 # Unsupported by any observed demand, prior or explicit hypothesis.
-                if not (
+                if adaptive:
+                    if cards[n]["role"] != ("regular" if board else "exploration"):
+                        continue
+                elif not (
                     cards[n]["held"]
                     or cards[n]["overlap"]
                     or cards[n]["standalone"]
@@ -391,10 +447,13 @@ def sequence(
                 f" · Sized examples in {leader['standalone']} scans · Refreshes survived {leader['survived']}"
                 f" · {sum(cards[x]['history']['tested']==0 for x in picked)} untested"
             )
-            option = choice(f"Next · {label}", scope, picked, label, why)
+            if adaptive:
+                why = market_policy.explain(leader)
+            title = "Open catalog" if adaptive and label == "explore" else label
+            option = choice(f"Next · {title}", scope, picked, label, why)
             if best is None or option["per_second"] > best["per_second"]:
                 best = option
-        if label == "explore" and len(pools) > 1:
+        if label == "explore" and len(pools) > 1 and not adaptive:
             pooled = best
         elif best:
             options.append(best)
@@ -408,7 +467,27 @@ def sequence(
         choices, pooled = [pooled], None
     latest = max(samples, key=lambda s: s["completed"], default=None)
     current = latest and latest["scan"] == inputs.get("through", latest["scan"])
-    if current and (latest is previous or _checked(previous, latest)) and not (include or prefer or mix):
+    extra = {}
+    if adaptive:
+        extra, pooled = market_policy.alternatives(
+            choices,
+            choice,
+            cards,
+            base=core | floor,
+            previous=previous,
+            latest=latest if current else None,
+            session=session,
+            now=now,
+            automatic=not (include or prefer or mix),
+            blocked=blocked,
+            allowed=allowed,
+            rows=rows,
+            inputs=inputs,
+            checked=_checked,
+        )
+    elif (
+        current and (latest is previous or _checked(previous, latest)) and not (include or prefer or mix)
+    ):
         continuation = _continuation(
             previous, samples, cards, allowed, blocked, floor, core, now, session, priority
         )
@@ -489,6 +568,7 @@ def sequence(
         saved=saved_choices,
         unavailable=unknown,
         skipped=skipped,
+        **extra,
     )
 
 
@@ -506,6 +586,13 @@ def recommend(*, profile=PROFILE, settings=None, session=None, **preferences):
     settings = settings or get_settings()
     inputs, meta, verified = themes.context(profile, settings, full_history=True)
     inputs = dict(inputs, through=meta["previous"])
+    if preferences.get("policy") == "adaptive":
+        try:
+            inputs["settlements"] = market_policy.journal(
+                discovery.trade_log.history(profile), discovery.now().timestamp()
+            )
+        except discovery.UNAVAILABLE as exc:
+            meta["notices"].append(f"Settlement evidence unavailable · {exc}")
     try:
         saved = search.Library(profile).load().values()
     except discovery.UNAVAILABLE as exc:
@@ -541,7 +628,9 @@ def summary(result):
         yield f"Review scan {result['review']['scan']} for a separate focused refresh."
     if not result["recommendations"]:
         yield "No eligible new theme. Edit the search or choose a saved draft."
-    for row in result["recommendations"][:3] + [result["pooled"], result["repeat"]]:
+    for row in result["recommendations"][:3] + [
+        result.get(k) for k in ("lean", "exploration", "related", "revisit", "pooled", "repeat")
+    ]:
         if not row:
             continue
         doc = row["draft"]
@@ -549,6 +638,8 @@ def summary(result):
         if row.get("items"):
             yield "  " + ", ".join(row["items"])
             yield "  " + doc["reason"]
+        if row.get("omitted"):
+            yield f"  Leaves out {len(row['omitted'])} secondary comparisons"
         if row.get("pressure"):
             yield "  Check resources for " + ", ".join(row["pressure"])
     for key in ("additions", "markets"):
@@ -561,6 +652,7 @@ def summary(result):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--policy", choices=["adaptive", "classic"], default="classic")
     parser.add_argument("--prefer", action="append", default=[])
     parser.add_argument("--theme", dest="include", action="append", choices=themes.THEMES)
     options = vars(parser.parse_args())

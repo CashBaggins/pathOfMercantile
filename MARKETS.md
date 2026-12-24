@@ -20,6 +20,30 @@ For fresh themes, rank eligible materials using current activity, turnover share
 
 Compare prefixes at every breadth using the total score divided by grouped capture seconds. This score is a research heuristic. It has no currency units and does not estimate profit or fill probability. The unrestricted mix competes separately because it can pick the leading materials across categories. Divine valuation books and eligible Exalted and Chaos comparisons are included. Vaal competes like any other material. The full theme editor remains available at any breadth.
 
+### Optional adaptive selection
+
+Run `python .\market_sequence.py --policy adaptive` for a private comparison. The desktop and CLI still use `classic` unless the caller explicitly changes policy. Both use the same hourly research, accepted books, selector and fee checks, and draft validation. Neither command initiates a scan.
+
+The [alternate policy](market_policy.py) separates three decisions.
+
+| Decision | Evidence and scope |
+| --- | --- |
+| Regular discovery | The unrestricted catalog competes directly with named themes on grouped capture time. Each material earns credit for its strongest eligible comparison. No material is mandatory beyond available core and valuation dependencies. |
+| Optional exploration | Inspect an untested or growing comparison, extend a recent candidate with a new market, or revisit a previously verified route. A newer failure on the same directed circuit retires that revisit. A failure on one candidate does not label unrelated leads as failed. |
+| Background research | The common hourly screen includes uninstalled markets. Rising turnover share with a recent gap above dispersion and at least four qualifying recent hours can surface in research before the gap is persistent. Eligibility and a research signal alone never establish a trade. |
+
+**How ranking works.** Compare turnover and persistent discrepancies with the medians of positive hourly screens using the same two anchors. This includes uniquely identified markets without selectors. Keep flow, persistence, coverage and cost on one path. The inherited hourly filter requires at least 5 Div equivalent on each side, 18 qualifying hours in 24, four in the last six, current participation and agreement in direction after discounting dispersion. Regular suggestions also require typical or stronger flow for those anchors, or rising turnover share. Missing weekly history is neutral. Old theme recipes still define manual groups. Named crafting notes, raw example counts and legacy control baskets get no ranking bonus.
+
+Relative evidence uses `x / (x + reference)` so equal values score one half and outliers saturate. Multiply the path factors and history discounts before comparing search prefixes per estimated second. Fee intensity sums receipt fees divided by marked unit prices around the comparison, relative to the core circuit. Gold constrains approximate turnover and an expensive single unit reduces room for other orders. These are continuous screening proxies. Unknown balances remove that adjustment and remain unknown. Actual integer quantities, funding, residuals, depth and gold require the engine and new books.
+
+Count at most one standalone trial per material per complete discovery. A matched failed verification retains zero. Comparable revisions and verified journal outcomes retain at most the smaller fraction of quoted surplus and gold efficiency, capped at one. Extra postings discount settlement evidence by planned over actual order count. Preserve partial and cancelled counts separately. Missing receipts and time away from the game have no penalty. A multi-material outcome describes the joint route. Never sum material totals across a portfolio.
+
+The history discounts use one neutral observation and weight each dated trial by `1 / (1 + age in days)`. Recent book overlap fades on the hourly research clock. These horizons, peer comparisons and the multiplicative weights are hypotheses. Without current research, only prior evidence or explicit requests can produce an exploratory draft. Recheck all books. No fixed lifetime turns an old price into executable depth.
+
+**Integration.** Pass `policy="adaptive"` to `recommend` or offline `sequence`. Keep the contract below. For offline outcomes pass `inputs["settlements"] = market_policy.journal(rows, now)` with records available at that decision. The returned `market-sequence/1` adds `policy`, `role` on ranked choices and additions, and nullable `lean`, `exploration`, `related` and `revisit` choices. Validate them like other drafts. The shorter choice lists `omitted` secondary comparisons. The broader `pooled` choice combines the leading two distinct alternatives and the probe, sharing dependencies. Explicit theme, mix and priority requests stay separate from these automatic alternatives. Saved interests break ties. Pins, exclusions, repeat and keep retain their existing meanings.
+
+In adaptive mode label kind `explore` as the open catalog when it competes for first place. Reserve Broad for the wider search where available. Show the full `materials[item].comparison`, `comparisons` and `policy_history` for diagnostics. The keys inside `factors` are policy-specific. `background.unsupported` and `background.rising` are informational only. No desktop integration is required to preview this policy.
+
 ### GUI & Scans sequencing contract
 
 1. After an accepted result, call `market_sequence.recommend(session=desk_id, base=editor_doc)` off the UI thread. Supply the actual desk session, including after a refresh. Pass the complete editor document with its pins and exclusions. Without a base the most recent compatible discovery is the reference. Use `keep=True` to retain all editor books. Optional `include` lists theme IDs, `mix` supplies a custom pool and `prefer` prioritizes named materials in order. Preferences never override exclusions. Saved searches and visible manual watches give a small preference without pinning their contents.
