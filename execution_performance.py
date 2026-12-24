@@ -201,7 +201,7 @@ def _uncertain_posts(rows, prediction, start):
         f = r["facts"]
         if (
             r["kind"] != "gold"
-            or not 0 <= elapsed(start, r["at"]) <= 300
+            or r["at"] < start
             or f.get("net", 0) >= 0
             or f.get("visibility") != "visible"
             or f.get("context") != "hideout"
@@ -311,7 +311,18 @@ def _editor_matches(o, edits, by_id, planned):
 def observations(view, rows, prediction):
     orders = view["orders"]
     start = view["alert_utc"]
-    clues = [] if orders else _uncertain_posts(rows, prediction, start)
+    closed = (view.get("route") or {}).get("closed_at")
+    clues = (
+        []
+        if orders
+        else _uncertain_posts(
+            # A near-simultaneous skip can race a charge. Preserve it as a clue
+            # only, without assigning a posting to a closed route.
+            [r for r in rows if not closed or elapsed(closed, r["at"]) <= 3],
+            prediction,
+            start,
+        )
+    )
     decisions = [
         dict(at=r["at"], proof=r["id"], decision=r["facts"].get("decision"))
         for r in rows
@@ -324,7 +335,7 @@ def observations(view, rows, prediction):
     )
     context = [r for r in rows if r["kind"] in ("context", "activity")]
     if not orders:
-        end = max([start] + [r["at"] for r in rows if 0 <= elapsed(start, r["at"]) <= 300])
+        end = closed or max([start] + [r["at"] for r in rows])
     rows = [r for r in rows if start <= r["at"] <= end]
     by_id = {r["id"]: r for r in rows}
     edits = sorted((r for r in rows if r["kind"] == "editor"), key=lambda r: r["at"])
@@ -401,6 +412,12 @@ def outcome(view):
         return "attempt_unresolved"
     if view["status"] == "skipped":
         return "declined"
+    if view["status"] == "abandoned":
+        return "abandoned_unposted"
+    if view.get("unassigned_cards"):
+        return "unconfirmed_card_evidence"
+    if view["status"] == "selected":
+        return "selected_unposted"
     return "no_verified_attempt"
 
 
@@ -475,6 +492,7 @@ def cohort(views):
                 at=v["alert_utc"],
                 category=category,
                 status=v["status"],
+                disposition=v.get("route", {}).get("disposition"),
                 confidence=v["confidence"],
                 forecast_div=p["decision"]["portfolio_div"] if p else None,
                 marked_div=a["marked_div"] if a else None,

@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from execution_evidence import elapsed, key, utc
+from execution_routes import stop_at
 
 
 def stamp(epoch):
@@ -27,6 +28,7 @@ def posting_hints(report):
     result = []
     session = (alert.get("gold_read") or {}).get("session")
     previous = start
+    closed = stop_at(alert, events)
     for r in events:
         if r["at"] < scan:
             continue
@@ -50,7 +52,7 @@ def posting_hints(report):
             or utc(f["previous_utc"]) < previous
             or not 0 < elapsed(utc(f["previous_utc"]), r["at"]) <= 5
             or f.get("net") != -leg["fee"]
-            or (not result and elapsed(start, r["at"]) > 300)
+            or (closed and r["at"] >= closed)
         ):
             break
         result.append(
@@ -118,7 +120,7 @@ def import_wallet(journal, aid, ledger, stop):
     """Keep the exact sizing join separate from later balance reads and repricing."""
     import trade_log
 
-    alert = journal._attempt(aid)[1]
+    scope, alert = journal._attempt(aid)
     baseline = alert.get("scan_timestamp", alert["timestamp"])
     currencies = {leg[k] for leg in alert["best_loop"]["orders"] for k in ("give", "take")}
     prior = None
@@ -134,6 +136,17 @@ def import_wallet(journal, aid, ledger, stop):
                 if k in trade_log.wealth.FIELDS or v not in ("", "0") or k in currencies
             }
             at = row["Timestamp"]
+            # Header expansion can also add a route currency. Preserve the
+            # original absence. A nonzero change still fails the ID guard.
+            extra = [k for k in currencies if row.get(k) in ("", "0")]
+            if extra and (utc(at) >= utc(baseline) or row["Event"] == "Inventory"):
+                rid = key(scope, "wealth_log", key(aid, at, row["Event"], row["ScanID"]))
+                saved = journal.db.execute("SELECT body FROM readings WHERE id=?", (rid,)).fetchone()
+                if saved:
+                    original = json.loads(saved[0])["facts"]["row"]
+                    for k in extra:
+                        if k not in original:
+                            del row[k]
             if utc(at) < utc(baseline):
                 if row["Event"] == "Edit":
                     prior = None

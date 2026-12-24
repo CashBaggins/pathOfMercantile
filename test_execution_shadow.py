@@ -209,7 +209,7 @@ class LifecycleTests(TestCase):
         )
         self.assertEqual(interpret(r, t(50000))["status"], "partial")
         r["evidence"] = []
-        self.assertEqual(interpret(r, t(50000))["status"], "no_verified_post")
+        self.assertEqual(interpret(r, t(50000))["status"], "awaiting_post")
         r["evidence"] = [
             dict(id="skip", at=t(5), kind="decision", source="desk", facts=dict(decision="skip"))
         ]

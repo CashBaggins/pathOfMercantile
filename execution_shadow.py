@@ -7,7 +7,8 @@ import threading
 import time
 
 from execution_evidence import Journal, elapsed, key, pack, utc
-from execution_lifecycle import interpret, conflicts
+from execution_lifecycle import interpret, conflicts, dispute
+from execution_routes import import_decisions
 from execution_sources import import_panel, import_telemetry, import_wallet
 import execution_inputs as inputs
 import execution_performance as measured
@@ -93,6 +94,11 @@ def digest(view):
         view["confidence"],
         view["issues"],
         view.get("totals"),
+        view.get("route"),
+        view.get("unlinked_debits"),
+        view.get("unassigned_cards"),
+        view.get("unassigned_wallet"),
+        view.get("competing_attempts"),
         [
             (o["order_id"], o["state"], len(o["partials"]), len(o["pickups"]), o.get("credit_proof"))
             for o in view["orders"]
@@ -162,18 +168,24 @@ class Shadow:
             except Exception as exc:
                 self.errors.append(f"Market cache: {exc}")
         for path in (self.live / "plans").glob("*.result.json"):
-            stamp = path.stat().st_mtime_ns
+            # The lookback limits initial discovery of unselected files only.
+            intent = path.with_suffix("").with_suffix(".intent")
+            stamp = (path.stat().st_mtime_ns, intent.is_dir())
             if self.seen.get(path) == stamp:
                 continue
             try:
                 alert = json.loads(path.read_text(encoding="utf-8-sig"))
-                if not alert.get("profitable") or not alert.get("best_loop"):
+                if (
+                    not alert.get("profitable")
+                    or not alert.get("best_loop")
+                    or "execution_schedule" in alert
+                ):
                     self.seen[path] = stamp
                     continue
                 at = utc(alert["timestamp"])
                 if at > now:
                     continue
-                if at >= self.since:
+                if at >= self.since or stamp[1]:
                     if path.name != f"{alert['session']}-{alert['scan_id']}.result.json":
                         raise ValueError("Unexpected plan identity")
                     aid = self.j.start(self.scope, alert)
@@ -284,11 +296,6 @@ class Shadow:
         with db:
             db.execute("BEGIN")
             self.editor.link(self.j, aid, utc(alert["timestamp"]), now)
-            decision = self.live / "plans" / f"{alert['session']}-{alert['scan_id']}.decision.json"
-            if decision.is_file():
-                d = json.loads(decision.read_text(encoding="utf-8-sig"))
-                if d["alert"] == alert["timestamp"] and d["scan_id"] == alert["scan_id"]:
-                    self.j.observe(aid, "decision", d["at"], "desk", key(aid, d["at"]), d)
             ledger = self.live / "wealth_log.csv"
             if ledger.is_file():
                 import_wallet(self.j, aid, ledger, now)
@@ -364,27 +371,46 @@ class Shadow:
             self.health["capture"] = "unavailable"
             self.errors.append(f"Order feed: {exc}")
         old = self.summaries()
+        old_digests = {aid: digest(v) for aid, v in old.items()}
         updates = {}
+        invalid_choices = set()
         ledger = self.live / "wealth_log.csv"
         version = ledger.stat().st_mtime_ns if ledger.is_file() else 0
         for aid, cursor, through, dirty in db.execute("SELECT * FROM consumer").fetchall():
             alert = self.j._attempt(aid)[1]
             previous = old.get(aid, {})
+            try:
+                with db:
+                    db.execute("BEGIN")
+                    if import_decisions(self.j, aid, self.live / "plans", alert, now):
+                        db.execute("UPDATE consumer SET dirty=1 WHERE attempt=?", (aid,))
+                        dirty = True
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                self.errors.append(f"Decision {alert['scan_id']}: {exc}")
+                invalid_choices.add(aid)
+                dirty = True
+            route = previous.get("route")
+            if not route:  # Migrate old projections, including previously hidden timeouts.
+                dirty = True
             if previous and (aid in self.refresh or "performance" not in previous):
                 try:
                     updates[aid] = self._project(aid, through or now)
                 except Exception as exc:
                     self.errors.append(f"Measurement {alert['scan_id']}: {exc}")
             if not dirty and through:
-                if (
-                    previous.get("status") in ("skipped", "no_verified_post")
-                    and elapsed(utc(alert["timestamp"]), through) > 420
-                ):
+                # Allow lagging producers a drain period. It can never close a
+                # choice, an outstanding order, or a recovery in progress.
+                settled = route["closed_at"] or previous.get("bounds", {}).get("end")
+                if not route["watch"] and settled and elapsed(settled, through) > 90:
                     self.cache.pop(aid, None)
                     continue
+                # Dormant offers have no posting, choice or conflicting proof.
+                # Poll their decision inbox only. A later explicit choice
+                # wakes the cursor, even after a restart. No status change.
                 if (
-                    previous.get("status") in ("reconciled", "route_observed")
-                    and elapsed(previous["bounds"]["end"], through) > 90
+                    previous["status"] == "awaiting_post"
+                    and not route["selection"]
+                    and elapsed(previous["alert_utc"], through) > 900
                 ):
                     self.cache.pop(aid, None)
                     continue
@@ -403,11 +429,10 @@ class Shadow:
                 self.errors.append(f"Scan {alert['scan_id']}: {exc}")
         self.ledger_version = version
         combined = {**old, **updates}
+        for aid in invalid_choices & combined.keys():
+            dispute(combined[aid], "invalid or conflicting desk decision")
+            updates[aid] = combined[aid]
         collisions = conflicts(combined)
-        for aid in collisions:
-            p = combined[aid].get("performance")
-            if p:
-                p.update(actual=None, interrupted=None, category="attempt_unresolved")
         with db:
             if final:
                 db.execute(
@@ -417,7 +442,7 @@ class Shadow:
             for aid in updates.keys() | collisions.keys():
                 view = combined[aid]
                 body = pack(view)
-                if aid not in old or digest(old[aid]) != digest(view):
+                if old_digests.get(aid) != digest(view):
                     db.execute("INSERT INTO changes VALUES(?,?,?)", (aid, now, body))
                 db.execute("INSERT OR REPLACE INTO latest VALUES(?,?)", (aid, body))
                 db.execute(
@@ -473,6 +498,13 @@ class Shadow:
                 ]
             )
             prediction = view["prediction"]
+            if route := view.get("route"):
+                lines.extend(
+                    [
+                        f"Route {route['disposition']} · {len(route['outstanding'])} outstanding orders",
+                        "",
+                    ]
+                )
             performance = view.get("performance") or {}
             if performance:
                 effort = performance["effort"]
