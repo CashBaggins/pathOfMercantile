@@ -387,6 +387,17 @@ def bind(profile, shared, session, scan, request):
         if (not matches_run(record, state, session)
                 or request["selected"] not in record["plan"]["candidates"]):
             raise ValueError("Refresh target superseded. Review the current scan.")
+        coverage = record.get("coverage") or {}
+        if coverage.get("status") == "partial":
+            original = snapshot(profile, session, previous)
+            saved = protocol.read(path(profile, session, previous).with_suffix(".coverage.json"))
+            usable = {book(*m["pair"]) for m in saved["markets"] if m["status"] == "verified"}
+            candidate = dict(request["selected"])
+            _keep_comparisons(candidate, normalize(original["pairs"]))
+            if (saved != coverage or original["mode"] != "discovery"
+                    or not dependencies(candidate) <= usable
+                    or not dependencies(candidate) <= normalize(request["pairs"])):
+                raise ValueError("Incomplete route evidence. Repair missing markets first.")
     supported_names = supported()
     for name in {c for pair in request["pairs"] for c in pair}:
         if name not in supported_names:

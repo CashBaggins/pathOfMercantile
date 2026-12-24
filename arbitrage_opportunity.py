@@ -2,6 +2,7 @@ import pandas as pd
 import wealth
 import scan_protocol as protocol
 import scan_planner
+import discovery_coverage as coverage
 import trade_gold
 import portfolio
 import execution_options
@@ -536,10 +537,11 @@ def validated_books(df, pairs):
     return rows, dates.min().isoformat()
 
 
-def check_captures(rows, scan_id, shared, league, *, session=None):
+def check_captures(rows, scan_id, shared, league, *, session=None, reader=None):
     """Gate alerts on the actual pixels, even when laptop OCR used a model."""
     from exchange_digits import DigitReader
-    reader = DigitReader()
+    if reader is None:
+        reader = DigitReader()
     for lot, group in rows.groupby("lot_id", dropna=False):
         prefix = f"scan_{scan_id:06d}_"
         if not isinstance(lot, str) or not lot.startswith(prefix) or not lot[len(prefix):].isdecimal():
@@ -555,6 +557,8 @@ def check_captures(rows, scan_id, shared, league, *, session=None):
             book = reader.read(location / f"{lot}.png")
         except ValueError as error:
             raise ValueError(f"Unconfirmed capture {lot}: {error}") from error
+        if set(book) != {"available_trades", "competing_trades"} or not all(book.values()):
+            raise ValueError(f"Incomplete capture for {lot}")
         for side, levels in book.items():
             shown = group[group.trade_type == side].sort_values("row_num")
             if list(shown.row_num) != list(range(1, len(levels)+1)):
@@ -581,12 +585,16 @@ def reject_scan(scan_id, reason):
                        profitable=False, best_loop=None, problem=str(reason)))
 
 
-def verify_live(state, checklist, league, oldest, request=None):
+def verify_live(state, checklist, league, oldest, request=None, evidence=None):
     if read_json(SHARED / "run_state.json") != state:
         raise ValueError("Scan superseded.")
     if scan_planner.resolve(PROFILE, SHARED, state) != (checklist, request):
         raise ValueError("Checklist changed during analysis. Run a new scan.")
-    protocol.verify_result(SHARED, state, checklist, league)
+    done = coverage.terminal(SHARED, state, checklist, league, request)
+    if evidence and done != evidence["ocr"]:
+        raise ValueError("OCR result changed during verification.")
+    if oldest is None and evidence and not evidence["usable"]:
+        return
     first = datetime.fromisoformat(oldest).timestamp()
     if not int(state["started"]) <= first <= time.time():
         raise ValueError("Capture time outside this scan.")
@@ -597,6 +605,13 @@ def verify_live(state, checklist, league, oldest, request=None):
 def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None):
     """Run the same pure decision for a desktop scan and its offline replay."""
     request = inputs["request"]
+    partial = coverage.partial(inputs)
+    if partial:
+        if not coverage.discovery(request):
+            raise ValueError("Partial evidence is for discovery only")
+        usable = coverage.usable_pairs(inputs["coverage"])
+        if usable != {(x, y) for x in books for y in books[x]}:
+            raise ValueError("Unverified market supplied to discovery")
     eligible = stash_coverage.funding_counts(inputs["wallet"], inputs)
     cash = portfolio.available(eligible, inputs["pending"])
     market = portfolio.Exchange(books, rates, fees, cash, inputs["gold"]["balance"])
@@ -612,12 +627,19 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
                 if (x, y) not in market.depth or (y, x) not in market.depth:
                     raise ValueError(f"Missing refresh depth for {x} / {y}")
         ranked = market.search(paths, progress, selected=selected)
+        if partial:
+            ranked, withheld = coverage.independent(request, ranked, usable)
+            market.stats["withheld"] = withheld
         winner, plan = scan_planner.decision(request, ranked, compare_sales=current)
     result = dict(policy=request["policy"], best_loop=winner, profitable=bool(winner),
                 plan=plan, rates=rates, search=market.stats, gold_cap=market.gold,
                 gold_read=inputs["gold"], over_budget=market.stats["over_budget"],
                 reserved={k: n-cash.get(k, 0) for k,n in inputs["wallet"].items()
                           if cash.get(k, 0) < n})
+    if partial:
+        # Do not run alternative models or publish execution instructions on a subset.
+        result["coverage"] = inputs["coverage"]
+        return result
     # Older portfolio snapshots replay without the advisory comparison.
     if inputs.get("execution_review_version") == 1 and request["mode"] != "consolidate":
         limits = execution_options.LimitExchange(books, rates, fees, cash, market.gold)
@@ -630,7 +652,7 @@ class BalanceChanged(ValueError):
 
 
 def live_portfolio(scan_id, state, checklist, league, oldest, request, books, paths, rates, fees,
-                   wallet, scan_timestamp, rows=None):
+                   wallet, scan_timestamp, rows=None, evidence=None):
     base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
     last_update = 0
 
@@ -656,9 +678,11 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     inputs = dict(wallet=wallet, gold=gold, pending=pending, held=held, request=request,
                   search_version=SEARCH_VERSION, execution_review_version=1,
                   fees={k: fees.get(k) for k in rates})
+    if evidence and evidence["status"] == "partial":
+        inputs["coverage"] = evidence
     protocol.write(base.with_suffix(".input.json"), inputs)
     result = portfolio_result(books, rates, fees, paths, inputs, report)
-    verify_live(state, checklist, league, oldest, request)
+    verify_live(state, checklist, league, oldest, request, evidence)
     latest, outstanding, recheck = balances()
     current_fees = load_gold_costs(CURRENCY_GOLD_LOOKUP_FILE)
     if any(current_fees.get(k) != v for k, v in inputs["fees"].items()):
@@ -703,7 +727,7 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
     print("\n[PHASE 1: LOAD & PREPARE DATA]")
     oldest = None
     limits = replay_limits
-    request = None
+    request = evidence = None
     if SETTINGS.profile:
         league = verify_league(PROFILE, SHARED)["league"]
         state = read_json(SHARED / "run_state.json")
@@ -712,11 +736,26 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
             return
         try:
             checklist, request = scan_planner.resolve(PROFILE, SHARED, state)
-            protocol.verify_result(SHARED, state, checklist, league)
-            df, oldest = validated_books(load_and_filter_data(DATA_FILE, scan_id), expected_pairs(checklist))
+            done = coverage.terminal(SHARED, state, checklist, league, request)
+            df = load_and_filter_data(DATA_FILE, scan_id)
             limits = checklist.get("trade_limits")
-            check_captures(df, scan_id, SHARED, league, session=SETTINGS.session)
-            verify_live(state, checklist, league, oldest, request)
+            if coverage.discovery(request):
+                from exchange_digits import DigitReader
+                evidence, df = coverage.inspect(df, state, done, SHARED, check_captures, DigitReader())
+                base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
+                report = base.with_suffix(".coverage.json")
+                if balance_retry and protocol.read(report) != evidence:
+                    raise ValueError("Market evidence changed during balance retry. Rescan.")
+                if df is not None:
+                    df, oldest = validated_books(df, coverage.usable_pairs(evidence))
+                verify_live(state, checklist, league, oldest, request, evidence)
+                protocol.write(report, evidence)
+                if df is None:
+                    return publish_alert(coverage.empty_result(evidence, request))
+            else:
+                df, oldest = validated_books(df, expected_pairs(checklist))
+                check_captures(df, scan_id, SHARED, league, session=SETTINGS.session)
+                verify_live(state, checklist, league, oldest, request)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, ImportError) as error:
             return reject_scan(scan_id, error)
     else:
@@ -741,11 +780,15 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
     if SETTINGS.profile and any(not math.isfinite(r) or r <= 0 for r in robust_rates.values()):
         return reject_scan(scan_id, "Missing direct Divine benchmark")
     
-    print(f" [INFO] Logging {len(robust_rates)} robust rates to {ROBUST_RATES_LOG_FILE}...")
+    if evidence and evidence["status"] == "partial":
+        print(f" [DISCOVERY] {evidence['verified']}/{evidence['requested']} verified, "
+              f"{evidence['usable']} usable. Wallet valuations unchanged.")
+    elif not balance_retry:
+        print(f" [INFO] Logging {len(robust_rates)} robust rates to {ROBUST_RATES_LOG_FILE}...")
     ts = datetime.now(timezone.utc).isoformat()
     rates_header = ["timestamp", "scan_id", "currency", "value_in_benchmark", "benchmark_currency"]
-    rates_logged = True
-    for currency, rate in (() if balance_retry else robust_rates.items()):
+    rates_logged = not evidence or evidence["status"] == "complete"
+    for currency, rate in (() if balance_retry or not rates_logged else robust_rates.items()):
         if rate > 0: # Only log currencies we could value
             row = [ts, scan_id, currency, rate, BENCHMARK_CURRENCY]
             if not append_to_csv(ROBUST_RATES_LOG_FILE, rates_header, row):
@@ -786,7 +829,7 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
         try:
             return live_portfolio(scan_id, state, checklist, league, oldest, request, market_books,
                                   all_candidate_paths, robust_rates, gold_cost_lookup, starting_investments,
-                                  scan_timestamp, rows=df)
+                                  scan_timestamp, rows=df, evidence=evidence)
         except (OSError, ValueError, TypeError, IndexError, KeyError, csv.Error) as error:
             changed = isinstance(error, BalanceChanged)
             if changed or str(error) in (trade_gold.REFRESH, trade_gold.OFFLINE):
@@ -797,7 +840,7 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
                 return publish_alert(dict(scan_id=scan_id, session=SETTINGS.session, timestamp=ts,
                                           profitable=False, best_loop=None, oldest_utc=oldest,
                                           scan_timestamp=scan_timestamp, problem=problem,
-                                          waiting_balance=balance_retry+1))
+                                          waiting_balance=balance_retry+1, coverage=evidence))
             return reject_scan(scan_id, error)
 
     # Legacy replays retain the historic scales and principal recovery policy.
@@ -1093,7 +1136,7 @@ def retry_balance(state, current):
         config, request = scan_planner.resolve(PROFILE, SHARED, state)
         if not request or request.get("policy") != scan_planner.POLICY:
             raise ValueError("Scan policy changed. Rescan.")
-        verify_live(state, config, state["league"], record["oldest_utc"], request)
+        verify_live(state, config, state["league"], record["oldest_utc"], request, record.get("coverage"))
     except (ValueError, KeyError, TypeError, IndexError) as exc:
         return reject_scan(current, exc)
     try:

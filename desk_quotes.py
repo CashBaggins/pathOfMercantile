@@ -64,8 +64,16 @@ def market(result, evidence, inputs):
         clocks[x, y] = clocks[y, x] = t
         books.setdefault(x, {})[y] = dict(available_trades=row["bids"], competing_trades=row["asks"])
     request = inputs["request"]
+    pairs = set(map(tuple, request["pairs"]))
+    if result.get("coverage"):
+        from discovery_coverage import usable_pairs
+        if (request["mode"] != "discovery" or result.get("best_loop") or result.get("profitable")
+                or result["coverage"] != inputs.get("coverage")
+                or pairs != {tuple(m["pair"]) for m in result["coverage"]["markets"]}):
+            raise ValueError("Different discovery coverage")
+        pairs = usable_pairs(result["coverage"])
     if (
-        set(map(tuple, request["pairs"])) != {(b["give"], b["take"]) for b in evidence["books"]}
+        pairs != {(b["give"], b["take"]) for b in evidence["books"]}
         or request["selected"] != result["plan"]["selected"]
         or request["previous"] != result["scan_id"] - 1
         or request["mode"] != result["plan"]["mode"]
