@@ -95,7 +95,12 @@ class Desk:
 
     @property
     def review_only(self):
-        return self.view in ("journal", "posting", "exits", "model", "sizes")
+        return self.view in ("journal", "posting", "exits", "model", "sizes", "coverage")
+
+    @property
+    def partial(self):
+        report = self.record.get("coverage") or {}
+        return report if report.get("status") == "partial" and not self.saved else None
 
     def warn(self, message):
         self.notice, self.notice_until = message, time.monotonic() + 10
@@ -145,6 +150,8 @@ class Desk:
             self.sale = 0
             self.detail = False
             self.choice = 0 if self.ideas else None
+            if self.partial and not self.ideas and self.view == "main" and not self.record.get("waiting_balance"):
+                self.view = "coverage"
         if not self.ideas:
             self.choice = None
         self.progress = self.block = self.note = self.gold = ""
@@ -161,7 +168,9 @@ class Desk:
             self.previous = state.get("last_scan_id", -1)
             last = protocol.read(profile / "live" / "last_processed.json", {}).get("last_processed_id", -1)
             complete = done.get("latest_complete_scan", -1) == self.previous
-            if done.get("status") in ("recovered", "incomplete") and complete:
+            if self.partial and key[0] == self.previous:
+                self.note = f"Scan {self.previous}   ·   Partial discovery"
+            elif done.get("status") in ("recovered", "incomplete") and complete:
                 self.note = (f"Scan {self.previous}   ·   {done['status'].capitalize()} "
                              f"{done.get('processed', 0)}/{done.get('expected', 0)}   ·   History only")
             elif self.previous >= 0:
@@ -259,6 +268,9 @@ class Desk:
                     scan_pause.request_resume(*self.pause, cancel=True)
                 except (OSError, ValueError):
                     self.warn("Could not cancel. Check capture status.")
+            return
+        if target == "repair" and self.view == "coverage" and self.partial:
+            self.use_search(market_search.repair(self.partial))
             return
         if isinstance(target, tuple) and target[0] == "page":
             if target[1] == "journal" and desk_observer.showing_orders(self):
@@ -544,8 +556,13 @@ def render(desk, now=None):
         seconds = max(0, int((now if now is not None else time.time()) - datetime.fromisoformat(stamp).timestamp()))
         if not desk.record.get("reserved"):
             gold = f"Sized with {desk.record['gold_read']['balance']:,} gold   ·   Read {desk_pages.duration(seconds)} ago"
-    text(774, 55, desk.notice if warning else gold, 14, AMBER if warning else MUTED,
-         right=True, limit=326)
+    report = desk.partial
+    if report and not desk.progress and (not warning or desk.view == "coverage"):
+        summary = f"Partial discovery    {report['verified']}/{report['requested']} verified"
+        button(444, 37, 330, summary + "    ·    Review gaps", ("page", "coverage"), True)
+    else:
+        text(774, 55, desk.notice if warning else gold, 14, AMBER if warning else MUTED,
+             right=True, limit=326)
     result = record.get("plan", {})
     selected = result.get("selected")
     number = record.get("scan_id")
@@ -563,12 +580,16 @@ def render(desk, now=None):
         if plan:
             text(26, 223, compact(plan["pairs"]), 16, BLUE)
         text(26, 323, "Ranking by quoted Div per million gold." if computing else
-             "Waiting for a complete, validated set of order books.", 16, MUTED)
+             "Checking each captured order book.", 16, MUTED)
         return image, hits
 
     if desk.view in ("journal","posting","exits"):
         desk_pages.journal(paint,desk,now if now is not None else time.time(),age,expired)
         return image,hits
+    if report and desk.view == "coverage":
+        chosen, marks, _ = planner.draft_pairs(market_search.repair(report))
+        desk_pages.gaps(paint, record, desk.offset, age, len(chosen | marks))
+        return image, hits
     if record.get("waiting_balance"):
         text(26,105,f"Scan {number}   ·   Books saved",19,GOLD,BOLD)
         text(774,105,age,15,AMBER if expired else MUTED,right=True)
@@ -639,7 +660,11 @@ def render(desk, now=None):
     if desk.ideas and desk.choice is not None:
         label = ("Selected route lost    ·    Choose another to recheck" if selected else
                  "Candidates    ·    Choose one to recheck before trading")
-        text(26, 98, f"Scan {number}    /    {label}", 17, AMBER if expired or selected else TEAL, BOLD,limit=530)
+        if report:
+            gap = next(m for m in report["markets"] if m["status"] != "verified")
+            label = gap["reason"] + "    ·    " + " / ".join(map(planner.label, gap["pair"]))
+        text(26, 98, f"Scan {number}    /    {label}", 17, AMBER if expired or selected or report else TEAL,
+             BOLD, limit=530)
         text(774,98,age,15,AMBER if expired else MUTED,right=True)
         for x, label in ((26, "CANDIDATE"), (456, "START"), (563, "QUOTE · DIV"), (666, "GOLD"), (770, "DIV / 1M")):
             text(x, 136, label, 13, MUTED, BOLD, right=x > 26)
@@ -664,10 +689,13 @@ def render(desk, now=None):
         if plan:
             text(26, 340, "Recheck    ·    " + compact(plan["pairs"]), 16, limit=590)
             if plan["selected"] and result.get("previews"):
-                button(634,307,140,"Order details","detail")
+                button(634,307,140,"Quote details" if report else "Order details","detail")
     elif plan:
         if record.get("problem") and "History only" not in desk.note:
             note = f"Scan {number} skipped    ·    {record['problem']}"
+        elif report:
+            note = f"Scan {number}    ·    " + ("Partial discovery" if desk.ideas else
+                    "No independent candidate in the verified markets")
         elif result and not desk.ideas:
             note = f"Scan {number}    ·    " + ("Selected route no longer pays" if selected else
                     "No positive quote within available gold" if record.get("over_budget") else "No positive quote")

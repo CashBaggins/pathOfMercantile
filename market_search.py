@@ -6,6 +6,15 @@ import scan_planner as planner
 import scan_protocol as protocol
 
 
+def repair(report):
+    """A new editable search. Include crosses held back by an absent mark."""
+    gaps = [item["pair"] for item in report["markets"] if item["status"] != "verified"]
+    if report["status"] != "partial" or not gaps:
+        raise ValueError("No missing markets to repair.")
+    return document(f"Repair scan {report['scan_id']}", gaps,
+                    reason="Recapture missing and dependent markets with fresh Divine prices.")
+
+
 def document(title, pairs, pinned=(), reason="", excluded=(), exclude_pairs=()):
     if not isinstance(title, str) or not title.strip() or len(title.strip()) > 96:
         raise ValueError("Give the search a name of 1–96 characters.")
@@ -142,7 +151,10 @@ def history(profile, shared=None):
             entry = protocol.read(path)
             request, scan = entry["request"], entry["scan_id"]
             draft = request.get("draft") or {}
-            title = f"Scan {scan} · {draft.get('title') or request['mode']}"
+            report = protocol.read(path.with_suffix(".coverage.json"), {})
+            label = (f"Partial {report['verified']}/{report['requested']} · "
+                     if report.get("status") == "partial" else "")
+            title = f"Scan {scan} · {label}{draft.get('title') or request['mode']}"
             collection[int(scan)] = document(
                 title[:96],
                 draft.get("pairs", request["pairs"]) if not request.get("source") else request["pairs"],

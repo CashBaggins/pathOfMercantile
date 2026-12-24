@@ -7,6 +7,9 @@ import unittest
 from unittest.mock import patch
 
 import pandas as pd
+import desk_sequence
+import market_search
+import scan_desk
 
 import arbitrage_opportunity as arb
 import discovery_coverage as coverage
@@ -66,6 +69,40 @@ class Discovery(unittest.TestCase):
         self.assertTrue(self.plan("prices", 1).exists())
         self.assertTrue(arb.OPPORTUNITY_LOG_FILE.exists())
 
+    def test_repair_stages_fresh_support_and_does_not_mix_prior_depth(self):
+        self.capture()
+        original = self.exclude((E, V))
+        result = self.finish()
+        before = self.plan("coverage").read_bytes()
+        draft = market_search.history(self.root)[0]
+        self.assertIn("Partial 9/10", draft["title"])
+        chosen, marks, _ = planner.draft_pairs(draft)
+        self.assertEqual(chosen | marks, planner.normalize(m["pair"] for m in result["coverage"]["markets"]))
+        self.assertIsNone(desk_sequence.local_last(self.root, "L", 0))
+        self.assertIn(("page", "coverage"), dict(scan_desk.render(self.desk)[1]).values())
+        self.desk.action(("page", "coverage"))
+        self.assertIn("repair", dict(scan_desk.render(self.desk)[1]).values())
+        self.assertIsNone(self.desk.start())
+        self.desk.action("repair")
+        self.poll()
+        request = self.desk.request
+        self.assertEqual(request["mode"], "discovery")
+        self.assertEqual(planner.normalize(request["pairs"]), {(E, V), (D, V), (D, E)})
+        self.assertFalse(self.desk.progress)
+        self.assertEqual(protocol.read(self.root / "run_state.json")["last_scan_id"], 0)
+        self.reader.read.side_effect = original
+        self.prices[D, E] = (340, 350)
+        self.capture()
+        repaired = self.finish()
+        self.assertFalse(repaired["profitable"])
+        self.assertNotEqual(result["rates"][E], repaired["rates"][E])
+        self.assertEqual(set(repaired["rates"]), {D, E, V})
+        self.assertEqual(self.plan("coverage").read_bytes(), before)
+        fresh = protocol.read(self.plan("coverage", 1))
+        self.assertEqual(fresh["status"], "complete")
+        self.assertNotEqual(result["coverage"]["capture_id"], fresh["capture_id"])
+        self.assertTrue(all(m["lot_id"].startswith("scan_000001_") for m in fresh["markets"]))
+
     def test_focused_rejection_cannot_become_partial_or_actionable(self):
         self.capture()
         self.finish()
@@ -99,6 +136,12 @@ class Discovery(unittest.TestCase):
         self.assertEqual(result["coverage"]["verified"], 6)
         self.assertEqual(result["coverage"]["usable"], 0)
         self.assertFalse(result["plan"]["candidates"])
+        self.assertEqual(self.desk.view, "coverage")
+        self.assertIn(("offset", 4), dict(scan_desk.render(self.desk)[1]).values())
+        self.desk.action(("offset", 4))
+        self.assertIn(("offset", 0), dict(scan_desk.render(self.desk)[1]).values())
+        self.desk.action("repair")
+        self.assertEqual(len(self.desk.request["pairs"]), 10)
         sizing.assert_not_called()
         arb.wealth.record.assert_not_called()
 

@@ -10,6 +10,33 @@ from wallet_panel import TEXT, MUTED, HEADER, GOLD, TEAL, AMBER, BLUE, BOLD
 PINK = "#f3aeb6"
 
 
+def gaps(paint, record, offset, age, count):
+    text, button, rule, _, _ = paint
+    report = record["coverage"]
+    rows = [m for m in report["markets"] if m["status"] != "verified"]
+    text(26, 98, f"Scan {report['scan_id']}    /    {report['usable']} usable markets", 18, TEXT, BOLD)
+    text(774, 98, age, 15, MUTED, right=True)
+    rule(117)
+    for index, market in enumerate(rows[offset:offset+4]):
+        held = market["status"] == "blocked"
+        y = 138 + index * 29
+        text(26, y, "Held" if held else "Excluded", 15, MUTED if held else AMBER, BOLD)
+        text(118, y, " / ".join(market["pair"]), 15, TEXT, limit=405)
+        text(774, y, market["reason"], 15, MUTED, right=True, limit=240)
+    rule(247)
+    withheld = record.get("search", {}).get("withheld", 0)
+    explanation = (f"{withheld} route and funding combinations held for missing comparisons."
+                   if withheld else "Only routes with verified pricing and funding can appear.")
+    text(26, 266, explanation, 15, MUTED)
+    text(26, 289, "Repair stages a fresh search with supporting prices. Earlier quotes stay separate.", 15, TEXT)
+    button(26, 315, 96, "Back", ("page", "main"))
+    if len(rows) > 4:
+        button(140, 315, 85, "Previous", ("offset", offset-4) if offset else None)
+        text(284, 331, f"{offset+1}–{min(len(rows),offset+4)} / {len(rows)}", 14, MUTED, right=True)
+        button(303, 315, 75, "Next", ("offset", offset+4) if offset+4 < len(rows) else None)
+    button(503, 315, 271, f"Stage repair    ·    {count} market" + ("s" if count != 1 else ""), "repair", True)
+
+
 def quantity(n):
     return "—" if n is None else f"({-n:,})" if n < 0 else f"{n:,}"
 

@@ -83,6 +83,7 @@ def local_last(profile, league, through):
             plan = record["plan"]
             if (
                 record.get("problem")
+                or (record.get("coverage") or {}).get("status") == "partial"
                 or record.get("waiting_balance")
                 or plan["mode"] != "discovery"
                 or record["session"] != session
@@ -370,7 +371,8 @@ class Feed:
             return
         self.pending = None
         p = r.get("plan") or {}
-        if r.get("problem") or p.get("mode") != "discovery" or p.get("count") != len(request["pairs"]):
+        if (r.get("problem") or (r.get("coverage") or {}).get("status") == "partial"
+                or p.get("mode") != "discovery" or p.get("count") != len(request["pairs"])):
             return
         source = protocol.read(planner.path(self.profile, self.settings.session, r["scan_id"]))
         if (
