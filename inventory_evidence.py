@@ -1,7 +1,6 @@
 """Side channel for guarded inventory samples. Never produces a Reading or a balance."""
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from hashlib import blake2b
 import json
 import math
 from pathlib import Path
@@ -44,15 +43,7 @@ class Reader(ct.Reader):
 
     def _empty(self, position):
         # A count of zero may also be an interior square of large equipment.
-        entry = self._vacant[position, None, True]
-        if not hasattr(self, "_proofs"):
-            self._proofs = {}
-        previous, code = self._proofs.get(position, (None, None))
-        if entry is not previous:
-            digest = blake2b(entry[0], digest_size=16).hexdigest()
-            code = "." if digest in ct.VACANCIES["bag"] else "g" if digest in ct.VACANCIES["gear"] else "?"
-            self._proofs[position] = entry, code
-        return code
+        return self._vacant[position, None, True][2]
 
 
 class ScreenSource(ct.ScreenSource):

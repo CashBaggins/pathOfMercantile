@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from hashlib import blake2b, sha256
+from hashlib import sha256
 import json
 from pathlib import Path
 import time
@@ -125,13 +125,13 @@ class _Frame:
             if cell["kind"] == "empty":
                 # The stock bag's zero includes reviewed *interior gear*.
                 # Only genuine empty-background proofs can attest to vacancy.
-                core = self.empty_proofs.get(stamp)
-                if core is None:
-                    core = blake2b(np.ascontiguousarray(tile[4:64, 4:64]), digest_size=16).hexdigest()
+                proof = self.empty_proofs.get(stamp)
+                if proof is None:
+                    proof = ct.bag_vacancy_kind(tile)
                     if len(self.empty_proofs) < 128:
-                        self.empty_proofs[stamp] = core
-                if core not in ct.VACANCIES["bag"]:
-                    if core not in ct.VACANCIES["gear"]:
+                        self.empty_proofs[stamp] = proof
+                if proof != ".":
+                    if proof != "g":
                         raise ValueError("unproven bag vacancy")
                     cell = dict(kind="ambiguous", reason="gear interior")
                     self.eligible[BAG[pos]] = tile

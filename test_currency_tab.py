@@ -1093,6 +1093,12 @@ class CurrencyTabTests(unittest.TestCase):
         for _ in range(3):
             self.assertFalse(sync.observe(self.reader.from_image(self.frame)))
         self.assertEqual(sync.display_status("Reading"), "Check R1 C9 count")
+        tile[:] = 28
+        tile[13, 12, 0] += 1
+        for _ in range(3):
+            self.assertFalse(sync.observe(self.reader.from_image(self.frame)))
+        self.assertEqual(sync.display_status("Reading"), "Check R1 C9 vacancy")
+        self.assertEqual(sync.display_status("Watching"), "Held R1 C9 vacancy")
         self.assertIsNone(sync.last_read)
         self.assertEqual(read_json(self.wallet), self.before)
         self.assertFalse(wealth.ledger(self.root).exists())

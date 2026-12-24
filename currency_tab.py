@@ -20,6 +20,7 @@ from PIL import Image
 import wealth
 import inventory_value
 import currency_layout
+import vacancy_proof
 import stack_marks
 import stack_stencils
 import stack_guard
@@ -392,6 +393,19 @@ def chroma(pixels):
     return rgb - rgb.mean(axis=2, keepdims=True)
 
 
+def bag_vacancy_kind(tile):
+    """Share the same positive proof with passive and paired observers."""
+    core = tile[4:64, 4:64]
+    stamp = vacancy_proof.digest(core)
+    if stamp in VACANCIES["bag"]:
+        return "."
+    if stamp in VACANCIES["gear"]:
+        return "g"  # exact equipment interior, never an empty background
+    if vacancy_proof.bag_match(tile, VACANCIES["bag"]):
+        return "."
+    return "?"
+
+
 def empty_features(core, *, inset=16):
     """Describe a reviewed empty 60 px interior without storing a screenshot."""
     blocks = core.reshape(6, 10, 6, 10, 3)
@@ -399,6 +413,10 @@ def empty_features(core, *, inset=16):
     # 10 px block, including the count band, corners and tier marker.
     signature = blake2b(core[inset:-inset, inset:-inset].tobytes(), digest_size=16)
     signature.update(blocks.max(axis=(1, 3, 4)).tobytes())
+    # Block totals alone can hide a dim numeral. Keep the body and the
+    # full width of the digit strokes invariant, even under a dark overlay.
+    signature.update(core[4:-4, 4:-4].tobytes())
+    signature.update(core[4:24, 1:-1].tobytes())
     return signature.hexdigest(), blocks.sum(axis=(1, 3), dtype=np.int32)
 
 
@@ -826,27 +844,35 @@ class Reader:
         if result is not None and not result.warnings:
             return {name: n for name, n in result.bag.items() if n}
 
-    def _vacancy(self, core, position, fixed, bag):
+    def _vacancy(self, tile, position, fixed, bag):
         """A faint number can survive a dark overlay. Require positive empty evidence."""
+        core = tile[4:64, 4:64]
+        sample = tile if bag else core
         key = position, fixed, bag
         cached = self._vacant.get(key)
-        if cached is not None and np.array_equal(cached[0], core):
+        if cached is not None and np.array_equal(cached[0], sample):
             return cached[1]
-        stamp = blake2b(np.ascontiguousarray(core), digest_size=16).hexdigest()
+        proof = None
         if fixed:
             location = FIXED.get(fixed, TIER_SLOTS.get(fixed))
+            allowed = (self.empty_tiers.get(fixed), VACANCIES["fixed"].get(fixed),
+                       *VACANCIES.get("fixed_variants", {}).get(fixed, ()))
             vacant = not bag and location is not None and position == location and (
-                stamp in (self.empty_tiers.get(fixed), VACANCIES["fixed"].get(fixed))
-                or stamp in VACANCIES.get("fixed_variants", {}).get(fixed, ())
+                vacancy_proof.digest(core) in allowed
+                or vacancy_proof.edge_match(core, allowed)
                 or empty_silhouette(core, fixed)
             )
         elif bag:
             # An unprinted interior cell of a multi-square weapon is also clear.
-            vacant = stamp in VACANCIES["bag"] or stamp in VACANCIES["gear"]
+            proof = bag_vacancy_kind(tile)
+            vacant = proof in (".", "g")
         else:
-            vacant = stamp in VACANCIES["flex"]
+            allowed = VACANCIES["flex"]
+            vacant = position in FLEX and (
+                vacancy_proof.digest(core) in allowed or vacancy_proof.edge_match(core, allowed)
+            )
         # Include the entire count area. An icon cache hit cannot prove vacancy.
-        self._vacant[key] = core.copy(), vacant
+        self._vacant[key] = sample.copy(), vacant, proof
         return vacant
 
     def read_slot(self, tile, position, fixed, *, bag):
@@ -856,7 +882,7 @@ class Reader:
         if peak < 16:
             return fixed, None, "obscured", None
         if peak < 136 or (fixed in TIER_SLOTS and peak <= 160):
-            if self._vacancy(core, position, fixed, bag):
+            if self._vacancy(tile, position, fixed, bag):
                 return None, 0, None, None
             return fixed, None, "unverified vacancy", None
 
@@ -1236,7 +1262,11 @@ class BalanceSync:
             if place == "Transfer" and item:
                 return "Check transfer · " + item
             if place.startswith("Bag ") and item:
-                reason = "icon" if item == "unknown stack" else "count"
+                name, _, detail = item.partition(" · ")
+                if detail == "unverified vacancy":
+                    reason = "vacancy"
+                else:
+                    reason = "icon" if name == "unknown stack" else "count"
                 prefix = "Check" if source_status == "Reading" else "Held"
                 return f"{prefix} {place[4:]} {reason}"
             if place.startswith(("Bag ", "Extra ")):

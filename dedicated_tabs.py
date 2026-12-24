@@ -14,6 +14,7 @@ import numpy as np
 
 import stack_marks
 import stack_stencils
+import vacancy_proof
 from stash_coverage import dedicated_page
 
 LAYOUT = json.loads(Path(__file__).with_name("dedicated_layout.json").read_text())
@@ -400,15 +401,17 @@ def read_slot(reader, panel, pos, tile, *, layout=1):
         key = fixed or f"{pos[0]},{pos[1]}"
         stamp = _stamp(core)
         variant = LAYOUT["essence"]["expanded_vacant"].get(f"{pos[0]},{pos[1]}")
-        if stamp == LAYOUT["essence"]["vacant"].get(key) or (expanded and stamp == variant):
+        allowed = (LAYOUT["essence"]["vacant"].get(key), variant if expanded else None)
+        if stamp in allowed:
             return None, 0, None, None
         if expanded and pos in UNMAPPED:
             return None, None, "unmapped special slot", None
         # Compact crystal silhouettes have a smaller stable centre than
         # Currency. Never transfer an empty proof to a different item.
         from currency_tab import matches_silhouette
-        if core.max() < 160 and matches_silhouette(
-                core, LAYOUT["essence"]["silhouettes"].get(key), inset=20):
+        if core.max() < 160 and (
+                vacancy_proof.edge_match(core, allowed)
+                or matches_silhouette(core, LAYOUT["essence"]["silhouettes"].get(key), inset=20)):
             return None, 0, None, None
         if core.max() < 136:
             return fixed, None, "unverified vacancy", None

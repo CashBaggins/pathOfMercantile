@@ -30,6 +30,8 @@ INPUTS = (
     "currency_extra_samples.npz",
     "currency_stack_limits.json",
     "currency_vacancies.json",
+    "vacancy_proof.py",
+    "vacancy_edges.npz",
 )
 BUCKETS = ("vacancy", "icon", "count", "changed")
 CHANGES = ("lost", "disagreed", "new_hold")
