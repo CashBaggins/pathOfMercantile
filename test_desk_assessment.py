@@ -181,12 +181,14 @@ class SupportedDesk(TestCase):
         with self.assertRaises(ValueError):
             desk_quotes.analyze(current, snapshot, dict(inputs, execution_model=1), prior)
 
-    def test_expired_missing_or_conflicting_clock_hides_instructions(self):
+    def test_expired_missing_or_conflicting_clock_keeps_original_terms_without_live_checks(self):
         z = self.poll(self.refresh, 2)
         for clock, now in ((CLOCK, T + 130), (None, T), ("bad", T), (AT, T - 1)):
             z["oldest_utc"] = clock
             text = self.paint(now)
             self.assertIn("Past estimate", text)
+            self.assertIn("ORIGINAL GIVE", text)
+            self.assertIn("ORIGINAL ASK", text)
             self.assertNotIn("REQUEST", text)
             self.assertNotIn(("check_entry", 0), self.actions)
             self.assertFalse(desk_assessment.fresh(z, now))

@@ -204,6 +204,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.history_button = action("Trade history", lambda: self.open_trades(self.saved_trade))
             self.history_button.pack(side=tk.LEFT)
         if self.desk:
+            self.plan_button = action("Plans", lambda: self.desk_action(self.plan_target))
             self.markets_button = action("Edit search", lambda: self.desk_action("markets"))
             self.markets_button.pack(side=tk.LEFT, padx=(8, 0))
             self.mode_button = action("Discovery", lambda: self.desk_action(
@@ -326,7 +327,8 @@ class ArbitrageOverlay(tk.Toplevel):
         if isinstance(target, tuple) and target[0] == "sequence":
             return self.choose_search(target)
         if isinstance(target, tuple) and target[0] == "check_entry" and not self.editor:
-            if not desk_observer.showing_orders(self.desk) or not desk_assessment.fresh(self.desk.record):
+            if (not desk_observer.showing_orders(self.desk) or not desk_assessment.fresh(self.desk.record)
+                    or self.desk.plans.reference_only(self.desk.attempt_key)):
                 return
             from entry_check import Entry
 
@@ -460,6 +462,7 @@ class ArbitrageOverlay(tk.Toplevel):
                     self.desk.sequence.change_base()
             if self.editor and hasattr(self.editor, "identity") and (
                 self.editor.identity != self.desk.result or not desk_assessment.fresh(self.desk.record)
+                or self.desk.plans.reference_only(self.desk.attempt_key)
             ):
                 self.editor.destroy()
                 self.editor=None
@@ -467,6 +470,23 @@ class ArbitrageOverlay(tk.Toplevel):
                 editing=False
             focused = desk_observer.showing_orders(self.desk)
             self.markets_button.pack_forget()
+            plans = self.desk.plans
+            key = self.desk.attempt_key
+            keys = plans.available()
+            reviewing = self.desk.view in ("route", "prices")
+            if hasattr(self, "plan_button"):
+                self.plan_button.pack_forget()
+                if keys and not (editing or self.desk.progress or reviewing):
+                    opened = key if focused and key in keys else plans.key if plans.key in keys else keys[0]
+                    offer = (focused and opened == key and not plans.pinned(key) and not plans.problem
+                             and not any(plans.pinned(k) for k in keys))
+                    self.plan_target = ("choice", key, "select") if offer else ("route", opened)
+                    self.plan_button.config(text="Keep plan" if offer else f"Plans ({len(keys)})")
+                    self.plan_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8,0))
+            if reviewing and not self.desk.progress:
+                if self.scan_process is None and not self.quit_until:
+                    self.scan_status.config(text="Reference only   ·   Trading is manual")
+                return
             if not focused:
                 self.markets_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
             self.markets_button.config(state=tk.DISABLED if editing or self.desk.progress else tk.NORMAL)
@@ -500,8 +520,11 @@ class ArbitrageOverlay(tk.Toplevel):
         if saved:
             self.dismiss_button.config(text="Done", bg=wallet_panel.GOLD, fg=BACKGROUND_COLOR)
         elif self.current_alert_data and (not self.desk or self.desk.choice is not None):
-            if not self.desk or desk_assessment.fresh(self.desk.record):
+            if not self.desk or (desk_assessment.fresh(self.desk.record) and not plans.reference_only(key)):
                 self.log_trade_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
+            if self.desk and key in plans.rows:
+                # A tracker-backed plan is closed only by the named route controls.
+                return
             self.dismiss_button.config(text="Skip trade" if SETTINGS.profile else "Dismiss",
                                        bg=wallet_panel.RULE, fg=TEXT_COLOR)
         else:
@@ -645,6 +668,8 @@ class ArbitrageOverlay(tk.Toplevel):
             print(f"Closed trade summary for Scan {self.saved_trade['ScanID']}.", flush=True)
             self.dismissed_timestamp = self.saved_trade["AlertUTC"]
         else:
+            if self.desk and self.desk.attempt_key in self.desk.plans.rows:
+                return
             print("Alert dismissed.", flush=True)
             if self.desk:
                 try:
@@ -667,7 +692,8 @@ class ArbitrageOverlay(tk.Toplevel):
 
         displayed = self.alert_record
         self.read_alert_file_and_update()
-        if self.alert_record != displayed or not self.current_alert_data or not desk_assessment.fresh(displayed):
+        if (self.alert_record != displayed or not self.current_alert_data or not desk_assessment.fresh(displayed)
+                or self.desk and (self.desk.view in ("route", "prices") or self.desk.plans.reference_only(self.desk.attempt_key))):
             messagebox.showwarning("Scan changed", "The displayed scan is no longer current.")
             return
         if SETTINGS.profile:

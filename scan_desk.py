@@ -13,6 +13,8 @@ import desk_review
 import desk_journal
 import desk_observer
 import desk_orders
+import desk_routes
+import desk_route_panel
 import sequence_panel
 import desk_quotes
 import desk_pages
@@ -85,6 +87,7 @@ class Desk:
         self.editor_feed = None
         self.rendered_check = None
         self.attempt_key = None
+        self.plans = desk_routes.Plans()
         self.journal = []
         self.attempt = None
         self.health = {}
@@ -101,7 +104,7 @@ class Desk:
 
     @property
     def review_only(self):
-        return self.view in ("journal", "posting", "exits", "model", "sizes", "coverage", "changes", "review")
+        return self.view in ("route", "journal", "posting", "exits", "model", "sizes", "coverage", "changes", "review")
 
     @property
     def partial(self):
@@ -123,7 +126,8 @@ class Desk:
                 self.warn("Depth unavailable · Recheck before posting")
         if time.monotonic() < self.journal_at:
             return
-        self.journal_at = time.monotonic() + (1 if self.attempt_key else 5)
+        self.plans.poll(self,profile)
+        self.journal_at = time.monotonic() + (1 if self.attempt_key or self.plans.key else 5)
         try:
             self.journal, self.health = desk_journal.read(profile)
             if self.journal and self.view in ("journal", "exits"):
@@ -139,6 +143,8 @@ class Desk:
 
     def poll(self, profile, shared, record, saved, dismissed, capturing):
         """Read only. A service recovery, new alert or click never starts capture."""
+        watching = (desk_observer.showing_orders(self) and self.plans.key == self.attempt_key
+                    and self.attempt_key in self.plans.available() and self.plans.pinned(self.attempt_key))
         self.saved = None if dismissed else saved
         self.record = {} if dismissed else record
         key = (self.record.get("scan_id"), self.record.get("timestamp"))
@@ -147,7 +153,9 @@ class Desk:
         invalid = assessment.get("status") == "invalid"
         self.ideas = self.record.get("plan", {}).get("candidates", []) if not saved and not invalid else []
         if key != self.result:
-            if self.view not in ("journal","posting","exits"):
+            if watching and not self.record:
+                self.view, self.offset = "route", 0
+            if self.view not in ("journal","posting","exits","route"):
                 self.view,self.offset,self.leg="main",0,0
             self.tested = ""
             if self.model and key[0] is not None and self.model[0] != key and not self.record.get("waiting_balance"):
@@ -236,6 +244,14 @@ class Desk:
 
     def prepare(self):
         self.request = None
+        if self.view == "prices":
+            # Only the route enters a fresh, independently verified request.
+            # Do not replace the selected plan, latest result or discovery draft.
+            if self.baseline and not self.progress and self.edit is None and self.plans.key in self.plans.available():
+                record, _ = self.plans.rows[self.plans.key]
+                if not self.plans.reference_only(self.plans.key) and not self.plans.problem:
+                    self.request = planner.prepare(self.baseline, self.previous, (), record["plan"]["candidates"][0])
+            return
         if self.progress or not self.baseline or self.edit is not None or self.awaiting_choice:
             return
         if self.show_outcome and (desk_assessment.read(self.record) or {}).get("status") == "invalid":
@@ -266,7 +282,11 @@ class Desk:
         self.awaiting_choice = False
         self.show_outcome = False
         self.draft = doc
-        self.view,self.model="main",None
+        # A saved or asynchronously suggested startup search may stage behind
+        # a restored plan. It must never take over the display.
+        self.model = None
+        if self.view != "route":
+            self.view = "main"
         self.edit = self.choice = self.source = self.target = self.picker = None
         self.detail = False
         self.prepare()
@@ -285,6 +305,29 @@ class Desk:
                 except (OSError, ValueError):
                     self.warn("Could not cancel. Check capture status.")
             return
+        if isinstance(target, tuple) and target[0] in ("route", "choice", "prices", "orders"):
+            key = target[1]
+            if key not in self.plans.rows or self.edit is not None:
+                return
+            # Retain the live editor mismatch check and fresh order grid when
+            # keeping the displayed quote. An older plan can never use this path.
+            live = (target == ("choice", self.attempt_key, "select")
+                    and desk_observer.showing_orders(self) and desk_assessment.fresh(self.record))
+            self.plans.key, self.offset, self.view = key, 0, "route"
+            if target[0] == "choice":
+                if not self.plans.choose(key, target[2]):
+                    self.warn("Check plan status before trying again")
+                elif live:
+                    self.view = "main"
+                    self.warn("Plan saved   ·   Waiting for the order journal")
+                self.journal_at = 0
+            elif target[0] == "orders" and any(v["attempt_id"] == key for v in self.journal):
+                self.attempt, self.view = key, "journal"
+                self.journal_at = 0
+            elif target[0] == "prices":
+                self.view = "prices"
+            self.prepare()
+            return
         if target == "repair" and self.view == "coverage" and self.partial:
             self.use_search(market_search.repair(self.partial))
             return
@@ -300,7 +343,10 @@ class Desk:
                 self.attempt = self.attempt_key
             if self.view == "model":
                 self.leg = 0
+            leaving_plan = self.view in ("route", "prices")
             self.view, self.offset = target[1], 0
+            if leaving_plan:
+                self.prepare()
             if self.view == "depth" and self.evidence.get("reports"):
                 self.leg = self.evidence["reports"][0]["inspect_first"][0]
             if self.view in ("main", "depth"):
@@ -417,7 +463,7 @@ class Desk:
         self.prepare()
 
     def start(self):
-        if self.awaiting_choice:
+        if self.awaiting_choice and self.view != "prices":
             self.warn("Select an alternative to stage its recheck.")
             return None
         if self.review_only:
@@ -427,6 +473,9 @@ class Desk:
             return None
         self.notice_until = 0
         self.active = self.request
+        if self.view == "prices":
+            self.view = "main"
+            self.model = None
         if self.sequence:
             self.sequence.triggered(self, self.request)
         self.progress = "Preparing capture"
@@ -548,6 +597,9 @@ def render(desk, now=None):
         expired = not 0 <= seconds < protocol.QUOTE_TTL
         age = f"Oldest quote {desk_pages.duration(seconds)} ago" if seconds >= 0 else "Check quote clock"
     paint = desk_pages.Paint(text,button,rule,draw,hits)
+    if desk.view in ("route", "prices") and desk.plans.key in desk.plans.rows and not desk.progress:
+        desk_route_panel.draw(paint,desk,current)
+        return image,hits
     assessment = desk_assessment.read(record)
     if desk.show_outcome and assessment and not desk.progress and not desk.saved and assessment["status"] == "invalid":
         text(26, 38, "Quote unavailable", 22, AMBER, SERIF)
