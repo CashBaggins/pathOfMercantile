@@ -477,12 +477,13 @@ class ManualScanTests(unittest.TestCase):
             state = protocol.read(self.root/"run_state.json")
             def press(_):
                 self.desk.poll(self.root,self.root,{},None,None,True)
-                self.assertIn("Paused",self.desk.progress)
+                self.assertIn("Book unverified" if book else "Paused",self.desk.progress)
                 self.assertIsNone(self.desk.start())
                 scan_pause.request_resume(*self.desk.pause)
-            with patch.object(scan_pause.time,"sleep",side_effect=press) as waited:
-                scan_pause.wait_for_request(self.root,dict(state,started=0),0,nav)
-                waited.assert_called_once()
+            for book in (False, True):
+                with patch.object(scan_pause.time,"sleep",side_effect=press) as waited:
+                    scan_pause.wait_for_request(self.root,dict(state,started=0),0,nav,book=book)
+                    waited.assert_called_once()
         self.assertFalse(marker.exists())
 
     def test_cancel_indefinite_pause_without_focus_keeps_evidence(self):

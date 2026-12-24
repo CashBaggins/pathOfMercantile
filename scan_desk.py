@@ -186,7 +186,8 @@ class Desk:
                         pause = protocol.read(path, {})
                         if pause:
                             self.pause = (path, pause["token"])
-                            self.progress = f"Paused    ·    {pause['count']}/{size} saved"
+                            reason = "Book unverified" if pause.get("book") else "Paused"
+                            self.progress = f"{reason}    ·    {pause['count']}/{size} saved"
                 elif last != self.previous:
                     self.progress = f"Scan {self.previous}    ·    Verifying captures and market depth"
                     if planner.planned(state.get("session")):

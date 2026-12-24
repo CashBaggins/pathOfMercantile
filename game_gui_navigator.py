@@ -1,6 +1,7 @@
 import pyautogui
 import exchange_labels as labels
-from scan_pause import FocusLost
+import book_capture as books
+from scan_pause import BookUnverified, FocusLost
 from PIL import Image, ImageStat
 from typing import NamedTuple
 import json
@@ -439,8 +440,64 @@ def select_currency(currency_name, window_config_key):
     _verify_labels({window_config_key: currency_name})
     print(f"[SUCCESS] Selected '{currency_name}'.")
 
+def _read_book(have, want):
+    """One read on the normal path. Never use an anchor from another frame."""
+    references = config["currency_name_templates"]
+    blank = None
+    for attempt in range(1, 4):
+        if attempt > 1:
+            time.sleep(0.5)  # original anchor retry delay
+        require_game_focus()
+        captured = datetime.now(timezone.utc)
+        try:
+            frame = pyautogui.screenshot()
+        except OSError as exc:
+            require_game_focus()
+            blank = None
+            print(f"  [WARN] {have} / {want} screen read {attempt}/3: {exc}")
+            continue
+        require_game_focus()
+        try:
+            if _layout_in(frame) != "centered":
+                raise books.Unverified("Exchange missing or displaced")
+            image, depth = books.verified(frame, have, want, references)
+        except books.Unverified as exc:
+            blank = None
+            print(f"  [WARN] {have} / {want} frame {attempt}/3: {exc}")
+            if attempt == 2:
+                _retry_tooltip(frame, have, want, references)
+            continue
+        if min(depth) or depth == blank:
+            print(f"  [CAPTURE] Verified {have} / {want} on frame {attempt}, levels {depth}")
+            return image, captured, depth
+        # An empty side can also be a rendering transition. Confirm before archiving.
+        blank = depth
+    raise BookUnverified(f"No verified book for {have} / {want}. Resume at this market.")
+
+
+def _retry_tooltip(frame, have, want, references):
+    """Only re-arm the existing hover on a positively identified exchange."""
+    if _layout_in(frame) != "centered":
+        return
+    try:
+        books.verify_pair(frame, have, want, references)
+    except books.Unverified:
+        return
+    require_game_focus()
+    hover = config["navigation"]["pre_screenshot_hover_target"]["template"]
+    target = _match(hover, frame, (1160, 200, 250, 72), .8)
+    require_game_focus()
+    pyautogui.keyUp("alt")
+    if target:
+        require_game_focus()
+        pyautogui.moveTo(*pyautogui.center(target), duration=get_mouse_speed(), tween=focused_tween)
+    require_game_focus()
+    pyautogui.keyDown("alt")
+    human_like_delay(0.095, 0.13)
+
+
 def capture_market_data(scan_id, screenshot_index, currency_want, currency_have):
-    """Hovers, presses ALT, finds the anchor, and takes a screenshot."""
+    """Only publish the image whose selected markets and two depth panels passed."""
     print("\n--- Capturing Market Data ---")
     alt_down = False
     try:
@@ -468,43 +525,29 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
         alt_down = True
         human_like_delay(0.095, 0.13)
 
-        anchor_location = retry_action(
-            pyautogui.locateOnScreen,
-            image=config['navigation']['market_data_anchor']['template'],
-            confidence=0.8
-        )
-        print(f"  [SUCCESS] Found anchor at {anchor_location}")
-
-        ss_conf = config['navigation']['market_data_anchor']['full_screenshot_zone']
-        capture_region = (
-            int(anchor_location.left + ss_conf[0]),
-            int(anchor_location.top + ss_conf[1]),
-            int(ss_conf[2]),
-            int(ss_conf[3])
-        )
-        screenshots_dir = str(get_settings().active_share / "pending")
+        image, captured, depth = _read_book(currency_have, currency_want)
+        require_game_focus()
+        # The current OCR / execution contract needs both sides. Keep real no-depth
+        # evidence out of model fallback and the executable CSV, and finish the scan.
+        destination = "pending" if min(depth) else "failed"
+        screenshots_dir = str(get_settings().active_share / destination)
         os.makedirs(screenshots_dir, exist_ok=True)
-        
-        # --- Generate the sequential filename ---
-        # The :03d formats the number with leading zeros (e.g., 1 -> 001, 10 -> 010)
         file_basename = f"scan_{scan_id:06d}_{screenshot_index:03d}"
-        
         screenshot_path = os.path.join(screenshots_dir, f'{file_basename}.png')
         metadata = {
             "scan_id": scan_id,
             "lot_id": file_basename,
-            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp_utc": captured.strftime("%Y-%m-%d %H:%M:%S"),
             "currency_want": currency_want,
             "currency_have": currency_have,
-            "status": "unprocessed"
+            "status": "unprocessed" if min(depth) else "no_depth",
+            "visible_levels": list(depth),
         }
         if get_settings().profile:
             from ascan import league_clock
             with (get_settings().profile / "league.json").open(encoding="utf-8") as src:
                 league = json.load(src)
-            metadata.update(session=get_settings().session, league=league["league"], **league_clock(league, datetime.now(timezone.utc)))
-        require_game_focus()
-        image = pyautogui.screenshot(region=capture_region)
+            metadata.update(session=get_settings().session, league=league["league"], **league_clock(league, captured))
         require_game_focus()
         metadata_path = os.path.join(screenshots_dir, f'{file_basename}.json')
         with open(metadata_path, 'x') as f:
@@ -515,11 +558,10 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
             image.save(frame, format="PNG")
         os.rename(screenshot_path + ".part", screenshot_path)
         print(f"  [SUCCESS] Screenshot saved to {screenshot_path}")
+        if not min(depth):
+            print("  [INCOMPLETE] Confirmed empty side. Scan retained for history only.")
 
         human_like_delay(0.6, 1.05)
-
-        
-
     finally:
         if alt_down:
             pyautogui.keyUp('alt')

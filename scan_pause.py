@@ -12,6 +12,10 @@ class FocusLost(SystemExit):
     """Bypass navigation retries until a new, explicit request."""
 
 
+class BookUnverified(FocusLost):
+    """No lot was published. Resume from the same checked prefix as focus loss."""
+
+
 def remaining(groups, count):
     result = []
     for group in groups:
@@ -55,12 +59,12 @@ def request_resume(path, token, *, cancel=False):
         protocol.write(path.with_suffix(".accept"), dict(token=token, cancel=cancel))
 
 
-def wait_for_request(profile, state, count, nav):
+def wait_for_request(profile, state, count, nav, *, book=False):
     scan, session = state["last_scan_id"], state["session"]
     path = marker(profile, session, scan)
     accept = path.with_suffix(".accept")
     token = uuid.uuid4().hex
-    protocol.write(path, dict(token=token, count=count))
+    protocol.write(path, dict(token=token, count=count, book=book))
     try:
         while True:
             focused = nav.game_is_focused()  # also checks for an overlay shutdown
@@ -133,9 +137,9 @@ def run(profile, shared, session, scan, config, request, cycle, nav):
                 nav.require_game_focus()
                 cycle(scan, groups, checkpoint)
                 return
-        except FocusLost:
+        except FocusLost as exc:
             if len(checkpoint) == total:
                 return  # Only the optional closing Escape was interrupted.
             groups = remaining(config["trade_sessions"], len(checkpoint))
-            wait_for_request(profile, state, len(checkpoint), nav)
+            wait_for_request(profile, state, len(checkpoint), nav, book=isinstance(exc, BookUnverified))
             resuming = True
