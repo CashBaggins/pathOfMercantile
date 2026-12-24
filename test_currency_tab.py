@@ -753,6 +753,61 @@ class CurrencyTabTests(unittest.TestCase):
                 damaged[top:top+h, second:second+cut] = 28
                 self.assertIsNone(self.reader.count(damaged, E, panel="bag"), (text, cut))
 
+    def test_fixed_stack_dark_frame_drift_keeps_reflection_proofs(self):
+        import cv2
+        bauble = "Glassblower's Bauble"
+        for name, text in ((E, "484"), (bauble, "16"), (bauble, "18")):
+            art = (self.reader.base_art[name] if name == E
+                   else self.reader.panel_art["tab", name][0])
+            original = art.tail.copy()
+            tile = np.full((68, 68, 3), 28, np.uint8)
+            tile[:28, 65-art.tail.shape[1]:65] = art.tail
+            ink = np.zeros(tile.shape[:2], np.uint8)
+            for x, ch in zip((8, 19, 30) if name == E else (8, 16), text):
+                glyph = self.reader.digits[ch]
+                h, w = glyph.shape
+                y = 7 if h == 16 else 9
+                ink[y:y+h, x:x+w] = glyph
+            tile[cv2.dilate(ink, np.ones((3, 3), np.uint8)) != 0] = 0
+            tile[ink != 0] = 255
+            for (x, y), ref in art.leading.items():
+                h, w = ref.shape[:2]
+                tile[y:y+h, x-3:x-3+w] = ref
+
+            def read(frame):
+                return self.reader.count(frame, name, panel="tab")
+
+            self.assertEqual(read(tile), int(text))
+            if name == E:
+                tile[7, 56:59, 1] -= 1
+            else:
+                tile[1, 52:65] -= 1
+            self.assertEqual(read(tile), int(text))
+            self.assertTrue(np.array_equal(art.tail, original))
+            self.assertIsNone(self.reader.count(tile, name, panel="bag"))
+            for row, col, difference in ((1, 58, 80), (10, 48, 1), (4, 44, 1)):
+                if name == bauble and col == 44:
+                    col, row = 4, 13
+                damaged = tile.copy()
+                damaged[row, col, 0] ^= difference
+                self.assertIsNone(read(damaged), (text, row, col))
+            last = 30 if name == E else 16
+            for width in range(1, 11):
+                damaged = tile.copy()
+                damaged[7:24, last:last+width] = 28
+                self.assertIsNone(read(damaged), (text, width))
+
+    def test_vacancy_variant_requires_right_cell_and_intact_count_band(self):
+        tile = np.full((68, 68, 3), 31, np.uint8)
+        stamp = blake2b(tile[4:64, 4:64].tobytes(), digest_size=16).hexdigest()
+        with patch.dict(VACANCIES, fixed_variants={E: [stamp]}):
+            self.assertEqual(self.reader.read_slot(tile, FIXED[E], E, bag=False)[1], 0)
+            for pos, item, bag in ((FIXED[E], E, True), (FLEX[0], E, False),
+                                   (FIXED[E], None, False), (FIXED[E], A, False)):
+                self.assertIsNone(self.reader.read_slot(tile, pos, item, bag=bag)[1])
+            tile[9, 11, 0] += 1
+            self.assertIsNone(self.reader.read_slot(tile, FIXED[E], E, bag=False)[1])
+
     def test_bauble_glints_require_correct_panel_and_intact_suffix(self):
         import cv2
         name = "Glassblower's Bauble"
@@ -766,9 +821,9 @@ class CurrencyTabTests(unittest.TestCase):
             ink[top:top+16,x:x+10] = self.reader.digits["6"]
             tile[cv2.dilate(ink, np.ones((3,3), np.uint8)) != 0] = 0
             tile[ink != 0] = 255
-            for (col, row), patch in art.leading.items():
-                h, w = patch.shape[:2]
-                tile[row:row+h,col-3:col-3+w] = patch
+            for (col, row), ref in art.leading.items():
+                h, w = ref.shape[:2]
+                tile[row:row+h,col-3:col-3+w] = ref
             def read(frame):
                 return self.reader.count(frame, name, panel=panel)
 

@@ -7,7 +7,7 @@ from contextlib import closing
 import json
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import blake2b, sha256
 from io import BytesIO
@@ -248,6 +248,34 @@ class StackArt:
         width = min(24, self.tail.shape[1], 65 - end - 2)
         return width >= 12 and np.array_equal(tile[:28, 65-width:65], self.tail[:, -width:])
 
+    def match(self, tile, end, *, fixed_tab):
+        """Keep all ink, glints and possible trailing numerals pixel-exact."""
+        if self.aligned(tile, end):
+            return self
+        if not fixed_tab:
+            return None
+        # The translucent upper frame can pick up minor dark shading from
+        # the stash skin. Exclude a full extra numeral (11 px), maximum
+        # inter-digit spacing (4 px) and one more column for its outline.
+        left = max(65 - min(24, self.tail.shape[1]), end + 16)
+        if left >= 65:
+            return None
+        observed = tile[:8, left:65]
+        expected = self.tail[:8, left-65:]
+        delta = cv2.absdiff(observed, expected)
+        if delta.max() > 2:
+            return None
+        changed = delta.any(axis=2)
+        if (not 0 < np.count_nonzero(changed) <= 32
+                or expected[changed].max() > 64 or observed[changed].max() > 64):
+            return None
+        # Per-read only. Use the same alignment for the clear suffix and
+        # reflection checks, without teaching later frames a new template.
+        tail = self.tail.copy()
+        tail[:8, left-65:] = observed
+        variant = replace(self, tail=tail)
+        return variant if variant.aligned(tile, end) else None
+
     def clear_after(self, tile, end):
         # Covering the beginning of a trailing digit can remove its component
         # entirely. Verify exposed art beyond the last proven digit's shadow.
@@ -483,9 +511,10 @@ class Reader:
                             continue
                         rest = glyph.copy()
                         rest[dy:dy+dh, dx:dx+dw] ^= ref
-                        for art in arts:
-                            if (not art or not art.aligned(tile, x+dx+dw)
-                                    or not art.exposed(tile, x, y, rest)):
+                        for ref_art in arts:
+                            art = ref_art and ref_art.match(
+                                tile, x+dx+dw, fixed_tab=panel == "tab" and name in FIXED)
+                            if not art or not art.exposed(tile, x, y, rest):
                                 continue
                             candidate = groups.copy()
                             candidate[i] = (x+dx, y+dy, ref, digit)
@@ -548,14 +577,16 @@ class Reader:
         # omit the panel when the pixels themselves identify a unique view.
         panels = (panel,) if panel else ("tab", "bag")
         art = None
+        fixed_tab = panel == "tab" and name in FIXED
         for source in panels:
             for ref in self.panel_art.get((source, name), ()):
-                if ref.aligned(tile, end):
+                matched = ref.match(tile, end, fixed_tab=fixed_tab)
+                if matched is not None:
                     if art is not None:
                         return None
-                    art = ref
-        if art is None and name in self.base_art and self.base_art[name].aligned(tile, end):
-            art = self.base_art[name]
+                    art = matched
+        if art is None and name in self.base_art:
+            art = self.base_art[name].match(tile, end, fixed_tab=fixed_tab)
         if art and not art.clear_after(tile, end):
             return None
         # A partial reference starts after a multi-digit count. It cannot
@@ -716,19 +747,22 @@ class Reader:
 
     def _vacancy(self, core, position, fixed, bag):
         """A faint number can survive a dark overlay. Require positive empty evidence."""
-        cached = self._vacant.get(position)
+        key = position, fixed, bag
+        cached = self._vacant.get(key)
         if cached is not None and np.array_equal(cached[0], core):
             return cached[1]
         stamp = blake2b(np.ascontiguousarray(core), digest_size=16).hexdigest()
         if fixed:
             vacant = stamp in (self.empty_tiers.get(fixed), VACANCIES["fixed"].get(fixed))
+            if not vacant and not bag and position == FIXED.get(fixed, TIER_SLOTS.get(fixed)):
+                vacant = stamp in VACANCIES.get("fixed_variants", {}).get(fixed, ())
         elif bag:
             # An unprinted interior cell of a multi-square weapon is also clear.
             vacant = stamp in VACANCIES["bag"] or stamp in VACANCIES["gear"]
         else:
             vacant = stamp in VACANCIES["flex"]
         # Include the entire count area. An icon cache hit cannot prove vacancy.
-        self._vacant[position] = core.copy(), vacant
+        self._vacant[key] = core.copy(), vacant
         return vacant
 
     def read_slot(self, tile, position, fixed, *, bag):

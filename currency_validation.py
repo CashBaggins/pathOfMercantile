@@ -308,7 +308,7 @@ def _coverage(target, reader, cases, rows, failed):
         ]
     )
     fixed = {**ct.FIXED, **ct.TIER_SLOTS}
-    empty = set(reader.empty_tiers) | set(ct.VACANCIES["fixed"])
+    empty = set(reader.empty_tiers) | set(ct.VACANCIES["fixed"]) | set(ct.VACANCIES.get("fixed_variants", {}))
     checks = Counter(
         tuple(r["origin"])
         for r in rows

@@ -19,6 +19,17 @@
     "Regal Shard": "58aef07125a3b8df17e0fe0d9734346b",
     "Scroll of Wisdom": "73114cc7d652937b70109b01e6f150f4"
   },
+  "fixed_variants": {
+    "Chaos Orb": ["8d86b13d5b5d465374e937c79cfc2629"],
+    "Hinekora's Lock": ["85702ea588ae87d57e82d753a20c26ec"],
+    "Mirror of Kalandra": ["a1767a4a6d0a0a2f4fb6bbe3f1844e47"],
+    "Perfect Chaos Orb": ["a10a3a84c27d1282ae776e583b791b77"],
+    "Perfect Exalted Orb": ["f15c58945cfac536dbad43c514ec11e3"],
+    "Perfect Jeweller's Orb": ["daffbf6f240d1ea26c68a83044648b6d"],
+    "Perfect Orb of Augmentation": ["4ec62dfa4091456a31f9d3bf3bbd1ab4"],
+    "Perfect Orb of Transmutation": ["a50cdd58a0b0b96a4489655c167d49e6"],
+    "Perfect Regal Orb": ["282c13f6a5ae5c7cc792ffd9ab7d6346"]
+  },
   "flex": [
     "cbc4cbf945750a7c1bb7e0dc16e7ac2d"
   ],
