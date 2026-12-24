@@ -309,7 +309,10 @@ class ManualScanTests(unittest.TestCase):
         second = self.finish()
         self.assertEqual(protocol.read(planner.path(self.root, SESSION, 0).with_suffix(".result.json")), first)
         self.assertTrue(second["profitable"])
-        self.assertEqual(second["best_loop"]["gold_cost"], 46880)
+        # Only buy the 155 Alchemy needed to close. Keep five Chaos.
+        self.assertEqual(second["best_loop"]["gold_cost"], 34680)
+        self.assertEqual(second["best_loop"]["surplus"], {C: 5})
+        self.assertEqual(second["execution_model"], 2)
         self.assertTrue(arb.OPPORTUNITY_LOG_FILE.exists())
         self.assertTrue(self.desk.evidence["reports"])
         self.assertEqual(self.desk.evidence["change"]["failed"],0)
@@ -373,7 +376,7 @@ class ManualScanTests(unittest.TestCase):
         self.assertEqual(arb.wealth.record.call_count, 2)  # discovery and refresh
         self.assertEqual(trade_log.reconcile(self.root, alert, requested=True)["Status"], "Pending")
 
-        after = {D: 2, C: 0, A: 61}
+        after = {D: 2, C: 5, A: 0}
         end = start + timedelta(minutes=8)
         audit = dict(at=end.isoformat(), before={D: 2}, beforeAt=stamp,
                      stash=after, bag=dict.fromkeys(after, 0), warnings=[])
