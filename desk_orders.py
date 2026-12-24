@@ -252,7 +252,8 @@ def draw(p, d, now, age, expired, warning):
         item = assessment["candidates"][0]
         if not before:
             previous = r["plan"]["selected"]
-            before = dict(previous, scan=r["plan"]["previous"], prior=[])
+            source = r["plan"].get("recheck", {})
+            before = dict(previous, scan=source.get("scan_id", r["plan"]["previous"]), prior=[])
         if expired or not age or not desk_assessment.fresh(r, now) or d.plans.reference_only(d.attempt_key):
             d.rendered_check = None
             desk_route_panel.draw(p, d, now, archive=True)

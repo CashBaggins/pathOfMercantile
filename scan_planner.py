@@ -40,6 +40,12 @@ def planned(session):
     return isinstance(session, str) and session.startswith("desk-") and session[5:].isalnum()
 
 
+def discovery(request):
+    """Only manual portfolio discovery can retain a quarantined market."""
+    return bool(request and request.get("policy") == POLICY
+                and request.get("mode") == "discovery" and not request.get("selected"))
+
+
 def book(a, b):
     if a == b:
         raise ValueError("Unsupported market")
@@ -268,6 +274,8 @@ def decision(request, ranked, *, compare_sales=True):
             _keep_comparisons(candidate, scanned)
     details = dict(mode=request["mode"], count=len(request["pairs"]), candidates=ideas,
                    previous=request["previous"], selected=selected)
+    if "recheck" in request:
+        details["recheck"] = request["recheck"]
     if not winner and previews:
         details["previews"] = previews
     return winner, details
@@ -295,7 +303,7 @@ def draft_pairs(draft):
 
 
 def prepare(shared_config, previous, crosses, selected=None, *, source=None, target=None, legacy=False,
-            draft=None):
+            draft=None, recheck=None):
     if target and (not source or target not in ANCHORS or target == source or selected):
         raise ValueError("Choose a different liquidation target")
     if draft is not None:
@@ -318,6 +326,14 @@ def prepare(shared_config, previous, crosses, selected=None, *, source=None, tar
                    pairs=protocol.pairs({"trade_sessions": groups}))
     if not legacy:
         request.update(policy=POLICY, source=source, target=target)
+    if recheck is not None:
+        if (not selected or source or legacy or not isinstance(recheck, dict)
+                or set(recheck) != {"session", "scan_id", "timestamp", "attempt_id", "plan_id"}
+                or not planned(recheck["session"]) or type(recheck["scan_id"]) is not int
+                or not 0 <= recheck["scan_id"] <= previous
+                or not all(isinstance(recheck[k], str) and recheck[k] for k in ("timestamp", "attempt_id", "plan_id"))):
+            raise ValueError("Invalid saved plan identity.")
+        request["recheck"] = recheck
     if draft is not None:
         request["draft"] = dict(pairs=[list(p) for p in sorted(chosen)],
                                 pinned=[list(p) for p in sorted(pinned)])
@@ -337,7 +353,8 @@ def effective(request, baseline):
     selected = request["selected"]
     legacy = "policy" not in request
     if prepare(baseline, request["previous"], crosses, selected, source=request.get("source"),
-               target=request.get("target"), legacy=legacy, draft=request.get("draft")) != request:
+               target=request.get("target"), legacy=legacy, draft=request.get("draft"),
+               recheck=request.get("recheck")) != request:
         raise ValueError("Scan plan changed. Prepare another scan.")
     pairs = set(map(tuple, request["pairs"]))
     exit_pair = book(*selected["legs"][-1]) if selected else None
@@ -382,7 +399,10 @@ def bind(profile, shared, session, scan, request):
     if (previous != scan - 1 or state.get("last_scan_id", -1) != previous
             or processed.get("last_processed_id", -1) != previous):
         raise ValueError("Wait for the prior result and review the plan.")
-    if request["selected"]:
+    if "recheck" in request:
+        from desk_routes import verify_recheck
+        verify_recheck(profile, request)
+    elif request["selected"]:
         record = read_json(shared / "arbitrage_alert.json")
         if (not matches_run(record, state, session)
                 or request["selected"] not in record["plan"]["candidates"]):

@@ -81,6 +81,25 @@ def wait_for_request(profile, state, count, nav, *, book=False):
         accept.unlink(missing_ok=True)
 
 
+def _saved_lot(dirs, stem, request):
+    """The laptop archives PNG first, then metadata. Observe a crossing once more."""
+    pending, _, failed = dirs
+    for _ in range(2):
+        images = [d for d in dirs if (d / (stem + ".png")).is_file()]
+        sidecars = [d for d in dirs if (d / (stem + ".json")).is_file()]
+        if len(images) != 1 or len(sidecars) != 1 or sidecars[0] not in (pending, images[0]):
+            continue
+        # Same eligibility as the terminal gate. This counts a saved
+        # capture, never a verified market or a successful refresh.
+        if images[0] == failed and not planner.discovery(request):
+            break
+        try:
+            return protocol.read(sidecars[0] / (stem + ".json"))
+        except FileNotFoundError:
+            continue
+    raise ValueError("Capture mismatch. Check the saved scan before continuing.")
+
+
 def revalidate(profile, shared, state, config, request, count):
     scan = state["last_scan_id"]
     if (
@@ -94,20 +113,13 @@ def revalidate(profile, shared, state, config, request, count):
         or planner.resolve(profile, shared, state) != (config, request)
     ):
         raise ValueError("Scan or service changed. Captures retained for history.")
+    dirs = [shared / d for d in ("pending", "completed", "failed")]
     for i in range(len(state["pairs"])):
         stem = f"scan_{scan:06d}_{i:03d}"
-        dirs = [shared / d for d in ("pending", "completed", "failed")]
-        if (
-            sum((d / (stem + ".png")).is_file() for d in dirs) != int(i < count)
-            or (shared / "failed" / (stem + ".png")).exists()
-            or (i >= count and any(any(d.glob(stem + ".*")) for d in dirs))
-        ):
+        if i >= count and any(any(d.glob(stem + ".*")) for d in dirs):
             raise ValueError("Capture mismatch. Check the saved scan before continuing.")
         if i < count:
-            meta = next(
-                (protocol.read(d / (stem + ".json")) for d in dirs if (d / (stem + ".json")).exists()),
-                {},
-            )
+            meta = _saved_lot(dirs, stem, request)
             if (
                 meta.get("session") != state["session"]
                 or meta.get("scan_id") != scan

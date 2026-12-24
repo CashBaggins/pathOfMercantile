@@ -76,6 +76,7 @@ def market(result, evidence, inputs):
     if (
         pairs != {(b["give"], b["take"]) for b in evidence["books"]}
         or request["selected"] != result["plan"]["selected"]
+        or request.get("recheck") != result["plan"].get("recheck")
         or request["previous"] != result["scan_id"] - 1
         or request["mode"] != result["plan"]["mode"]
     ):
@@ -88,12 +89,15 @@ def market(result, evidence, inputs):
 
 def previous_terms(prior, result):
     plan = result["plan"]
+    source = plan.get("recheck", {})
     selected = plan.get("selected")
     if not (
         selected
         and prior
-        and prior.get("session") == result["session"]
-        and prior.get("scan_id") == plan["previous"] == result["scan_id"] - 1
+        and plan["previous"] == result["scan_id"] - 1
+        and prior.get("session") == source.get("session", result["session"])
+        and prior.get("scan_id") == source.get("scan_id", plan["previous"])
+        and (not source or source["timestamp"] == prior.get("timestamp"))
         and not prior.get("problem")
     ):
         return
@@ -244,8 +248,10 @@ def load(profile, result):
     evidence = scan_protocol.read(file.with_suffix(".desk.json"), {})
     prior = {}
     if result["plan"].get("selected"):
+        source = result["plan"].get("recheck", {})
         prior = scan_protocol.read(
-            scan_planner.path(profile, result["session"], result["scan_id"] - 1).with_suffix(".result.json"),
+            scan_planner.path(profile, source.get("session", result["session"]),
+                              source.get("scan_id", result["scan_id"] - 1)).with_suffix(".result.json"),
             {},
         )
     if not evidence:

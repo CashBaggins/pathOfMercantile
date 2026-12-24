@@ -70,6 +70,30 @@ def read(profile, current, displayed):
         return result
 
 
+def recheck_source(original, view):
+    return dict(session=original["session"], scan_id=original["scan_id"], timestamp=original["timestamp"],
+                attempt_id=view["attempt_id"], plan_id=view["route"]["plan_id"])
+
+
+def verify_recheck(profile, request):
+    """Rebind New prices to the journal at launch. Only route intent is reusable."""
+    source = request["recheck"]
+    key = source["attempt_id"]
+    try:
+        original, view = read(profile, key, key)[key]
+        route = view["route"]
+        if (source == recheck_source(original, view) and original["scan_id"] <= request["previous"]
+                and route["open"] and pending(profile, original, route) not in ("pass", "abandon")
+                and not original.get("coverage") and not original.get("problem")
+                and original["plan"]["candidates"] == [request["selected"]]
+                and [[o["give"], o["take"]] for o in original["best_loop"]["orders"]]
+                == request["selected"]["legs"]):
+            return
+    except (sqlite3.Error, OSError, TypeError, KeyError, ValueError, IndexError, AttributeError) as exc:
+        raise ValueError("Cannot verify the saved plan. Check the order journal.") from exc
+    raise ValueError("Saved plan changed or closed. Review the plan before rechecking.")
+
+
 def directory(profile, original):
     return scan_planner.path(profile, original["session"], original["scan_id"]).with_suffix(".intent")
 

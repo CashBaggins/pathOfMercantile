@@ -96,6 +96,27 @@ class HistoryTests(unittest.TestCase):
 
 
 class LiveTests(unittest.TestCase):
+    def test_windows_checkout_newlines_do_not_require_replacing_laptop_code(self):
+        import ascan
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ascan, "league_clock", return_value={"league_day": 1}):
+            shared = Path(tmp) / "leagues" / "offline"
+            ascan.prepare(shared)
+            (shared / "my_currency.json").write_text('{"Divine Orb":1}')
+            for name in ("scan_protocol.py", "ocr_watchdog.py", "exchange_digits.py"):
+                file = shared / name
+                source = file.read_bytes()
+                alternate = source.replace(b"\r\n", b"\n") if b"\r\n" in source else source.replace(b"\n", b"\r\n")
+                file.write_bytes(alternate)
+                ascan.prepare(shared)
+                ascan.check_live(shared, shared)
+                self.assertEqual(file.read_bytes(), alternate)
+                file.write_bytes(alternate + b" ")
+                with self.assertRaisesRegex(ValueError, "differs"):
+                    ascan.check_live(shared, shared)
+                with self.assertRaisesRegex(ValueError, "differs"):
+                    ascan.prepare(shared)
+                file.write_bytes(alternate)
+
     def test_redirected_watcher_can_print_routes_on_windows(self):
         import ascan
         import subprocess

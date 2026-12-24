@@ -3,6 +3,7 @@ from datetime import datetime
 import time
 import sqlite3
 import csv
+from typing import NamedTuple
 
 from PIL import Image, ImageDraw
 
@@ -50,6 +51,14 @@ def saved_crosses(config):
     return crosses if crosses and planner.markets(crosses) == pairs else None
 
 
+class InterruptedChoice(NamedTuple):
+    session: str
+    result: tuple
+    ideas: list
+    choice: int | None
+    awaiting: bool
+
+
 class Desk:
     def __init__(self):
         # Only a deliberate fixed-basket selection populates crosses. A checklist
@@ -64,6 +73,7 @@ class Desk:
         self.show_outcome = False
         self.section = "Summary"
         self.result = None
+        self.interrupted_choice = None
         self.record = {}
         self.ideas = []
         self.saved = self.request = self.active = None
@@ -145,6 +155,13 @@ class Desk:
         """Read only. A service recovery, new alert or click never starts capture."""
         watching = (desk_observer.showing_orders(self) and self.plans.key == self.attempt_key
                     and self.attempt_key in self.plans.available() and self.plans.pinned(self.attempt_key))
+        # A transient share read can look like an empty alert. Keep only
+        # intent. Never fall through to the discovery shortcut in the gap.
+        if dismissed or saved or capturing:
+            self.interrupted_choice = None
+        elif not record and self.ideas:
+            self.interrupted_choice = InterruptedChoice(self.record.get("session"), self.result, self.ideas,
+                                                        self.choice, self.awaiting_choice)
         self.saved = None if dismissed else saved
         self.record = {} if dismissed else record
         key = (self.record.get("scan_id"), self.record.get("timestamp"))
@@ -155,7 +172,7 @@ class Desk:
         if key != self.result:
             if watching and not self.record:
                 self.view, self.offset = "route", 0
-            if self.view not in ("journal","posting","exits","route"):
+            if self.view not in ("journal","posting","exits","route","prices"):
                 self.view,self.offset,self.leg="main",0,0
             self.tested = ""
             if self.model and key[0] is not None and self.model[0] != key and not self.record.get("waiting_balance"):
@@ -169,6 +186,11 @@ class Desk:
             self.awaiting_choice = bool(self.ideas and assessment.get("status") == "selection_unavailable")
             self.show_outcome = bool(assessment and not self.ideas and not saved)
             self.choice = 0 if self.ideas else None
+            if self.record and self.interrupted_choice:
+                session, prior, ideas, choice, awaiting = self.interrupted_choice
+                if (self.record.get("session"), key, self.ideas) == (session, prior, ideas):
+                    self.choice, self.awaiting_choice = choice, awaiting
+                self.interrupted_choice = None
             if self.partial and not self.ideas and self.view == "main" and not self.record.get("waiting_balance"):
                 self.view = "coverage"
         if not self.ideas:
@@ -186,6 +208,10 @@ class Desk:
             state = protocol.read(shared / "run_state.json", {})
             done = protocol.read(shared / "ocr_complete.json", {})
             self.previous = state.get("last_scan_id", -1)
+            if state and self.interrupted_choice:
+                held = self.interrupted_choice
+                if self.previous != held.result[0] or state.get("session", held.session) != held.session:
+                    self.interrupted_choice = None
             last = protocol.read(profile / "live" / "last_processed.json", {}).get("last_processed_id", -1)
             complete = done.get("latest_complete_scan", -1) == self.previous
             if self.partial and key[0] == self.previous:
@@ -248,11 +274,14 @@ class Desk:
             # Only the route enters a fresh, independently verified request.
             # Do not replace the selected plan, latest result or discovery draft.
             if self.baseline and not self.progress and self.edit is None and self.plans.key in self.plans.available():
-                record, _ = self.plans.rows[self.plans.key]
+                record, view = self.plans.rows[self.plans.key]
                 if not self.plans.reference_only(self.plans.key) and not self.plans.problem:
-                    self.request = planner.prepare(self.baseline, self.previous, (), record["plan"]["candidates"][0])
+                    self.request = planner.prepare(self.baseline, self.previous, (), record["plan"]["candidates"][0],
+                                                   recheck=desk_routes.recheck_source(record, view))
             return
         if self.progress or not self.baseline or self.edit is not None or self.awaiting_choice:
+            return
+        if self.interrupted_choice and self.interrupted_choice.choice is not None:
             return
         if self.show_outcome and (desk_assessment.read(self.record) or {}).get("status") == "invalid":
             return
@@ -273,9 +302,14 @@ class Desk:
             return market_search.document(**dict(doc, pairs=expanded["pairs"]))
         return doc
 
+    def _override_recheck(self):
+        if self.interrupted_choice:
+            self.interrupted_choice = self.interrupted_choice._replace(choice=None, awaiting=False)
+
     def use_search(self, doc):
         """Stage discovery. A draft never carries live eligibility, a quote or a trigger."""
         planner.draft_pairs(doc)
+        self._override_recheck()
         if self.sequence:
             self.sequence.automatic = None
         self.crosses.clear()
@@ -424,6 +458,7 @@ class Desk:
                     self.picker = None
                     return
             self.awaiting_choice = False
+            self._override_recheck()
             self.source, self.target = self.picker, target[1]
             self.edit = self.picker = self.choice = None
             self.detail = False
@@ -437,6 +472,7 @@ class Desk:
         elif target == "cancel":
             self.edit = self.picker = None
         elif target == "apply" and self.edit:
+            self._override_recheck()
             self.awaiting_choice = self.show_outcome = False
             self.draft = None
             self.crosses, self.edit, self.choice = self.edit, None, None
@@ -446,6 +482,7 @@ class Desk:
             self.choice = 0
             self.awaiting_choice = (desk_assessment.read(self.record) or {}).get("status") == "selection_unavailable"
         elif target == "discover":
+            self._override_recheck()
             self.show_outcome = False
             self.awaiting_choice = False
             self.choice = self.target = self.source = None
@@ -634,7 +671,8 @@ def render(desk, now=None):
         else:
             text(320, 25, markets, 16, TEXT, BOLD, limit=173)
     action = "Recheck route" if plan and plan.get("selected") else "Scan sale" if desk.target else "Start discovery"
-    status = desk.block or ("Select a row to stage recheck" if desk.awaiting_choice and reviewing else
+    status = desk.block or ("Waiting for scan result" if desk.interrupted_choice and desk.interrupted_choice.choice is not None else
+                           "Select a row to stage recheck" if desk.awaiting_choice and reviewing else
                            "Input paused" if desk.pause else "Scanning" if desk.progress else
                            "Review only" if desk.review_only else
                            "Ctrl+Shift+F8    " + action if plan else "No search staged")
