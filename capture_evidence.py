@@ -20,6 +20,15 @@ VERSION = "native-1"
 LAYOUT_LIMIT = (8, 1536 * 1024)
 
 
+def scalar(value):
+    """Only convert native numeric scalars. Never serialize image arrays or arbitrary objects."""
+    import numpy as np
+
+    if isinstance(value, (np.bool_, np.integer, np.floating)):
+        return value.item() if not isinstance(value, np.floating) else float(value)
+    raise TypeError(f"Unsupported diagnostic field: {type(value).__name__}")
+
+
 class Evidence:
     """One producer thread. Never wait for the filesystem in the polling loop."""
 
@@ -214,7 +223,7 @@ class Evidence:
         self.failed += 1
         if self.failed == 1:
             print(
-                f"OCR diagnostics unavailable for {self.writer}. Tracking continues. {exc}",
+                f"OCR diagnostic skipped for {self.writer}. Tracking continues. {exc}",
                 flush=True,
             )
 
@@ -241,7 +250,8 @@ class Evidence:
                     indices[folder] = (int(latest.stem) + 1) % slots if latest else 0
                 index = indices[folder]
                 info = PngImagePlugin.PngInfo()
-                info.add_itxt("observation", json.dumps(meta, separators=(",", ":")))
+                info.add_itxt("observation", json.dumps(meta, separators=(",", ":"),
+                                                        default=scalar, allow_nan=False))
                 buf = io.BytesIO()
                 Image.frombytes("RGB", size, data).save(
                     buf, "PNG", pnginfo=info, compress_level=1

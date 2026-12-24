@@ -209,6 +209,30 @@ class Recognition(unittest.TestCase):
             self.assertEqual(currency_validation._replay(self.reader, meta, t), (name, 3, None))
             self.assertIsNone(currency_validation._replay(self.reader, dict(meta, layout=3-version), t)[1])
 
+    def test_unconfirmed_landmarks_survive_diagnostic_round_trip(self):
+        import cv2
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", POM_CAPTURE_EVIDENCE="1"):
+            with Evidence(tmp, "currency") as writer:
+                for panel in ("ritual", "runes"):
+                    tab = np.zeros((940, 847, 3), np.uint8)
+                    for box, ref in tabs.LAYOUT[panel][:2]:
+                        block = ct.crop(tab, box, ct.TAB)
+                        block[:] = cv2.resize(np.uint8(ref), block.shape[1::-1],
+                                              interpolation=cv2.INTER_NEAREST)[:, :, None]
+                    self.assertIs(tabs._matches(block, ref), True)
+                    found, _, hint = tabs.inspect(tab)
+                    self.assertIsNone(found)
+                    self.assertIs(type(hint["marks"]), int)
+                    self.assertEqual(hint["marks"], 2)
+                    self.assertEqual(hint["panel"], panel)
+                    writer.record_dedicated(tab, hint, "unconfirmed", at="test")
+            self.assertEqual((writer.failed, writer.written), (0, 2))
+            for path in (Path(tmp)/"live/capture-evidence/dedicated-layout").glob("*.png"):
+                with Image.open(path) as im:
+                    meta = json.loads(im.info["observation"])
+                    self.assertEqual(tabs.inspect(np.array(im))[2]["panel"], meta["panel"])
+                    self.assertEqual(meta["marks"], 2)
+
     def test_masked_diagnostics_on_blocked_expanded_grid(self):
         frame = np.full((1440, 2560, 3), 28, dtype=np.uint8)
         for i in (0, 4):

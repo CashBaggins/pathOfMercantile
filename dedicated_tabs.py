@@ -80,8 +80,10 @@ def _matches(image, ref):
     """Test stationary ornaments across the grid, never the user's item art."""
     a = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), (12, 8), interpolation=cv2.INTER_AREA)
     b = np.array(ref, np.uint8)
-    return (cv2.absdiff(a, b).mean() < 8 and
-            cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] > .89)
+    # Both comparisons yield NumPy scalars, even on the short-circuit path.
+    # Sum Python booleans so failed layout hints remain JSON numbers.
+    return bool(cv2.absdiff(a, b).mean() < 8 and
+                cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] > .89)
 
 
 def _probes():

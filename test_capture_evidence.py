@@ -25,6 +25,23 @@ class EvidenceTests(unittest.TestCase):
     def writer(self, group="currency"):
         return Evidence(self.root, group, session="abc")
 
+    def test_failed_slot_with_nested_numpy_fields_remains_replayable(self):
+        import numpy as np
+        from capture_evidence import scalar
+        with self.writer() as store:
+            store.record("bag", (np.int64(12), np.int32(14)), lambda: bytes(68*68*3),
+                         None, at="t", reason="digits", paired=np.bool_(False),
+                         match=np.float32(.875), layout=np.uint8(1))
+        self.assertEqual((store.failed, store.written), (0, 1))
+        with Image.open(next(store.folder.glob("*.png"))) as im:
+            meta = json.loads(im.info["observation"])
+            self.assertEqual(meta["origin"], [12, 14])
+            self.assertIs(meta["paired"], False)
+            self.assertEqual(meta["icon_score"], .875)
+            self.assertEqual(meta["reason"], "digits")
+        with self.assertRaises(TypeError):
+            json.dumps(np.zeros(3), default=scalar)
+
     def test_native_pixels_and_metadata_survive_rotation_and_restart(self):
         raw = os.urandom(68 * 68 * 3)
         for values in [[36, 37, 38], [39]]:
