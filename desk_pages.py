@@ -86,7 +86,9 @@ def nav(p, d, age, expired):
         (150, 131, "depth", "Depth"),
         (289, 138, "sizes", "Compare"),
     ):
-        if key != "sizes" or d.evidence.get("models"):
+        if key == "depth" and d.record.get("execution_model") == 2:
+            p.button(x, 80, w, "Risks", ("review", "Risks"))
+        elif key != "sizes" or d.evidence.get("models"):
             p.button(x, 80, w, label, ("page", key), d.view == key or (key == "sizes" and d.view == "model"))
     p.text(
         774,
@@ -226,7 +228,7 @@ def sizes(p, d):
         [
             (27, 141, "OBJECTIVE"),
             (-273, 100, "GIVE → ASK"),
-            (-360, 80, "QUALIFY"),
+            (-360, 80, "AT PRICE"),
             (-459, 92, "QUOTED NET"),
             (-555, 89, "QUOTE · DIV"),
             (-665, 103, "GOLD"),

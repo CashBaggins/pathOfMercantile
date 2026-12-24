@@ -6,6 +6,7 @@ from threading import Event, Thread
 import time
 
 import desk_journal
+import desk_assessment
 import execution_evidence
 import execution_options
 from trade_gold import HEARTBEAT_TTL
@@ -13,7 +14,7 @@ from trade_gold import HEARTBEAT_TTL
 
 def attempt(profile, record):
     """Use the journal's full alert identity, never just the scan number."""
-    if not record.get("profitable") or not record.get("scan_id"):
+    if not desk_assessment.official(record) or not record.get("scan_id"):
         return None
     scope = execution_evidence.key("local", str(profile.resolve()).casefold())
     return execution_evidence.identity(scope, record)
@@ -54,14 +55,14 @@ def showing_orders(desk):
         and not desk.progress
         and desk.edit is None
         and desk.picker is None
-        and desk.record.get("profitable")
+        and desk_assessment.official(desk.record)
         and (desk.choice is not None or (desk.saved or {}).get("Status") == "Pending")
         and (desk.record.get("plan") or {}).get("mode") == "refresh"
     )
 
 
 def editor_key(desk):
-    if showing_orders(desk):
+    if showing_orders(desk) and desk_assessment.fresh(desk.record):
         r = desk.record
         session = (r.get("gold_read") or {}).get("session")
         if session:

@@ -1,5 +1,7 @@
 """At-a-glance quote evidence. Only the engine's focused orders are instructions."""
+import desk_assessment
 import desk_observer
+import desk_review
 import desk_decision as decision
 from desk_pages import PINK, amounts, duration, quantity
 from scan_planner import label
@@ -185,8 +187,9 @@ def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=F
         if not model and d.leg == i:
             p.draw.rectangle((21, y - height // 2, 23, y - height // 2 + height - 1), fill=GOLD)
         stock, clock, color = "—", "—", MUTED
-        if report and report["at"][i] <= now:
-            clock = duration(now - report["at"][i])
+        if report and (report["at"][i] is None or report["at"][i] <= now):
+            if report["at"][i] is not None:
+                clock = duration(now - report["at"][i])
             if not report["legs"][i].get("unknown"):
                 depth = report["depth"][i]
                 stock = quantity(depth["stock"])
@@ -241,8 +244,35 @@ def draw(p, d, now, age, expired, warning):
     orders = w["orders"]
     report = (evidence.get("reports") or [{}])[0]
     before = evidence.get("change") or {}
-    state, i = decision.status(report, orders, now, expired or not age)
+    assessment = desk_assessment.read(r)
+    if assessment:
+        if assessment["status"] != "manual_review":
+            return
+        item = assessment["candidates"][0]
+        if not before:
+            previous = r["plan"]["selected"]
+            before = dict(previous, scan=r["plan"]["previous"], prior=[])
+        if expired or not age or not desk_assessment.fresh(r, now):
+            d.rendered_check = None
+            p.text(26, 19, "Quote expired or time unverified", 21, AMBER, SERIF)
+            p.text(774, 19, age or "Quote time unknown", 15, MUTED, BOLD, right=True)
+            decision.ledger(p, r, before)
+            p.text(26, 147, "Past estimate only. Recheck the route for current orders.", 18, TEXT, BOLD)
+            activity = observed(desk_observer.activity(d, now), orders)
+            hint = activity[0] if activity else d.block or "Check existing orders before rechecking."
+            p.text(26, 196, hint, 16, AMBER, BOLD)
+            p.button(26, 262, 144, "Order activity", ("page", "journal"))
+            if not d.saved:
+                p.button(180, 262, 149, "Past estimate", ("review", "Summary"))
+            return
+        if not report:
+            report = desk_assessment.reports(assessment, {})[0]
+        state = "covered"
+    else:
+        state, i = decision.status(report, orders, now, expired or not age)
     title, color = STATES[state]
+    if assessment:
+        title = "Focused check    ·    Review before posting"
     view = desk_observer.activity(d, now)
     activity = observed(view, orders)
     settled = view and view["status"] == "reconciled"
@@ -272,9 +302,12 @@ def draw(p, d, now, age, expired, warning):
         note = f"Observed net    {amounts(total['net'])}    ·    {total['net_gold']:,} gold spent"
         if not decision.fits(note, 744):
             note = "Wallet matched. See Order activity for the full settlement."
+    elif assessment:
+        note = desk_review.exposure(item)
     else:
         note = decision.reason(state, report, i, now)
-    p.text(26, 114, note, 16, color, BOLD)
+    risk = assessment and not settled and any(p["needs_best"] or p["rounding_sensitive"] for p in item["depth"])
+    p.text(26, 114, note, 16, AMBER if risk else color, BOLD)
     grid(
         p,
         d,
@@ -286,7 +319,7 @@ def draw(p, d, now, age, expired, warning):
         mismatch=mismatch,
     )
 
-    net = "     ·     ".join(decision.net_lines(w.get("surplus"), orders))
+    net = desk_review.net(item) if assessment else "     ·     ".join(decision.net_lines(w.get("surplus"), orders))
     if not decision.fits(net, 617, 13):
         net = f"{len(w['surplus'])} currencies    ·    See Changes for all amounts"
     p.line(260, [(26, 118, "FORECAST" if settled else "NET IF FILLED"), (153, 617, net, TEXT, 16)])
@@ -303,12 +336,14 @@ def draw(p, d, now, age, expired, warning):
         )
     else:
         action = "Recheck the route before posting."
-    if models and state in ("covered", "uncertain") and not (d.model or d.tested):
+    if assessment:
+        action = desk_review.posting_risk(item, assessment)
+    elif models and state in ("covered", "uncertain") and not (d.model or d.tested):
         suggestion = alternative(evidence, w)
         if suggestion and decision.fits(suggestion, 742):
             action = suggestion
     if (
-        before
+        before.get("prior")
         and [(o["give"], o["take"]) for o in before["prior"]] != [(o["give"], o["take"]) for o in orders]
         and state == "covered"
     ):
@@ -350,12 +385,16 @@ def draw(p, d, now, age, expired, warning):
     step = check.get("step", d.leg) if check else d.leg
     x = 26
     controls = [("Depth", ("page", "depth"), 78), ("Changes", ("page", "changes"), 91)]
+    if assessment:
+        # Leave x >= 606 to the pager on long routes and wrapped order names.
+        controls = [("Summary", ("review", "Summary"), 80), ("Risks", ("review", "Risks"), 55),
+                    ("Changes", ("page", "changes"), 74)]
     if models and not settled:
-        controls.append(("Compare", ("page", "sizes"), 94))
+        controls.append(("Compare", ("page", "sizes"), 80 if assessment else 94))
     if not settled or check:
         position = 0 if mismatch is not None or state == "covered" else len(controls)
-        controls.insert(position, (f"Check {step+1} by hand", ("check_entry", step), 130))
-    controls.append(("Order activity", ("page", "journal"), 126))
+        controls.insert(position, (f"Check {step+1} by hand", ("check_entry", step), 124 if assessment else 130))
+    controls.append(("Order activity", ("page", "journal"), 113 if assessment else 126))
     for name, target, width in controls:
         p.button(x, 322, width, name, target, target == ("page", "journal") and bool(activity))
         x += width + 8

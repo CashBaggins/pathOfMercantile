@@ -8,6 +8,8 @@ from PIL import Image, ImageDraw
 
 import alert_panel
 import desk_decision
+import desk_assessment
+import desk_review
 import desk_journal
 import desk_observer
 import desk_orders
@@ -56,6 +58,9 @@ class Desk:
         self.pause = None
         self.edit = None
         self.choice = None
+        self.awaiting_choice = False
+        self.show_outcome = False
+        self.section = "Summary"
         self.result = None
         self.record = {}
         self.ideas = []
@@ -96,7 +101,7 @@ class Desk:
 
     @property
     def review_only(self):
-        return self.view in ("journal", "posting", "exits", "model", "sizes", "coverage", "changes")
+        return self.view in ("journal", "posting", "exits", "model", "sizes", "coverage", "changes", "review")
 
     @property
     def partial(self):
@@ -138,7 +143,9 @@ class Desk:
         self.record = {} if dismissed else record
         key = (self.record.get("scan_id"), self.record.get("timestamp"))
         self.observations(profile,key != self.result)
-        self.ideas = self.record.get("plan", {}).get("candidates", []) if not saved else []
+        assessment = desk_assessment.read(self.record) or {}
+        invalid = assessment.get("status") == "invalid"
+        self.ideas = self.record.get("plan", {}).get("candidates", []) if not saved and not invalid else []
         if key != self.result:
             if self.view not in ("journal","posting","exits"):
                 self.view,self.offset,self.leg="main",0,0
@@ -150,10 +157,14 @@ class Desk:
             # A new result (including automatic re-sizing) must not discard edits.
             self.sale = 0
             self.detail = False
+            # Preview the first replacement, but never silently repurpose the scan shortcut.
+            self.awaiting_choice = bool(self.ideas and assessment.get("status") == "selection_unavailable")
+            self.show_outcome = bool(assessment and not self.ideas and not saved)
             self.choice = 0 if self.ideas else None
             if self.partial and not self.ideas and self.view == "main" and not self.record.get("waiting_balance"):
                 self.view = "coverage"
         if not self.ideas:
+            self.awaiting_choice = False
             self.choice = None
         self.progress = self.block = self.note = self.gold = ""
         self.pause = None
@@ -225,7 +236,9 @@ class Desk:
 
     def prepare(self):
         self.request = None
-        if self.progress or not self.baseline or self.edit is not None:
+        if self.progress or not self.baseline or self.edit is not None or self.awaiting_choice:
+            return
+        if self.show_outcome and (desk_assessment.read(self.record) or {}).get("status") == "invalid":
             return
         selected = self.ideas[self.choice] if self.choice is not None else None
         if not (selected or self.target or self.draft or self.crosses):
@@ -250,6 +263,8 @@ class Desk:
         if self.sequence:
             self.sequence.automatic = None
         self.crosses.clear()
+        self.awaiting_choice = False
+        self.show_outcome = False
         self.draft = doc
         self.view,self.model="main",None
         self.edit = self.choice = self.source = self.target = self.picker = None
@@ -272,6 +287,13 @@ class Desk:
             return
         if target == "repair" and self.view == "coverage" and self.partial:
             self.use_search(market_search.repair(self.partial))
+            return
+        if target == "detail" and self.record.get("execution_model") == 2:
+            target = ("page", "main") if self.view == "review" else ("review", "Risks")
+        if isinstance(target, tuple) and target[0] == "review":
+            if self.view == "model":
+                self.leg = 0
+            self.view, self.section, self.offset = "review", target[1], 0
             return
         if isinstance(target, tuple) and target[0] == "page":
             if target[1] == "journal" and desk_observer.showing_orders(self):
@@ -318,7 +340,7 @@ class Desk:
             else:
                 self.use_search(market_search.document("Check exit", [(o["give"], o["take"])]))
             return
-        if target in ("discover", "markets", "portfolio", "detail") or type(target) is int:
+        if target in ("discover", "markets", "portfolio", "detail", "candidates") or type(target) is int:
             self.view, self.offset, self.leg = "main", 0, 0
             self.model = None
         if target == "markets":
@@ -355,6 +377,7 @@ class Desk:
                     self.warn("Filters conflict · Restore in Edit search")
                     self.picker = None
                     return
+            self.awaiting_choice = False
             self.source, self.target = self.picker, target[1]
             self.edit = self.picker = self.choice = None
             self.detail = False
@@ -368,11 +391,17 @@ class Desk:
         elif target == "cancel":
             self.edit = self.picker = None
         elif target == "apply" and self.edit:
+            self.awaiting_choice = self.show_outcome = False
             self.draft = None
             self.crosses, self.edit, self.choice = self.edit, None, None
             self.target = self.source = None
             self.detail = False
+        elif target == "candidates" and self.ideas:
+            self.choice = 0
+            self.awaiting_choice = (desk_assessment.read(self.record) or {}).get("status") == "selection_unavailable"
         elif target == "discover":
+            self.show_outcome = False
+            self.awaiting_choice = False
             self.choice = self.target = self.source = None
             self.detail = False
         elif target == "shared" and self.edit is not None:
@@ -381,12 +410,16 @@ class Desk:
             self.edit = set(planner.CROSSES[: planner.OPTIONS[target]])
         elif isinstance(target, tuple) and self.edit is not None:
             self.edit.symmetric_difference_update([target])
-        elif type(target) is int and target < len(self.ideas):
+        elif type(target) is int and 0 <= target < len(self.ideas):
+            self.awaiting_choice = False
             self.choice = target
             self.target = None
         self.prepare()
 
     def start(self):
+        if self.awaiting_choice:
+            self.warn("Select an alternative to stage its recheck.")
+            return None
         if self.review_only:
             self.warn("Return to your plan before scanning")
             return None
@@ -508,12 +541,23 @@ def render(desk, now=None):
     current = time.time() if now is None else now
     expired, age = False, ""
     if record.get("oldest_utc"):
-        oldest = datetime.fromisoformat(record["oldest_utc"]).timestamp()
-        seconds = current - oldest
+        try:
+            seconds = current - desk_quotes.stamp(record["oldest_utc"])
+        except (ValueError, TypeError, OSError, OverflowError):
+            seconds = -1
         expired = not 0 <= seconds < protocol.QUOTE_TTL
         age = f"Oldest quote {desk_pages.duration(seconds)} ago" if seconds >= 0 else "Check quote clock"
     paint = desk_pages.Paint(text,button,rule,draw,hits)
-    if desk.view == "changes" and record.get("best_loop") and not desk.progress:
+    assessment = desk_assessment.read(record)
+    if desk.show_outcome and assessment and not desk.progress and not desk.saved and assessment["status"] == "invalid":
+        text(26, 38, "Quote unavailable", 22, AMBER, SERIF)
+        text(26, 86, "The execution assessment could not be verified. Start a new discovery.", 16)
+        button(26, 126, 144, "Discovery", "discover")
+        return image, hits
+    if desk.view == "review" and assessment and not desk.progress:
+        desk_review.details(paint, desk, assessment, age)
+        return image, hits
+    if desk.view == "changes" and desk_assessment.official(record) and not desk.progress:
         desk_orders.changes(paint, desk)
         return image, hits
     if desk_observer.showing_orders(desk):
@@ -521,7 +565,10 @@ def render(desk, now=None):
         return image,hits
 
     plan = desk.active if desk.progress else desk.request
-    title = ("Consolidation" if plan and plan.get("target") else
+    reviewing = bool(assessment and desk.ideas and desk.choice is not None and not desk.progress
+                     and not desk.target and desk.view == "main")
+    title = ("Selection lost" if reviewing and assessment["status"] == "selection_unavailable" else
+             "Consolidation" if plan and plan.get("target") else
              "Discovery results" if desk.choice is not None and not desk.progress and desk.view == "main" else
              "Focused recheck" if plan and plan["selected"] else
              sequence_panel.selected_title(desk.draft) if desk.draft else
@@ -530,12 +577,13 @@ def render(desk, now=None):
     text(26, 24, title, 22, GOLD, SERIF, limit=278)
     if plan:
         markets = market_label(planner.effective(plan, plan["baseline"])["trade_sessions"])
-        if title == "Discovery results":
+        if reviewing or title == "Discovery results":
             text(251, 25, "Recheck    " + markets, 15, TEXT, BOLD, limit=227)
         else:
             text(320, 25, markets, 16, TEXT, BOLD, limit=173)
     action = "Recheck route" if plan and plan.get("selected") else "Scan sale" if desk.target else "Start discovery"
-    status = desk.block or ("Input paused" if desk.pause else "Scanning" if desk.progress else
+    status = desk.block or ("Select a row to stage recheck" if desk.awaiting_choice and reviewing else
+                           "Input paused" if desk.pause else "Scanning" if desk.progress else
                            "Review only" if desk.review_only else
                            "Ctrl+Shift+F8    " + action if plan else "No search staged")
     text(774, 25, status, 15, AMBER if desk.block or desk.pause else TEAL, BOLD, right=True, limit=286)
@@ -557,6 +605,9 @@ def render(desk, now=None):
         button(263, 37, 162, "Order activity", ("page","journal"),desk.view in ("journal","posting","exits"))
     warning = time.monotonic() < desk.notice_until
     gold = desk.gold
+    if reviewing and desk.awaiting_choice and assessment["inventory_comparison"]:
+        retained = desk_pages.amounts(assessment["inventory_comparison"]["retained"])
+        gold = f"Original model    ·    Unsold    {retained}"
     if plan and plan.get("source"):
         gold = scope_label
     stamp = (desk.record.get("gold_read") or {}).get("confirmed_utc") if plan and plan.get("selected") else None
@@ -604,7 +655,7 @@ def render(desk, now=None):
         text(26,162,record["problem"],17,TEXT)
         text(26,214,"Sizing resumes when balances are confirmed. No new capture required.",16,MUTED)
         return image,hits
-    if (record.get("profitable") and desk.view in ("depth","sizes","model")
+    if (desk_assessment.official(record) and desk.view in ("depth","sizes","model")
             and (desk.choice is not None or (desk.saved or {}).get("Status") == "Pending")):
         desk_pages.forecast(paint,desk,now if now is not None else time.time(),age,expired)
         return image,hits
@@ -639,8 +690,14 @@ def render(desk, now=None):
                      15,MUTED)
         text(26,343,"Verify prices manually. Conversion proceeds stay out of trade income.",15,MUTED)
         return image,hits
+    if reviewing:
+        desk_review.candidates(paint, desk, assessment, age, expired, warning)
+        return image, hits
+    if assessment and desk.show_outcome and not desk.ideas and desk.view == "main" and not desk.target:
+        desk_review.empty(paint, desk, assessment, age)
+        return image, hits
     lost = bool(selected and not desk.ideas and not record.get("problem") and not record.get("profitable"))
-    if lost and not plan:
+    if lost and not assessment and not plan:
         text(26, 101, f"Scan {number}    ·    Selected route no longer qualifies", 17, AMBER, BOLD)
         text(26, 139, "No orders to place. Choose a discovery search.", 16, TEXT)
         button(26, 169, 130, "Edit search", "markets", True)

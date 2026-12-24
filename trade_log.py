@@ -125,6 +125,10 @@ def totals(orders, *, actual):
 def prediction(alert):
     if not alert.get("profitable") or alert.get("replay") or not alert.get("session"):
         raise ValueError("Only a live league alert can be logged.")
+    if "execution_model" in alert or "execution_assessment" in alert:
+        from desk_assessment import official
+        if not official(alert):
+            raise ValueError("Only an assessed focused recommendation can be logged.")
     loop = alert["best_loop"]
     net, charged, _ = totals(loop["orders"], actual=False)
     if charged != loop["gold_cost"]:

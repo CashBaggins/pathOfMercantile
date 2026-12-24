@@ -26,6 +26,7 @@ import trade_log
 import alert_panel
 import scan_desk
 import desk_observer
+import desk_assessment
 import desk_sequence
 import sequence_panel
 import scan_planner
@@ -206,7 +207,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.markets_button = action("Edit search", lambda: self.desk_action("markets"))
             self.markets_button.pack(side=tk.LEFT, padx=(8, 0))
             self.mode_button = action("Discovery", lambda: self.desk_action(
-                0 if self.desk.model or self.desk.offer_refresh() else "discover"))
+                0 if self.desk.model else "candidates" if self.desk.offer_refresh() else "discover"))
         self.dismiss_button = action("Skip trade", self.on_dismiss)
 
         self.scan_process = None
@@ -325,6 +326,8 @@ class ArbitrageOverlay(tk.Toplevel):
         if isinstance(target, tuple) and target[0] == "sequence":
             return self.choose_search(target)
         if isinstance(target, tuple) and target[0] == "check_entry" and not self.editor:
+            if not desk_observer.showing_orders(self.desk) or not desk_assessment.fresh(self.desk.record):
+                return
             from entry_check import Entry
 
             self.desk.edit = set()
@@ -455,7 +458,9 @@ class ArbitrageOverlay(tk.Toplevel):
                 self.editor = None
                 if self.desk.sequence and self.desk.sequence.override is not None:
                     self.desk.sequence.change_base()
-            if self.editor and getattr(self.editor,"identity",self.desk.result)!=self.desk.result:
+            if self.editor and hasattr(self.editor, "identity") and (
+                self.editor.identity != self.desk.result or not desk_assessment.fresh(self.desk.record)
+            ):
                 self.editor.destroy()
                 self.editor=None
                 self.desk.edit=None
@@ -469,8 +474,9 @@ class ArbitrageOverlay(tk.Toplevel):
                 self.scan_status.config(text="Finish selection" if editing else
                                         "Waiting for result" if self.desk.progress else
                                         "Scan unavailable" if self.desk.block else
+                                        "Choose an alternative" if self.desk.awaiting_choice else
                                         "Choose a search" if not self.desk.request else
-                                        "Ctrl+Shift+F8 to recheck" if focused
+                                        "Ctrl+Shift+F8 to recheck" if focused or self.desk.request.get("selected")
                                         else "Manual scan")
             if editing or self.desk.progress or self.desk.review_only:
                 if not editing and not self.desk.progress:
@@ -494,7 +500,8 @@ class ArbitrageOverlay(tk.Toplevel):
         if saved:
             self.dismiss_button.config(text="Done", bg=wallet_panel.GOLD, fg=BACKGROUND_COLOR)
         elif self.current_alert_data and (not self.desk or self.desk.choice is not None):
-            self.log_trade_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
+            if not self.desk or desk_assessment.fresh(self.desk.record):
+                self.log_trade_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
             self.dismiss_button.config(text="Skip trade" if SETTINGS.profile else "Dismiss",
                                        bg=wallet_panel.RULE, fg=TEXT_COLOR)
         else:
@@ -536,7 +543,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.last_alert_timestamp = record.get("timestamp")
             self.dismissed_timestamp = None
             self.saved_trade = None
-            self.current_alert_data = record.get("best_loop") if record.get("profitable") else None
+            self.current_alert_data = record.get("best_loop") if desk_assessment.official(record) else None
             if self.current_alert_data and SETTINGS.profile:
                 try:
                     self.saved_trade = saved_for_alert(record)
@@ -660,7 +667,7 @@ class ArbitrageOverlay(tk.Toplevel):
 
         displayed = self.alert_record
         self.read_alert_file_and_update()
-        if self.alert_record != displayed or not self.current_alert_data:
+        if self.alert_record != displayed or not self.current_alert_data or not desk_assessment.fresh(displayed):
             messagebox.showwarning("Scan changed", "The displayed scan is no longer current.")
             return
         if SETTINGS.profile:
@@ -740,7 +747,7 @@ class ArbitrageOverlay(tk.Toplevel):
                 if not self.saved_trade:
                     return
                 row = trade_log.resume_pending(PROFILE, self.saved_trade)
-            elif not alert.get("profitable"):
+            elif not desk_assessment.official(alert):
                 return
             else:
                 if not requested and not self.current_alert_data and not self.saved_trade:

@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from fractions import Fraction
 
+import desk_assessment
 import execution_options as options
 import market_reliability
 import portfolio
@@ -118,21 +119,27 @@ def comparison(result, prior, exchange, clocks):
     original = previous_terms(prior, result)
     if not original:
         return {}
-    before = inspect(original, exchange, clocks, stamp(result["timestamp"]))
     current = (result.get("best_loop") or {}).get("orders")
-    if before["failed"] is None:
-        label = "Original depth unverified"
-    elif not current:
-        label = "Route no longer qualifies"
-    elif current != original:
-        label = "Route remains · terms changed"
-    elif before["failed"] or any(row["assessment"] != "visible_cover" for row in before["legs"]):
-        label = "Terms unchanged · verify depth"
+    if result.get("execution_model") == 2:
+        # This quote's assessment cannot verify different terms from the previous scan.
+        failed = 0 if current == original else None
+        label = "Terms unchanged" if current == original else "Selection changed"
     else:
-        label = "Original terms still covered"
+        before = inspect(original, exchange, clocks, stamp(result["timestamp"]))
+        failed = before["failed"]
+        if failed is None:
+            label = "Original depth unverified"
+        elif not current:
+            label = "Route no longer qualifies"
+        elif current != original:
+            label = "Route remains · terms changed"
+        elif failed or any(row["assessment"] != "visible_cover" for row in before["legs"]):
+            label = "Terms unchanged · verify depth"
+        else:
+            label = "Original terms still covered"
     return dict(
         label=label,
-        failed=before["failed"],
+        failed=failed,
         count=len(original),
         prior=original,
         profit=result["plan"]["selected"]["profit"],
@@ -194,6 +201,16 @@ def analyze(result, evidence, inputs, prior=None):
     if review.get("version") != 1 or review.get("modeled_only") is not True:
         review = {}
     winner = result.get("best_loop")
+    assessment = desk_assessment.read(result)
+    if assessment is not None:
+        if assessment["status"] == "invalid" or inputs.get("execution_model") != 2:
+            raise ValueError("Unconfirmed execution assessment")
+        return dict(
+            reports=desk_assessment.reports(assessment, clocks),
+            models=list(review.get("alternatives", [])) if winner else [],
+            shocks=[], wallet=inputs["wallet"], change=comparison(result, prior, exchange, clocks),
+            market=exchange, clocks=clocks,
+        )
     groups = [winner["orders"]] if winner else result["plan"].get("previews", [])
     reports = []
     for i, orders in enumerate(groups):
@@ -225,16 +242,19 @@ def load(profile, result):
         return {}
     file = scan_planner.path(profile, result["session"], result["scan_id"])
     evidence = scan_protocol.read(file.with_suffix(".desk.json"), {})
-    if not evidence:
-        return {}
-    inputs = scan_protocol.read(file.with_suffix(".input.json"))
     prior = {}
     if result["plan"].get("selected"):
         prior = scan_protocol.read(
             scan_planner.path(profile, result["session"], result["scan_id"] - 1).with_suffix(".result.json"),
             {},
         )
-    return analyze(result, evidence, inputs, prior)
+    if not evidence:
+        assessment = desk_assessment.read(result)
+        if assessment and assessment.get("candidates"):
+            return dict(reports=desk_assessment.reports(assessment, {}),
+                        change=comparison(result, prior, None, None))
+        return {}
+    return analyze(result, evidence, scan_protocol.read(file.with_suffix(".input.json")), prior)
 
 
 def verify_model(model, result, context):
@@ -247,6 +267,10 @@ def verify_model(model, result, context):
         or not context
     ):
         return "Comparison needs a fresh route check"
+    if desk_assessment.read(result) is not None:
+        if desk_assessment.official(result) and result["best_loop"]["orders"] == terms:
+            return "Compared terms match the new engine selection"
+        return "Comparison not selected. Only the new engine decision applies."
     try:
         market = context["market"]
         if [[o["give"], o["take"]] for o in terms] != plan["selected"]["legs"]:
