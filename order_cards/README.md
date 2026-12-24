@@ -107,9 +107,11 @@ capture callback. Every capture must pass process, focus, client geometry,
 origin and coverage checks. Both layouts require the title in the same pixels
 as the order grid. A rejected capture cannot authorize a guessed crop.
 
-The target is 2 Hz, briefly up to 4 Hz for one second after the reader sees
-a change in terms, label, position or counters. Bursts start at most once
-per two seconds. Actual cadence depends on recorder ticks and capture latency.
+The target is 2 Hz. A changed, freshly populated editor can start a 2.5 second
+burst at up to 4 Hz before a card exists. A card change alone can start a
+one second burst. These share a cooldown of three or two seconds respectively.
+The observer backs off when two panels are queued. Actual cadence depends on
+recorder ticks and capture latency. A fast fill may first appear as completed.
 No exchange pixels are requested during ordinary play. Unavailable views,
 missed intervals, queue pressure and recognition failures are gaps.
 
@@ -192,10 +194,30 @@ high-water mark, drops and decode errors. `waiting_for_exchange` before
 opening and `away` after leaving are normal. Check the enclosing session
 and timestamp to rule out a stale report.
 
-Run `python -B -m unittest test_order_cards test_order_capture` for offline
+### Native recognition and offline controls
+
+The card reader uses the original BGR tile for Roman strokes and printed
+digits alongside the reduced card. Keep the reduced pixels from the whole
+panel when saving a test case. Resizing a detached card can shift the
+badge edges. Family art alone cannot identify a tier. An impossible
+same-currency pair clears both identities and retains the uncertainty reason.
+The editor can verify a tier using the shared selected-field lettering and
+the independent family icon. Its values never fill missing card fields.
+An editor reading may change before a post or never result in a post.
+
+The inventory gold crop has its own exact compact font check. It still
+requires the coin, yellow text, a single consistent scale, correct grouping,
+alignment and the existing repeated balance confirmation. Changed rejected
+numbers are eligible for the bounded gold evidence ring. The shared reader
+and journal schemas have not changed.
+
+Run `python -B -m unittest test_order_cards test_order_capture test_passive_exchange` for offline
 tests. To include a private reviewed case, set `ORDER_CARD_REGRESSION` to
 the absolute recognition JSON path and `ORDER_CARD_CONTROLS` to the pack.
 Treat calibration-neighbor tests as regression checks only.
+For a native private replay, set `PRIVATE_CARD_REPLAY` to the directory
+containing the card, header and wallet manifests and `ORDER_CARD_CONTROLS`
+to the matching card pack with its editor pack alongside.
 
 Run `python -m unittest test_order_cards` for synthetic tests. Run
 `python -m order_cards.calibrate MANIFEST OUTPUT.npz` to build private

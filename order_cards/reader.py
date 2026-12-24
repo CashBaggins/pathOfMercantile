@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2 as cv
 import numpy as np
+from . import native
 
 VERSION = "order-card/1"
 SIDES = ((116, 11), (210, 268))  # term centre and badge origin
@@ -26,7 +27,7 @@ def validate_crop(sample):
     if pixels.dtype != np.uint8 or pixels.shape != (h, w, 3):
         raise ValueError("Invalid execution crop")
     scale = 1 if h == 764 else 4 / 3
-    for dx in ((0,) if layout == "inventory" else EXCHANGE_CENTER):
+    for dx in (0,) if layout == "inventory" else EXCHANGE_CENTER:
         x0 = round((244 + dx) * scale)
         y0 = round(156 * scale)
         box = (x0, y0, round((1002 + dx) * scale) - x0, round(920 * scale) - y0)
@@ -151,6 +152,16 @@ class Icons:
 
     def __init__(self, sprites):
         self.names = list(sprites)
+        self.sprites = {
+            k: cv.cvtColor(v, cv.COLOR_RGB2GRAY)
+            for k, v in sprites.items()
+            if k in native.FAMILIES
+        }
+        self.core = normalize(
+            np.stack(
+                [cv.cvtColor(v, cv.COLOR_RGB2GRAY)[:, :39] for v in sprites.values()]
+            )
+        )
         self.bank = normalize(
             np.stack(
                 [
@@ -163,6 +174,18 @@ class Icons:
                 ]
             )
         )
+
+    def native_family(self, tile, left):
+        # The Roman numeral covers the lower right of the normal template.
+        # Rank all identities again on the unbadged region, grey or coloured.
+        g = gray(tile[33:101, left : left + 68])
+        views = normalize(
+            np.stack(
+                [g[y : y + 35, x : x + 39] for x in (6, 7, 8) for y in (22, 23, 24, 25)]
+            )
+        )
+        scores = np.einsum("ij,kj->ik", self.core, views).max(axis=1)
+        return best(dict(zip(self.names, map(float, scores))), 0.80, 0.12)
 
     def read(self, card, left):
         # Below the badge, independent of numeric recognition. Small
@@ -323,7 +346,7 @@ class Reader:
             found.append((x, y))
         return sorted(found, key=lambda p: (p[1], p[0]))
 
-    def decode(self, card):
+    def decode(self, card, *, tile=None):
         g = gray(card)
         arrow = similarity(g[27:46, 155:175], self.refs["arrow"]) >= 0.75
         buy = similarity(g[2:17, 9:55], self.refs["buy"]) >= 0.73
@@ -356,14 +379,49 @@ class Reader:
             SIDES,
             (("take", "requested", "buy_badge"), ("give", "offered", "sell_badge")),
         ):
-            currency, score = self.icons.read(g, left)
+            base, score = self.icons.read(g, left)
+            origin = 16 if left == 11 else 358
+            if (
+                tile is not None
+                and self.icons.sprites
+                and (not base or base in native.FAMILIES)
+            ):
+                core, fit = self.icons.native_family(tile, origin)
+                if core in native.FAMILIES and base in (None, core):
+                    base, score = core, fit
+                elif base and core and core != base:
+                    base, score = None, 0.0
+            currency = base
+            count = self.term(g, cx)
+            counter = self.badge(card, left, base)
+            if tile is not None:
+                currency, score = native.currency(
+                    base, score, tile, origin, self.icons.sprites.get(base)
+                )
+                exact = native.term(tile, round(cx * 4 / 3))
+                if exact is not None:
+                    count = (exact, 1.0) if count[0] in (None, exact) else (None, 0.0)
+                if base:
+                    alt = native.badge(
+                        tile,
+                        origin,
+                        card[25:42, left : left + 50],
+                        self.tails.get(base, ()),
+                        counter,
+                    )
+                    if alt:
+                        counter = alt if counter[0] in (None, alt[0]) else (None, 0.0)
+                    elif (
+                        base in native.FAMILIES
+                        and counter[0] is not None
+                        and all(d in native.PROVEN for d in str(counter[0]))
+                    ):
+                        counter = None, 0.0
+            elif base in native.FAMILIES and native.reduced_tier_suspect(card, left):
+                currency, score = None, 0.0
             field(key, currency, score, covered(left, 41, 50, 32))
-            field(amount, *self.term(g, cx), blocked=covered(cx - 32, 26, 65, 21))
-            field(
-                badge,
-                *self.badge(card, left, currency),
-                blocked=covered(left, 25, 50, 17),
-            )
+            field(amount, *count, blocked=covered(cx - 32, 26, 65, 21))
+            field(badge, *counter, blocked=covered(left, 25, 50, 17))
 
         missing = [k for k, v in values.items() if v is None]
         occluded = not (arrow and buy and sell) or "covered" in visibility.values()
@@ -371,6 +429,9 @@ class Reader:
             missing.append("incomplete_view")
         if values["give"] and values["give"] == values["take"]:
             missing.append("same_currency")
+            for key in ("give", "take"):
+                field(key, None, 0.0)
+                missing.append(key)
         requested, offered = values["requested"], values["offered"]
         received, held = values["buy_badge"], values["sell_badge"]
         # A label is literal UI evidence. A completed card may still
@@ -438,13 +499,14 @@ class Reader:
             ww, hh = round((x + 330) * w / 758) - xx, round((y + 102) * h / 764) - yy
             box = [x0 + xx, y0 + yy, ww, hh]
             tile = pixels[yy : yy + hh, xx : xx + ww].copy()
-            # Cache only successful decodes of byte-identical normalized
-            # tiles. Never merge observations or retain images across polls.
+            # Native tier marks can change without changing the reduced image.
             part = grid[y : y + 102, x : x + 330]
-            key = sha256(np.ascontiguousarray(part)).digest()
+            key = (sha256(tile).digest(), sha256(np.ascontiguousarray(part)).digest())
             result = decoded.get(key) or self._previous.get(key)
             if result is None:
-                result = self.decode(part)
+                result = (
+                    self.decode(part, tile=tile) if scale != 1 else self.decode(part)
+                )
             if result is None:
                 continue
             decoded[key] = result
