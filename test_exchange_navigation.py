@@ -1,6 +1,8 @@
 """Offline exchange checks. All input and screen access are mocked."""
 from types import SimpleNamespace
 from threading import Event
+import ast
+from pathlib import Path
 import os
 import unittest
 from unittest.mock import call, patch
@@ -20,12 +22,18 @@ def exchange(x):
     return screen
 
 
-def picker(currency=None, light=155, label=True):
+def picker(currency=None, light=155, label=True, side=nav.labels.HAVE):
     screen = Image.new("RGB", (2560, 1440))
+    if side:
+        hue = (235, 178, 95) if side == nav.labels.HAVE else (242, 246, 117)
+        screen.paste(hue, (1250, 145, 1290, 158))
     if label:
         with Image.open("templates/picker_all.png") as tab:
             screen.paste(tab, (706, 200))
     screen.paste((light, light, light), (860, 204, 918, 235))
+    # Textured parchment must survive the tooltip shade.
+    for x in range(868, 912, 4):
+        screen.paste((light - 12,) * 3, (x, 208, x + 1, 232))
     with Image.open("templates/search_box_anchor.png") as search:
         # Only the clear icon, no placeholder text.
         screen.paste(search.crop((340, 7, 374, 36)), (1543, 1239))
@@ -33,6 +41,48 @@ def picker(currency=None, light=155, label=True):
         with Image.open(nav.config["currency_name_templates"][currency]) as row:
             screen.paste(row, (1312, 364))
     return screen
+
+
+class MotionTests(unittest.TestCase):
+    def test_all_navigation_moves_are_timed_and_clicks_cannot_reposition(self):
+        # Even a coordinate-free PyAutoGUI click issues a zero-time move.
+        for module in (nav, scanner, nav.buttons):
+            tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = ast.unparse(node.func)
+                with self.subTest(module=module.__name__, line=node.lineno):
+                    self.assertNotIn(name, {"pyautogui.click", "pyautogui.mouseDown", "pyautogui.mouseUp",
+                                            "pyautogui.dragTo", "pyautogui.dragRel", "win32api.SetCursorPos"})
+                    if name in {"pyautogui.moveTo", "pyautogui.moveRel"}:
+                        args = {k.arg: ast.unparse(k.value) for k in node.keywords}
+                        self.assertEqual(args.get("duration"), "get_mouse_speed()")
+                        self.assertIn(args.get("tween"), ("focused_tween", "tween"))
+        with patch("game_helper_functions.random_float", return_value=.15) as rng:
+            self.assertGreater(nav.get_mouse_speed(), nav.pyautogui.MINIMUM_DURATION)
+            rng.assert_called_once_with(.15, .4)
+
+    def test_buttons_only_primary_flags_original_pauses_and_release_on_interrupt(self):
+        buttons = nav.buttons
+        with (patch.object(buttons.win32api, "mouse_event") as send,
+              patch.object(buttons.win32api, "GetSystemMetrics") as swapped,
+              patch.object(buttons.pyautogui, "failSafeCheck") as check,
+              patch.object(buttons.time, "sleep") as pause):
+            for swap, down, up in ((0, 2, 4), (1, 8, 16)):
+                swapped.return_value = swap
+                buttons.click()
+                with self.assertRaises(SystemExit), buttons.held():
+                    raise SystemExit()
+                self.assertEqual(send.call_args_list, [call(flag, 0, 0, 0, 0)
+                                                       for flag in (down | up, down, up)])
+                self.assertEqual(pause.call_args_list, [call(nav.pyautogui.PAUSE)] * 3)
+                send.reset_mock()
+                pause.reset_mock()
+            check.side_effect = nav.pyautogui.FailSafeException
+            with self.assertRaises(nav.pyautogui.FailSafeException):
+                buttons.click()
+            send.assert_not_called()
 
 
 class FocusTests(unittest.TestCase):
@@ -49,9 +99,9 @@ class FocusTests(unittest.TestCase):
         self.enterContext(patch("time.sleep"))
         self.move = self.enterContext(patch.object(nav.pyautogui, "moveTo"))
         self.enterContext(patch.object(nav.pyautogui, "position", side_effect=lambda: self.move.call_args.args))
-        self.down = self.enterContext(patch.object(nav.pyautogui, "mouseDown"))
-        self.up = self.enterContext(patch.object(nav.pyautogui, "mouseUp"))
-        self.click = self.enterContext(patch.object(nav.pyautogui, "click"))
+        self.down = self.enterContext(patch.object(nav.buttons, "held"))
+        self.up = self.down.return_value.__exit__
+        self.click = self.enterContext(patch.object(nav.buttons, "click"))
         self.typewrite = self.enterContext(patch.object(nav.pyautogui, "typewrite"))
         self.screen = self.enterContext(patch.object(nav.pyautogui, "screenshot"))
         self.enterContext(
@@ -83,6 +133,7 @@ class FocusTests(unittest.TestCase):
 
     def test_blocked_or_changed_target_never_gets_clicked(self):
         for focused, visible, matched in (
+            (True, True, False),
             (True, False, True),
             (False, False, True),
             (False, True, False),
@@ -99,23 +150,51 @@ class FocusTests(unittest.TestCase):
     def test_stale_currency_result_and_changed_filter_cannot_be_clicked(self):
         self.focus.return_value = False
         original = nav.Picker(picker("Chaos Orb"), (1393, 1253), True)
-        for replacement in (picker("Divine Orb"), picker("Chaos Orb", light=100)):
-            self.screen.return_value = replacement
-            with self.assertRaises(nav.FocusLost):
-                nav._find_and_click_currency("Chaos Orb", original)
+        for focused in (True, False):
+            self.focus.return_value = focused
+            for replacement in (picker("Divine Orb"), picker("Chaos Orb", light=100),
+                                picker("Chaos Orb", side=nav.labels.WANT), picker("Chaos Orb", side=None)):
+                self.screen.return_value = replacement
+                with self.assertRaises(nav.FocusLost):
+                    nav._find_and_click_currency("Chaos Orb", original, side=nav.labels.HAVE)
         self.down.assert_not_called()
         self.click.assert_not_called()
 
+    def test_native_name_cannot_lose_letters_even_if_whole_cell_still_matches(self):
+        original = nav.Picker(picker("Chaos Orb"), (1393, 1253), True)
+        path = nav.config["currency_name_templates"]["Chaos Orb"]
+        covered = original.frame.copy()
+        covered.paste((80, 80, 80), (1344, 366, 1364, 414))
+        self.assertTrue(nav._match(path, covered, (1312, 364, 258, 53)))
+        self.screen.return_value = covered
+        with self.assertRaises(nav.FocusLost):
+            nav._find_and_click_currency("Chaos Orb", original, side=nav.labels.HAVE)
+        self.assertFalse(nav._find_and_click_currency(
+            "Chaos Orb", original._replace(frame=covered), side=nav.labels.HAVE))
+        self.down.assert_not_called()
+
+    def test_native_hover_confirms_same_name_when_heading_and_tab_shaded(self):
+        before = picker("Chaos Orb")
+        frame = before.copy()
+        box = (690, 110, 1390, 237)
+        frame.paste(frame.crop(box).point(lambda x: x // 4), box)
+        self.screen.return_value = frame
+        self.assertTrue(nav._find_and_click_currency(
+            "Chaos Orb", nav.Picker(before, (1393, 1253), True), side=nav.labels.HAVE))
+        self.down.assert_called_once()
+        self.assertTrue(1277 < self.move.call_args.args[0] < 1333)
+
     def test_unfocused_search_gets_no_keystrokes(self):
         self.focus.return_value = False
-        self.screen.return_value = picker()
+        self.screen.return_value = picker(side=nav.labels.WANT)
         with patch.object(nav, "_find_and_click"), self.assertRaises(nav.FocusLost):
             nav.select_currency("Chaos Orb", "currency_want_window")
         self.click.assert_called_once()
         self.typewrite.assert_not_called()
 
     def test_pointer_drift_does_not_snap_back_or_click(self):
-        page = nav.Picker(picker(), (1393, 1253), True)
+        self.screen.return_value = picker()
+        page = nav.Picker(self.screen.return_value, (1393, 1253), True)
         with patch.object(nav.pyautogui, "position", return_value=(50, 80)), self.assertRaises(nav.FocusLost):
             nav._picker_click(page.search_point, page)
         self.click.assert_not_called()
@@ -123,9 +202,29 @@ class FocusTests(unittest.TestCase):
         self.assertEqual(self.move.call_args.args, page.search_point)
         self.assertGreater(self.move.call_args.kwargs["duration"], .1)
 
+    def test_npc_endpoint_includes_random_return_offset_and_pauses_on_drift(self):
+        with (patch.object(nav, "gaussian_random_point_in_rect", return_value=(1100, 210)),
+              patch.object(nav, "random_int", side_effect=[9, 3, -2, -1] * 2),
+              patch.object(nav.pyautogui, "moveRel") as relative,
+              patch.object(nav.pyautogui, "position",
+                           side_effect=[(1100, 210), (1103, 209), (1100, 210), (1234, 209)])):
+            nav._find_and_click("trader_npc")
+            self.assertEqual([c.args for c in relative.call_args_list], [(9, -2), (-6, 1)])
+            with self.assertRaises(nav.FocusLost):
+                nav._find_and_click("trader_npc")
+            self.click.assert_called_once_with()
+
+    def test_switched_side_before_filter_or_search_never_clicks(self):
+        for light in (100, 155):
+            self.screen.side_effect = [picker(light=light), picker(light=light, side=nav.labels.WANT)]
+            with patch.object(nav, "_find_and_click"), self.assertRaises(nav.FocusLost):
+                nav.select_currency("Chaos Orb", nav.labels.HAVE)
+        self.click.assert_not_called()
+        self.typewrite.assert_not_called()
+
     def test_keyboard_waits_for_the_expected_click_to_restore_focus(self):
         self.focus.return_value = False
-        self.screen.side_effect = [picker(), picker(), picker(), picker("Chaos Orb"), exchange(1514)]
+        self.screen.side_effect = [picker()] * 4 + [picker("Chaos Orb")] * 2 + [exchange(1514)]
 
         def activate(*point):
             self.typewrite.assert_not_called()
@@ -139,7 +238,7 @@ class FocusTests(unittest.TestCase):
         self.assertEqual([c.args for c in self.move.call_args_list[:2]], [(1393, 1253)] * 2)
 
     def test_mid_word_loss_still_stops_immediately(self):
-        self.screen.return_value = picker()
+        self.screen.return_value = picker(side=nav.labels.WANT)
         self.typewrite.side_effect = lambda *args, **kwargs: self.lost.set()
         with patch.object(nav, "_find_and_click"), self.assertRaises(nav.FocusLost):
             nav.select_currency("Chaos Orb", "currency_want_window")
@@ -200,7 +299,9 @@ class ExchangeTests(unittest.TestCase):
         self.delay = self.enterContext(patch.object(nav, "human_like_delay"))
         self.enterContext(patch.object(nav, "_find_and_click", return_value=True))
         self.enterContext(patch("game_helper_functions.time.sleep"))
-        for name in ("screenshot", "press", "mouseDown", "mouseUp", "moveTo", "click", "typewrite"):
+        self.click = self.enterContext(patch.object(nav.buttons, "click"))
+        self.mouseDown = self.enterContext(patch.object(nav.buttons, "held"))
+        for name in ("screenshot", "press", "moveTo", "typewrite"):
             setattr(self, name, self.enterContext(patch.object(nav.pyautogui, name)))
         self.blank = Image.new("RGB", (2560, 1440))
         self.enterContext(patch.object(nav.pyautogui, "position", side_effect=lambda: self.moveTo.call_args.args))
@@ -220,7 +321,7 @@ class ExchangeTests(unittest.TestCase):
         self.press.assert_not_called()
 
     def test_visible_currency_needs_no_typing(self):
-        self.screenshot.side_effect = [picker("Divine Orb"), exchange(1514)]
+        self.screenshot.side_effect = [picker("Divine Orb")] * 2 + [exchange(1514)]
         nav.select_currency("Divine Orb", "currency_have_window")
         self.typewrite.assert_not_called()
         self.click.assert_not_called()
@@ -231,9 +332,9 @@ class ExchangeTests(unittest.TestCase):
             with self.subTest(selector=selector):
                 self.click.reset_mock()
                 self.delay.reset_mock()
-                owned = picker("Chaos Orb", light=100)
-                ready = picker("Chaos Orb")
-                self.screenshot.side_effect = [owned, owned, ready, exchange(1514)]
+                owned = picker("Chaos Orb", light=100, side=selector)
+                ready = picker("Chaos Orb", side=selector)
+                self.screenshot.side_effect = [owned, owned, ready, ready, exchange(1514)]
                 with patch.object(nav, "_find_and_click_currency",
                                   wraps=nav._find_and_click_currency) as lookup:
                     nav.select_currency("Chaos Orb", selector)
@@ -247,8 +348,8 @@ class ExchangeTests(unittest.TestCase):
                     call(0.086, 0.122), call(0.125, 0.25)])
 
     def test_zero_owned_chaos_rechecks_all_before_and_after_typing(self):
-        self.screenshot.side_effect = [picker(light=100), picker(),
-                                      picker("Chaos Orb"), exchange(1514)]
+        self.screenshot.side_effect = [picker(light=100)] * 2 + [picker()] * 2 + [
+            picker("Chaos Orb"), picker("Chaos Orb"), exchange(1514)]
         with patch.object(nav, "get_settings", return_value=SimpleNamespace(profile=True)):
             nav.select_currency("Chaos Orb", "currency_have_window")
         self.assertEqual(self.click.call_args_list, [call(), call()])
@@ -277,7 +378,8 @@ class ExchangeTests(unittest.TestCase):
                 self.mouseDown.assert_not_called()
 
     def test_changed_filter_during_search_cannot_supply_a_result(self):
-        self.screenshot.side_effect = [picker()] + [picker("Chaos Orb", light=100)] * 3
+        self.screenshot.side_effect = [picker(side=nav.labels.WANT)] * 2 + [
+            picker("Chaos Orb", light=100, side=nav.labels.WANT)] * 3
         with self.assertRaises(nav.ActionFailedException):
             nav.select_currency("Chaos Orb", "currency_want_window")
         self.mouseDown.assert_not_called()
@@ -300,25 +402,27 @@ class ExchangeTests(unittest.TestCase):
                       planner.prepare(base, 15, [], target)])
         configs = [read_json(PROFILE / path) for path in PRESETS.values()]
         configs.extend(planner.effective(plan, base) for plan in plans)
-        owned = nav.Picker(self.blank, (1393, 1253), False)
-        ready = owned._replace(all_selected=True)
+        have, want = nav.labels.HAVE, nav.labels.WANT
+        owned = {side: nav.Picker(picker(side=side, light=100), (1393, 1253), False)
+                 for side in (have, want)}
+        ready = {side: nav.Picker(picker(side=side), (1393, 1253), True) for side in (have, want)}
         for method in ("open_trade_window", "close_trade_window", "capture_market_data", "_is_centered"):
             self.enterContext(patch.object(nav, method, return_value=True))
         for config in configs:
             groups = config["trade_sessions"]
-            names = [name for group in groups
-                     for name in (group["base_currency"], *group["target_currencies"])]
+            sides = [s for group in groups for s in [have] + [want] * len(group["target_currencies"])]
+            frames = [page for s in sides for page in (owned[s], owned[s], ready[s])]
             self.click.reset_mock()
-            with (patch.object(nav, "_picker_frame", side_effect=[owned, ready] * len(names)),
+            with (patch.object(nav, "_picker_frame", side_effect=frames),
                   patch.object(nav, "_find_and_click_currency", return_value=True) as select):
                 scanner.capture_cycle(16, groups)
             expected = []
             for group in groups:
-                expected.append(call(group["base_currency"], ready, side="currency_have_window"))
-                expected.extend(call(t, ready, side="currency_want_window")
+                expected.append(call(group["base_currency"], ready[have], side=have))
+                expected.extend(call(t, ready[want], side=want)
                                 for t in group["target_currencies"])
             self.assertEqual(select.call_args_list, expected)
-            self.assertEqual(self.click.call_count, len(names))
+            self.assertEqual(self.click.call_count, len(sides))
 
     def test_fallback_and_no_typing_outside_picker(self):
         self.screenshot.return_value = self.blank
@@ -326,7 +430,8 @@ class ExchangeTests(unittest.TestCase):
             nav.select_currency("Chaos Orb", "currency_want_window")
         self.typewrite.assert_not_called()
         self.click.assert_not_called()
-        self.screenshot.side_effect = [picker(), picker("Chaos Orb"), exchange(1514)]
+        self.screenshot.side_effect = [picker(side=nav.labels.WANT)] * 2 + [
+            picker("Chaos Orb", side=nav.labels.WANT)] * 2 + [exchange(1514)]
         nav.select_currency("Chaos Orb", "currency_want_window")
         self.assertEqual(self.typewrite.call_args.args[0], "Chaos Orb")
         self.mouseDown.assert_called_once()

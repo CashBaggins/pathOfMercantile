@@ -140,41 +140,52 @@ def _row(frame, target, previous):
     return None
 
 
-def hovered_row(before, frame, target, side, previous, highlight):
-    """A result tooltip can shade both the side heading and the selected All tab.
-
-    Require the original lettering to remain visible through the shade, not
-    just a similar brightness or the location of a prior match. The result
-    itself must still pass the full unmodified label test at the same row.
-    """
-    if picker_side(before) != side or side not in SLOTS:
+def _shaded_text(ref, live, ink):
+    # The tooltip transmits about a quarter of the underlying colours.
+    # Compare the letters separately from the background. A dark rectangle
+    # at the right brightness is not evidence of a visible control.
+    if ink.sum() < 40 or ink.all():
         return False
-    current = picker_side(frame)
-    if current is not None and current != side:
-        return False
-    x, y, w, h = highlight
+    match = np.max(np.abs(live - ref * .25), axis=2) <= 13
+    red = live[:, :, 0]
+    return (match.mean() >= .70 and match[ink].mean() >= .70
+            and np.median(red[ink]) - np.median(red[~ink]) >= 15)
 
-    def light(image):
-        return np.asarray(image.crop((x, y, x + w, y + h)).convert("L"), dtype=np.float32)
 
-    original, live = light(before), light(frame)
-    if not 140 <= np.median(original) <= 185:
-        return False
-    # The dark backing transmits about a quarter of the original colours.
-    # Reject deselection, missing tabs and opaque popups.
-    if np.mean(np.abs(live - original * .25) <= 6) < .90:
+def same_heading(before, frame, side):
+    if side not in SLOTS or picker_side(before) != side:
         return False
     region = (915, 99, 999, 123)
-    ref = _crop(before, region).astype(np.float32)
-    after = _crop(frame, region).astype(np.float32)
+    ref, live = (_crop(f, region).astype(np.float32) for f in (before, frame))
     ink = (ref[:, :, 0] > 205) & (ref[:, :, 0] - ref[:, :, 2] > 75)
-    match = np.max(np.abs(after - ref * .25), axis=2) <= 13
-    if match.mean() < .70 or match[ink].mean() < .70:
+    current = picker_side(frame)
+    if current is not None:
+        # A fragment can still have enough colour to indicate a side.
+        return current == side and (np.max(abs(live - ref), axis=2)[ink] <= 24).mean() >= .9
+    if not _shaded_text(ref, live, ink):
         return False
-    # A uniformly dark rectangle must not count as retained lettering.
-    if np.median(after[:, :, 0][ink]) - np.median(after[:, :, 0][~ink]) < 15:
+    # Even with similar brightness the orange Have and yellow Want inks
+    # must remain distinguishable. Leave a dead band for uncertain colour.
+    hue = np.median((live[:, :, 0] - live[:, :, 1])[ink])
+    return bool(hue >= 8 if side == HAVE else hue <= 4)
+
+
+def shaded_all(before, frame, highlight):
+    """Verify both the lettering and the selected parchment through a tooltip."""
+    x, y, w, h = highlight
+    rect = (x, y, x + w, y + h)
+    original, live = (np.asarray(f.crop(rect).convert("L"), dtype=np.float32)
+                      for f in (before, frame))
+    if not 140 <= np.median(original) <= 185:
         return False
-    return _row(frame, target, previous) is not None
+    if np.mean(np.abs(live - original * .25) <= 6) < .90:
+        return False
+    if (original.std() < 4 or live.std() < 1
+            or cv2.matchTemplate(live, original, cv2.TM_CCOEFF_NORMED)[0, 0] < .55):
+        return False
+    ref, word = (_crop(f, (534, 157, 564, 175)).astype(np.float32) for f in (before, frame))
+    return (_shaded_text(ref, word, ref.min(axis=2) > 204)
+            and cv2.matchTemplate(word, ref, cv2.TM_CCOEFF_NORMED)[0, 0] >= .8)
 
 
 def icon_point(center):

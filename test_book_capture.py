@@ -50,6 +50,39 @@ def screen(book, have=HAVE, want=WANT):
 
 
 class Evidence(TestCase):
+    def test_native_picker_names_include_all_tiers_and_multiline_cells(self):
+        for name, path in REFS.items():
+            if not books.labels.is_label(path):
+                with self.subTest(name=name), Image.open(ROOT / path) as image:
+                    box = (0, 0, *image.size)
+                    self.assertTrue(books.native_row(image, box, name, path))
+                    self.assertFalse(books.native_row(Image.new("RGB", image.size), box, name, path))
+
+    @skipUnless(os.environ.get("POM_NAV_FIXTURES"), "Private displaced book controls")
+    def test_recorded_panels_across_market_ratio_transition(self):
+        for seq in (530, 531, 534):
+            frame = Image.new("RGB", (2560, 1440))
+            with Image.open(Path(os.environ["POM_NAV_FIXTURES"]) / f"panel{seq}.png") as panel:
+                frame.paste(panel, (769, 208))
+            crop, depth = books.verified(frame, HAVE, "Perfect Orb of Augmentation", REFS)
+            self.assertEqual(depth, (5, 5))
+            x, y = (1163, 208) if seq == 530 else (1145, 272)
+            self.assertEqual(crop.tobytes(), frame.crop((x, y, x+270, y+520)).tobytes())
+            with self.assertRaises(books.Unverified):
+                books.verified(frame, HAVE, "Perfect Orb of Transmutation", REFS)
+
+    def test_market_ratio_moves_book_but_not_selected_fields(self):
+        book = fixture(2, 4)
+        frame = screen(Image.new("RGB", book.size))
+        frame.paste(book, (1145, 272))
+        image, depth = books.verified(frame, HAVE, WANT, REFS)
+        self.assertEqual((image.tobytes(), depth), (book.tobytes(), (2, 4)))
+        with self.assertRaises(books.Unverified):
+            books.verified(frame, WANT, HAVE, REFS)
+        frame.paste(book.crop((0, 0, 270, 78)), (1163, 194))
+        with self.assertRaisesRegex(books.Unverified, "Ambiguous"):
+            books.verified(frame, HAVE, WANT, REFS)
+
     def test_depth_does_not_require_five_quotes(self):
         for pair in ((5, 5), (1, 5), (3, 2), (0, 1), (0, 0)):
             self.assertEqual(books.inspect(fixture(*pair)), pair)

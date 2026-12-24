@@ -30,6 +30,13 @@ def _ink(gray):
     return labels.lettering(gray[y:y+h, x:x+w])
 
 
+def _row_ink(name, gray):
+    # Original full-resolution picker cells have differing icon margins.
+    left = 30 if name in ("Perfect Exalted Orb", "Omen of Homogenising Exaltation") else 25
+    margin = 1 if gray.shape[0] > 65 else 3
+    return _ink(gray[margin:-margin, left:-2])
+
+
 @lru_cache(maxsize=64)
 def _native(name, path):
     slug = re.sub("[^a-z0-9_]", "", name.lower().replace(" ", "_"))
@@ -38,13 +45,23 @@ def _native(name, path):
     gray = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if gray is None:
         raise ValueError(f"Missing selector for {name}")
-    # Original full-resolution picker cells have differing icon margins.
-    left = 30 if name in ("Perfect Exalted Orb", "Omen of Homogenising Exaltation") else 25
-    margin = 1 if gray.shape[0] > 65 else 3
-    target = _ink(gray[margin:-margin, left:-2])
+    target = _row_ink(name, gray)
     if target is None or target.size < 200:
         raise ValueError(f"Invalid selector for {name}")
     return target
+
+
+def _same_name(sample, target):
+    # A whole-cell match alone can survive losing several letters.
+    return (sample is not None and sample.shape == target.shape
+            and cv2.matchTemplate(sample, target, cv2.TM_CCORR_NORMED)[0, 0] >= .96
+            and labels._local_agreement(sample, target))
+
+
+def native_row(frame, location, name, path):
+    x, y, w, h = location
+    gray = np.asarray(frame.crop((x, y, x+w, y+h)).convert("L"))
+    return _same_name(_row_ink(name, gray), _native(name, path))
 
 
 def selected(frame, side, name, path):
@@ -54,11 +71,7 @@ def selected(frame, side, name, path):
     x = SLOTS[side]
     top, bottom = (285, 356) if target.shape[0] > 50 else (297, 346)
     sample = _ink(np.asarray(frame.crop((x, top, x+212, bottom)).convert("L")))
-    # The whole name must agree. Never accept a substring of a different tier.
-    if sample is None or sample.shape != target.shape:
-        return False
-    return (cv2.matchTemplate(sample, target, cv2.TM_CCORR_NORMED)[0, 0] >= .96
-            and labels._local_agreement(sample, target))
+    return _same_name(sample, target)
 
 
 @lru_cache(maxsize=2)
@@ -118,5 +131,21 @@ def verify_pair(frame, have, want, references):
 
 def verified(frame, have, want, references):
     verify_pair(frame, have, want, references)
-    image = frame.crop(BOOK)
+    # The expanded tooltip can move below Market Ratio. Locate it between
+    # the two confirmed slots on this very frame, never on a later grab.
+    region = (1090, 194, 1500, 398)
+    gray = np.asarray(frame.crop(region).convert("L"))
+    ref = _header("available_trades.png")[14:76, 18:246]
+    scores = cv2.matchTemplate(gray, ref, cv2.TM_CCOEFF_NORMED)
+    _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+    if score < .80:
+        raise Unverified("Cannot locate the expanded Available Trades panel")
+    ys, xs = np.nonzero(scores >= .80)
+    if np.any(abs(xs-dx) > 2) or np.any(abs(ys-dy) > 2):
+        raise Unverified("Ambiguous Available Trades position")
+    x, y = region[0] + dx - 18, region[1] + dy - 14
+    # Preserve the calibrated OCR origin for single-pixel rounding.
+    if abs(x-BOOK[0]) <= 1 and abs(y-BOOK[1]) <= 1:
+        x, y = BOOK[:2]
+    image = frame.crop((x, y, x+270, y+520))
     return image, inspect(image)
