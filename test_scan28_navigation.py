@@ -71,7 +71,7 @@ class Evidence(unittest.TestCase):
         self.assertEqual("".join(c.args[0] for c in self.typewrite.call_args_list), "Chaos Orb")
 
     def test_missing_search_field_is_only_critical_when_using_it(self):
-        self.screen.side_effect = [screens.picker(side=WANT), obscure(screens.picker(side=WANT))]
+        self.screen.side_effect = [screens.picker(side=WANT)] + [obscure(screens.picker(side=WANT))] * 2
         with patch.object(nav, "_find_and_click"), self.assertRaisesRegex(nav.FocusLost, "search field"):
             nav.select_currency("Chaos Orb", WANT)
         self.click.assert_not_called()
@@ -193,7 +193,7 @@ def observations(groups):
 
 
 class WholeScan(unittest.TestCase):
-    def exercise(self, pairs):
+    def exercise(self, pairs, scan_id=28):
         groups = []
         for have, want in pairs:
             if not groups or have != groups[-1]["base_currency"]:
@@ -225,13 +225,13 @@ class WholeScan(unittest.TestCase):
         self.enterContext(patch.object(nav, "get_settings", return_value=SimpleNamespace(
             profile=None, active_share=root)))
         saved = []
-        scanner.capture_cycle(28, groups, saved)
+        scanner.capture_cycle(scan_id, groups, saved)
         self.assertEqual(saved, list(map(tuple, pairs)))
         self.assertEqual(device.press.call_args_list, [call("i"), call("esc")])
         self.assertEqual(buttons.held.call_count, 1 + 2*(len(groups) + len(pairs)))
         self.assertEqual(len(list((root / "pending").glob("*.png"))), len(pairs))
         for i, pair in enumerate(pairs):
-            meta = json.loads((root / "pending" / f"scan_000028_{i:03}.json").read_text())
+            meta = json.loads((root / "pending" / f"scan_{scan_id:06d}_{i:03}.json").read_text())
             self.assertEqual([meta["currency_have"], meta["currency_want"]], list(pair))
 
     def test_two_bases_and_mixed_selector_types(self):
