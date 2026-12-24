@@ -405,6 +405,64 @@ class MapSettlement(unittest.TestCase):
                 self.assertIsNone(self.apply(self.trip(), **kw)[0]["area"])
 
 
+class ProjectionAccounting(unittest.TestCase):
+    """Replay the actual accounting and display helpers without starting any live process."""
+
+    def test_split_gain_preserves_ledger_and_all_reporting_windows(self):
+        # An early full read timed one unit, then a paired check settled two.
+        states = MapSettlement.trip()
+        for s in states:
+            s.update(a=60 * s["a"], b=60 * s["b"])
+        for i, at, n in [(3, 150, 1), (4, 210, 2), (6, 330, 2)]:
+            states[i]["bag_cells"] = [frame(at + 29.5, n)]
+        receipts = [(30, {ITEM: 7, "Fee": 5}, {}), (690, {ITEM: 9, "Fee": 4}, {})]
+        anchors = [(t, wallet, {}, None) for t, wallet, _ in receipts]
+        early = move(t=180, confirmed=690, seen="A")
+        ledger = iv.performance(receipts, [early], {})
+        for row in ledger:
+            row["div"] = row["delta"] * (.31 if row["item"] == ITEM else .01)
+        snapshot = [dict(row) for row in ledger]
+        projected = ae.classify(states, ledger, anchors)
+        self.assertEqual(ledger, snapshot)
+        self.assertEqual(len(projected), 3)
+        self.assertEqual(ae.summary(projected)["inferred"], 2)
+        self.assertEqual(iv.matched_units(projected), iv.matched_units(snapshot))
+        for a, b in zip(snapshot, projected):
+            for key in ("item", "delta", "div", "t", "confirmed", "seen"):
+                self.assertEqual(a[key], b[key])
+        for cutoff in (179, 180, 181, 689, 690, 691):
+            wallet = receipts[int(cutoff > 690)][1]
+            self.assertEqual(iv.adjusted(wallet, projected, cutoff), iv.adjusted(wallet, snapshot, cutoff))
+        for minutes in (5, 10, 15):
+            self.assertEqual(md.interval_rows(states, [], projected, 0, 720, minutes),
+                             md.interval_rows(states, [], snapshot, 0, 720, minutes))
+        self.assertAlmostEqual(sum(m["div"] for m in projected), .61)
+        self.assertEqual(ae.classify(states, projected, anchors), projected)
+
+    def test_spending_and_repeated_returns_cannot_create_gross_from_a_net_receipt(self):
+        # Incomplete evidence supports a larger carried quantity than the
+        # wallet difference. A transfer, spend or replacement could explain it.
+        states = MapSettlement.trip()
+        states[3]["bag_cells"] = [frame(2.5, 2)]
+        states[4]["bag_cells"] = [frame(3.5, 2)]
+        states[6]["bag_cells"] = [frame(5.5, 2)]
+        states[10].update(bag=bag(1), panel="vendor")
+        for delta in (-1, 0, 1):
+            receipts = [(.5, {ITEM: 7}, {}), (11.5, {ITEM: 7 + delta}, {})]
+            anchors = [(t, wallet, {}, None) for t, wallet, _ in receipts]
+            ledger = iv.performance(receipts, [], {})
+            result = ae.classify(states, ledger, anchors)
+            self.assertEqual(result, ledger)
+            self.assertEqual(sum(m["delta"] for m in result), delta)
+            self.assertEqual(len(result), int(delta != 0))
+
+    def test_repeated_cells_and_empty_bag_without_settlement_do_not_book_a_gain(self):
+        states = MapSettlement.trip()
+        self.assertEqual(ae.classify(states, [], [OPEN]), [])
+        pending = move(t=3, seen="A", confirmed=None)
+        self.assertEqual(ae.classify(states, [pending], [OPEN]), [pending])
+
+
 class NativeRecovery(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
