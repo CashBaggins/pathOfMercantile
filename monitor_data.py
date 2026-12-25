@@ -55,6 +55,7 @@ class Row:
     xp_estimated: bool = False
     div_estimated: bool = False
     div_partial: bool = False
+    div_provisional: bool = False
     current: bool = False
     gold_seconds: tuple | None = None
     area_code: str | None = None
@@ -127,6 +128,7 @@ def total(rows, label):
         setattr(result, key, known(getattr(row, key) for row in rows))
     result.xp_estimated = any(row.xp_estimated for row in rows)
     result.div_estimated = any(row.div_estimated for row in rows)
+    result.div_provisional = any(row.div_provisional for row in rows)
     if result.div is None and any(row.div is not None and row.div > 0 for row in rows):
         result.div = math.fsum(row.div or 0 for row in rows)
         result.div_partial = True
@@ -203,7 +205,8 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
         row.div = gross(m["div"] for m in assigned if m["div"] is not None)
         row.div_estimated = any(m.get("inferred") or ("confirmed" in m and m["confirmed"] is None)
                                 for m in assigned)
-        row.div_partial = unplaced or any(m["div"] is None for m in assigned)
+        row.div_provisional = any(m.get("provisional") for m in assigned)
+        row.div_partial = row.div_provisional or unplaced or any(m["div"] is None for m in assigned)
         if settled and not assigned and code in compared and not unplaced:
             row.div = 0.0
         if row.div == 0 and row.div_partial:
@@ -596,8 +599,12 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
             moves = attach_wallet(board, view, feed, start, end)
             if board.wallet and not board.warning:
                 _, anchors = inventory_value.anchors(db, view.receipts, start, end, states)
-                area_moves = area_evidence.project(path.parent, sid, start, states, moves, anchors)
-                board.currency_evidence = area_evidence.summary(area_moves)
+                located, estimates = area_evidence.display(
+                    path.parent, sid, start, states, moves, anchors, view.mark["rates"]
+                )
+                board.currency_evidence = area_evidence.summary(located)
+                board.currency_evidence["provisional"] = len(estimates)
+                area_moves = located + estimates
             if not board.wallet or board.warning:
                 checks = []
             else:

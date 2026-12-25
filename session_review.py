@@ -602,10 +602,11 @@ def area_performance(states, projected, *, settled):
     rows = area_rows(states, (), projected, (), False, settled=settled, limit=None)
     return [dict(scene=r.label, code=r.area_code, focus=r.focus, elapsed=r.span, div=r.div,
                  focused_rate=r.rates()[1], elapsed_rate=r.rates(elapsed=True)[1],
-                 inferred=r.div_estimated, partial=r.div_partial) for r in rows]
+                 inferred=r.div_estimated, partial=r.div_partial,
+                 **({"provisional": True} if r.div_provisional else {})) for r in rows]
 
 
-def area_projection(states, projected, *, settled):
+def area_projection(states, projected, *, settled, estimates=()):
     """Keep the old location input stable for checksum-bound reviews."""
     locations, reconstructed = {}, {}
     for i, m in enumerate(projected):
@@ -614,7 +615,8 @@ def area_projection(states, projected, *, settled):
         elif m.get("inferred") or m.get("non_field"):
             locations[str(i)] = {k: m[k] for k in ("scene", "basis", "observed_at", "non_field") if k in m}
     return dict(locations=locations, area_reconstruction=reconstructed,
-                area_rates=area_performance(states, projected, settled=settled))
+                area_rates=area_performance(states, [*projected, *estimates], settled=settled),
+                **({"area_estimates": estimates} if estimates else {}))
 
 
 def _recover_locations(data, path, envelope, projected):
@@ -654,7 +656,7 @@ def _recover_locations(data, path, envelope, projected):
                 or rows[i].get("allocation") or rows[i]["delta"] <= 0):
             return data
         rows[i] = dict(rows[i], area=s["code"], inferred=True, **loc)
-    return dict(data, **area_projection(data["states"], rows, settled=True),
+    return dict(data, **area_projection(data["states"], rows, settled=True, estimates=data.get("area_estimates", ())),
                 archived_locations=sorted(saved.keys() - current.keys()))
 
 
@@ -713,11 +715,14 @@ def review(db, folder, session_id=None, *, enriched=True):
     # its archived rendering need the separate location evidence.
     projection = dict(locations={}, area_rates=[], area_reconstruction={})
     projected = []
-    if earnings:
+    if timing_available and (earnings or receipts):
         try:
             _, anchors = inventory_value.anchors(db, receipts, start, end, states)
-            projected = area_evidence.project(folder, session_id, start, states, earnings, anchors)
-            projection = area_projection(states, projected, settled=s["ended"] is not None)
+            projected, estimates = area_evidence.display(
+                folder, session_id, start, states, earnings, anchors, prices
+            )
+            if projected or estimates:
+                projection = area_projection(states, projected, settled=s["ended"] is not None, estimates=estimates)
         except BAD_DATA:
             warnings.append("Area estimates unavailable. Confirmed wallet entries are unchanged.")
     if len(evidence) != sum(len(m.get("links", [])) for m in markers):

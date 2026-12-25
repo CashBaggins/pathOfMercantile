@@ -160,3 +160,33 @@ def lookup(folder, session, start, anchors):
 
     find.samples = samples
     return find
+
+
+# Cache by atomic ring replacements, independently of wallet acceptance.
+# Never open the scanner's exclusive study DB or keep the pixels.
+@lru_cache(maxsize=2048)
+def _tile(path, modified, size, session, start):
+    return _read(path, session, start, float("inf"))
+
+
+@lru_cache(maxsize=2)
+def _ring(folder, stamp, session, start):
+    rows = []
+    for path in folder.glob("[0-9][0-9][0-9][0-9].png"):
+        try:
+            stat = path.stat()
+            row = _tile(path, stat.st_mtime_ns, stat.st_size, session, start)
+            if row and row[1]["source"] == "tab":
+                rows.append(row)
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, SyntaxError, OverflowError, Image.DecompressionBombError):
+            continue
+    return tuple(rows)
+
+
+def recent_tabs(folder, session, start, end):
+    ring = folder / "live" / "capture-evidence" / "currency"
+    try:
+        rows = _ring(ring, ring.stat().st_mtime_ns, session, start)
+    except OSError:
+        return ()
+    return [(at, meta) for at, meta in rows if at <= end]

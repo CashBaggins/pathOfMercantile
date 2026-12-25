@@ -3,6 +3,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime
 import json
+import logging
 import math
 
 import area_probe
@@ -890,6 +891,23 @@ def project(folder, session, start, states, moves, anchors):
     return classify(states, moves, anchors, recovery=area_recovery.lookup(folder, session, start, anchors))
 
 
+def display(folder, session, start, states, moves, anchors, prices):
+    """Return location annotations and reversible estimates, never a combined ledger."""
+    import area_items
+    import area_recovery
+
+    rows = project(folder, session, start, states, moves, anchors)
+    if not states or not anchors or not any(s.get("inventory_v1") or s.get("inventory_probe_v1") for s in states):
+        return rows, []
+    try:
+        samples = area_recovery.recent_tabs(folder, session, start, states[-1]["b"])
+        return area_items.project(states, rows, anchors, samples, prices)
+    except (ValueError, KeyError, TypeError, OSError, OverflowError, IndexError) as exc:
+        # An optional display hint must never invalidate the priced wallet.
+        logging.warning("Item-level area estimates unavailable: %s", exc)
+        return rows, []
+
+
 def area_parts(moves):
     """Only area aggregation expands a shared settlement. No new ledger rows."""
     for m in moves:
@@ -901,7 +919,8 @@ def area_parts(moves):
             raise ValueError("Unbalanced area allocation")
         for part in parts:
             value = None if m["div"] is None else m["div"] * part["units"] / m["delta"]
-            yield dict(m, area=part["area"], scene=part["scene"], div=value, delta=part["units"])
+            yield dict(m, area=part["area"], scene=part["scene"], div=value, delta=part["units"],
+                       inferred=bool(part["area"]))
 
 
 def summary(moves):
@@ -909,17 +928,21 @@ def summary(moves):
         ups = [m["div"] for m in group if m["delta"] > 0]
         return math.fsum(ups) if None not in ups else None
 
+    # A partially placed movement contributes only its residual to unassigned gross.
+    residuals = [p for p in area_parts(moves) if p.get("allocation") and not p["area"]
+                 and p.get("inferred") is False]
     hub = [m for m in moves if m.get("non_field")]
     inferred = [m for m in moves if m.get("inferred")]
     direct = [m for m in moves if m["area"] and not m.get("inferred")]
     missing = [m for m in moves if not m["area"] and not m.get("allocation") and not m.get("non_field")]
+    missing.extend(residuals)
     positive = [m for m in missing if m["delta"] > 0]
     priced = [m for m in positive if m["div"] is not None]
     return dict(
         increases=len(positive),
         decreases=len(missing) - len(positive),
         inferred=len(inferred),
-        inferred_gross=gross(inferred),
+        inferred_gross=gross(p for p in area_parts(inferred) if p["area"]),
         hub=len(hub),
         hub_gross=gross(hub),
         direct=len(direct),
