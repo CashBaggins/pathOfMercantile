@@ -1,0 +1,273 @@
+"""Offline Windows lifecycle tests. No real desktop, share, game, reader or keyboard hooks."""
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+if sys.platform == "win32":
+    import win32event
+    import desktop_views
+    import session
+    from launcher import health, lifecycle as life, links, ui, windows
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows launcher")
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.key = "Local\\ShellTest-" + uuid4().hex
+        self.enterContext(patch.multiple(session, STOP=self.key, GOLD=self.key + "-g", ASCAN=self.key + "-a"))
+
+    def test_cli_and_single_trackers_are_never_adopted(self):
+        with session.desktop_session() as stop:
+            life.save(self.home / "owner.json", {"token": "old"})
+            self.assertEqual(life.inspect(self.home).phase, "Separate")
+            self.assertFalse(life.stop_owned("old"))
+            self.assertFalse(session.signaled(stop))
+        with session.scanner_lock():
+            self.assertEqual(life.inspect(self.home).phase, "Separate")
+        self.assertEqual(life.inspect(self.home).phase, "Idle")
+
+    def test_duplicate_and_stale_confirmation(self):
+        with session.desktop_session() as stop:
+            with self.assertRaises(SystemExit):
+                life.supervise(self.home)
+            with closing(win32event.CreateMutex(None, False, life.marker(self.key[6:]))):
+                self.assertFalse(life.stop_owned("previous"))
+                self.assertFalse(session.signaled(stop))
+                self.assertTrue(life.stop_owned(self.key[6:]))
+                self.assertTrue(session.signaled(stop))
+
+    def test_optional_pilot_inherits_unless_explicitly_changed(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertNotIn(life.PILOT, life.environment({}))
+            self.assertEqual(life.pilot_status(life.environment({"pilot": True})), "Requested")
+            self.assertNotIn(life.PILOT, os.environ)
+            os.environ[life.PILOT] = "1"
+            self.assertEqual(life.pilot_status(life.environment({})), "Requested")
+            self.assertEqual(life.pilot_status(life.environment({"pilot": False})), "Off")
+            for flag in ("POM_CAPTURE_EVIDENCE", "POM_INVENTORY_PROBE"):
+                with patch.dict(os.environ, {flag: "0"}):
+                    self.assertIn("Blocked", life.pilot_status(life.environment({})))
+            self.assertEqual(os.environ[life.PILOT], "1")
+
+    def test_unavailable_and_stale_archive_do_not_affect_other_checks(self):
+        report = self.home / "status.json"
+        self.assertEqual(health.archive(report).label, "Unknown")
+        now = datetime.now(timezone.utc)
+        for delta, more, label in [(0, {}, "Synced"), (0, dict(pending=1), "Pending"),
+                                   (1000, {}, "Late"), (0, dict(errors={"sync":"offline"}), "Check")]:
+            life.save(report, dict(finished=(now-timedelta(seconds=delta)).isoformat(), **more))
+            self.assertEqual(health.archive(report).label, label)
+
+    def test_ready_versus_pending_unavailable_and_disconnected(self):
+        self.assertEqual(health.laptop(self.home/"unknown", "league").label, "Offline")
+        pulse = self.home/"ocr_status.json"
+        self.assertEqual(health.laptop(self.home, "league").label, "Offline")
+        life.save(pulse, dict(at=time.time(), ready=True, service="w",
+                               version=health.scan_protocol.PROTOCOL, league="league"))
+        self.assertEqual(health.laptop(self.home, "league").label, "Ready")
+        life.save(self.home/"run_state.json", dict(last_scan_id=4))
+        self.assertEqual(health.laptop(self.home, "league").label, "Busy")
+        self.assertEqual(health.desk_ocr({"block": "Check shared files"}).level, "bad")
+        self.assertEqual(health.desk_ocr({"block": "OCR offline"}).level, "bad")
+        self.assertEqual(health.desk_ocr({"progress": "Capturing"}).label, "Busy")
+
+    def test_running_is_not_confirmation(self):
+        row = dict(state="Watching", last_read=time.time(), session="active", session_ex=0, held=8, priced=8)
+        self.assertEqual(health.wallet_signal(row, "active", {}).level, "ok")
+        self.assertEqual(health.wallet_signal(row, "new", {}).label, "Waiting")
+        self.assertEqual(health.wallet_signal(row, "active", dict(audit=True)).level, "warn")
+        for changes, label in [(dict(state="Reader retrying"), "Review"), (dict(state="Check Bag R1 C9"), "Review"),
+                               (dict(priced=6), "Prices"), (dict(state="ascan offline"), "No signal"),
+                               (dict(estimated=True), "Estimate"), (dict(session_ex=None), "Waiting")]:
+            self.assertEqual(health.wallet_signal(row | changes, "active", {}).label, label)
+        self.assertEqual(health.recorder(self.home)[1], "")
+        self.assertFalse((self.home/"observations.sqlite3").exists())
+        with closing(sqlite3.connect(self.home/"observations.sqlite3")) as db:
+            db.execute("create table gold_sessions(id text, start real, seen real, ended real, last_read real)")
+            db.execute("insert into gold_sessions values('new',0,0,null,null)")
+            db.commit()
+            self.assertEqual(health.recorder(self.home)[0].label, "No signal")
+            db.execute("update gold_sessions set seen=?", (time.time(),))
+            db.commit()
+            self.assertEqual(health.recorder(self.home)[1], "new")
+
+    def test_desk_navigation_only_accepts_show_requests(self):
+        league = uuid4().hex
+        overlay, wallet = Mock(), Mock()
+        wallet.sync = None
+        overlay.editor = overlay.scan_process = None
+        overlay.desk = SimpleNamespace(block="", progress="", edit=None, posting=None,
+                                       attempt_key=None, awaiting_choice=False)
+        views = desktop_views.DeskViews(league, wallet)
+        self.addCleanup(views.buffer.close)
+        views.update(overlay)
+        signal = desktop_views.read(league)
+        self.assertFalse(desktop_views.show(signal, "scan"))
+        self.assertTrue(desktop_views.show(signal, "wallet"))
+        views.update(overlay)
+        wallet.deiconify.assert_called_once()
+        self.assertTrue(wallet.visible)
+        self.assertTrue(desktop_views.show(signal, "trades"))
+        overlay.scan_process = object()
+        views.update(overlay)
+        self.assertFalse(desktop_views.show(desktop_views.read(league), "desk"))
+        overlay.scan_process = None
+        views.update(overlay)
+        overlay.open_trades.assert_not_called()
+        self.assertTrue(desktop_views.show(signal, "trades"))
+        views.update(overlay)
+        overlay.open_trades.assert_called_once()
+        overlay.trigger_scan.assert_not_called()
+        with patch.object(desktop_views.time, "monotonic", return_value=signal["at"]+10):
+            self.assertFalse(desktop_views.read(league))
+
+    def test_quit_requires_consent_and_rechecks_capture(self):
+        app = Mock(state=life.State("Playing", "mine"), view={})
+        with patch.object(ui.messagebox, "askyesno", return_value=False) as ask, patch.object(life, "stop_owned") as stop:
+            ui.App.end(app, True)
+            stop.assert_not_called()
+            ask.return_value = True
+            app.refresh.side_effect = lambda: app.view.update(capture=True)
+            ui.App.end(app, True)
+            stop.assert_not_called()
+            app.view.clear()
+            app.refresh.side_effect = None
+            ui.App.end(app, True)
+            stop.assert_called_once_with("mine")
+            self.assertEqual(app.quitting, "mine")
+
+    def test_placement_uses_trading_display(self):
+        screens = [dict(Flags=i==0, Work=box, Monitor=box) for i, box in enumerate(
+            [(0,0,2560,1440), (2560,0,4480,1080), (4480,0,5504,600)])]
+        x, y = windows.position(screens, 757, 400)
+        self.assertGreater(x, 3360)
+        self.assertLess(x+757, 4480)
+        self.assertGreater(y, 0)
+        self.assertLess(windows.position(screens[:1], 757, 400)[0], 2560)
+
+    def test_collector_receipts_reject_process_reuse(self):
+        tools = links.Collectors(self.home)
+        label = "Collect Gear"
+        life.save(tools.path, {label: [os.getpid(), 1]})
+        self.assertFalse(tools.active())
+        life.save(tools.path, {label: [os.getpid(), links.created(os.getpid())]})
+        self.assertEqual(tools.active(), [label])
+        with patch.object(links, "collector_window", return_value=None), patch.object(subprocess, "Popen") as run:
+            tools.open(label)
+            run.assert_not_called()
+
+    def fixture(self):
+        """Copy just the supervisor into a sandbox with two evidence writers and a fake game."""
+        (self.home / "launcher").mkdir()
+        for name in ("launcher/__init__.py", "launcher/lifecycle.py", "session.py"):
+            shutil.copyfile(life.ROOT / name, self.home / name)
+        # No game lookup, live names, shadow, real scripts, production profile or input.
+        with (self.home / "session.py").open("a", encoding="utf8") as script:
+            script.write(f"\nSTOP, GOLD, ASCAN = {session.STOP!r}, {session.GOLD!r}, {session.ASCAN!r}\n")
+            script.write("""
+start_shadow = lambda: None
+class Game:
+    pid = 42
+    def attach(self):
+        return Path("game").exists()
+    def ended(self):
+        return not self.attach()
+""")
+        for script in ("campaign_gold.py", "ascan.py"):
+            (self.home / script).write_text("""
+from pathlib import Path
+import session, win32event, os
+stop = session.desktop_stop()
+output = Path(__file__).with_suffix('.ticks')
+name = session.ASCAN if output.stem == 'ascan' else session.GOLD
+lock = win32event.CreateMutex(None, False, name)
+with output.open('w') as f:
+    f.write(os.environ.get("POM_INVENTORY_HINT_PILOT", "-"))
+    while win32event.WaitForSingleObject(stop, 25) != 0:
+        f.write('.')
+        f.flush()
+output.with_suffix('.saved').touch()
+""", encoding="utf8")
+
+    def until(self, ready):
+        deadline = time.monotonic()+10
+        while not ready():
+            if time.monotonic() >= deadline:
+                self.fail("Fixture did not reach expected state")
+            time.sleep(.035)
+
+    def test_launcher_crash_reopen_and_game_exit(self):
+        self.fixture()
+        # Simulate a hard UI crash after both workers are already running.
+        owner = r"""
+import os, time
+from pathlib import Path
+from launcher import lifecycle
+folder = Path.cwd()
+child = lifecycle.launch(folder, {'pilot':True})
+deadline = time.monotonic()+12
+while not (folder/'crash').exists() and time.monotonic()<deadline:
+    if child.poll() is not None: raise SystemExit(2)
+    time.sleep(.025)
+os._exit(17)
+"""
+        game = self.home/"game"
+        crash = self.home/"crash"
+        ticks = [self.home/(s+".ticks") for s in ("ascan", "campaign_gold")]
+        with subprocess.Popen([sys.executable, "-B", "-c", owner], cwd=self.home, creationflags=life.HIDDEN) as launcher:
+            try:
+                self.until(lambda: life.inspect(self.home).phase == "Waiting")
+                game.touch()
+                self.until(lambda: all(p.exists() and p.stat().st_size > 2 for p in ticks))
+                original = life.inspect(self.home)
+                self.assertEqual(original.phase, "Playing")
+                self.assertTrue(original.scanner and original.recorder)
+                crash.touch()
+                self.assertEqual(launcher.wait(8), 17)
+                before = [p.stat().st_size for p in ticks]
+                self.until(lambda: all(p.stat().st_size > size+3 for p, size in zip(ticks, before)))
+                self.assertEqual(life.inspect(self.home), original)
+                self.assertTrue(all(p.read_text().startswith("1") for p in ticks))
+                game.unlink()
+                self.until(lambda: life.inspect(self.home).phase == "Idle")
+                self.assertTrue(all(p.with_suffix('.saved').exists() for p in ticks))
+                self.assertFalse(life.stop_owned(original.token))
+            finally:
+                crash.touch()
+                game.unlink(missing_ok=True)
+                session.request_stop()
+
+    def test_start_after_game_and_graceful_stop_or_cancel_wait(self):
+        self.fixture()
+        with patch.object(life, "ROOT", self.home):
+            for phase in ("Waiting", "Playing"):
+                if phase == "Playing":
+                    (self.home/"game").touch()
+                with life.launch(self.home, {}) as supervisor:
+                    try:
+                        self.until(lambda: life.inspect(self.home).phase == phase)
+                        if phase == "Playing":
+                            self.until(lambda: life.inspect(self.home).scanner)
+                        self.assertTrue(life.stop_owned(life.inspect(self.home).token))
+                        self.assertEqual(supervisor.wait(8), 0)
+                    finally:
+                        session.request_stop()
+                self.assertEqual(life.inspect(self.home).phase, "Idle")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
