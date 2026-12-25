@@ -19,6 +19,7 @@ import desk_route_panel
 import sequence_panel
 import desk_quotes
 import desk_pages
+import desk_shortlist
 import market_search
 import scan_planner as planner
 import scan_pause
@@ -66,6 +67,7 @@ class Desk:
         self.crosses = set()
         self.draft = None
         self.sequence = None
+        self.shortlist = None
         self.pause = None
         self.edit = None
         self.choice = None
@@ -165,14 +167,18 @@ class Desk:
         self.saved = None if dismissed else saved
         self.record = {} if dismissed else record
         key = (self.record.get("scan_id"), self.record.get("timestamp"))
-        self.observations(profile,key != self.result)
+        changed = key != self.result
+        self.observations(profile, changed)
         assessment = desk_assessment.read(self.record) or {}
         invalid = assessment.get("status") == "invalid"
         self.ideas = self.record.get("plan", {}).get("candidates", []) if not saved and not invalid else []
         if key != self.result:
             if watching and not self.record:
                 self.view, self.offset = "route", 0
-            if self.view not in ("journal","posting","exits","route","prices"):
+            keep_shortlist = (self.view == "shortlist" and self.shortlist and not (saved or dismissed or capturing)
+                              and (not self.record or (self.shortlist.picked
+                                   and self.shortlist.picked[0][-2:] == key)))
+            if not keep_shortlist and self.view not in ("journal","posting","exits","route","prices"):
                 self.view,self.offset,self.leg="main",0,0
             self.tested = ""
             if self.model and key[0] is not None and self.model[0] != key and not self.record.get("waiting_balance"):
@@ -206,6 +212,8 @@ class Desk:
                 self.warn("Shared checklist changed · Selection kept")
             self.baseline = config
             state = protocol.read(shared / "run_state.json", {})
+            if self.shortlist:
+                self.shortlist.poll(state, self.record if not invalid else {})
             done = protocol.read(shared / "ocr_complete.json", {})
             self.previous = state.get("last_scan_id", -1)
             if state and self.interrupted_choice:
@@ -253,6 +261,19 @@ class Desk:
                                              f"   ·   {step['sizes']:,} sizes tested")
                 return
             self.active = None
+            if self.view == "shortlist" and self.shortlist and not self.shortlist.key:
+                if not self.record and self.shortlist.source:
+                    self.block = "Waiting for scan result"
+                    return
+                self.view = "main"
+            # The result may arrive one poll before capture finishes, or the
+            # saved shortlist may arrive after the terminal result.
+            if (self.shortlist and self.shortlist.key and self.shortlist.presented != self.shortlist.key
+                    and self.view == "main"
+                    and not (self.ideas or saved or self.edit is not None or self.record.get("profitable"))
+                    and self.show_outcome and assessment.get("status") == "selection_unavailable"):
+                self.shortlist.presented = self.shortlist.key
+                self.view = "shortlist"
             if self.record and self.record.get("scan_id") != self.previous:
                 self.record, self.ideas, self.choice = {}, [], None
                 self.block = "Updating scan result"
@@ -265,11 +286,17 @@ class Desk:
                 self.gold = f"{stats['routes']} routes   ·   {stats['sizes']:,} sizes   ·   {stats['funded']:,} prep plans"
             self.prepare()
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            if self.shortlist:
+                self.shortlist.poll({}, {})
             self.block = "Check shared files  ·  Run ascan --check"
             self.request = None
 
     def prepare(self):
         self.request = None
+        if self.view == "shortlist":
+            if self.shortlist and self.baseline and not self.progress and self.edit is None:
+                self.request = self.shortlist.request(self.baseline, self.previous)
+            return
         if self.view == "prices":
             # Only the route enters a fresh, independently verified request.
             # Do not replace the selected plan, latest result or discovery draft.
@@ -338,6 +365,27 @@ class Desk:
                     scan_pause.request_resume(*self.pause, cancel=True)
                 except (OSError, ValueError):
                     self.warn("Could not cancel. Check capture status.")
+            return
+        if isinstance(target, tuple) and target[0] == "shortlist":
+            feed = self.shortlist
+            if (not feed or not feed.key or target[1] != feed.key or self.saved or self.edit is not None
+                    or self.picker is not None):
+                return
+            if len(target) == 3:
+                if self.view != "shortlist" or type(target[2]) is not int or not 0 <= target[2] < len(feed.choices):
+                    return
+                feed.picked = feed.key, target[2]
+            feed.presented = feed.key
+            self.view = "shortlist"
+            self.prepare()
+            return
+        if target == "latest_result" and self.view == "shortlist":
+            self.view = "main"
+            self.show_outcome = True
+            if self.ideas and self.choice is None:
+                self.choice = 0
+                self.awaiting_choice = (desk_assessment.read(self.record) or {}).get("status") == "selection_unavailable"
+            self.prepare()
             return
         if isinstance(target, tuple) and target[0] in ("route", "choice", "prices", "orders"):
             key = target[1]
@@ -500,7 +548,7 @@ class Desk:
         self.prepare()
 
     def start(self):
-        if self.awaiting_choice and self.view != "prices":
+        if self.awaiting_choice and self.view not in ("prices", "shortlist"):
             self.warn("Select an alternative to stage its recheck.")
             return None
         if self.review_only:
@@ -510,7 +558,7 @@ class Desk:
             return None
         self.notice_until = 0
         self.active = self.request
-        if self.view == "prices":
+        if self.view in ("prices", "shortlist"):
             self.view = "main"
             self.model = None
         if self.sequence:
@@ -634,6 +682,9 @@ def render(desk, now=None):
         expired = not 0 <= seconds < protocol.QUOTE_TTL
         age = f"Oldest quote {desk_pages.duration(seconds)} ago" if seconds >= 0 else "Check quote clock"
     paint = desk_pages.Paint(text,button,rule,draw,hits)
+    if desk.view == "shortlist" and desk.shortlist and desk.shortlist.key and not desk.progress and not desk.saved:
+        desk_shortlist.draw(paint, desk, current)
+        return image, hits
     if desk.view in ("route", "prices") and desk.plans.key in desk.plans.rows and not desk.progress:
         desk_route_panel.draw(paint,desk,current)
         return image,hits
@@ -709,6 +760,10 @@ def render(desk, now=None):
     if report and not desk.progress and (not warning or desk.view == "coverage"):
         summary = f"Partial discovery    {report['verified']}/{report['requested']} verified"
         button(444, 37, 330, summary + "    ·    Review gaps", ("page", "coverage"), True)
+    elif (desk.shortlist and desk.shortlist.key and desk.view == "main"
+          and not (desk.progress or desk.saved or warning)):
+        button(584, 37, 190, f"Shortlist    ·    Scan {desk.shortlist.source[0]}",
+               ("shortlist", desk.shortlist.key), True)
     else:
         text(774, 55, desk.notice if warning else gold, 14, AMBER if warning else MUTED,
              right=True, limit=326)
@@ -716,6 +771,10 @@ def render(desk, now=None):
     selected = result.get("selected")
     number = record.get("scan_id")
     if desk.progress:
+        if (desk.shortlist and desk.shortlist.preview and not desk.pause
+                and plan and planner.discovery(plan) and not desk.block):
+            desk_shortlist.progress(paint, desk, desk.shortlist.preview, current)
+            return image, hits
         text(26, 128, desk.progress, 22, TEXT, BOLD)
         if desk.pause:
             text(26, 173, "Close the exchange. Return to the trader with PoE focused.", 17, TEXT)
@@ -874,7 +933,10 @@ def render(desk, now=None):
             note = f"Scan {number}    ·    " + ("Partial discovery" if desk.ideas else
                     "No independent candidate in the verified markets")
         elif result and not desk.ideas:
-            note = f"Scan {number}    ·    " + ("Selected route lost. No orders to place. Choose a new discovery." if lost else
+            note = f"Scan {number}    ·    " + (
+                    "Route lost. Recheck another choice in Shortlist or start discovery."
+                    if lost and desk.shortlist and desk.shortlist.key else
+                    "Selected route lost. No orders to place. Choose a new discovery." if lost else
                     "No positive quote within available gold" if record.get("over_budget") else "No positive quote")
         else:
             note = desk.note or "Ready for your first discovery"

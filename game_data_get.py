@@ -87,7 +87,8 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
                     scan_id=current_scan_id,
                     screenshot_index=len(checkpoint),
                     currency_want=target_currency,
-                    currency_have=base_currency
+                    currency_have=base_currency,
+                    **(checkpoint.identity if discovery else {}),
                 )
                 checkpoint.append((base_currency, target_currency))
                 print(f"[SUCCESS] Successfully captured data for {target_currency}.")

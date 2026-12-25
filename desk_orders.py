@@ -252,7 +252,7 @@ def draw(p, d, now, age, expired, warning):
         item = assessment["candidates"][0]
         if not before:
             previous = r["plan"]["selected"]
-            source = r["plan"].get("recheck", {})
+            source = r["plan"].get("recheck") or r["plan"].get("discovery_ref", {})
             before = dict(previous, scan=source.get("scan_id", r["plan"]["previous"]), prior=[])
         if expired or not age or not desk_assessment.fresh(r, now) or d.plans.reference_only(d.attempt_key):
             d.rendered_check = None
@@ -391,3 +391,6 @@ def draw(p, d, now, age, expired, warning):
     for name, target, width in controls:
         p.button(x, 322, width, name, target, target == ("page", "journal") and bool(activity))
         x += width + 8
+    if (state == "short" and d.shortlist and d.shortlist.key and x + 92 <= 606
+            and not (d.saved or activity or settled or check)):
+        p.button(x, 322, 92, "Shortlist", ("shortlist", d.shortlist.key))

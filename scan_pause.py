@@ -19,8 +19,9 @@ class BookUnverified(FocusLost):
 class DiscoveryProgress:
     """The next lot ordinal is independent of the number of saved screenshots."""
 
-    def __init__(self, pairs):
+    def __init__(self, pairs, *, capture_id=None, service=None):
         self.pairs = pairs
+        self.identity = dict(capture_id=capture_id, service=service) if capture_id and service else {}
         self.missing = {}
         self.visited = 0
 
@@ -167,7 +168,8 @@ def run(profile, shared, session, scan, config, request, cycle, nav):
     if (state["session"], state["last_scan_id"]) != (session, scan):
         raise ValueError("Scan superseded")
     discovery = planner.discovery(request)
-    checkpoint = DiscoveryProgress(state["pairs"]) if discovery else []
+    checkpoint = (DiscoveryProgress(state["pairs"], capture_id=state.get("capture_id"),
+                                    service=state.get("service")) if discovery else [])
     missing = checkpoint.missing if discovery else {}
     total = len(protocol.pairs(config))
     groups = config["trade_sessions"]

@@ -917,7 +917,8 @@ def _retry_tooltip(frame, have, want, references):
     human_like_delay(0.095, 0.13)
 
 
-def capture_market_data(scan_id, screenshot_index, currency_want, currency_have):
+def capture_market_data(scan_id, screenshot_index, currency_want, currency_have, *,
+                        capture_id=None, service=None):
     """Only publish the image whose selected markets and two depth panels passed."""
     print("\n--- Capturing Market Data ---")
     alt_down = False
@@ -966,6 +967,8 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
             "status": "unprocessed" if min(depth) else "no_depth",
             "visible_levels": list(depth),
         }
+        if capture_id and service:
+            metadata.update(capture_id=capture_id, service=service)
         if get_settings().profile:
             from ascan import league_clock
             with (get_settings().profile / "league.json").open(encoding="utf-8") as src:
