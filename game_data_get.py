@@ -30,11 +30,21 @@ def load_or_initialize_scan_id():
 def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
     resumable = checkpoint is not None
     checkpoint = [] if checkpoint is None else checkpoint
+    discovery = isinstance(checkpoint, scan_pause.DiscoveryProgress)
 
     def select(name, side):
         try:
             nav.select_currency(name, side)
+            return True
         except ActionFailedException as exc:
+            if discovery and isinstance(exc, nav.MissingResult):
+                centered = nav.dismiss_missing_result(exc)
+                checkpoint.exclude(name)
+                if not centered:
+                    raise nav.FocusLost(
+                        "Picker dismissal unconfirmed. Close the exchange before resuming."
+                    ) from exc
+                return False
             if resumable:
                 raise nav.FocusLost(f"Selection stopped at {name}: {exc}") from exc
             sys.exit(f"Could not select {name}. Capture stopped: {exc}")
@@ -57,13 +67,21 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
 
         print(f"\n--- Starting Trade Session: Base Currency = {base_currency} ---")
 
-        select(base_currency, "currency_have_window")
-
-        # --- Data Collection for the current session ---
+        # Select Have once, at the first remaining market in the group.
+        have_selected = False
         for target_currency in target_currencies:
+            if discovery and checkpoint.skip():
+                continue
+            if not have_selected:
+                if not select(base_currency, "currency_have_window"):
+                    checkpoint.skip()
+                    continue
+                have_selected = True
             print(f"\n--- Processing Pair: {target_currency} vs. {base_currency} ---")
             try:
-                select(target_currency, "currency_want_window")
+                if not select(target_currency, "currency_want_window"):
+                    checkpoint.skip()
+                    continue
                 nav.human_like_delay(0.35, 0.50)
                 nav.capture_market_data(
                     scan_id=current_scan_id,

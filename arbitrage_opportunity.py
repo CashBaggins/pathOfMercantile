@@ -771,8 +771,9 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
                 from exchange_digits import DigitReader
                 discovery = coverage.discovery(request)
                 reader = _arrivals.finish(state, DigitReader()) if discovery else DigitReader()
-                evidence, df = coverage.inspect(df, state, done, SHARED, check_captures, reader)
                 base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
+                evidence, df = coverage.inspect(df, state, done, SHARED, check_captures, reader,
+                                                discovery_plan=base if discovery else None)
                 report = base.with_suffix(".coverage.json")
                 if not discovery and evidence["status"] != "complete":
                     failed = next(m for m in evidence["markets"] if m["status"] != "verified")

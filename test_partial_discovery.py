@@ -218,6 +218,75 @@ class Discovery(unittest.TestCase):
             arb.run_analysis(0)
             self.assertIn("problem", protocol.read(self.alert))
 
+    def test_selector_gaps_survive_pause_ocr_and_desk_without_renumbering(self):
+        import scan_pause
+        from unittest.mock import Mock
+
+        request = self.desk.start()
+        config = planner.bind(self.root, self.root, SESSION, 0, request)
+        pairs = request["pairs"]
+        gaps = [i for i, pair in enumerate(pairs) if V in pair]
+        saved = []
+        nav = Mock()
+        nav._exchange_layout.return_value = None
+
+        def capture(scan, groups, progress):
+            self.assertEqual(protocol.pairs(dict(trade_sessions=groups)), pairs[len(progress):])
+            while len(progress) < len(pairs):
+                i = len(progress)
+                if i == gaps[0]:
+                    progress.exclude(V)
+                if progress.skip():
+                    continue
+                lot = f"scan_000000_{i:03d}"
+                path = self.root / "pending" / lot
+                protocol.write(path.with_suffix(".json"), dict(
+                    scan_id=scan, session=SESSION, league="L", lot_id=lot,
+                    currency_have=pairs[i][0], currency_want=pairs[i][1],
+                    timestamp_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")))
+                path.with_suffix(".png").write_bytes(b"mock")
+                saved.append(i)
+                progress.append(pairs[i])
+                if i > gaps[0] and nav._exchange_layout.call_count == 0:
+                    raise scan_pause.FocusLost("interrupted after first gap")
+
+        with (protocol.capture(self.root, 0, SESSION, config, "L"),
+              patch.object(scan_pause, "wait_for_request") as resume, patch.object(scan_pause.time, "sleep")):
+            scan_pause.run(self.root, self.root, SESSION, 0, config, request, capture, nav)
+            resume.assert_called_once()
+            self.assertEqual(resume.call_args.args[2], gaps[0] + 1)
+        self.assertEqual(saved, [i for i in range(len(pairs)) if i not in gaps])
+        self.queue.poll()
+        self.poll()
+        signal = protocol.read(self.root / "ocr_complete.json")
+        self.assertEqual((signal["status"], signal["processed"], signal["expected"]), ("incomplete", 6, 10))
+        result = self.finish()
+        report = result["coverage"]
+        self.assertEqual((report["status"], report["verified"], report["usable"]), ("partial", 6, 6))
+        self.assertTrue(self.desk.partial)
+        self.assertFalse(result["profitable"])
+        omitted = [m for m in report["markets"] if m["status"] == "excluded"]
+        self.assertEqual([m["pair"] for m in omitted], [pairs[i] for i in gaps])
+        self.assertEqual([m["reason"] for m in omitted], ["Selector unresolved"] + 3 * ["Selector skipped"])
+        self.assertTrue(all(m["material"] == V for m in omitted))
+        self.assertEqual(request["pairs"], protocol.read(self.root / "run_state.json")["pairs"])
+
+    def test_missing_or_foreign_selector_notes_never_supply_a_book(self):
+        plan = planner.path(self.root, SESSION, 0)
+        plan.parent.mkdir(exist_ok=True)
+        state = dict(last_scan_id=0, capture_id="local", session=SESSION, league="L",
+                     service="ocr", started=0, pairs=[[D, V]])
+        done = dict(status="incomplete", processed=0)
+        for note in ({"capture_id": "different", "missing": {"0": V}},
+                     {"capture_id": "local", "missing": {"0": C}}, None):
+            if note:
+                protocol.write(self.plan("omissions"), note)
+            else:
+                self.plan("omissions").write_text("{")
+            report, rows = coverage.inspect(None, state, done, self.root, None, None, discovery_plan=plan)
+            self.assertIsNone(rows)
+            self.assertEqual(report["markets"][0]["reason"], "Capture missing")
+
     def test_no_partial_backfill_replay_or_scoring_even_after_reader_recovers(self):
         self.capture()
         plan = planner.path(self.root, SESSION, 0)

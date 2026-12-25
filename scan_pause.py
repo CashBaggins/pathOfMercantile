@@ -16,6 +16,37 @@ class BookUnverified(FocusLost):
     """No lot was published. Resume from the same checked prefix as focus loss."""
 
 
+class DiscoveryProgress:
+    """The next lot ordinal is independent of the number of saved screenshots."""
+
+    def __init__(self, pairs):
+        self.pairs = pairs
+        self.missing = {}
+        self.visited = 0
+
+    def __len__(self):
+        return self.visited
+
+    def append(self, pair):
+        if list(pair) != self.pairs[self.visited] or self.visited in self.missing:
+            raise ValueError("Discovery lost its original lot order.")
+        self.visited += 1
+
+    def exclude(self, material):
+        if material not in self.pairs[self.visited]:
+            raise ValueError("Unresolved selector outside the current market.")
+        for index in range(self.visited, len(self.pairs)):
+            if material in self.pairs[index]:
+                self.missing.setdefault(index, material)
+
+    def skip(self):
+        if self.visited not in self.missing:
+            return False
+        print(f"[EXCLUDED] Lot {self.visited:03d}: unresolved {self.missing[self.visited]}")
+        self.visited += 1
+        return True
+
+
 def remaining(groups, count):
     result = []
     for group in groups:
@@ -100,7 +131,7 @@ def _saved_lot(dirs, stem, request):
     raise ValueError("Capture mismatch. Check the saved scan before continuing.")
 
 
-def revalidate(profile, shared, state, config, request, count):
+def revalidate(profile, shared, state, config, request, count, missing=()):
     scan = state["last_scan_id"]
     if (
         protocol.read(shared / "run_state.json") != state
@@ -116,9 +147,10 @@ def revalidate(profile, shared, state, config, request, count):
     dirs = [shared / d for d in ("pending", "completed", "failed")]
     for i in range(len(state["pairs"])):
         stem = f"scan_{scan:06d}_{i:03d}"
-        if i >= count and any(any(d.glob(stem + ".*")) for d in dirs):
-            raise ValueError("Capture mismatch. Check the saved scan before continuing.")
-        if i < count:
+        if i >= count or i in missing:
+            if any(any(d.glob(stem + ".*")) for d in dirs):
+                raise ValueError("Capture mismatch. Check the saved scan before continuing.")
+        else:
             meta = _saved_lot(dirs, stem, request)
             if (
                 meta.get("session") != state["session"]
@@ -134,7 +166,9 @@ def run(profile, shared, session, scan, config, request, cycle, nav):
     state = protocol.read(shared / "run_state.json")
     if (state["session"], state["last_scan_id"]) != (session, scan):
         raise ValueError("Scan superseded")
-    checkpoint = []
+    discovery = planner.discovery(request)
+    checkpoint = DiscoveryProgress(state["pairs"]) if discovery else []
+    missing = checkpoint.missing if discovery else {}
     total = len(protocol.pairs(config))
     groups = config["trade_sessions"]
     resuming = False
@@ -143,16 +177,25 @@ def run(profile, shared, session, scan, config, request, cycle, nav):
             with watching(nav):
                 if resuming:
                     time.sleep(1)  # Give the operator time to release the trigger chord.
-                    revalidate(profile, shared, state, config, request, len(checkpoint))
-                    if nav._exchange_layout():
+                    revalidate(profile, shared, state, config, request, len(checkpoint), missing)
+                    if nav._exchange_layout(resuming=True):
                         raise FocusLost("Close the exchange before resuming.")
                 nav.require_game_focus()
                 cycle(scan, groups, checkpoint)
-                return
+                break
         except FocusLost as exc:
             if len(checkpoint) == total:
-                return  # Only the optional closing Escape was interrupted.
-            print(f"[PAUSED] Scan {scan}, {len(checkpoint)}/{total} saved: {exc}", flush=True)
+                break  # Only the optional closing Escape was interrupted.
+            saved = len(checkpoint) - sum(i < len(checkpoint) for i in missing)
+            print(f"[PAUSED] Scan {scan}, {saved}/{total} saved: {exc}", flush=True)
             groups = remaining(config["trade_sessions"], len(checkpoint))
-            wait_for_request(profile, state, len(checkpoint), nav, book=isinstance(exc, BookUnverified))
+            wait_for_request(profile, state, saved, nav, book=isinstance(exc, BookUnverified))
             resuming = True
+    if missing:
+        # Local explanation only. Never write substitute captures or alter the
+        # immutable checklist the laptop uses to validate lot numbers.
+        path = planner.path(profile, session, scan).with_suffix(".omissions.json")
+        try:
+            protocol.write(path, dict(capture_id=state["capture_id"], missing=missing))
+        except OSError as exc:
+            print(f"[EXCLUDED] Could not save selector reasons. Gaps remain unverified: {exc}")
