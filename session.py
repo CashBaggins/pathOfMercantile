@@ -1,4 +1,4 @@
-"""Launch the two desktop overlays for one Path of Exile 2 process."""
+"""Supervise independent desktop components for one Path of Exile 2 process."""
 import argparse
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ import winerror
 ROOT = Path(__file__).resolve().parent
 GOLD = r"Local\PathOfMercantileWallet"
 ASCAN = r"Local\PathOfMercantileAscan"
+DISPLAY = r"Local\PathOfMercantileGoldMonitor"
 STOP = r"Local\PathOfMercantileDesktopStop"
 SYNCHRONIZE = 0x100000
 
@@ -81,21 +82,51 @@ def scan_stop():
     """A private, manual-reset event shared by just one ascan process tree."""
     name = os.environ.get("POM_ASCAN_STOP")
     if name:
-        return win32event.OpenEvent(SYNCHRONIZE, False, name)
+        try:
+            return win32event.OpenEvent(SYNCHRONIZE, False, name)
+        except win32api.error as exc:
+            if exc.winerror != winerror.ERROR_FILE_NOT_FOUND:
+                raise
+            # Owner already exited during child startup. Fail closed.
+            return win32event.CreateEvent(None, True, True, None)
     return None
 
 
+@lru_cache(maxsize=2)
+def scan_owner(variable="POM_ASCAN_OWNER"):
+    pid = os.environ.get(variable)
+    if not pid:
+        return None
+    try:
+        return win32api.OpenProcess(SYNCHRONIZE, False, int(pid))
+    except win32api.error as exc:
+        if exc.winerror != winerror.ERROR_INVALID_PARAMETER:
+            raise
+        return win32event.CreateEvent(None, True, True, None)
+
+
+def analysis_unavailable():
+    """Reuse the desk's refresh cycle. The independent wallet needs no watcher."""
+    if os.environ.get("POM_ANALYSIS_PID") == "unavailable":
+        return True
+    try:
+        handle = scan_owner("POM_ANALYSIS_PID")
+        return handle is not None and signaled(handle)
+    except (win32api.error, ValueError):
+        return True
+
+
 def scan_stopping():
-    event = scan_stop()
-    return event is not None and signaled(event)
+    return wait_or_stop(0)
 
 
 def wait_or_stop(seconds):
-    event = scan_stop()
-    if event is None:
-        time.sleep(seconds)
+    handles = [h for h in (scan_stop(), scan_owner()) if h is not None]
+    if not handles:
+        if seconds:
+            time.sleep(seconds)
         return False
-    return win32event.WaitForSingleObject(event, int(seconds * 1000)) == win32event.WAIT_OBJECT_0
+    return win32event.WaitForMultipleObjects(handles, False, int(seconds * 1000)) != win32event.WAIT_TIMEOUT
 
 
 def start_shadow():
@@ -109,42 +140,29 @@ def start_shadow():
 
 
 def start_pair(game, stop, resume_id=None):
-    env = dict(os.environ, POM_DESKTOP_GAME=str(game.pid), PYTHONUNBUFFERED="1")
-    children = {}
+    from desktop_workers import LABELS, Workers
+    workers = Workers(game, stop, resume_id)
     shadow = None
     try:
-        for name, script, flag in (("Gold", "campaign_gold.py", "--watch"),
-                                   ("ascan", "ascan.py", "--live")):
-            if game.ended() or signaled(stop):
+        for name in LABELS:
+            if workers.stopping():
                 return
-            command = [sys.executable, "-B", script, flag]
-            if name == "Gold" and resume_id is not None:
-                command.extend(["--resume-session", resume_id])
-            children[name] = subprocess.Popen(
-                command, cwd=ROOT, env=env,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+            workers.start(name)
         shadow = start_shadow()
         print(f"Tracking PoE 2 process {game.pid}. Exit the game or press Ctrl+C here to finish.", flush=True)
-        while children and not game.ended() and not signaled(stop):
-            for name, child in list(children.items()):
-                code = child.poll()
-                if code is not None:
-                    del children[name]
-                    print(f"{name} exited with code {code}.", flush=True)
-                    if name == "Gold":
-                        return
-                    print("Gold tracking continues. You can restart ascan separately with python ascan.py --live.",
-                          flush=True)
+        while not workers.stopping():
+            workers.poll()
             time.sleep(0.25)
     except KeyboardInterrupt:
         pass
     finally:
         # Each owner closes its own widgets and flushes its own records.
         win32event.SetEvent(stop)
-        for child in children.values():
-            child.wait()
-        if shadow is not None:
-            shadow.close()
+        try:
+            workers.close()
+        finally:
+            if shadow is not None:
+                shadow.close()
         print("Desktop session ended.", flush=True)
 
 
@@ -199,20 +217,46 @@ def status():
     else:
         with closing(stop):
             print("Combined launcher stopping" if signaled(stop) else "Combined launcher active")
-    for name, mutex in (("Gold recorder", GOLD), ("Desktop ascan", ASCAN)):
-        print(name, "running" if running(mutex) else "stopped")
+    from desktop_workers import LABELS, issues, mutex
+    missing = issues()
+    for name, label in LABELS.items():
+        reason = missing.get(name, {}).get("reason", "stopped")
+        print(label, "running" if running(mutex(name)) else reason)
+        if missing.get(name, {}).get("ticket"):
+            print(f"  To restore only this component: python session.py recover {name}")
+
+
+def recover(name):
+    from desktop_workers import issues, request
+    row = issues().get(name, {})
+    ticket = row.get("ticket")
+    if not ticket:
+        raise SystemExit("No eligible exit. Check session.py status and the original session log.")
+    print("Pause play and trading first. Missed tracking stays unobserved.")
+    if row.get("initial"):
+        print("The recorder never launched. Gold tracking would start now.")
+    if input(f"Restore only {name} now? Type YES to continue: ").strip() != "YES":
+        return
+    if not request(name, ticket):
+        raise SystemExit("Session or ownership changed. No recovery requested.")
+    print("Recovery requested. Verify Session status and fresh readings before resuming play.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "stop", "status"), default="start", nargs="?")
+    parser.add_argument("action", choices=("start", "stop", "status", "recover"), default="start", nargs="?")
+    parser.add_argument("component", choices=("gold", "ascan", "display"), nargs="?")
     parser.add_argument("--resume-session", metavar="ID",
                         help="Continue the latest stopped session during a desktop tracker reload")
     args = parser.parse_args()
     action = args.action
     if args.resume_session is not None and action != "start":
         parser.error("--resume-session requires start")
-    if action == "stop":
+    if (action == "recover") != bool(args.component):
+        parser.error("Use recover with one of gold, ascan, display")
+    if action == "recover":
+        recover(args.component)
+    elif action == "stop":
         request_stop()
     elif action == "status":
         status()

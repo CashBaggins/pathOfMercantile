@@ -128,7 +128,8 @@ class LiveTests(unittest.TestCase):
               patch.object(ascan.subprocess, "run") as overlay):
             ascan.live()
             env = watcher.call_args.kwargs["env"]
-            self.assertEqual(overlay.call_args.kwargs["env"], env)
+            self.assertEqual(overlay.call_args.kwargs["env"],
+                             dict(env, POM_ANALYSIS_PID=str(watcher.return_value.pid)))
         route = "Divine Orb → Chaos Orb → Orb of Alchemy"
         output = subprocess.check_output([sys.executable, "-B", "-c", f"print({route!a})"], env=env)
         self.assertEqual(output.decode("utf-8").strip(), route)

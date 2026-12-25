@@ -26,20 +26,73 @@ def age(seconds):
     return f"{seconds // 3600}h ago"
 
 
+def persistence(data, session_id):
+    """Optional recorder v1 signal can explain a lag, never certify a balance."""
+    stamp = data.get("at")
+    if (data.get("v") != 1 or type(stamp) not in (int, float)
+            or not 0 <= time.time() - stamp <= 4 or data.get("session") != session_id):
+        return None
+    state = data.get("state")
+    if state == "buffering":
+        return Signal("Buffering", "Queued locally. Waiting for database access.", "warn")
+    if state == "memory only":
+        return Signal("In memory", "Unsaved events. Leave the recorder running.", "bad")
+    if state == "gap":
+        return Signal("Gap", "Recording coverage interrupted", "bad")
+    if state == "ack pending":
+        return Signal("Saving", "Waiting for confirmation", "warn")
+    return None
+
+
+def last_save(profile):
+    """Only for an open status panel with no active recorder. Report history as history."""
+    data = load(profile / "observations.sqlite3.health.json")
+    stamp = data.get("at")
+    if data.get("v") != 1 or type(stamp) not in (int, float) or not data.get("session"):
+        return None
+    now = time.time()
+    if not 0 < stamp <= now or data.get("state") not in ("deferred", "undurable shutdown"):
+        return None
+    try:
+        path = profile / "observations.sqlite3"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.04)) as db:
+            latest = db.execute("SELECT id,ended FROM gold_sessions ORDER BY start DESC LIMIT 1").fetchone()
+        if latest != (data["session"], None):
+            return None
+    except (OSError, sqlite3.Error):
+        # The last exit report is historical even while the ledger is inaccessible.
+        pass
+    when = "Last exit " + age(now - stamp)
+    if data.get("state") == "deferred":
+        return Signal("Deferred", when + "   ·   Save queued for next recorder start", "warn")
+    if data.get("state") == "undurable shutdown":
+        return Signal("Check save", when + "   ·   Possible lost readings. Check log.", "bad")
+    return None
+
+
 def recorder(profile):
     path = profile / "observations.sqlite3"
+    data = load(profile / "observations.sqlite3.health.json")
+    stamp = data.get("at")
+    # During initial lock contention there may be no session row yet. The recorder
+    # reports every five seconds. Allow one visible refresh for the next report.
+    if (data.get("v") == 1 and data.get("state") == "starting"
+            and type(stamp) in (int, float) and 0 <= time.time() - stamp <= 6.5):
+        return Signal("Starting", "Waiting for database access. Time unobserved.", "warn"), ""
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.04)) as db:
             row = db.execute("""
                 SELECT id, seen, ended, last_read FROM gold_sessions ORDER BY start DESC LIMIT 1
             """).fetchone()
-            if not row or row[2] is not None:
-                return Signal("Starting", "Waiting for the session record", "warn"), ""
-            now = time.time()
-            if not 0 <= now - row[1] <= 4:
-                return Signal("No signal", "Recorder heartbeat overdue", "bad"), ""
-            read = "Last gold read " + age(now - row[3]) if row[3] else "Awaiting first gold read"
-            return Signal("Tracking", read, "ok"), row[0]
+        if not row or row[2] is not None:
+            return Signal("Starting", "Waiting for the session record", "warn"), ""
+        if detail := persistence(data, row[0]):
+            return detail, ""
+        now = time.time()
+        if not 0 <= now - row[1] <= 4:
+            return Signal("Stale", "Last recorder update " + age(now - row[1]), "warn"), ""
+        read = "Last gold read " + age(now - row[3]) if row[3] else "Awaiting first gold read"
+        return Signal("Tracking", read, "ok"), row[0]
     except (OSError, sqlite3.Error, TypeError):
         return Signal("Unverified", "Session database unavailable", "warn"), ""
 
@@ -51,6 +104,14 @@ def wallet(league, session_id, desk):
             return wallet_signal(feed.read(), session_id, desk)
     except (OSError, TypeError, ValueError):
         return Signal("Unknown", "Currency signal unavailable", "warn")
+
+
+def departed(row):
+    if row.get("unknown"):
+        return Signal("Unavailable", "Separate owner left. Exit reason unknown.", "warn")
+    if row["failed"]:
+        return Signal("Failed", row["reason"] + "   ·   Check session log", "bad")
+    return Signal("Stopped", "Closed without a process error", "quiet")
 
 
 def wallet_signal(data, session_id, desk):
@@ -73,7 +134,9 @@ def wallet_signal(data, session_id, desk):
     if desk.get("audit") or state.startswith(("Check ", "Held ", "Review",
                                             "Move cursor", "Covered", "Open inventory", "Bag unclear")):
         return Signal("Review", state + "   ·   " + detail, "warn")
-    if not last or not session_id or data.get("session") != session_id or data.get("session_ex") is None:
+    if last and not session_id:
+        return Signal("Unlinked", detail + "   ·   Session unverified", "warn")
+    if not last or data.get("session") != session_id or data.get("session_ex") is None:
         return Signal("Waiting", state + "   ·   Open the currency tab and inventory", "warn")
     if data.get("held") and data.get("priced") != data["held"]:
         return Signal("Prices", f"{data.get('priced') or 0}/{data['held']} priced   ·   {detail}", "warn")

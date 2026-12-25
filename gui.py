@@ -368,8 +368,11 @@ class ArbitrageOverlay(tk.Toplevel):
         self.update_display()
 
     def sync_desk(self):
+        from session import analysis_unavailable
         self.desk.poll(PROFILE, BASE_SHARED_DIR, self.alert_record, self.saved_trade,
                        self.dismissed_timestamp, self.scan_process is not None)
+        if analysis_unavailable():
+            self.desk.block = "Analysis unavailable · Reload ascan"
         self.desk.sequence.poll(self.desk)
         if self.editor and hasattr(self.editor, "sync"):
             self.editor.sync()
@@ -408,6 +411,11 @@ class ArbitrageOverlay(tk.Toplevel):
             return
         if isinstance(self.desk, scan_desk.Desk) and self.editor:
             return
+        if isinstance(self.desk, scan_desk.Desk):
+            from session import analysis_unavailable
+            if analysis_unavailable():
+                self.scan_status.config(text="Analysis unavailable · Reload ascan")
+                return
         if SETTINGS.profile and not isinstance(self.desk, scan_desk.Desk):
             self.scan_status.config(text="Start the desk with ascan --live")
             return
@@ -1273,7 +1281,7 @@ def open_config_in_notepad():
 # --- [ MODIFIED ] ---
 def watch_game(root, close):
     """After the game first appears, close on process exit even during an alt-tab."""
-    from session import Game, desktop_stop, signaled
+    from session import Game, desktop_stop, scan_stopping, signaled
 
     stop = desktop_stop()
     game = Game()
@@ -1281,7 +1289,7 @@ def watch_game(root, close):
     def check():
         if watch := getattr(root, "reader_watch", None):
             watch.dispatch = time.monotonic()
-        if (stop is not None and signaled(stop)) or game.ended():
+        if scan_stopping() or (stop is not None and signaled(stop)) or game.ended():
             print("Play session ended. Closing ascan.", flush=True)
             close()
             return

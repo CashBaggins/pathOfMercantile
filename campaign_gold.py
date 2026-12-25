@@ -577,6 +577,8 @@ def main():
     modes.add_argument("--stop", action="store_true", help="Stop the running gold watcher and its widgets")
     parser.add_argument("--resume-session", metavar="ID",
                         help="With --watch, restore the latest stopped session after a reader reload")
+    parser.add_argument("--recover-interrupted", action="store_true",
+                        help="Allow the exact latest session to be unclosed after a recorder crash")
     modes.add_argument(
         "--activities", action="store_true", help="Summarize net gold by location and map level"
     )
@@ -589,6 +591,8 @@ def main():
     args = parser.parse_args()
     if args.resume_session is not None and not args.watch:
         parser.error("--resume-session requires --watch")
+    if args.recover_interrupted and not args.resume_session:
+        parser.error("--recover-interrupted requires --watch --resume-session ID")
     if args.stop:
         if os.name != "nt":
             parser.error("Stopping the wallet observer requires Windows")
@@ -618,7 +622,15 @@ def main():
             parser.error("The wallet observer is already running")
         with closing(win32event.CreateEvent(None, True, False, STOP_EVENT)) as stop, closing(sqlite3.connect(DB)) as db:
             initialize(db)
-            session = Session(db, time.time(), args.resume_session)
+            # Only the exclusive recorder owner can resume an interrupted row.
+            session = Session(db, time.time(), args.resume_session,
+                              interrupted=args.recover_interrupted)
+            if os.environ.get("POM_RECORDER_RECEIPT"):
+                try:
+                    from desktop_workers import receipt
+                    receipt(session.id)
+                except Exception as exc:
+                    print(f"Recorder recovery link unavailable ({type(exc).__name__}).", flush=True)
             characters = None
             try:
                 from character_history import Collector

@@ -11,6 +11,7 @@ import win32api
 import win32gui
 
 import desktop_views
+import desktop_workers
 import session
 from ascan_settings import PROFILE, get_settings
 from . import health, links, windows
@@ -61,6 +62,8 @@ class App:
         self.pulse = health.Signal("Checking")
         self.pulse_time = 0
         self.signals = {}
+        self.components = {}
+        self.noticed = {}
         self.rows, self.hints, self.footer = {}, {}, []
         families = set(font.families(root))
         self.face = next((f for f in ("Source Sans 3", "Segoe UI") if f in families), "Arial")
@@ -152,10 +155,22 @@ class App:
         self.root.after(1500 if visible or self.quitting else 5000, self.tick)
         if visible or self.quitting or self.hide_start:
             self.refresh()
-        elif self.child and self.child.poll() is not None:
-            self.child = None
+        else:
+            self.component_updates()
+            if self.child and self.child.poll() is not None:
+                self.child = None
+
+    def component_updates(self):
+        self.components = desktop_workers.report()
+        failed = {k: v["id"] for k, v in self.components.items() if v.get("failed")}
+        names = ", ".join(desktop_workers.LABELS[k] for k in failed)
+        self.tray.update(windows.TITLE + ("   ·   Failed: " + names if names else ""))
+        if failed and any(self.noticed.get(k) != v for k, v in failed.items()):
+            self.tray.warn(names + " failed. Open Session status when paused to review recovery.")
+        self.noticed = failed
 
     def refresh(self):
+        self.component_updates()
         try:
             self.state = life.inspect(self.folder)
         except win32api.error:
@@ -194,7 +209,12 @@ class App:
         primary.normal = "#272319" if state.phase == "Idle" else BG
         primary.configure(text=title, font=(self.bold, -16), fg=GOLD, bg=primary.normal,
                           highlightbackground="#655638" if state.phase == "Idle" else BG)
-        self.hints["Session"].configure(text={"Waiting": "Waiting for PoE 2", "Playing": "Live"}.get(state.phase, ""))
+        hint = {"Waiting": "Waiting for PoE 2", "Playing": "Live"}.get(state.phase, "")
+        if self.noticed:
+            hint = "Component failed"
+        elif state.phase == "Playing" and self.signals["Desktop"].level in ("warn", "bad"):
+            hint = "Check status"
+        self.hints["Session"].configure(text=hint)
         self.hints["Trading"].configure(text="Scanning" if self.view.get("capture") else
                                         "Review wallet" if self.signals["Wallet"].label in ("Review", "Prices")
                                         else "OCR offline" if self.signals["Laptop OCR"].level == "bad" else "")
@@ -206,7 +226,6 @@ class App:
         for button, key in zip(self.footer, ("Game", "Desktop", "Laptop OCR", "Archive")):
             signal = self.signals[key]
             button.configure(text="●  " + signal.label, fg=COLOR[signal.level])
-        self.tray.update(windows.TITLE)
         if self.dialog and self.dialog.title() == "Session status":
             self.update_status()
 
@@ -218,14 +237,17 @@ class App:
             display = session.running(DISPLAY)
         except win32api.error:
             display = None
-        if self.view:
+        analysis_down = self.view.get("block", "").startswith("Analysis unavailable")
+        if self.view and not analysis_down:
             laptop = health.desk_ocr(self.view)
         else:
             if time.monotonic() - self.pulse_time >= 10 or not self.pulse_time:
                 self.pulse = health.Signal("Checking", "Checking laptop share")
                 self.background("ocr", lambda: health.laptop(get_settings().league_share, self.league), None)
             laptop = self.pulse
-        if self.view:
+        if analysis_down:
+            desk = health.Signal("Degraded", "Analysis unavailable. Reload ascan when paused.", "bad")
+        elif self.view:
             detail = self.view["progress"] or self.view["block"]
             if detail == laptop.detail:
                 detail = "Scan active" if self.view["capture"] else ""
@@ -242,6 +264,16 @@ class App:
             "Trading desk": desk,
             "Laptop OCR": laptop, "Archive": health.archive(),
         }
+        if analysis_down and state.phase != "Finishing":
+            self.signals["Desktop"] = health.Signal("Degraded", level="bad")
+        for key, signal in (("gold", "Recorder"), ("display", "Gameplay display"), ("ascan", "Trading desk")):
+            row = self.components.get(key)
+            if row and not row.get("separate"):
+                self.signals[signal] = health.departed(row)
+                if key == "ascan":
+                    self.signals["Wallet"] = self.signals[signal]
+                if state.phase != "Finishing":
+                    self.signals["Desktop"] = health.Signal("Degraded", level="bad" if self.noticed else "warn")
 
     def checked(self, signal):
         self.pulse_time = time.monotonic()
@@ -317,6 +349,9 @@ class App:
             prompt = ("End this session and save the review?\n\nGold, currency and order tracking will stop. "
                       "Unsaved desk edits will be lost. Posted orders stay live. "
                       "PoE 2, OBS and laptop OCR stay open.")
+            if any(v.get("separate") for v in getattr(self, "components", {}).values()):
+                prompt = ("End the supervised components? Separately started tools will keep running. "
+                          "Save edits and check any outstanding orders first.")
             if not self.view:
                 prompt += "\n\nDesk status unavailable. Check for unfinished work before ending."
             if self.view.get("pending") or self.view.get("editing"):
@@ -418,12 +453,20 @@ class App:
             row.configure(height=26)
             self.status_rows[name] = columns[1:]
         self.ownership = self.label(body, "", DIM)
+        recovery = tk.Frame(body, bg=BG)
+        recovery.pack(fill="x")
+        self.recover_buttons = {}
+        for key, title in (("gold", "Resume recorder"), ("ascan", "Restore ascan"), ("display", "Reopen display")):
+            self.recover_buttons[key] = action(recovery, title, partial(self.guard, self.recover, key),
+                                               (self.bold, -16), CYAN)
         self.link(body, "Check staged files and OCR", self.preflight)
         self.link(body, "Open session logs", lambda: links.open_file(PROFILE / "live"))
         self.update_status()
 
     def update_status(self):
         for name, signal in self.signals.items():
+            if name == "Recorder" and signal.label == "Stopped" and not self.state.recorder:
+                signal = health.last_save(PROFILE) or signal
             label, detail = self.status_rows[name]
             label.configure(text=signal.label, fg=COLOR[signal.level])
             detail.configure(text=signal.detail, fg=DIM)
@@ -434,6 +477,48 @@ class App:
             "Waiting": "Waiting for PoE 2. You can cancel this from Session.",
             "Finishing": "Waiting for the recorder and desktop tools to finish saving.",
         }.get(self.state.phase, "Combined session   ·   Inventory pilot   " + (self.state.pilot or "Unknown")))
+        separate = [desktop_workers.LABELS[k] for k, row in self.components.items() if row.get("separate")]
+        if separate:
+            self.ownership.configure(text="Managed separately   ·   " + ", ".join(separate))
+        if self.state.phase == "Separate":
+            role = next((k for k, v in self.components.items() if v.get("ticket")), None)
+            if role:
+                self.ownership.configure(text=f"CLI session   ·   When paused, run python session.py recover {role}")
+        if self.components.get("gold", {}).get("failed") and not self.components["gold"].get("ticket"):
+            self.ownership.configure(text="Recorder recovery not verified. Check the supervisor log first.")
+        for key, button in self.recover_buttons.items():
+            row = self.components.get(key, {})
+            if key == "gold":
+                button.configure(text="Start recorder" if row.get("initial") else "Resume recorder")
+            if self.state.token and self.state.phase == "Playing" and row.get("ticket"):
+                button.pack(side="left", padx=(0, 10))
+            else:
+                button.pack_forget()
+
+    def recover(self, key):
+        state = self.state
+        ticket = self.components.get(key, {}).get("ticket")
+        if not ticket or not state.token or state.phase != "Playing":
+            return
+        prompt = {
+            "gold": "Resume the original recorder? Missing time will remain unobserved. "
+                    "The original session and startup settings will be reused.",
+            "display": "Reopen just the gameplay display? Tracking will continue.",
+            "ascan": "Restore ascan? Check the OCR queue and any open orders first. "
+                     "Missed observations and unsaved edits cannot be restored.",
+        }[key]
+        if self.components[key].get("initial"):
+            prompt = "The recorder could not start. Start tracking now? Earlier play was not observed."
+        if not messagebox.askyesno("Restore component", prompt + "\n\nAre you paused and ready now?",
+                                   parent=self.dialog, default="no"):
+            return
+        self.refresh()
+        if (self.state.token != state.token or self.state.phase != "Playing"
+                or not desktop_workers.request(key, ticket)):
+            self.note("Status changed", "No recovery requested. Recheck Session status.")
+        else:
+            self.recover_buttons[key].pack_forget()
+            self.ownership.configure(text="Recovery requested. Verify fresh readings before resuming.")
 
     def preflight(self):
         self.note("Desktop preflight", "Checking files and OCR. Navigation remains available.")

@@ -16,9 +16,11 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 if sys.platform == "win32":
+    import win32api
     import win32event
     import desktop_views
     import session
+    import desktop_workers
     from launcher import health, lifecycle as life, links, ui, windows
 
 
@@ -27,7 +29,8 @@ class LauncherTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.key = "Local\\ShellTest-" + uuid4().hex
-        self.enterContext(patch.multiple(session, STOP=self.key, GOLD=self.key + "-g", ASCAN=self.key + "-a"))
+        self.enterContext(patch.multiple(session, STOP=self.key, GOLD=self.key + "-g", ASCAN=self.key + "-a",
+                                         DISPLAY=self.key + "-d"))
 
     def test_cli_and_single_trackers_are_never_adopted(self):
         with session.desktop_session() as stop:
@@ -88,6 +91,7 @@ class LauncherTests(unittest.TestCase):
         row = dict(state="Watching", last_read=time.time(), session="active", session_ex=0, held=8, priced=8)
         self.assertEqual(health.wallet_signal(row, "active", {}).level, "ok")
         self.assertEqual(health.wallet_signal(row, "new", {}).label, "Waiting")
+        self.assertEqual(health.wallet_signal(row, "", {}).label, "Unlinked")
         self.assertEqual(health.wallet_signal(row, "active", dict(audit=True)).level, "warn")
         for changes, label in [(dict(state="Reader retrying"), "Retrying"), (dict(state="Check Bag R1 C9"), "Review"),
                                (dict(state="Feed stale", heartbeat=time.monotonic()-546), "Stale"),
@@ -103,7 +107,7 @@ class LauncherTests(unittest.TestCase):
             db.execute("create table gold_sessions(id text, start real, seen real, ended real, last_read real)")
             db.execute("insert into gold_sessions values('new',0,0,null,null)")
             db.commit()
-            self.assertEqual(health.recorder(self.home)[0].label, "No signal")
+            self.assertEqual(health.recorder(self.home)[0].label, "Stale")
             db.execute("update gold_sessions set seen=?", (time.time(),))
             db.commit()
             self.assertEqual(health.recorder(self.home)[1], "new")
@@ -139,7 +143,7 @@ class LauncherTests(unittest.TestCase):
             self.assertFalse(desktop_views.read(league))
 
     def test_quit_requires_consent_and_rechecks_capture(self):
-        app = Mock(state=life.State("Playing", "mine"), view={})
+        app = Mock(state=life.State("Playing", "mine"), view={}, components={})
         with patch.object(ui.messagebox, "askyesno", return_value=False) as ask, patch.object(life, "stop_owned") as stop:
             ui.App.end(app, True)
             stop.assert_not_called()
@@ -202,12 +206,13 @@ class LauncherTests(unittest.TestCase):
             run.assert_not_called()
 
     def fixture(self):
-        """Copy just the supervisor into a sandbox with two evidence writers and a fake game."""
+        """Copy the supervisor into a sandbox with three stub children and a fake game."""
         (self.home / "launcher").mkdir()
-        for name in ("launcher/__init__.py", "launcher/lifecycle.py", "session.py"):
+        for name in ("launcher/__init__.py", "launcher/lifecycle.py", "session.py", "desktop_workers.py"):
             shutil.copyfile(life.ROOT / name, self.home / name)
         # No game lookup, live names, shadow, real scripts, production profile or input.
         with (self.home / "session.py").open("a", encoding="utf8") as script:
+            script.write(f"\nDISPLAY = {session.DISPLAY!r}\n")
             script.write(f"\nSTOP, GOLD, ASCAN = {session.STOP!r}, {session.GOLD!r}, {session.ASCAN!r}\n")
             script.write("""
 start_shadow = lambda: None
@@ -218,17 +223,26 @@ class Game:
     def ended(self):
         return not self.attach()
 """)
-        for script in ("campaign_gold.py", "ascan.py"):
+        for script in ("campaign_gold.py", "ascan.py", "gold_monitor.py"):
             (self.home / script).write_text("""
 from pathlib import Path
 import session, win32event, os
+import sys, desktop_workers
 stop = session.desktop_stop()
 output = Path(__file__).with_suffix('.ticks')
-name = session.ASCAN if output.stem == 'ascan' else session.GOLD
+name = {'ascan':session.ASCAN, 'campaign_gold':session.GOLD, 'gold_monitor':session.DISPLAY}[output.stem]
 lock = win32event.CreateMutex(None, False, name)
+if name == session.GOLD:
+    assert "--no-overlay" in sys.argv
+    desktop_workers.receipt("fixture-session")
+    if "--resume-session" in sys.argv:
+        assert sys.argv[-2:] == ["fixture-session", "--recover-interrupted"]
+        output.with_suffix(".resumed").write_text(os.environ["POM_INVENTORY_HINT_PILOT"])
 with output.open('w') as f:
     f.write(os.environ.get("POM_INVENTORY_HINT_PILOT", "-"))
     while win32event.WaitForSingleObject(stop, 25) != 0:
+        if output.with_suffix('.fail').exists() and "--resume-session" not in sys.argv:
+            sys.exit(1)
         f.write('.')
         f.flush()
 output.with_suffix('.saved').touch()
@@ -243,13 +257,14 @@ output.with_suffix('.saved').touch()
 
     def test_launcher_crash_reopen_and_game_exit(self):
         self.fixture()
-        # Simulate a hard UI crash after both workers are already running.
+        # Simulate a hard UI crash after all workers are already running.
         owner = r"""
 import os, time
 from pathlib import Path
 from launcher import lifecycle
 folder = Path.cwd()
 child = lifecycle.launch(folder, {'pilot':True})
+(folder/'supervisor.pid').write_text(str(child.pid))
 deadline = time.monotonic()+12
 while not (folder/'crash').exists() and time.monotonic()<deadline:
     if child.poll() is not None: raise SystemExit(2)
@@ -258,7 +273,7 @@ os._exit(17)
 """
         game = self.home/"game"
         crash = self.home/"crash"
-        ticks = [self.home/(s+".ticks") for s in ("ascan", "campaign_gold")]
+        ticks = [self.home/(s+".ticks") for s in ("ascan", "campaign_gold", "gold_monitor")]
         with subprocess.Popen([sys.executable, "-B", "-c", owner], cwd=self.home, creationflags=life.HIDDEN) as launcher:
             try:
                 self.until(lambda: life.inspect(self.home).phase == "Waiting")
@@ -267,6 +282,10 @@ os._exit(17)
                 original = life.inspect(self.home)
                 self.assertEqual(original.phase, "Playing")
                 self.assertTrue(original.scanner and original.recorder)
+                # Releasing the session claim precedes Python's final log close.
+                # Pin the fixture's actual process through teardown.
+                pid = int((self.home/"supervisor.pid").read_text())
+                supervisor = self.enterContext(closing(win32api.OpenProcess(session.SYNCHRONIZE, False, pid)))
                 crash.touch()
                 self.assertEqual(launcher.wait(8), 17)
                 before = [p.stat().st_size for p in ticks]
@@ -274,7 +293,8 @@ os._exit(17)
                 self.assertEqual(life.inspect(self.home), original)
                 self.assertTrue(all(p.read_text().startswith("1") for p in ticks))
                 game.unlink()
-                self.until(lambda: life.inspect(self.home).phase == "Idle")
+                self.assertEqual(win32event.WaitForSingleObject(supervisor, 8000), win32event.WAIT_OBJECT_0)
+                self.assertEqual(life.inspect(self.home).phase, "Idle")
                 self.assertTrue(all(p.with_suffix('.saved').exists() for p in ticks))
                 self.assertFalse(life.stop_owned(original.token))
             finally:
@@ -298,6 +318,39 @@ os._exit(17)
                     finally:
                         session.request_stop()
                 self.assertEqual(life.inspect(self.home).phase, "Idle")
+
+    def test_real_recorder_failure_and_manual_restore_keep_display_and_desk(self):
+        self.fixture()
+        game = self.home/"game"
+        game.touch()
+        ticks = [self.home/(s+".ticks") for s in ("ascan", "gold_monitor")]
+        with patch.object(life, "ROOT", self.home), life.launch(self.home, {"pilot": True}) as supervisor:
+            try:
+                self.until(lambda: all(p.exists() and p.stat().st_size > 2 for p in ticks))
+                initial = life.inspect(self.home)
+                (self.home/"campaign_gold.fail").touch()
+                self.until(lambda: "gold" in desktop_workers.issues())
+                row = desktop_workers.issues()["gold"]
+                self.assertTrue(row["failed"])
+                self.assertEqual(row["reason"], "Exit 1")
+                before = [p.stat().st_size for p in ticks]
+                self.until(lambda: all(p.stat().st_size > n+12 for p,n in zip(ticks, before)))
+                self.assertFalse(life.inspect(self.home).recorder)
+                self.assertEqual(life.inspect(self.home).token, initial.token)
+                self.assertFalse((self.home/"campaign_gold.resumed").exists())
+                self.assertTrue(desktop_workers.request("gold", row["ticket"]))
+                resumed = self.home/"campaign_gold.resumed"
+                self.until(lambda: resumed.exists() and resumed.read_text() == "1")
+                self.assertFalse(desktop_workers.request("gold", row["ticket"]))
+                self.assertEqual(life.inspect(self.home), initial)
+                self.assertFalse(any(p.with_suffix(".saved").exists() for p in ticks))
+                game.unlink()
+                self.assertEqual(supervisor.wait(8), 0)
+                for script in ("ascan", "gold_monitor", "campaign_gold"):
+                    self.assertTrue((self.home/(script+".saved")).exists())
+            finally:
+                game.unlink(missing_ok=True)
+                session.request_stop()
 
 
 if __name__ == "__main__":

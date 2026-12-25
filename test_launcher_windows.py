@@ -116,6 +116,24 @@ def exercise(name, folder):
     def finish():
         assert root.state() == "normal"
         assert notify.call_count == 2
+        failure = {key: dict(reason="Exit 1", failed=True, ticket="mock", id=key)
+                   for key in ("gold", "display", "ascan")}
+        with (patch.object(ui.desktop_workers, "report", return_value=failure),
+              patch.object(lifecycle, "inspect", return_value=lifecycle.State("Playing", "test"))):
+            app.hide()
+            app.component_updates()
+            assert root.state() == "withdrawn"
+            app.restore()
+            app.refresh()
+            app.status()
+            root.update_idletasks()
+            assert app.signals["Recorder"].label == "Failed"
+            assert app.signals["Desktop"].label == "Degraded"
+            body = app.dialog.winfo_children()[0]
+            assert body.winfo_reqheight() <= body.winfo_height()
+            assert all(button.winfo_ismapped() for button in app.recover_buttons.values())
+            app.dismiss()
+        app.refresh()
         lifecycle.launch.assert_not_called()
         result.write_text("ok")
         app.quit()

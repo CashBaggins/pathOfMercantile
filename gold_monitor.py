@@ -307,7 +307,7 @@ def metrics(p, left, right, color, *, equivalents=None):
             p.text(x, 62, exalted(amount), 16, ink, "e", FONT, fit=118)
 
 
-def draw_wallet(p, board, now, error, elapsed):
+def draw_wallet(p, board, now, error, elapsed, recorder_exit=None):
     p.clear()
     last, live = board.latest, board.live
     amount = last["balance"] if last else None
@@ -327,6 +327,8 @@ def draw_wallet(p, board, now, error, elapsed):
     if live and live["last_read"]:
         stamp = max(stamp or 0, live["last_read"])
     name, color = ("Retrying", AMBER) if error else status(live, now)
+    if recorder_exit:
+        name, color = ("Recorder failed", RED) if recorder_exit["failed"] else (recorder_exit["reason"], SUB)
     reading_footer(p, now, stamp, name, color)
 
 
@@ -397,7 +399,7 @@ def draw_currency(p, reading, now, session=None):
     color = (
         MINT
         if state.startswith(("Watching", "Reading", "Saved", "Checked", "Bag"))
-        else {"Away": SUB, "ascan offline": RED, "Reader offline": RED}.get(state, AMBER)
+        else {"Away": SUB, "ascan offline": RED, "Reader offline": RED, "ascan failed": RED}.get(state, AMBER)
     )
     p.icon("divine", 27, 29)
     total, ex = reading.get("total"), reading.get("total_ex")
@@ -427,7 +429,8 @@ def draw_currency(p, reading, now, session=None):
         ),
     )
     if "recorded_tab" in reading or "bag_at" in reading:
-        if reading.get("missing") or reading.get("retained"):
+        if (reading.get("missing") or reading.get("retained")) and state not in (
+                "ascan failed", "Reader stopped", "Reader offline", "Feed stale", "No feed"):
             state,color = ("Last full" if reading.get("retained") else "Partial value"),AMBER
         currency_footer(p, reading, now.timestamp(), state, color)
     else:
@@ -769,8 +772,9 @@ def draw_periods(p, board, elapsed, view):
 
 
 class Monitor:
-    def __init__(self, root, target, path=DB, owner=None):
+    def __init__(self, root, target, path=DB, owner=None, stop=None):
         self.root, self.path, self.owner = root, path, owner
+        self.stop = stop
         x, y, right, bottom = target
         x += (right - x - 1008) // 2
         y += (bottom - y - 548) // 2
@@ -884,10 +888,11 @@ class Monitor:
         self.next_read = 0
 
     def tick(self):
-        if self.owner:
+        if self.owner or self.stop:
             import win32event
 
-            if win32event.WaitForSingleObject(self.owner, 0) == 0:
+            if any(win32event.WaitForSingleObject(handle, 0) == 0
+                   for handle in (self.stop, self.owner) if handle):
                 self.root.destroy()
                 return
         try:
@@ -917,10 +922,25 @@ class Monitor:
             draw_detail(self.detail, self.data, self.intervals, self.elapsed)
             draw_periods(self.performance, self.data, self.elapsed, self.view)
         live = self.data.live or {}
-        draw_wallet(self.wallet, self.data, now, self.error, self.elapsed)
+        exits = {}
+        if self.stop:
+            from desktop_workers import issues
+            exits = issues()
+        draw_wallet(self.wallet, self.data, now, self.error, self.elapsed, exits.get("gold"))
         reading, self.full_wallet = currency_reading(feed, self.data, self.full_wallet)
-        if self.data.warning or self.error:
-            reading["state"] = "Retrying" if self.error else self.data.warning
+        if self.error and feed.get("total") is not None and not feed.get("missing"):
+            # The independent valuation remains useful during a board read failure.
+            # Don't mix fresh totals with old session performance.
+            reading = feed.copy()
+        elif self.error and feed.get("state") not in (
+                "Reader stopped", "Reader offline", "Feed stale", "No feed"):
+            reading["state"] = "Retrying"
+        elif self.data.warning and feed.get("state") not in (
+                "Reader stopped", "Reader offline", "Feed stale", "No feed"):
+            reading["state"] = self.data.warning
+        if "ascan" in exits:
+            reading["state"] = ("ascan failed" if exits["ascan"]["failed"] else
+                                "No feed" if exits["ascan"].get("unknown") else "Reader stopped")
         draw_currency(self.currency, reading, now, live.get("id"))
         if self.evidence:
             draw_evidence(self.detail, self.data, reading)
@@ -928,7 +948,7 @@ class Monitor:
         # session without restarting. New recorders own the only HUD reader.
         if not self.data.recorded_bar:
             key = None
-            if (live.get("focus") == "foreground" and live.get("ended") is None
+            if ("gold" not in exits and live.get("focus") == "foreground" and live.get("ended") is None
                     and now.timestamp() - live["seen"] <= 4 and not self.error):
                 key = live["id"], live.get("area"), self.data.level
             try:
@@ -969,7 +989,8 @@ def main():
     owner = win32api.OpenProcess(0x100000, False, pid) if pid else None
     root = tk.Tk()
     root.withdraw()
-    monitor = Monitor(root, target["Work"], owner=owner)
+    from session import desktop_stop
+    monitor = Monitor(root, target["Work"], owner=owner, stop=desktop_stop())
     try:
         root.mainloop()
     finally:
