@@ -98,11 +98,21 @@ def gain(t, n, **changes):
 
 
 def anchor(t, n, carried=0, scope=None):
-    return t, {NAME: n} if n is not None else None, {NAME: carried} if carried else {}, scope
+    return (
+        t,
+        {NAME: n} if n is not None else None,
+        {NAME: carried} if carried else {},
+        scope,
+    )
 
 
 def journey():
-    states = [state(0, 5), state(5, 80, "East"), state(80, 90), state(90, 100, panel="stash")]
+    states = [
+        state(0, 5),
+        state(5, 80, "East"),
+        state(80, 90),
+        state(90, 100, panel="stash"),
+    ]
     point(states[1], 6, 0)
     point(states[1], 40, 2)
     return states
@@ -150,7 +160,12 @@ class Trajectories(unittest.TestCase):
 
     def test_unchanged_reversal_and_separate_scope(self):
         states = journey()
-        for check in (anchor(98, 10), anchor(98, None), anchor(98, 9), anchor(98, 10, 1)):
+        for check in (
+            anchor(98, 10),
+            anchor(98, None),
+            anchor(98, 9),
+            anchor(98, 10, 1),
+        ):
             self.assertFalse(show(states, anchors=[anchor(1, 10), check])[1])
         self.assertTrue(
             show(
@@ -219,7 +234,9 @@ class Trajectories(unittest.TestCase):
         self.assertFalse(show(journey(), samples=[tile(95, 10, 12), tile(95, 10, 13)])[1])
         self.assertFalse(show(journey(), samples=[tile(95, 10, 12), tile(96, 12, 10)])[1])
         self.assertFalse(show(journey(), samples=[tile(2, 10, 8), tile(95, 8, 10)])[1])
-        self.assertFalse(show(journey(), samples=[tile(2, 10, 10, reader="older"), tile(95, 10, 12)])[1])
+        self.assertFalse(
+            show(journey(), samples=[tile(2, 10, 10, reader="older"), tile(95, 10, 12)])[1]
+        )
 
     def test_source_clock_and_return_boundary(self):
         states = journey()
@@ -248,7 +265,8 @@ class Trajectories(unittest.TestCase):
         rows, pending = show(states, [gain(199, 5)], checks, [tile(95, 10, 12), tile(193, 12, 15)])
         self.assertFalse(pending)
         self.assertEqual(
-            [(p["area"], p["delta"]) for p in ae.area_parts(rows)], [("East", 2), ("West", 3)]
+            [(p["area"], p["delta"]) for p in ae.area_parts(rows)],
+            [("East", 2), ("West", 3)],
         )
         self.assertAlmostEqual(ae.summary(rows)["inferred_gross"], 0.10)
         rows, _ = show(states, [gain(199, 5)], checks, [tile(193, 10, 15)])
@@ -256,7 +274,8 @@ class Trajectories(unittest.TestCase):
         # A second map with no independent count cannot take the remainder.
         rows, _ = show(states, [gain(199, 5)], checks, [tile(95, 10, 12)])
         self.assertEqual(
-            [(p["area"], p["delta"]) for p in ae.area_parts(rows)], [("East", 2), (None, 3)]
+            [(p["area"], p["delta"]) for p in ae.area_parts(rows)],
+            [("East", 2), (None, 3)],
         )
         self.assertAlmostEqual(ae.summary(rows)["gross"], 0.06)
         self.assertAlmostEqual(ae.summary(rows)["inferred_gross"], 0.04)
@@ -279,7 +298,9 @@ class Trajectories(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(
             ar, "recent_tabs", return_value=[tile(95, 10, 12)]
         ):
-            rows, pending = ae.display(Path(folder), "sample", 0, states, [], [anchor(1, 10)], RATES)
+            rows, pending = ae.display(
+                Path(folder), "sample", 0, states, [], [anchor(1, 10)], RATES
+            )
         self.assertEqual(rows, [])
         live = md.area_rows(states, [], rows + pending, [], True)[0]
         review = sr.area_projection(states, rows, settled=True, estimates=pending)
@@ -297,7 +318,9 @@ class Trajectories(unittest.TestCase):
         self.assertEqual([(x["delta"], x["tab_at"]) for x in pending], [(2, 96)])
         self.assertFalse(show(journey(), samples=[*steps, tile(98, 12, 10)])[1])
         # Apparent transfer of a carried currency with no wallet impact.
-        self.assertFalse(show(journey(), anchors=[anchor(1, 12, 2), anchor(98, 12)], samples=steps)[1])
+        self.assertFalse(
+            show(journey(), anchors=[anchor(1, 12, 2), anchor(98, 12)], samples=steps)[1]
+        )
 
     def test_vendor_later_and_unrelated_names(self):
         states = journey()
@@ -377,7 +400,8 @@ class Trajectories(unittest.TestCase):
             [tile(95, 10, 12), tile(193, 12, 15)],
         )
         self.assertEqual(
-            [(x["area"], x["delta"]) for x in ae.area_parts(rows)], [("East", 2), (None, 3)]
+            [(x["area"], x["delta"]) for x in ae.area_parts(rows)],
+            [("East", 2), (None, 3)],
         )
 
     def test_release_and_replacement_without_crediting_ledger(self):
@@ -389,7 +413,9 @@ class Trajectories(unittest.TestCase):
         self.assertEqual([x["delta"] for x in old], [2])
         self.assertEqual([x["delta"] for x in pending], [3])
         # A clean end check that disagrees with the proposal releases it.
-        rows, pending = show(newer, [gain(98, 1)], [anchor(1, 10), anchor(98, 11)], [tile(95, 10, 13)])
+        rows, pending = show(
+            newer, [gain(98, 1)], [anchor(1, 10), anchor(98, 11)], [tile(95, 10, 13)]
+        )
         self.assertFalse(pending or rows[0].get("allocation"))
         self.assertEqual(rows, [gain(98, 1)])
 
@@ -453,5 +479,92 @@ class Trajectories(unittest.TestCase):
         point(states[3], 82, 3)
         rows, _ = show(states, [gain(99, 3)], [anchor(1, 10), anchor(99, 13)], [tile(95, 10, 13)])
         self.assertEqual(
-            [(x["area"], x["delta"]) for x in ae.area_parts(rows)], [("East", 2), (None, 1)]
+            [(x["area"], x["delta"]) for x in ae.area_parts(rows)],
+            [("East", 2), (None, 1)],
         )
+
+    def test_choose_one_source_per_item_and_period(self):
+        ring = {95: ("reader", (5, 8), 12, [NAME, 10, None])}
+        both = {95: ("recorder", (5, 8), 12, [NAME, 10, None])}
+        self.assertEqual(ai._series(ring, both, 1, 99), both)
+        both[95] = ("recorder", (5, 8), 14, [NAME, 10, None])
+        self.assertFalse(ai._series(ring, both, 1, 99))
+        self.assertEqual(ai._series(ring, {101: None}, 1, 99), ring)
+        self.assertEqual(ai._series(ring, {}, 1, 99), ring)
+        self.assertFalse(ai._series(ring, {96: ("recorder", (5, 8), 14, [NAME, 12, None])}, 1, 99))
+
+    def test_optional_paired_contract_and_fallback(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        states = journey()
+        for serial, n in enumerate([10, 12], 1):
+            cells = [[i + 10, 8, None, "unknown", None, None, "obscured", None] for i in range(50)]
+            cells.append([5, 8, NAME, "stack", NAME, n, None, 0.99])
+            point(
+                states[-1],
+                93 + serial,
+                0,
+                tag="inventory_v1",
+                panel="currency",
+                guard="Reading",
+                held=True,
+                id=f"desk/{serial}",
+                tab_v1=dict(layout=1, cells=cells),
+            )
+
+        with patch.dict(sys.modules, {"inventory_signals": None}):
+            self.assertFalse(show(states, samples=[])[1])
+            self.assertEqual(len(show(states)[1]), 1)
+
+        # The producer owns the continuity check. Exercise its real adapter
+        # when installed and the same accepted and refused outputs in isolation.
+        try:
+            import inventory_signals as adapter
+        except ImportError:
+            history = Mock()
+            history.push.return_value = {"tab": []}
+
+            def accepted(_):
+                return [tile(94, 10, 10), tile(95, 10, 12)]
+
+            adapter = SimpleNamespace(History=lambda: history, tab_samples=accepted)
+        with patch.dict(sys.modules, {"inventory_signals": adapter}):
+            original = deepcopy(states)
+            for evidence in ([], [tile(95, 10, 12)]):
+                rows, pending = show(states, samples=evidence)
+                self.assertFalse(rows)
+                self.assertEqual([(x["area"], x["delta"]) for x in pending], [("East", 2)])
+                rows, pending = show(
+                    states, [gain(99, 2)], [anchor(1, 10), anchor(99, 12)], evidence
+                )
+                self.assertEqual(rows[0]["area"], "East")
+                self.assertFalse(pending)
+            self.assertEqual(states, original)
+            self.assertFalse(show(states, samples=[tile(95, 10, 13)])[1])
+            for bad in (
+                {"seed": "away"},
+                {"receipt": 110},
+                {"cursor": True},
+                {"tab_gap": "lost"},
+            ):
+                changed = deepcopy(states)
+                for r in changed[-1]["inventory_v1"]:
+                    r.update(bad)
+                self.assertFalse(show(changed, samples=[])[1])
+            for r in states[-1]["inventory_v1"]:
+                r["items"][0][1] = NAME
+            self.assertFalse(show(states, samples=[])[1])
+
+    def test_later_cell_change_breaks_only_that_stack(self):
+        for units in (0, 4):
+            states = journey()
+            point(states[1], 49, units, item="Regal Orb", index=2)
+            self.assertEqual([p["delta"] for p in show(states)[1]], [2])
+            point(states[1], 50, units, item="Regal Orb", index=1)
+            self.assertFalse(show(states)[1])
+        # A post-deposit empty cell in the stash cannot veto prior evidence.
+        states = journey()
+        point(states[-1], 96, 0, tag="inventory_v1", panel="currency", guard="Reading")
+        self.assertEqual([p["delta"] for p in show(states)[1]], [2])

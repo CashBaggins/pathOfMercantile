@@ -16,8 +16,25 @@ from inventory_value import covered
 
 
 HOME = {"town", "hideout"}
-TRADE = {"exchange", "purchase", "merchant", "buyback", "market", "trade", "crafting", "salvage"}
-INVALID = (KeyError, TypeError, ValueError, IndexError, OSError, OverflowError, AttributeError)
+TRADE = {
+    "exchange",
+    "purchase",
+    "merchant",
+    "buyback",
+    "market",
+    "trade",
+    "crafting",
+    "salvage",
+}
+INVALID = (
+    KeyError,
+    TypeError,
+    ValueError,
+    IndexError,
+    OSError,
+    OverflowError,
+    AttributeError,
+)
 
 
 @dataclass(frozen=True)
@@ -194,6 +211,8 @@ def _trips(states):
 def _signals(states, starts):
     visits = _trips(states)
     empty, groups, seen = {}, defaultdict(list), defaultdict(list)
+    cleared = {}
+    occupied = defaultdict(list)
     labels = {s["code"]: s["scene"] for s in states if s["scene"]}
     epoch = 0
     for at, j, mask, points, currency in _frames(states, starts):
@@ -205,10 +224,14 @@ def _signals(states, starts):
         for slot, flag in enumerate(mask):
             if flag == ".":
                 empty[slot] = at
+                if not currency and j in visits:
+                    cleared[visits[j][0], slot] = at
         for slot, item, count in points:
             seen[item].append(at)
             if not currency and j in visits:
                 first, last, interrupted = visits[j]
+                if count:
+                    occupied[first, slot].append((at, item))
                 group = groups[item, first, last]
                 # A background arrival cannot establish a new source.
                 # An already observed field stack can survive it, but
@@ -248,6 +271,12 @@ def _signals(states, starts):
             continue
         peak = valid[-1][2]
         at, slot, _, _, vacancy = next(x for x in valid if x[2] == peak)
+        # A later explicit vacancy or replacement before reaching the tab
+        # breaks this path even if the rest of that grid is unreadable.
+        if cleared.get((first, slot), float("-inf")) >= at or any(
+            t >= at and other != name for t, other in occupied[first, slot]
+        ):
+            continue
         if vacancy is None or vacancy >= valid[0][0]:
             continue
         if any(not n and (a >= at or pos != slot) for a, pos, n, *_ in hits):
@@ -256,7 +285,9 @@ def _signals(states, starts):
             continue
         s = states[first]
         field = max((n for _, _, n, inside, _ in valid if inside), default=0)
-        broken = any(states[k]["focus"] != "foreground" for k in range(last, bisect_right(starts, at)))
+        broken = any(
+            states[k]["focus"] != "foreground" for k in range(last, bisect_right(starts, at))
+        )
         if broken:
             if not field:
                 continue
@@ -312,6 +343,137 @@ def _tab(samples, states, starts):
         except INVALID:
             continue
     return by_name
+
+
+def _paired(states, starts):
+    """Optional durable paired observations. Keep pre-extension traces usable."""
+    if not any(
+        isinstance(r, dict) and "tab_v1" in r for s in states for r in s.get("inventory_v1", ())
+    ):
+        return
+    try:
+        from inventory_signals import History, tab_samples
+    except ImportError:
+        return
+    history = History()
+    arrivals, conflicts = {}, set()
+    for s in states:
+        for r in s.get("inventory_v1", ()):
+            if isinstance(r, dict) and isinstance(r.get("id"), str):
+                if arrivals.setdefault(r["id"], r) != r:
+                    conflicts.add(r["id"])
+    delivered = set()
+    for i, s in enumerate(states):
+        if (
+            s["focus"] != "foreground"
+            or s.get("unreliable")
+            or s.get("login")
+            or s.get("entry")
+            or s.get("panel") not in (None, "stash")
+            or (i and states[i - 1]["b"] != s["a"])
+        ):
+            history.reset()
+        for row in s.get("inventory_v1", ()):
+            try:
+                if row.get("id") in conflicts:
+                    history.reset()
+                    continue
+                if "tab_v1" not in row or row.get("gap") or row.get("tab_gap"):
+                    history.reset()
+                    continue
+                if row["id"] in delivered:
+                    continue
+                delivered.add(row["id"])
+                # A blocked wallet can still have independent cell evidence.
+                # Validate the source context without releasing the hold.
+                at = area_probe._utc(row)
+                j = bisect_right(starts, at) - 1
+                if (
+                    j < 0
+                    or j > i
+                    or at >= states[j]["b"]
+                    or not 0 <= row["receipt"] - at <= 1.5
+                    or row["receipt"] > states[-1]["b"]
+                    or row.get("warning")
+                    or row["panel"] != "currency"
+                    or row["guard"] != "Reading"
+                    or row["cursor"] is not False
+                    or not row["seed"]
+                    or not row["area"]
+                    or any(
+                        u["focus"] != "foreground"
+                        or u.get("unreliable")
+                        or u.get("login")
+                        or u["kind"] not in HOME
+                        or u.get("panel") not in (None, "stash")
+                        or u.get("seed") != row["seed"]
+                        or u["code"] != row["area"]
+                        or (k > j and (u.get("entry") or states[k - 1]["b"] != u["a"]))
+                        for k, u in enumerate(states[j : i + 1], j)
+                    )
+                ):
+                    history.reset()
+                    continue
+                result = history.push("inventory_v1", row)
+                if result.get("gap") or result.get("tab_gap"):
+                    history.reset()
+                    continue
+                held = {name for slot, name, *_ in row["items"] if row["mask"][slot] in "qh"}
+                for t, meta in tab_samples(result):
+                    if meta["item"] in held:
+                        meta = dict(meta, reason="simultaneous uncertain bag stack")
+                    yield t, meta
+                # A cleared or replaced stack invalidates its former path.
+                # Do not turn an empty slot into a zero wallet balance.
+                for cell in result["tab"]:
+                    old = cell["prior"]
+                    if old and old["kind"] == "stack" and old["item"] != cell["item"]:
+                        yield (
+                            at,
+                            dict(
+                                source="tab",
+                                paired=True,
+                                item=old["item"],
+                                value=None,
+                                origin=cell["slot"],
+                            ),
+                        )
+            except INVALID:
+                history.reset()
+
+
+def _series(ring, paired, lo, hi):
+    """One chain per item and wallet interval. Never splice or sum sources."""
+    if not paired:
+        return ring
+    if not ring:
+        return paired
+
+    # Repeated samples are not separate deposits. Prefer the durable series
+    # if it includes the same transitions. Preserve ring-only evidence for
+    # older traces or an incomplete optional extension.
+    def steps(ticks):
+        return {
+            t: x
+            for t, x in ticks.items()
+            if lo < t <= hi
+            and (not x or not isinstance(x[3], list) or len(x[3]) != 3 or x[2] != x[3][1])
+        }
+
+    a, b = steps(ring), steps(paired)
+    for t in ring.keys() & paired.keys():
+        if not lo < t <= hi:
+            continue
+        x, y = ring[t], paired[t]
+        if not x or not y or x[1:3] != y[1:3] or (x[3] and y[3] and x[3] != y[3]):
+            return {}
+    if any(x is None for x in b.values()) or any(x is None for x in a.values()):
+        return {}
+    if a.keys() <= paired.keys() and all(paired[t][3] for t in a if a[t][3]):
+        return paired
+    if all(t in ring or not x[3] for t, x in b.items()):
+        return ring
+    return {}  # disjoint positive changes require a continuous observer
 
 
 def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing):
@@ -429,11 +591,12 @@ def project(states, rows, anchors, samples, prices):
     wallet is unchanged. A new projection supersedes the previous one.
     """
     pending = []
-    if not anchors or not states or not samples:
+    if not anchors or not states:
         return rows, pending
     starts = [s["a"] for s in states]
     tabs = _tab(samples, states, starts)
-    if not tabs:
+    paired = _tab(_paired(states, starts), states, starts)
+    if not tabs and not paired:
         return rows, pending
     stacks, seen = _signals(states, starts)
     end = states[-1]["b"]
@@ -453,7 +616,7 @@ def project(states, rows, anchors, samples, prices):
     output = list(rows)
     for i, m in enumerate(rows):
         groups[m["item"]].append((i, m))
-    for name in sorted(tabs.keys() & stacks.keys()):
+    for name in sorted((tabs.keys() | paired.keys()) & stacks.keys()):
         for lo, hi, old, new in _windows(name, anchors, end):
             if bisect_right(logins, lo) != bisect_right(logins, hi):
                 continue
@@ -478,7 +641,7 @@ def project(states, rows, anchors, samples, prices):
             parts = _match(
                 name,
                 stacks[name],
-                tabs[name],
+                _series(tabs[name], paired[name], lo, hi),
                 seen[name],
                 lo,
                 hi,
