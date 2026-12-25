@@ -89,7 +89,11 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(health.wallet_signal(row, "active", {}).level, "ok")
         self.assertEqual(health.wallet_signal(row, "new", {}).label, "Waiting")
         self.assertEqual(health.wallet_signal(row, "active", dict(audit=True)).level, "warn")
-        for changes, label in [(dict(state="Reader retrying"), "Review"), (dict(state="Check Bag R1 C9"), "Review"),
+        for changes, label in [(dict(state="Reader retrying"), "Retrying"), (dict(state="Check Bag R1 C9"), "Review"),
+                               (dict(state="Feed stale", heartbeat=time.monotonic()-546), "Stale"),
+                               (dict(state="Away"), "Paused"), (dict(state="Audit open"), "Paused"),
+                               (dict(state="No feed"), "No signal"), (dict(state="Reader offline"), "Unavailable"),
+                               (dict(state="Reader stopped"), "Stopped"),
                                (dict(priced=6), "Prices"), (dict(state="ascan offline"), "No signal"),
                                (dict(estimated=True), "Estimate"), (dict(session_ex=None), "Waiting")]:
             self.assertEqual(health.wallet_signal(row | changes, "active", {}).label, label)

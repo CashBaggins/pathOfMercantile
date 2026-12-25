@@ -231,7 +231,7 @@ class App:
                 detail = "Scan active" if self.view["capture"] else ""
             desk = health.Signal("Open", detail, "ok")
         elif state.scanner:
-            desk = health.Signal("No signal", "Starting or waiting for the laptop share", "warn")
+            desk = health.Signal("No signal", "No recent update from Arbitrage Alert", "warn")
         else:
             desk = health.Signal("Closed")
         self.signals = {

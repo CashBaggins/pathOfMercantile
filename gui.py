@@ -19,7 +19,8 @@ import win32con
 import win32gui
 import win32process
 from queue import SimpleQueue
-import keyboard
+from contextlib import ExitStack
+from desk_shortcuts import Shortcuts
 from PIL import Image, ImageTk
 import wealth
 import trade_log
@@ -839,6 +840,7 @@ class WealthTrackerWindow(tk.Toplevel):
         self.scale = 1
         self.source = self.sync = self.audit_window = None
         self.currency_feed = None
+        self.reader_watch = None
         self.reader_status = "Reader offline"
         if SETTINGS.profile:
             self.resizable(False, True)
@@ -876,6 +878,11 @@ class WealthTrackerWindow(tk.Toplevel):
                     from currency_tab import ScreenSource
                 self.source = ScreenSource(evidence)
         except Exception as exc:
+            if self.reader_watch:
+                self.reader_watch.phase = "initialization failed"
+                self.reader_watch.error = type(exc).__name__
+            if self.currency_feed:
+                end_reader(self.currency_feed, failed=True)
             print(f"Currency reader unavailable. F5 manual entry remains available. {exc}", flush=True)
             return
         self.inventory_publisher = None
@@ -889,6 +896,23 @@ class WealthTrackerWindow(tk.Toplevel):
         self.poll_reader()
 
     def poll_reader(self):
+        watch = getattr(self, "reader_watch", None)
+        if watch:
+            watch.poll = time.monotonic()
+            watch.phase = "capture"
+        delay = 750
+        try:
+            delay = WealthTrackerWindow._poll_reader(self, watch)
+        except Exception as exc:
+            if watch:
+                watch.error = type(exc).__name__
+            raise  # Tk reports the exception. Preserve the existing timer chain.
+        finally:
+            if watch:
+                watch.phase = "waiting"
+            self.after(delay, self.poll_reader)
+
+    def _poll_reader(self, watch):
         previous_stamp = self.sync.last_read
         interruption, saved = "", False
         bag = None
@@ -899,6 +923,8 @@ class WealthTrackerWindow(tk.Toplevel):
             if paused:
                 interruption = "audit open"
             reading = None if paused else self.source.poll()
+            if watch:
+                watch.phase = "balance"
             saved = self.sync.observe(reading)
             # A held pair must never reach the passive bag feed as a split.
             held = reading is not None and self.sync.pending
@@ -939,10 +965,10 @@ class WealthTrackerWindow(tk.Toplevel):
             status = "Reader retrying"
             if self.reader_status != status:
                 print(f"Currency reader paused. {exc}", flush=True)
-        if self.reader_status != status or previous_stamp != self.sync.last_read:
-            self.reader_status = status
-            if self.report:
-                self.redraw()
+        redraw = self.reader_status != status or previous_stamp != self.sync.last_read
+        self.reader_status = status
+        if watch:
+            watch.phase = "publish"
         if self.currency_feed:
             try:
                 coverage = self.sync.coverage
@@ -951,11 +977,21 @@ class WealthTrackerWindow(tk.Toplevel):
                     tabs[coverage["panel"]] = self.sync.last_read
                 self.currency_feed.publish(self.report, status, self.sync.last_read, bag=bag,
                                            sightings=sightings, tabs=tabs, cells=cells)
-            except (OSError, ValueError, TypeError) as exc:
+            except Exception as exc:
                 interruption = "feed unavailable"
-                print(f"Currency status display paused. {exc}", flush=True)
+                if not watch or watch.error != type(exc).__name__:
+                    print(f"Currency status display paused. {type(exc).__name__}", flush=True)
+                if watch:
+                    watch.error = type(exc).__name__
+            else:
+                if watch:
+                    watch.published()
+        elif watch:
+            watch.error = "No mapping"
         # Diagnostics run after publication and outside the recognition error
         # path. A missing or broken observer cannot reset the wallet or bag.
+        if watch:
+            watch.phase = "evidence"
         try:
             if evidence := getattr(self.source, "evidence", None):
                 evidence.finish_poll(reading, self.sync, previous_stamp)
@@ -972,7 +1008,11 @@ class WealthTrackerWindow(tk.Toplevel):
                 publisher.poll(self.source, reading, interruption, self.sync.pending)
         except Exception as exc:
             print(f"Inventory evidence skipped ({type(exc).__name__})", flush=True)
-        self.after(delay, self.poll_reader)
+        if redraw and self.report:
+            if watch:
+                watch.phase = "redraw"
+            self.redraw()
+        return delay
 
     def open_audit(self):
         if not self.sync:
@@ -1239,6 +1279,8 @@ def watch_game(root, close):
     game = Game()
 
     def check():
+        if watch := getattr(root, "reader_watch", None):
+            watch.dispatch = time.monotonic()
         if (stop is not None and signaled(stop)) or game.ended():
             print("Play session ended. Closing ascan.", flush=True)
             close()
@@ -1250,27 +1292,29 @@ def watch_game(root, close):
     check()
 
 
-def on_closing(overlay, wealth_window, root):
-    """Handles closing of the application."""
-    print("Closing application...")
+def end_reader(feed, *, failed=False):
     try:
-        # Unregister all hotkeys
-        keyboard.unhook_all()
-    except Exception as e:
-        print(f"Warning: Could not unhook all hotkeys: {e}")
+        feed.end(failed=failed)
+    except Exception as exc:
+        print(f"Reader status unavailable ({type(exc).__name__}).", flush=True)
 
-    if overlay:
-        overlay.destroy()
-    if wealth_window:
-        if wealth_window.sync:
-            wealth_window.sync.observe(None)
+
+def shutdown(root, wealth_window, shortcuts):
+    """One exit path after Tk stops dispatching. Unwind even if a flush fails."""
+    print("Closing application...", flush=True)
+    with ExitStack() as cleanup:
+        cleanup.callback(root.destroy)  # Includes the overlay's editor stop binding.
+        if wealth_window.currency_feed is not None:
+            cleanup.callback(end_reader, wealth_window.currency_feed)
         if wealth_window.source is not None:
-            wealth_window.source.close()
-        wealth_window.destroy()
-    if root:
-        root.quit()
-
-# --- [ END MODIFIED ] ---
+            cleanup.callback(wealth_window.source.close)
+        if wealth_window.sync is not None:
+            cleanup.callback(wealth_window.sync.observe, None)
+        if wealth_window.reader_watch is not None:
+            cleanup.callback(wealth_window.reader_watch.close)
+        if shortcuts is not None:
+            shortcuts.close()
+    print("--- Overlay Shutdown Complete ---", flush=True)
 
 
 def overlay_shortcut_active():
@@ -1286,8 +1330,10 @@ def overlay_shortcut_active():
     if not hwnd:
         return False
     try:
-        return (win32gui.GetWindowText(hwnd) == "Path of Exile 2"
-                or win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid())
+        # Never synchronously ask our own Tk thread for a title while it may
+        # be joining the shortcut thread.
+        return (win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid()
+                or win32gui.GetWindowText(hwnd) == "Path of Exile 2")
     except win32gui.error:
         return False
 
@@ -1297,9 +1343,9 @@ def shortcut_handler(action, pending):
     # and release, even when the modifiers or foreground change mid-press.
     captured = None
 
-    def handle(event):
+    def handle(released):
         nonlocal captured
-        if event.event_type == keyboard.KEY_UP:
+        if released:
             allow = not captured
             captured = None
             return allow
@@ -1315,7 +1361,6 @@ def shortcut_handler(action, pending):
 def install_shortcuts(root, actions):
     pending = SimpleQueue()
     for key, (label, action) in actions.items():
-        keyboard.hook_key(key, shortcut_handler(key, pending), suppress=True)
         print(f"  Ctrl+Shift+{key.upper()}: {label}")
 
     # Run Tk dialogs on the UI thread, never inside the Windows keyboard hook.
@@ -1328,6 +1373,7 @@ def install_shortcuts(root, actions):
             action()
 
     root.after(60, dispatch)
+    return Shortcuts({key: shortcut_handler(key, pending) for key in actions})
 
 
 # --- Main Execution & Hotkey Setup ---
@@ -1358,30 +1404,28 @@ if __name__ == "__main__":
 
     print("--- Arbitrage Overlay GUI Started ---")
     print("Hotkeys while PoE 2 or the overlay is focused")
-    install_shortcuts(root, {
-        "f5": ("Audit and edit currency balances", wealth_window.open_audit),
-        "f6": ("Edit Trade Config (Notepad)", open_config_in_notepad),
-        "f7": ("Toggle Wealth Tracker", toggle_wealth_window),
-        "f8": ("Start Game Scan" if SETTINGS.profile else "Confirm Game Scan", overlay.trigger_scan),
-        "f9": ("Press twice within 3 seconds to quit", lambda: overlay.request_quit(
-            lambda: on_closing(overlay, wealth_window, root))),
-    })
-    print("------------------------------------")
-
-    # --- [ MODIFIED ] ---
-    overlay.protocol("WM_DELETE_WINDOW", lambda: on_closing(overlay, wealth_window, root))
+    overlay.protocol("WM_DELETE_WINDOW", root.quit)
     if SETTINGS.profile:
-        root.after(0, watch_game, root, lambda: on_closing(overlay, wealth_window, root))
-    # --- [ END MODIFIED ] ---
+        root.after(0, watch_game, root, root.quit)
 
+    shortcuts = None
     try:
+        if SETTINGS.profile:
+            try:
+                from reader_watch import ReaderWatch
+                root.reader_watch = wealth_window.reader_watch = ReaderWatch(PROFILE)
+            except Exception as exc:
+                print(f"Currency diagnostics unavailable ({type(exc).__name__}).", flush=True)
+        shortcuts = install_shortcuts(root, {
+            "f5": ("Audit and edit currency balances", wealth_window.open_audit),
+            "f6": ("Edit Trade Config (Notepad)", open_config_in_notepad),
+            "f7": ("Toggle Wealth Tracker", toggle_wealth_window),
+            "f8": ("Start Game Scan" if SETTINGS.profile else "Confirm Game Scan", overlay.trigger_scan),
+            "f9": ("Press twice within 3 seconds to quit", lambda: overlay.request_quit(root.quit)),
+        })
+        print("------------------------------------")
         root.mainloop()
     except KeyboardInterrupt:
-        on_closing(overlay, wealth_window, root)
+        pass
     finally:
-         # Final attempt to unhook hotkeys on exit
-        try:
-            keyboard.unhook_all()
-        except Exception:
-            pass
-        print("--- Overlay Shutdown Complete ---")
+        shutdown(root, wealth_window, shortcuts)

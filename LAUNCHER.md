@@ -56,6 +56,10 @@ Open Session status from any footer item. Look for these distinctions.
 - The wallet uses the existing currency feed, matching session, confirmation, pricing
   coverage and pending audit. **Review** can appear with a healthy heartbeat. Open the
   tab with inventory visible, or use the existing balance audit for an unresolved reading.
+  **Paused** means away or auditing, **Retrying** follows a read error and **Stale**
+  reports the last heartbeat separately from the last balance check. **No signal**
+  means no sample, **Unavailable** a reported reader failure and **Stopped** a closed
+  reader or absent scanner. See [feed diagnostics](ASCAN.md#wallet-estimate).
 - The active desk supplies its existing OCR and scan checks. Without a desk signal,
   the visible launcher checks the configured laptop heartbeat and queue in the background
   about every ten seconds. **Check staged files and OCR** runs the read-only preflight.

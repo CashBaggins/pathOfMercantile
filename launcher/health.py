@@ -55,11 +55,22 @@ def wallet(league, session_id, desk):
 
 def wallet_signal(data, session_id, desk):
     state = data.get("state") or "No signal"
-    if state in ("ascan offline", "No signal"):
+    if state in ("ascan offline", "No signal", "No feed"):
         return Signal("No signal", "No recent reader heartbeat", "bad")
     last = data.get("last_read")
     detail = "Last check " + age(time.time() - last) if last else "No confirmed balance yet"
-    if desk.get("audit") or state.startswith(("Check ", "Held ", "Review", "Reader retrying",
+    if state == "Feed stale":
+        return Signal("Stale", "Last heartbeat " + age(time.monotonic() - data["heartbeat"])
+                      + "   ·   " + detail, "warn")
+    if state == "Reader offline":
+        return Signal("Unavailable", detail, "bad")
+    if state == "Reader stopped":
+        return Signal("Stopped", detail, "warn")
+    if state == "Reader retrying":
+        return Signal("Retrying", detail, "warn")
+    if state == "Audit open" or (state == "Away" and not desk.get("audit")):
+        return Signal("Paused", state + "   ·   " + detail)
+    if desk.get("audit") or state.startswith(("Check ", "Held ", "Review",
                                             "Move cursor", "Covered", "Open inventory", "Bag unclear")):
         return Signal("Review", state + "   ·   " + detail, "warn")
     if not last or not session_id or data.get("session") != session_id or data.get("session_ex") is None:

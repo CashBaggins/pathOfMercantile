@@ -4,6 +4,9 @@ import mmap
 import time
 from datetime import datetime, timedelta
 
+STALE_SECONDS = 5
+_TERMINAL = ("Reader offline", "Reader stopped")
+
 
 def _valid_cells(frame):
     """Reject malformed optional evidence independently of the wallet payload."""
@@ -98,18 +101,34 @@ class CurrencyFeed:
             payload = json.dumps(data, allow_nan=False).encode("ascii")
         self.buffer[:] = payload.ljust(self.SIZE, b"\0")
 
+    def end(self, *, failed=False):
+        """Signal a known reader exit. Never advance a measurement or heartbeat."""
+        data = self.read().copy()
+        data["state"] = "Reader offline" if failed else "Reader stopped"
+        # Keep the last evidence for any recorder still catching up. Its own
+        # clock, focus fences and expiry apply even if we exit between ticks.
+        payload = json.dumps(data, allow_nan=False, separators=(",", ":")).encode("ascii")
+        self.buffer[:] = payload.ljust(self.SIZE, b"\0")
+
     def read(self):
         # If a draw and a publish overlap, retain the most recent complete sample.
         raw = self.buffer[:]
         if raw[0:1] == b"{" and raw == self.buffer[:]:
             try:
                 data = json.loads(raw.rstrip(b"\0"))
-                if isinstance(data, dict) and isinstance(data.get("heartbeat"), (float, int)):
+                if isinstance(data, dict) and (data.get("state") in _TERMINAL or
+                                               isinstance(data.get("heartbeat"), (float, int))):
                     self.previous = data
             except ValueError:
                 pass
-        if not self.previous or time.monotonic() - self.previous["heartbeat"] > 5:
-            return dict(self.previous, state="ascan offline")
+        if not self.previous:
+            return {"state": "No feed"}
+        if self.previous.get("state") in _TERMINAL:
+            return self.previous
+        # This mapping establishes publication time, never process death.
+        # Keep the original timestamps so no aged observations become usable.
+        if not 0 <= time.monotonic() - self.previous["heartbeat"] <= STALE_SECONDS:
+            return dict(self.previous, state="Feed stale")
         return self.previous
 
     def fresh_bag(self, visible_since):
