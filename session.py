@@ -148,20 +148,33 @@ def start_pair(game, stop, resume_id=None):
         print("Desktop session ended.", flush=True)
 
 
-def start(resume_id=None):
+@contextmanager
+def desktop_session():
+    """Claim the combined session before advertising ownership to any caller."""
     with closing(win32event.CreateEvent(None, True, False, STOP)) as stop:
         if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS or running(GOLD) or running(ASCAN):
             raise SystemExit("A desktop tracker is already running. Check python session.py status.")
-        game = Game()
-        if resume_id is not None:
-            if not game.attach():
-                raise SystemExit("Resuming a session requires the game to be running.")
-            return start_pair(game, stop, resume_id)
-        print("Waiting for Path of Exile 2. Open the game when ready.", flush=True)
-        while not signaled(stop):
-            if game.attach():
-                return start_pair(game, stop)
-            time.sleep(0.5)
+        yield stop
+
+
+def track(stop, resume_id=None, on_attach=None):
+    game = Game()
+    if resume_id is not None:
+        if not game.attach():
+            raise SystemExit("Resuming a session requires the game to be running.")
+        return start_pair(game, stop, resume_id)
+    print("Waiting for Path of Exile 2. Open the game when ready.", flush=True)
+    while not signaled(stop):
+        if game.attach():
+            if on_attach:
+                on_attach()
+            return start_pair(game, stop)
+        time.sleep(0.5)
+
+
+def start(resume_id=None):
+    with desktop_session() as stop:
+        return track(stop, resume_id)
 
 
 def request_stop():
