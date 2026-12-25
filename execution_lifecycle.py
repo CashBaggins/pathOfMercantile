@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from execution_evidence import elapsed, utc
 import execution_routes as routes
 import execution_support
+import execution_collection
 from execution_replay import (
     _orders,
     _pickups,
@@ -28,7 +29,7 @@ def _timing(orders, alert, by_id):
         order["collection_delay_s"] = None
         if order["first_terminal"] and order["pickups"]:
             pickup = order["pickups"][0]["at"]
-            before = by_id[order["pickups"][0]["proof"][0]]["facts"]["stop"]
+            before = by_id[order["pickups"][0]["proof"][0]]["facts"]["start"]
             order["first_pickup_bounds"] = [
                 min(pickup, max(before, order["terminal_bounds"][0])),
                 pickup,
@@ -280,7 +281,9 @@ def _summary(result, by_id):
     result["observed_charges"] = sum(o["fee"] for o in orders)
     result["observed_credits"] = sum(o.get("credit", 0) for o in orders)
     for o in orders:
-        o.pop("_trail", None)
+        trail = o.pop("_trail", None)
+        if trail:
+            o["terminal_witnesses"] = [r["id"] for r in trail]
         terminal = o.pop("_cards", [])
         if terminal:
             o["first_display"] = {k: terminal[0]["facts"].get(k) for k in ("buy_badge", "sell_badge")}
@@ -309,7 +312,14 @@ def interpret(report, now):
     alert = report["forecast"]
     start = utc(alert["timestamp"])
     now = utc(now)
-    readings = sorted((r for r in report["evidence"] if r["at"] <= now), key=lambda r: r["at"])
+    readings = sorted(
+        (
+            r
+            for r in report["evidence"]
+            if r["at"] <= now and (r["kind"] != "inventory_point" or r["facts"]["available"] <= now)
+        ),
+        key=lambda r: r["at"],
+    )
     unique = {}
     duplicates = set()
     for reading in readings:
@@ -448,6 +458,10 @@ def interpret(report, now):
             pass  # No usable paired boundary.
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             result["issues"].append(f"incomplete supporting evidence: {exc}")
+    try:
+        execution_collection.attach(result, report, rows)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
+        result["issues"].append(f"incomplete collection evidence: {exc}")
     result["issues"] = list(dict.fromkeys(result["issues"]))
     return result
 
@@ -456,6 +470,10 @@ def dispute(item, issue):
     """Remove economic attribution without discarding independent observations."""
     item.update(status="review", confidence="conflict", totals=None)
     item.pop("exchange_only", None)
+    if collection := item.get("collection"):
+        collection.update(disputed=True, withdrawals=[], complete=False)
+        for order in collection["orders"]:
+            order.update(quantities={}, progress="disputed")
     if support := item.get("support"):
         support["conversions"] = "disputed"
         support.update(verified_net_gold=None, fee_receipt=None)
@@ -484,6 +502,8 @@ def conflicts(summaries):
         support = s.get("support") or {}
         for rid in support.get("claims", ()):
             owners[rid].add(aid)
+        for rid in (s.get("collection") or {}).get("claims", ()):
+            owners[("withdrawal", rid)].add(aid)
         bounds = support["wallet"] if support.get("claims") else s.get("bounds")
         if bounds and bounds.get("end"):
             owners[("inventory", bounds["end"])].add(aid)

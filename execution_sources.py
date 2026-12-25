@@ -102,6 +102,79 @@ def _confirmed_sighting(row, start, stop):
         return None
 
 
+def _points(journal, aid, data, raw, start, stop):
+    """Append point observations separately from immutable interval revisions.
+
+    UTC belongs to capture. The enclosing state is receipt context, not a
+    sample of the bag. Never give a point a missing source area or seed.
+    """
+    if not raw:
+        return
+    try:
+        trace = json.loads(raw)
+    except (ValueError, TypeError):
+        return
+    if not isinstance(trace, dict):
+        return
+    for source in ("inventory_v1", "inventory_probe_v1", "bag_cells"):
+        frames = trace.get(source)
+        if not isinstance(frames, list):
+            continue
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
+            try:
+                received = stamp(frame["receipt"]) if frame.get("receipt") is not None else None
+                at = utc(frame["utc"]) if frame.get("utc") else None
+                available = max(data["start"], received or data["start"], at or data["start"])
+                if available > stop or (at and at < start):
+                    continue
+                point = {
+                    k: frame[k]
+                    for k in (
+                        "id",
+                        "opening",
+                        "utc",
+                        "receipt",
+                        "panel",
+                        "panel_at_receipt",
+                        "area",
+                        "seed",
+                        "context_gap",
+                        "context_bracket",
+                        "held",
+                        "cursor",
+                        "cursor_filtered",
+                        "mask",
+                        "items",
+                        "art",
+                        "guard",
+                        "gap",
+                        "warning",
+                        "generation",
+                        "reasons",
+                        "repeated",
+                        "visibility_at_receipt",
+                    )
+                    if k in frame
+                }
+                fact = dict(
+                    session=data["session"],
+                    captured=at,
+                    received=received,
+                    available=available,
+                    host_area=data["area"],
+                    host_seed=trace.get("seed"),
+                    host_panel=data["panel"],
+                    focus=data["focus"],
+                    point=point,
+                )
+                ref = key(data["session"], source, point.get("id") or at, fact)
+            except (ValueError, TypeError, OverflowError, OSError):
+                continue
+            journal.observe(aid, "inventory_point", at or available, source, ref, fact)
+
+
 def import_telemetry(journal, aid, snapshot, start, stop):
     """Copy observations only, never decide which order they belong to.
 
@@ -130,10 +203,13 @@ def import_telemetry(journal, aid, snapshot, start, stop):
                 "SELECT * FROM currency_checks WHERE confirmed_utc BETWEEN ? AND ?", (start, stop)
             ).fetchall()
         trace = "NULL"
+        inventory = "NULL"
         if any(c[1] == "trace" for c in db.execute("PRAGMA table_info(gold_states)")):
             trace = "CASE WHEN json_valid(trace) THEN json_extract(trace,'$.gold_v1') END"
+            inventory = "CASE WHEN panel='exchange' THEN trace END"
         states = db.execute(
-            f"SELECT session,start,stop,focus,wallet_state,area,scene,panel,bag,{trace} AS sighting "
+            f"SELECT session,start,stop,focus,wallet_state,area,scene,panel,bag,{trace} AS sighting, "
+            f"{inventory} AS exchange_trace "
             "FROM gold_states WHERE stop>=? AND start<=? ORDER BY start",
             limits,
         ).fetchall()
@@ -158,6 +234,7 @@ def import_telemetry(journal, aid, snapshot, start, stop):
         if data.pop("sighting") and (proof := _confirmed_sighting(row, start, stop)):
             journal.observe(aid, "gold_sighting", proof["at"], "gold_v1", key(proof), proof)
         data["start"], data["stop"] = stamp(row["start"]), min(stop, stamp(row["stop"]))
+        _points(journal, aid, data, data.pop("exchange_trace"), start, stop)
         if data["bag"]:
             data["bag"] = json.loads(data["bag"])
         ref = f'{row["session"]}/{row["start"]}/{data["stop"]}'
