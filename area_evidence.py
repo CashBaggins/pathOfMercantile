@@ -920,7 +920,7 @@ def project(folder, session, start, states, moves, anchors):
     return classify(states, moves, anchors, recovery=area_recovery.lookup(folder, session, start, anchors))
 
 
-def display(folder, session, start, states, moves, anchors, prices, *, retained_tabs=()):
+def display(folder, session, start, states, moves, anchors, prices, *, retained_tabs=(), review_rows=None):
     """Return location annotations and reversible estimates, never a combined ledger."""
     import area_items
     import area_recovery
@@ -929,8 +929,13 @@ def display(folder, session, start, states, moves, anchors, prices, *, retained_
     if not states or not anchors or not any(s.get("inventory_v1") or s.get("inventory_probe_v1") for s in states):
         return rows, []
     try:
-        samples = area_recovery.recent_tabs(folder, session, start, states[-1]["b"])
-        if retained_tabs:
+        samples = None
+        if review_rows is not None:
+            samples = area_recovery.review_tabs(session, review_rows, states)
+        legacy = samples is None
+        if legacy:
+            samples = area_recovery.recent_tabs(folder, session, start, states[-1]["b"])
+        if legacy and retained_tabs:
             # _tab collapses equal native and retained facts by item and
             # capture time. The wallet receives neither source.
             durable = area_recovery.retained_tabs(retained_tabs, session, start, states[-1]["b"])

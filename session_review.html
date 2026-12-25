@@ -1215,6 +1215,13 @@
           .filter(([,t]) => t > 0).map(([e,t,label]) =>
             [label, dur(t), dur(e.focus), dur(e.background), dur(e.unknown), dur(e.unreadable)]);
         if (rows.length) grid(box, ["Unmeasured","Time","Focus","Background","No tracking","Unreadable in focus"], rows);
+        if (G.sightings) {
+          const edges = Object.entries(G.sightings).map(([side, point]) =>
+            [side === "opening" ? "Opening" : "Closing", stampGold(point.first),
+              stampGold(point.confirmed), stampGold(point.last)]);
+          grid(box, ["Recorded balance", "First seen", "Confirmed", "Last seen"], edges);
+          el("p", "Sightings show when the same balance was visible. The statement uses confirmation times.", "note", box);
+        }
         el("p", "Recorded increases " + num(income) + " · decreases " + num(-out) +
           ". " + G.mixed + " changes cross contexts. A balance change can include both income and costs.", "note", box);
       }

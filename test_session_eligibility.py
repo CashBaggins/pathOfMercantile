@@ -123,6 +123,38 @@ class EligibilityTests(unittest.TestCase):
         self.assertIsNone(periods(self.db, datetime.fromtimestamp(10, timezone.utc))["League"].per_hour())
         self.assertIsNone(session_review.review(self.db, self.folder, "gold")["history"]["rates"][0])
 
+    def test_exchange_visit_vs_launcher_and_price_refresh_only(self):
+        self.row("scan", 1, 4, panel="exchange")
+        self.row("background", 5, 8, focus="background")
+        (self.live / "wealth_log.csv").write_text(
+            f"Timestamp,Event\n{iso(6)},Refresh\n", encoding="utf8"
+        )
+        summary = performance.report(self.db, self.folder)
+        self.assertEqual([r["id"] for r in summary["completed"]], ["scan"])
+        self.assertEqual(summary["excluded"][0]["status"], "empty")
+        self.assertIsNone(summary["mean_net"])
+        report = session_review.review(self.db, self.folder, "scan")
+        self.assertIsNone(report["gold_coverage"]["net"])
+        self.assertFalse(report["area_rates"])
+
+    def test_gold_sightings_preserve_the_original_ledger_and_shutdown_clock(self):
+        self.row("s", 1, 10)
+        self.read("s", 3, balance=20)
+        self.read("s", 8, 2, 22)
+        for first, at, last, value in [(2, 3, 4, 20), (7, 8, 9, 22)]:
+            trace = dict(gold_v1=dict(state="confirmed", n=3, first=iso(first),
+                                      at=iso(at), value=value),
+                         gold_window_v1=dict(last=iso(last), receipt=last+.15, run="rec"))
+            self.state("s", at+2, at+2, "foreground", "visible", trace)
+        report = session_review.review(self.db, self.folder, "s")
+        span = report["gold_coverage"]
+        self.assertEqual((span["first"], span["last"], span["net"]), (3, 8, 2))
+        self.assertEqual(span["sightings"]["opening"]["first"], 2)
+        self.assertEqual(span["sightings"]["closing"]["last"], 9)
+        self.assertEqual(span["sightings"]["closing"]["receipt"], 9.15)
+        self.assertEqual(report["readings"], [[3, 20], [8, 22]])
+        self.assertEqual(span["status"], "partial")
+
     def test_capture_failures_do_not_prove_empty_or_zero(self):
         self.row("unreadable", 1, 2, visibility="unreadable")
         self.row("log", 3, 4, trace=dict(log=False))

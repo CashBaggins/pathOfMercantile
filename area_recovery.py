@@ -183,6 +183,63 @@ def _ring(folder, stamp, session, start):
     return tuple(rows)
 
 
+def review_tabs(session, rows, states):
+    """Choose a single source for a closed review, including its final checkpoint.
+
+    None means the producer predates paired tabs. An empty result from a
+    supported stream is meaningful and must not be replaced by ring data.
+    A previous observation across openings is an endpoint, not proof of a
+    deposit. area_items still requires item evidence and a wallet comparison.
+    """
+    from bisect import bisect_right
+    from capture_history import tab_steps
+
+    # A gap can be the only surviving tab record. Never fill it with a
+    # stale diagnostic. Keep trace order for the producer's delta decoder.
+    if not any(
+        token in str(row["trace"] if "trace" in row.keys() else row)
+        for row in rows for token in ("tab_v1", "tab_gap")
+    ):
+        return None
+
+    starts = [s["a"] for s in states]
+
+    def supported(at, point):
+        receipt = point["receipt"]
+        if not 0 <= receipt - at <= 1.5 or not states or receipt > states[-1]["b"]:
+            return False
+        i = bisect_right(starts, at) - 1
+        j = bisect_right(starts, receipt) - 1
+        if i < 0 or at >= states[i]["b"] or receipt > states[j]["b"]:
+            return False
+        s = states[i]
+        if (point.get("shutdown") or point.get("warning")
+                or point.get("panel_at_receipt") not in (None, "stash")
+                or point.get("area") not in (None, s.get("code"))
+                or point.get("seed") not in (None, s.get("seed"))):
+            return False
+        return all(
+            v["focus"] == "foreground" and not v.get("login") and not v.get("unreliable")
+            and v.get("panel") in (None, "stash")
+            and v.get("code") == s.get("code") and v.get("seed") == s.get("seed")
+            and (k == i or (not v.get("entry") and states[k - 1]["b"] == v["a"]))
+            for k, v in enumerate(states[i:j + 1], i)
+        )
+
+    samples = []
+    for at, meta in tab_steps(session, rows):
+        # 'held' applies to the whole wallet. The producer supplies an
+        # item-specific reason for bad digits and a same-item bag hold.
+        if not supported(at, meta["first"]):
+            meta = dict(meta, reason="unsupported capture context")
+        elif meta["previous"] and not supported(
+            datetime.fromisoformat(meta["prior"]["utc"]).timestamp(), meta["prior"]
+        ):
+            meta = dict(meta, previous=None)
+        samples.append((at, meta))
+    return samples
+
+
 def retained_tabs(records, session, start, end):
     """Adapt optional durable copies of native tab metadata to _tab inputs.
 

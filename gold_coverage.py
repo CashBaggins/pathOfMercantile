@@ -87,6 +87,48 @@ def describe(start, end, rows, states, changes):
     return result
 
 
+def observation_edges(session, start, end, rows, readings):
+    """Actual sighting times on the opening/closing ledger rows, if proven.
+
+    A crop, a confirmed balance, and a recorder checkpoint are different
+    events. Only an exact confirmation-time and value match can annotate a
+    ledger endpoint. Never advance the ledger clock or bridge an outage.
+    """
+    from capture_history import gold_runs
+
+    if not readings or not any("gold_v1" in (row.get("trace") or "") for row in rows):
+        return None
+    wanted = {
+        (datetime.fromisoformat(row["observed_utc"]).timestamp(), row["balance"]): key
+        for key, row in (("opening", readings[0]), ("closing", readings[-1]))
+    }
+    edges = {}
+    ambiguous = set()
+    for run in gold_runs(session, rows):
+        if run.get("gap") or run.get("state") != "confirmed":
+            continue
+        first, at, last = (
+            datetime.fromisoformat(run[k]).timestamp() for k in ("first", "at", "last")
+        )
+        key = wanted.get((at, run["value"]))
+        if key is None or not start <= first <= at <= last <= end:
+            continue
+        receipt = run.get("receipt")
+        if receipt is not None and (
+            type(receipt) not in (float, int) or not isfinite(receipt) or receipt < last
+        ):
+            continue
+        edge = dict(first=first, confirmed=at, last=last, receipt=receipt, run=run["id"][1])
+        if key in edges and edges[key] != edge:
+            ambiguous.add(key)
+        edges[key] = edge
+    for key in ambiguous:
+        edges.pop(key, None)
+    if len(readings) == 1 and "closing" in edges:
+        edges["opening"] = edges["closing"]
+    return edges or None
+
+
 def _balance(value):
     if type(value) is not int or value < 0:
         raise ValueError("Invalid gold balance")

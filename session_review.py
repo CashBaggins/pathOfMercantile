@@ -722,7 +722,8 @@ def review(db, folder, session_id=None, *, enriched=True):
         try:
             _, anchors = inventory_value.anchors(db, receipts, start, end, states)
             projected, estimates = area_evidence.display(
-                folder, session_id, start, states, earnings, anchors, prices
+                folder, session_id, start, states, earnings, anchors, prices,
+                review_rows=state_rows if s["ended"] is not None else None,
             )
             if projected or estimates:
                 projection = area_projection(states, projected, settled=s["ended"] is not None, estimates=estimates)
@@ -802,6 +803,13 @@ def review(db, folder, session_id=None, *, enriched=True):
         readings=[[epoch(r["observed_utc"]), r["balance"]] for r in rows],
         gold_coverage=gold_coverage.describe(start, end, rows, states, changes),
     )
+    if s["ended"] is not None:
+        try:
+            edges = gold_coverage.observation_edges(session_id, start, end, state_rows, rows)
+            if edges:
+                data["gold_coverage"]["sightings"] = edges
+        except BAD_DATA:
+            warnings.append("Observation times unavailable. Recorded gold balances are unchanged.")
     if enriched and data["ended"] and eligibility["included"]:
         root = folder / "live" / "reviews"
         path = root / (s["id"] + ".enrichment.json")
