@@ -962,7 +962,7 @@ def summary(moves, estimates=()):
                  and p.get("inferred") is False]
     hub = [m for m in moves if m.get("non_field")]
     inferred = [m for m in moves if m.get("inferred")]
-    offsets = [p for p in estimates if p.get("outflow") and not p.get("provisional")]
+    offsets = [p for p in estimates if p.get("before_outflow") and not p.get("provisional")]
     direct = [m for m in moves if m["area"] and not m.get("inferred")]
     missing = [m for m in moves if not m["area"] and not m.get("allocation")
                and not m.get("non_field") and not m.get("area_offset")]

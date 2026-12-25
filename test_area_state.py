@@ -195,6 +195,8 @@ class InventoryContinuity(unittest.TestCase):
             self.assertEqual(len(extra), 1)
             self.assertEqual(extra[0]["delta"], 2)
             self.assertFalse(extra[0]["provisional"])
+            self.assertTrue(extra[0]["before_outflow"])
+            self.assertNotIn("outflow", extra[0])
             self.assertEqual(extra[0]["confirmed"], 99)
             self.assertEqual(ae.summary(rows, extra)["increases"], 0)
             self.assertEqual(ae.summary(rows, extra)["inferred"], 1)

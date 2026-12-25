@@ -994,6 +994,9 @@ def project(states, rows, anchors, samples, prices):
                     # The whole receipt is net of a verified later decrease.
                     # Do not assign that net to an arbitrary subset of maps.
                     output[i] = dict(m, area_offset=parts[0]["outflow"])
+                    for part in parts:
+                        part["before_outflow"] = True
+                        part.pop("outflow")
                 rate = prices.get(name)
                 if type(rate) not in (int, float) or not isfinite(rate) or rate <= 0:
                     rate = None

@@ -1218,7 +1218,7 @@
         if (D.area_estimates?.length)
           grid(areaBox, ["Area", "Stack", "Evidence", "Seen", "Tab", "Div"],
             D.area_estimates.map(p => [(p.provisional ? "~ " : "≈ ") + p.scene,
-              p.units + " × " + p.item, p.basis + (p.outflow ? " · before outflow" : ""),
+              p.units + " × " + p.item, p.basis + (p.before_outflow ? " · before outflow" : ""),
               time(p.observed_at), p.tab_at == null ? "—" : time(p.tab_at), amount(p.div)]));
       }
       function recovered(e) {
