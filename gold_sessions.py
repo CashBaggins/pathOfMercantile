@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from gold_activities import activity
+import gold_persistence
 import session_eligibility
 
 
@@ -42,14 +43,20 @@ def install(db):
             db.execute(f"ALTER TABLE gold_states ADD COLUMN {name} {kind}")
 
 
+UNKNOWN = ("unobserved", "unknown", "", "", None, None, None, None, None)
+
+
 class Session:
     """Transitions close intervals. A periodic checkpoint bounds time after a crash."""
 
     def __init__(self, db, start, resume_id=None):
         self.db, self.id = db, uuid4().hex
         self.last = self.flush = self.start = start
-        self.state = self.last_read = None
+        self.state = self.last_read = self.wallet = self.missed = None
+        self.finishing = False
+        gold_persistence.recover(db)
         with db:
+            db.execute("BEGIN IMMEDIATE")
             if resume_id is not None:
                 row = db.execute(
                     "SELECT id,seen,last_read,ended FROM gold_sessions ORDER BY start DESC LIMIT 1"
@@ -61,24 +68,23 @@ class Session:
                 self.last = self.flush = self.start = row[1]
                 self.last_read = row[2]
                 db.execute("UPDATE gold_sessions SET ended=NULL WHERE id=?", (self.id,))
-                return
-            db.execute("INSERT INTO gold_sessions VALUES (?,?,?,NULL,NULL)", (self.id, start, start))
-
-    def _write(self, end):
-        if self.state and end >= self.start:
-            self.db.execute(
-                """INSERT OR REPLACE INTO gold_states
-                   (session,start,stop,focus,wallet_state,area,scene,level,panel,map_gold,bag,trace)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (self.id, self.start, end, *self.state),
-            )
-        self.db.execute(
-            "UPDATE gold_sessions SET seen=?, last_read=? WHERE id=?", (end, self.last_read, self.id)
-        )
-        self.flush = end
+            else:
+                db.execute("INSERT INTO gold_sessions VALUES (?,?,?,NULL,NULL)", (self.id, start, start))
+            self.writer = gold_persistence.Recorder(db, self.id)
+            self.writer.claim()
+            self.previous_wallet = None
+            if resume_id is not None:
+                self.previous_wallet = db.execute(
+                    """SELECT balance,area,scene,observed_utc FROM gold_events
+                       WHERE session=? ORDER BY seq DESC LIMIT 1""", (self.id,)
+                ).fetchone()
+        self.writer.ready()
 
     def update(self, now, focus, visibility, context, read=False, *, panel=None, map_gold=None, bag=None, trace=None):
-        now = max(now, self.last)
+        if self.finishing:
+            raise RuntimeError("Recorder already closing")
+        self.writer.pump()
+        now = max(now, self.last, self.missed or 0)
         if focus != "foreground":
             panel = None
         carried = None
@@ -87,26 +93,46 @@ class Session:
         state = (focus, visibility, context.code, context.scene, context.level,
                  panel, map_gold if panel == "map" else None, carried,
                  json.dumps(trace, separators=(",", ":")) if trace else None)
-        if read:
-            self.last_read = now
-        if now - self.last > 3 or self.state != state:
-            with self.db:
-                if now - self.last > 3 or self.state is None:
-                    self._write(self.last)
-                    self.start = self.last
-                    self.state = ("unobserved", "unknown", "", "", None, None, None, None, None)
-                self._write(now)
-                self.start, self.state = now, state
-                self._write(now)  # Publish new state immediately, even before elapsed time accrues.
-        elif now - self.flush >= 1:
-            with self.db:
-                self._write(now)
-        self.last = now
+        last_read = now if read else self.last_read
+        gap = now - self.last > 3 or self.state is None or self.missed is not None
+        start = self.start
+        rows = []
+        if gap or self.state != state:
+            if self.state is not None:
+                rows.append((start, self.last if gap else now, *self.state))
+            if gap and now > self.last:
+                rows.append((self.last, now, *UNKNOWN))
+            start = now
+        elif now - self.flush < 1 and self.wallet is None:
+            self.last, self.last_read = now, last_read
+            return True
+        # Close the old interval, publish the transition and any new confirmed
+        # wallet atomically. Retry these exact facts, never recompute from time.
+        rows.append((start, now, *state))
+        accepted = self.writer.submit(now, last_read, rows, self.wallet)
+        self.wallet = None
+        if not accepted:
+            self.missed = now
+            return False
+        self.start, self.state, self.last_read = start, state, last_read
+        self.last = self.flush = now
+        self.missed = None
+        return True
 
-    def finish(self):
-        with self.db:
-            self._write(self.last)
-            self.db.execute("UPDATE gold_sessions SET ended=? WHERE id=?", (self.last, self.id))
+    def finish(self, timeout=.75):
+        if not self.finishing:
+            rows = [(self.start, self.last, *self.state)] if self.state else []
+            end = self.missed or self.last
+            # A confirmed gold observation may precede an exception in another
+            # probe. Keep it without attributing the unobserved portion to play.
+            if self.wallet:
+                end = max(end, datetime.fromisoformat(self.wallet[2]).timestamp())
+                self.last_read = end
+            if end > self.last:
+                rows.append((self.last, end, *UNKNOWN))
+            self.writer.submit(end, self.last_read, rows, self.wallet, final=True)
+            self.finishing = True
+        return self.writer.close(timeout)
 
 
 def link_legacy(db, session, first, last):
