@@ -80,6 +80,13 @@ def _checkpoint(orders, at):
     return change
 
 
+def _covered(audit, currencies):
+    # An explicit exclusion matters even when a flat column happens to
+    # contain the expected number. Older captures had no coverage metadata.
+    coverage = audit.get("coverage") or {}
+    return not any(set(currencies).intersection(coverage.get(k) or ()) for k in ("held", "overlap", "deferred"))
+
+
 def _boundaries(report, currencies, *, isolated=None):
     """Stop at the first independent paired inventory, even if a later one fits better."""
     forecast = report["forecast"]
@@ -127,6 +134,9 @@ def _boundaries(report, currencies, *, isolated=None):
         if after.get("source"):
             require(all(row.get(k) == previous.get(k) for k in currencies), "intervening tab movement")
             continue
+        require(_covered(after, currencies), "incomplete closing coverage")
+        if prior:
+            require(_covered(_audit(prior["facts"]["row"]), currencies), "incomplete opening coverage")
         require(row["ScanID"] == active_scan and r["at"] > start, "inventory belongs to another scan")
         end = utc(after["at"])
         require(end > start, "inventory predates alert")

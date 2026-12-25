@@ -80,40 +80,50 @@ def import_telemetry(journal, aid, snapshot, start, stop):
     start, stop = utc(start), utc(stop)
     if start >= stop:
         raise ValueError("Empty evidence window")
-    with closing(sqlite3.connect(Path(snapshot).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    limits = (datetime.fromisoformat(start).timestamp(), datetime.fromisoformat(stop).timestamp())
+    # Release the recorder snapshot BEFORE indexing, serializing or writing
+    # the journal. A reader can otherwise delay the recorder's own commit.
+    with closing(
+        sqlite3.connect(Path(snapshot).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)
+    ) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
-        for row in db.execute(
+        movements = db.execute(
             "SELECT * FROM wallet WHERE observed_utc BETWEEN ? AND ? " "ORDER BY observed_utc",
             (start, stop),
-        ):
-            data = dict(row)
-            if isinstance(data.get("crossed_areas"), str):
-                data["crossed_areas"] = json.loads(data["crossed_areas"] or "null")
-            journal.observe(aid, "gold", row["observed_utc"], "wallet", row["id"], data)
-        for row in db.execute(
+        ).fetchall()
+        checks = db.execute(
             "SELECT * FROM currency_checks WHERE confirmed_utc BETWEEN ? AND ?", (start, stop)
-        ):
-            journal.observe(
-                aid,
-                "currency_check",
-                row["confirmed_utc"],
-                "currency_checks",
-                row["confirmed_utc"],
-                dict(row),
-            )
-        limits = (datetime.fromisoformat(start).timestamp(), datetime.fromisoformat(stop).timestamp())
-        for row in db.execute(
+        ).fetchall()
+        states = db.execute(
             "SELECT session,start,stop,focus,wallet_state,area,scene,panel,bag "
             "FROM gold_states WHERE stop>=? AND start<=? ORDER BY start",
             limits,
-        ):
-            data = dict(row)
-            data["start"], data["stop"] = stamp(row["start"]), min(stop, stamp(row["stop"]))
-            if data["bag"]:
-                data["bag"] = json.loads(data["bag"])
-            ref = f'{row["session"]}/{row["start"]}/{data["stop"]}'
-            journal.observe(aid, "context", data["stop"], "gold_states", ref, data)
+        ).fetchall()
+    for row in movements:
+        data = dict(row)
+        if isinstance(data.get("crossed_areas"), str):
+            data["crossed_areas"] = json.loads(data["crossed_areas"] or "null")
+        journal.observe(aid, "gold", row["observed_utc"], "wallet", row["id"], data)
+    for row in checks:
+        journal.observe(
+            aid,
+            "currency_check",
+            row["confirmed_utc"],
+            "currency_checks",
+            row["confirmed_utc"],
+            dict(row),
+        )
+    for row in states:
+        data = dict(row)
+        data["start"], data["stop"] = stamp(row["start"]), min(stop, stamp(row["stop"]))
+        if data["bag"]:
+            data["bag"] = json.loads(data["bag"])
+        ref = f'{row["session"]}/{row["start"]}/{data["stop"]}'
+        journal.observe(aid, "context", data["stop"], "gold_states", ref, data)
+    # In-order recorder checkpoints commit movements together with context.
+    # Wall time, a currency check or an empty read must never advance this.
+    return min(stop, stamp(max(row["stop"] for row in states))) if states else None
 
 
 def import_wallet(journal, aid, ledger, stop):

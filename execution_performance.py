@@ -202,7 +202,7 @@ def _uncertain_posts(rows, prediction, start):
         if (
             r["kind"] != "gold"
             or r["at"] < start
-            or f.get("net", 0) >= 0
+            or (f.get("net") or 0) >= 0
             or f.get("visibility") != "visible"
             or f.get("context") != "hideout"
         ):
@@ -312,13 +312,18 @@ def observations(view, rows, prediction):
     orders = view["orders"]
     start = view["alert_utc"]
     closed = (view.get("route") or {}).get("closed_at")
+    paired = (view.get("support") or {}).get("wallet", {}).get("end")
     clues = (
         []
         if orders
         else _uncertain_posts(
             # A near-simultaneous skip can race a charge. Preserve it as a clue
             # only, without assigning a posting to a closed route.
-            [r for r in rows if not closed or elapsed(closed, r["at"]) <= 3],
+            [
+                r
+                for r in rows
+                if (not closed or elapsed(closed, r["at"]) <= 3) and (not paired or r["at"] <= paired)
+            ],
             prediction,
             start,
         )
@@ -402,6 +407,9 @@ def observations(view, rows, prediction):
 
 
 def outcome(view):
+    level = (view.get("support") or {}).get("conversions")
+    if level in ("supported_conversions", "consistent_unconfirmed"):
+        return level
     if view["status"] == "reconciled" and view["totals"]:
         return "settled"
     if view["status"] == "route_observed" and view.get("exchange_only"):
@@ -423,7 +431,7 @@ def outcome(view):
 
 def summarize(view, prediction, observed):
     category = outcome(view)
-    if observed["unassigned_signals"]:
+    if observed["unassigned_signals"] and category != "supported_conversions":
         category = "ambiguous_post"
     elif category in ("attempt_unresolved", "cancelled_pending_recovery") and any(
         d["decision"] == "abandon" and d["at"] >= view["orders"][-1]["charge_bounds"][1]
@@ -494,6 +502,7 @@ def cohort(views):
                 status=v["status"],
                 disposition=v.get("route", {}).get("disposition"),
                 confidence=v["confidence"],
+                conversion_evidence=(v.get("support") or {}).get("conversions"),
                 forecast_div=p["decision"]["portfolio_div"] if p else None,
                 marked_div=a["marked_div"] if a else None,
                 net_gold=a["net_gold"] if a else None,
