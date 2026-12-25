@@ -164,7 +164,7 @@ class Integration(unittest.TestCase):
 
         with (
             closing(sqlite3.connect(":memory:")) as db,
-            patch.dict("os.environ", POM_DESKTOP_GAME="42"),
+            patch.dict("os.environ", POM_DESKTOP_GAME="42", POM_INVENTORY_HINT_PILOT="0"),
             patch("session.desktop_stop", return_value=None),
             patch.multiple(
                 "win32gui", FindWindow=lambda *_: 10,

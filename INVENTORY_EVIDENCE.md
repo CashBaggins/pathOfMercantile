@@ -26,7 +26,8 @@ These are observations only. Never sum between views or treat an omitted item as
 - `id` combines a random publisher run and its sequence. `utc` is the original frame timestamp. `receipt` is recorder Unix time. Recorder-only loss notices may lack an ID and capture UTC.
 - `guard` is the original screen status. `panel` is bag, other_stash (recognition failed on the tab), or the specific paired panel. `held` reports a paired warning, unknown or pending review. False never implies confirmation. `warning` can indicate the separate display feed was unavailable.
 - `cursor` indicates the existing standalone swept-pointer filter. Only positives that survived that filter are named. A blocked paired view has a gap instead. No mouse coordinates are stored.
-- `panel_at_receipt` and `visibility_at_receipt` are recorder context, including gold UI visibility, not the capture instant. `area` and `seed` are context hints only. Both are null unless the original observation falls between two valid foreground recorder ticks less than or equal to 1.5 seconds apart with the same log revision. The log can lag. Do not borrow the enclosing state's area when these are null.
+- `panel_at_receipt` and `visibility_at_receipt` are recorder context, including gold UI visibility, not the capture instant. `area` and `seed` are context hints only. Both are null unless the original observation falls between two valid foreground recorder ticks less than or equal to 1.5 seconds apart with the same log revision. A delayed source can carry `context_bracket="delayed"` only when both clocks bracket it within that same bound and every intervening recorder tick agrees on the valid revision, area and seed. An interruption clears this history. The log can lag. Do not borrow the enclosing state's area when these are null.
+- Both feeds can include `context_gap` when the source context is incomplete. Preserve this reason alongside any remaining area hint. A missing seed is an unknown instance. Older points may lack a reason. The mask still applies to the source frame.
 - `items` contains [zero-based cell, catalog name, quantity or null, icon score]. The score measures icon similarity only. `reasons` carries additional digit or highlight details by slot. Only a plus has an observed positive quantity.
 - `art` contains [cell, opaque icon key] for unresolved artwork where available. This reuses the reader's cached lower-icon digest. It cannot prove identity, a shared stack, count or transfer. Matching art can belong to two different objects. Hover, occlusion and highlights can change a key.
 - `mask` contains 60 row-major positions, five rows of twelve.
@@ -63,13 +64,19 @@ Exchange uses the slow rate. Actual cadence depends on the existing tick
 and guard costs. Hidden inventories cost no additional inventory grabs.
 
 The foreground game, resolution, coin and either title or grid rim must pass.
-One grab covers the longest contiguous run of clear rows. External window
-samples are taken before and after the grab. These are sampled checks, not
+One grab covers the largest clear rectangle of cells. External window
+samples are taken before and after the grab. The second guard can narrow
+the rectangle. No stitching or borrowing cells from another frame. These are sampled checks, not
 a guarantee against in-game tooltips or a small overlay between samples.
 A separate worker uses the existing native slot reader. It reuses decisions
 only for an exact full-tile match. Without credible leading ink it may skip
 a costly body search and mark an object unknown. The ordinary reader is
-unchanged. The worker holds at most two waiting frames and eight results.
+unchanged. On cells with an extra pixel of pitch along both axes, the
+supplement can retry a weak icon with the body resized along each axis
+and then both. The native and adjusted candidates must agree with clear
+separation from the runner-up. The original count must survive verification
+without resizing. This excludes badged families and single-unit aliases.
+An unresolved cell stays unknown. The worker holds at most two waiting frames and eight results.
 
 Read `gold_states.trace.inventory_probe_v1` as an optional list of **point
 observations**. This list is separate from `inventory_v1`. No merging,
@@ -91,7 +98,7 @@ summing, forecasting, attribution or settlement takes place here.
   or inferences from missing observations. A change could equally be a
   transfer, merge, purchase, sale or rearrangement. Do not double-count
   simultaneous ascan and recorder observations as independent proof.
-- Extra mask characters are `-` for a row outside the clear run and
+- Extra mask characters are `-` for a cell outside the clear rectangle and
   `!` for a near-pointer region. The `c` code in this stream excludes
   the pointer path plus a 32-pixel buffer without naming any object.
   `candidates` uses the same tuple shape as items but contains only

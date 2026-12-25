@@ -222,6 +222,7 @@ class Transport(unittest.TestCase):
         a, b = self.take(2)
         self.assertIsNone(a["seed"])
         self.assertIsNone(b["area"])
+        self.assertEqual(b["context_gap"], "revision changed")
         self.assertEqual(b["items"][0][2], 7)
         # Bracket a point strictly inside two recorder ticks, even with the
         # coarse wall clock on the Windows runtime.
@@ -236,6 +237,42 @@ class Transport(unittest.TestCase):
         self.send()
         restarted = feed.Recorder("", buffer=self.buffer)
         self.assertFalse(restarted.take(1, "area", 12, None, "visible"))
+
+    def test_delayed_source_is_bracketed_only_across_unbroken_valid_ticks(self):
+        origin = time.monotonic() + 10
+        wall = time.time() + 10
+        for i, interruption in enumerate(("none", "focus", "seed", "revision", "late",
+                                          "clock", "guard", "restart", "overrun")):
+            with self.subTest(interruption=interruption):
+                start = origin + i*5
+                boot = wall + i*5
+                def tick(offset, key=1, seed=12):
+                    with (patch.object(feed.time, "monotonic", return_value=start + offset),
+                          patch.object(feed.time, "time", return_value=boot + offset)):
+                        return self.sink.take(key, "area", seed, "stash", "visible")
+                tick(0)
+                tick(.20, None if interruption == "focus" else 2 if interruption == "revision" else 1,
+                     34 if interruption == "seed" else 12)
+                tick(.30)
+                if interruption == "restart":
+                    self.writer = feed.Writer("", buffer=self.buffer)
+                if interruption == "overrun":
+                    self.writer.seq += 2
+                if interruption == "guard":
+                    self.writer.append(dict(gap="Away", mono=start+.04,
+                                            utc=datetime.fromtimestamp(boot+.04, timezone.utc).isoformat()))
+                utc = datetime.fromtimestamp(boot + (.19 if interruption == "clock" else .05),
+                                             timezone.utc).isoformat()
+                self.send(7, mono=start+.05, utc=utc)
+                point = tick(1.6 if interruption == "late" else .55)[-1]
+                self.assertEqual((point["utc"], point["items"][0][2]), (utc, 7))
+                if interruption == "none":
+                    self.assertEqual((point["area"], point["seed"]), ("area", 12))
+                    self.assertEqual(point["context_bracket"], "delayed")
+                else:
+                    self.assertIsNone(point["area"])
+                    self.assertIsNone(point["seed"])
+                    self.assertIn("context_gap", point)
 
     def test_stable_samples_and_archive_isolation(self):
         time.sleep(.02)

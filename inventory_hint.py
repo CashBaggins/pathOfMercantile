@@ -1,4 +1,4 @@
-"""Optional, transient single-key hint during the recorder's existing sleep.
+"""Foreground-only, transient single-key hint during the recorder's existing sleep.
 
 Only a successful visual check may shorten the wait. Never issue an input,
 produce a point, or consume an observation. One recorder thread, no hooks.
@@ -27,7 +27,7 @@ class Pilot:
     @staticmethod
     def _group():
         return dict(opportunities=0, queued=0, delivered=0, positive=0, located=0,
-                    positive_ahead=0, positive_lead_ms=0)
+                    positive_ahead=0, positive_lead_ms=0, delivered_ahead=0)
 
     def _outcomes(self, extra, rows):
         """Pair each visual opportunity with only the very next ordinary attempt."""
@@ -35,20 +35,22 @@ class Pilot:
         if self.trial is not None:
             group, serial, deadline = self.trial
             self.trial = None
-            if group is self.stats["early"]:
-                due = deadline
-                extra.retain_next_poll()
+            due = deadline
+            extra.retain_next_poll()
             if extra.opening and extra.serial == serial+1:
                 group["queued"] += 1
                 lead = max(0, int(1000*(deadline-self.now())))
                 if len(self.awaiting) >= 8:
                     self.awaiting.pop(next(iter(self.awaiting)))
-                self.awaiting[f"{extra.opening}/{extra.serial}"] = (group, lead)
+                self.awaiting[f"{extra.opening}/{extra.serial}"] = (group, lead, deadline)
         for row in rows:
             pending = self.awaiting.pop(row.get("id"), None)
             if pending and row.get("mask") and not row.get("gap"):
-                group, lead = pending
+                group, lead, deadline = pending
                 group["delivered"] += 1
+                # Queue lead and delivered lead answer different questions.
+                # Keep only aggregates. No hint state goes to the trace.
+                group["delivered_ahead"] += int(self.now() < deadline)
                 if "+" in row["mask"]:
                     group["positive"] += 1
                     group["located"] += int(bool(row.get("area") and row.get("seed")))
@@ -84,13 +86,12 @@ class Pilot:
                 self.stats["checks"] += 1
                 if self.heading(capture, extra.reader):
                     if self.focused(hwnd) and self.now()+self.RESERVE < end:
-                        # Alternate control and accelerated waits only after
-                        # the same visual test. No key or time enters a trace.
-                        early, normal = self.stats["early"], self.stats["normal"]
-                        group = early if early["opportunities"] == normal["opportunities"] else normal
+                        # Every eligible visual match can advance this tick.
+                        # Keep the former control counter at zero for older reports.
+                        group = self.stats["early"]
                         group["opportunities"] += 1
                         self.trial = group, extra.serial, end
-                        return group is self.stats["early"]
+                        return True
                     self.window = None
                     break
                 if step == check+2:
@@ -126,7 +127,7 @@ class Pilot:
                 self.window = None
         except Exception:
             # Missing API, changing window or optional instrumentation error.
-            # Disable the experiment and preserve the original deadline.
+            # Disable acceleration and preserve the original deadline.
             self.stats["faults"] += 1
             self.window = self.trial = None
             self.awaiting.clear()
@@ -143,7 +144,7 @@ class Pilot:
 
 
 def windows(pid):
-    """Called only with the explicit opt-in and pinned session process."""
+    """Called only with a pinned session process and enabled probe."""
     import win32api
     import win32gui
     import win32process
