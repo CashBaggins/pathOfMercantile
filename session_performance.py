@@ -6,14 +6,17 @@ from urllib.parse import quote
 
 from archive_wire import atomic
 import session_eligibility
+import gold_coverage
 
 
 def report(db, folder):
     cohort = session_eligibility.assess(db, folder, detailed=True)
     folder = Path(folder)
-    wallets = {sid: (reads, net) for sid, reads, net in db.execute(
-        "SELECT session, count(*), sum(net) FROM gold_events GROUP BY session"
-    )}
+    wallets = {}
+    for sid, at, balance, net in db.execute(
+        "SELECT session, observed_utc, balance, net FROM gold_events ORDER BY session,observed_utc,seq"
+    ):
+        wallets.setdefault(sid, []).append(dict(observed_utc=at, balance=balance, net=net))
     clocks = dict(db.execute(
         """SELECT session, sum(CASE focus WHEN 'foreground' THEN stop-start
                    WHEN 'background' THEN 0 END) FROM gold_states GROUP BY session"""
@@ -23,9 +26,9 @@ def report(db, folder):
         "SELECT id,start,seen,ended FROM gold_sessions ORDER BY start DESC,id DESC"
     ):
         eligibility = cohort[sid]
-        reads, net = wallets.get(sid, (0, None))
+        window = gold_coverage.from_events(start, seen, wallets.get(sid, ()))
         row = dict(id=sid, start=start, elapsed=seen-start, focus=clocks.get(sid),
-                   reads=reads, net=net, **eligibility)
+                   reads=window["count"], net=window["net"], gold_coverage=window, **eligibility)
         if ended is None:
             open_sessions.append(row)
         elif eligibility["included"]:
@@ -78,6 +81,17 @@ def render(data):
     def link(row):
         return f'<a href="reviews/{quote(row["id"], safe="")}.html">{date(row)}</a>'
 
+    def interval(row):
+        span = row["gold_coverage"]
+        if span["status"] == "break":
+            return "—<br><small>Check readings</small>"
+        if span["net"] is None:
+            return "—"
+        def stamp(k):
+            return datetime.fromtimestamp(span[k]).strftime("%H:%M:%S")
+        scope = "Full" if span["status"] == "bounded" else "Partial"
+        return (gold(span["net"]) + f'<br><small>{scope} · {stamp("first")}–{stamp("last")}</small>')
+
     def notes(row):
         lines = list(row["issues"])
         if row["missing"]:
@@ -102,7 +116,7 @@ def render(data):
         f'<td>{duration(r["focus"])}</td><td>{duration(r.get("grind"))}</td>'
         f'<td>{estimate(r.get("progress"), 1e6)}</td><td>{estimate(r.get("gain"), 1)}</td>'
         f'<td>{r["reads"]}</td><td>{money(r.get("gross"))}</td>'
-        f'<td>{gold(r["net"])}</td><td>{notes(r)}</td></tr>'
+        f'<td>{interval(r)}</td><td>{notes(r)}</td></tr>'
         for r in data["completed"]
     )
     skipped = "".join(
@@ -119,7 +133,7 @@ def render(data):
         ("Sessions", data["count"]),
         ("Elapsed · hrs", f'{data["elapsed"]/3600:,.2f}' if data["elapsed"] is not None else "—"),
         ("Mean · min", duration(data["mean_elapsed"])),
-        ("Mean net gold", gold(data["mean_net"])),
+        ("Mean recorded net", gold(data["mean_net"])),
     ]
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf8")
     return template.format(

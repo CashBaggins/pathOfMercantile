@@ -27,9 +27,9 @@ aside{{border-top:1px solid var(--line);padding:18px 0;margin-top:28px}}
 <h1>Session performance</h1>{replay}
 <div class="stats">{stats}</div>
 <div class="scroll"><table aria-label="Completed sessions"><thead><tr>
-<th>Started</th><th>Elapsed · min</th><th>Focus · min</th><th>Grind · min</th><th>XP · M</th><th>Δ Ex</th><th>Gold reads</th><th>Receipts</th><th>Net gold</th><th>Capture</th>
+<th>Started</th><th>Elapsed · min</th><th>Focus · min</th><th>Grind · min</th><th>XP · M</th><th>Δ Ex</th><th>Gold reads</th><th>Receipts</th><th>Recorded net gold</th><th>Capture</th>
 </tr></thead><tbody>{rows}</tbody></table></div>
-<p>Select a start time for the statement and original measurements. Replay XP covers known level thresholds and supported fragments only. Δ Ex values the measured change at closing prices. Gold receipts exclude identified refunds and reversals but can include unresolved credits. Net gold includes spending. The mean uses {measured} of {count} completed sessions with measured gold changes. A dash means unavailable.</p>
+<p>Select a start time for the statement and original measurements. Replay XP covers known level thresholds and supported fragments only. Δ Ex values the measured change at closing prices. Gold receipts exclude identified refunds and reversals but can include unresolved credits. Gold covers the first through last recorded balances, including spending. Partial intervals leave earlier or later activity unknown. The mean uses {measured} of {count} completed sessions with measured gold changes. A dash means unavailable.</p>
 {pending}
 <aside {hidden}><details><summary>Excluded sessions ({excluded})</summary>
 <p>These records remain available for review. They contribute no time or weight to the figures above.</p>{skipped}</details></aside>
