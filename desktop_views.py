@@ -9,6 +9,7 @@ import win32event
 
 VIEWS = ("desk", "wallet", "trades")
 SIZE = 4096
+PREFIX = r"Local\MercantileView-"
 
 
 def mapping(league):
@@ -22,7 +23,10 @@ def read(league):
             return {}
     try:
         value = json.loads(data.rstrip(b"\0"))
-        if 0 <= time.monotonic() - value["at"] <= 5:
+        if (isinstance(value, dict) and 0 <= time.monotonic() - value["at"] <= 5
+                and isinstance(value.get("key"), str) and value["key"].startswith(PREFIX)
+                and type(value.get("capture")) is bool
+                and all(isinstance(value.get(field), str) for field in ("progress", "block"))):
             return value
     except (KeyError, ValueError, TypeError):
         pass
@@ -30,7 +34,8 @@ def read(league):
 
 
 def show(status, view):
-    if view not in VIEWS or not status or status["capture"]:
+    if (view not in VIEWS or not status or status["capture"]
+            or not 0 <= time.monotonic() - status["at"] <= 5):
         return False
     with closing(win32event.OpenEvent(2, False, status["key"] + view)) as event:
         win32event.SetEvent(event)
@@ -40,7 +45,7 @@ def show(status, view):
 class DeskViews:
     def __init__(self, league, wallet):
         self.wallet = wallet
-        self.key = r"Local\MercantileView-" + uuid4().hex
+        self.key = PREFIX + uuid4().hex
         self.buffer = mapping(league)
         self.events = {name: win32event.CreateEvent(None, False, False, self.key + name)
                        for name in VIEWS}
@@ -65,4 +70,3 @@ class DeskViews:
                     window.visible = True
                 window.deiconify()
                 window.lift()
-

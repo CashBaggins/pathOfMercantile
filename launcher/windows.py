@@ -113,10 +113,15 @@ class Tray:
                 flags = wc.MF_SEPARATOR if not label else wc.MF_STRING if fn else wc.MF_GRAYED
                 gui.AppendMenu(menu, flags, i, label)
             x, y = gui.GetCursorPos()
-            gui.SetForegroundWindow(self.hwnd)
+            try:
+                gui.SetForegroundWindow(self.hwnd)
+            except gui.error:
+                pass  # Windows can deny activation while another app owns focus.
             selected = gui.TrackPopupMenu(menu, wc.TPM_RIGHTBUTTON | wc.TPM_RETURNCMD,
                                           x, y, 0, self.hwnd, None)
             gui.PostMessage(self.hwnd, wc.WM_NULL, 0, 0)
+        except gui.error:
+            return
         finally:
             gui.DestroyMenu(menu)
         if selected and entries[selected-1][1]:
@@ -134,4 +139,3 @@ class Tray:
             self.hwnd = None
             gui.UnregisterClass(self.atom, win32api.GetModuleHandle(None))
             gui.DestroyIcon(self.icon)
-

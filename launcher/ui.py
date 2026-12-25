@@ -2,7 +2,6 @@
 import ctypes
 from datetime import datetime
 from functools import partial
-from queue import SimpleQueue
 from threading import Thread
 import time
 import tkinter as tk
@@ -51,14 +50,14 @@ class App:
         root.withdraw()
         self.folder = PROFILE / "live/launcher"
         self.settings_path = links.CONFIG / "launcher.json"
-        self.settings = life.load(self.settings_path)
+        self.settings = {k: v for k, v in life.load(self.settings_path).items()
+                         if k in ("pilot", "hide") and type(v) is bool}
         self.league = life.load(PROFILE / "league.json").get("league", PROFILE.name)
         self.collectors = links.Collectors(self.folder)
         self.child = self.hide_start = self.quitting = self.dialog = None
         self.state = life.State("Idle")
         self.view = {}
         self.jobs = set()
-        self.results = SimpleQueue()
         self.pulse = health.Signal("Checking")
         self.pulse_time = 0
         self.signals = {}
@@ -80,7 +79,7 @@ class App:
         x, y = windows.position(screens, root.winfo_reqwidth(), root.winfo_reqheight() + 36)
         root.geometry(f"+{x}+{y}")
         root.deiconify()
-        self.tick_id = root.after(1000, self.tick)
+        root.after(1000, self.tick)
 
     def main_menu(self):
         for index, (title, labels) in enumerate(links.MENU):
@@ -95,6 +94,13 @@ class App:
                 b = action(group, label, partial(self.open, label), (self.face, -16))
                 b.place(x=6, y=33+i*29, width=235, height=29)
                 self.rows[label] = b
+        buttons = list(self.rows.values())
+        for i, button in enumerate(buttons):
+            for key, offset in (("Up", -1 if i % 4 else -9), ("Down", 1 if i % 4 != 3 else 9),
+                                ("Left", -4), ("Right", 4)):
+                dest = i + offset
+                if 0 <= dest < len(buttons) and (abs(offset) != 4 or i // 12 == dest // 12):
+                    button.bind("<" + key + ">", lambda _, target=buttons[dest]: target.focus_set())
         strip = tk.Frame(self.root, bg=BG, width=749, height=34)
         strip.grid(row=2, column=0, columnspan=3, padx=4, pady=4)
         for i, (title, x, width) in enumerate(zip(("PoE 2", "Desktop", "Laptop OCR", "Archive"),
@@ -117,41 +123,43 @@ class App:
         if name in self.jobs:
             return
         self.jobs.add(name)
-        out = self.results
+        out = self.tray.pending
 
         def run():
             try:
                 result = job()
             except Exception as exc:
-                result = str(exc) if name == "check" else exc
-            out.put((name, result, finished))
+                result = exc
+            out.put(partial(self.deliver, name, result, finished))
 
-        if len(self.jobs) == 1:
-            self.root.after(100, self.deliver)
         Thread(target=run, daemon=True, name="Navigation-" + name).start()
 
-    def deliver(self):
-        while not self.results.empty():
-            key, result, done = self.results.get()
-            self.jobs.remove(key)
+    def deliver(self, key, result, done):
+        self.jobs.discard(key)
+        if key == "ocr":
+            if isinstance(result, Exception):
+                result = health.Signal("Unknown", str(result), "warn")
+            self.checked(result)
+        elif self.root.state() == "normal" and self.dialog and self.dialog.title() == key:
             if isinstance(result, Exception):
                 self.note("Unavailable", str(result))
             else:
                 self.guard(done, result)
-        if self.jobs:
-            self.root.after(150, self.deliver)
 
     def tick(self):
         # A hidden, settled launcher does no share, feed or database work.
         visible = self.root.state() == "normal"
+        self.root.after(1500 if visible or self.quitting else 5000, self.tick)
         if visible or self.quitting or self.hide_start:
             self.refresh()
         elif self.child and self.child.poll() is not None:
             self.child = None
-        self.tick_id = self.root.after(1500 if visible or self.quitting else 5000, self.tick)
 
     def refresh(self):
-        self.state = life.inspect(self.folder)
+        try:
+            self.state = life.inspect(self.folder)
+        except win32api.error:
+            self.state = life.State("Unknown")
         if self.child:
             code = self.child.poll()
             if code is not None:
@@ -174,11 +182,14 @@ class App:
                 return
         if state.phase == "Separate":
             self.hide_start = None
-        self.view = desktop_views.read(PROFILE.name) if state.scanner else {}
+        try:
+            self.view = desktop_views.read(PROFILE.name) if state.scanner else {}
+        except OSError:
+            self.view = {}
         self.health(state)
         title = {"Idle": "▶  Start Playing", "Waiting": "Cancel wait", "Playing": "End session",
                  "Finishing": "Finishing session…", "Starting": "Starting…",
-                 "Separate": "Tracking separately"}[state.phase]
+                 "Separate": "Tracking separately", "Unknown": "Check session"}[state.phase]
         primary = self.rows["Start Playing"]
         primary.normal = "#272319" if state.phase == "Idle" else BG
         primary.configure(text=title, font=(self.bold, -16), fg=GOLD, bg=primary.normal,
@@ -188,8 +199,10 @@ class App:
                                         "Review wallet" if self.signals["Wallet"].label in ("Review", "Prices")
                                         else "OCR offline" if self.signals["Laptop OCR"].level == "bad" else "")
         pilot = life.pilot_status(life.environment(self.settings))
-        self.hints["Resources"].configure(text="Pilot requested" if pilot == "Requested" else
-                                         "Pilot blocked" if pilot != "Off" else "", fg=CYAN)
+        hint = "Pilot next start" if pilot == "Requested" else "Pilot blocked" if pilot != "Off" else ""
+        if state.pilot == "Requested":
+            hint = "Pilot requested"
+        self.hints["Resources"].configure(text=hint, fg=CYAN)
         for button, key in zip(self.footer, ("Game", "Desktop", "Laptop OCR", "Archive")):
             signal = self.signals[key]
             button.configure(text="●  " + signal.label, fg=COLOR[signal.level])
@@ -201,23 +214,32 @@ class App:
         game = bool(win32gui.FindWindow(None, "Path of Exile 2"))
         gold, key = health.recorder(PROFILE) if state.recorder else (health.Signal("Stopped"), "")
         wallet = health.wallet(PROFILE.name, key, self.view) if state.scanner else health.Signal("Stopped")
-        display = session.running(DISPLAY)
+        try:
+            display = session.running(DISPLAY)
+        except win32api.error:
+            display = None
         if self.view:
             laptop = health.desk_ocr(self.view)
         else:
             if time.monotonic() - self.pulse_time >= 10 or not self.pulse_time:
                 self.pulse = health.Signal("Checking", "Checking laptop share")
-                self.background("ocr", lambda: health.laptop(get_settings().league_share, self.league), self.checked)
+                self.background("ocr", lambda: health.laptop(get_settings().league_share, self.league), None)
             laptop = self.pulse
+        if self.view:
+            detail = self.view["progress"] or self.view["block"]
+            if detail == laptop.detail:
+                detail = "Scan active" if self.view["capture"] else ""
+            desk = health.Signal("Open", detail, "ok")
+        elif state.scanner:
+            desk = health.Signal("No signal", "Starting or waiting for the laptop share", "warn")
+        else:
+            desk = health.Signal("Closed")
         self.signals = {
             "Game": health.Signal("Open", level="ok") if game else health.Signal("Closed"),
             "Desktop": health.desktop(state, gold, wallet, display, self.view),
             "Recorder": gold, "Wallet": wallet,
-            "Gameplay display": health.Signal("Running" if display else "Closed"),
-            "Trading desk": (health.Signal("Open", self.view["progress"] or self.view["block"], "ok")
-                             if self.view else health.Signal("No signal" if state.scanner else "Closed",
-                               "Starting or waiting for the laptop share" if state.scanner else "",
-                               "warn" if state.scanner else "quiet")),
+            "Gameplay display": health.Signal("Unknown" if display is None else "Running" if display else "Closed"),
+            "Trading desk": desk,
             "Laptop OCR": laptop, "Archive": health.archive(),
         }
 
@@ -246,8 +268,11 @@ class App:
     def tray_menu(self):
         self.refresh()
         run = self.rows["Start Playing"].cget("text")
-        return [(windows.TITLE + "   ·   " + self.state.phase, None),
-                ("Open launcher", self.restore), (run, self.start_or_end),
+        summary = windows.TITLE + "   ·   " + self.state.phase
+        if any(s.level in ("warn", "bad") for s in self.signals.values()):
+            summary += "   ·   Check status"
+        return [(summary, None),
+                ("Open launcher", self.restore), (run, partial(self.guard, self.start_or_end)),
                 ("Arbitrage Alert", partial(self.open, "Arbitrage Alert")),
                 ("Wallet estimate", partial(self.open, "Wallet estimate")),
                 ("Session status", self.status), ("", None), ("Quit", self.quit)]
@@ -265,6 +290,8 @@ class App:
 
     def quit(self):
         self.refresh()
+        if "Collected sources" in self.jobs:
+            return self.note("Reading map batch", "Let the local batch reader finish, then quit.")
         active = self.collectors.active()
         if active:
             self.note("Save before quitting", "Finish and close " + ", ".join(active) +
@@ -273,12 +300,14 @@ class App:
             self.status()
         elif self.state.token:
             self.end(True)
-        elif self.state.phase != "Separate" or messagebox.askyesno(
+        elif self.state.phase not in ("Separate", "Unknown") or messagebox.askyesno(
                 windows.TITLE, "Quit the launcher only? Separately started trackers will continue.",
                 default="no", parent=self.root):
             self.root.quit()
 
     def end(self, quit_after):
+        if self.root.state() != "normal":
+            self.restore()
         state = self.state
         if state.phase == "Finishing" or self.view.get("capture") or self.view.get("progress"):
             return self.note("Work in progress", "Finish the scan and analysis in Arbitrage Alert first.")
@@ -400,6 +429,7 @@ class App:
             detail.configure(text=signal.detail, fg=DIM)
         self.ownership.configure(text={
             "Separate": "Managed separately. This launcher cannot stop those trackers.",
+            "Unknown": "Session ownership unavailable. Check permissions or run python session.py status.",
             "Idle": "Start Playing before or after opening PoE 2.",
             "Waiting": "Waiting for PoE 2. You can cancel this from Session.",
             "Finishing": "Waiting for the recorder and desktop tools to finish saving.",
@@ -412,10 +442,7 @@ class App:
             shared = get_settings().league_share
             check_live(PROFILE, shared)
             return "Staged files match. " + health.laptop(shared, self.league).detail
-        def show(result):
-            if self.dialog and self.dialog.title() == "Desktop preflight":
-                self.note("Desktop preflight", result)
-        self.background("check", check, show)
+        self.background("Desktop preflight", check, partial(self.note, "Desktop preflight"))
 
     def settings_sheet(self):
         body = self.sheet("Settings")
@@ -430,12 +457,19 @@ class App:
         value = life.pilot_status(life.environment(self.settings))
         current = self.state.pilot or ("Unknown" if self.state.phase == "Separate" else "No session")
         self.label(body, f"This session    {current}       ·       Next start    {value}", TEXT)
-        self.link(body, "Next session     ·     " + {True: "Enabled", False: "Disabled", None: "Use environment"}[
-            self.settings.get("pilot")] + "    ›", lambda: self.change("pilot",
-                {None: True, True: False, False: None}[self.settings.get("pilot")]))
+        options = tk.Frame(body, bg=BG)
+        options.pack(fill="x")
+        for option, label in ((None, "Use environment"), (True, "Enable pilot"), (False, "Disable pilot")):
+            selected = self.settings.get("pilot") is option
+            action(options, ("●   " if selected else "○   ") + label,
+                   partial(self.guard, self.change, "pilot", option), (self.bold, -16),
+                   GOLD if selected else CYAN).pack(side="left", padx=(0, 16))
         self.label(body, "Takes effect at the next Start Playing. No live restart. Default is off.", DIM)
         self.link(body, "Keyboard shortcuts", partial(self.open, "Keyboard shortcuts"))
-        self.link(body, "Launcher logs", lambda: links.open_file(self.folder))
+        if self.folder.is_dir():
+            self.link(body, "Launcher logs", lambda: links.open_file(self.folder))
+        if not self.tray.installed:
+            self.link(body, "Quit launcher", self.quit)
 
     def change(self, key, value):
         updated = dict(self.settings, **{key: value})
@@ -458,6 +492,7 @@ class App:
             if desktop_views.show(self.view, VIEW[label]):
                 return
             if label != "Arbitrage Alert":
+                self.note(label, "Opening saved records…")
                 return self.background(label, lambda: links.report(label, PROFILE),
                                        partial(self.text, label + "   ·   Saved records"))
             return self.status()
@@ -488,20 +523,18 @@ class App:
                        "doesn’t establish play order.", DIM)
             self.link(body, "First Maps", partial(self.open, "First Maps"))
             self.link(body, "Restock instructions", lambda: self.text(label, links.report(label, PROFILE)))
-            self.link(body, "Latest source batch", lambda: self.text("Collected sources",
-                      links.batch_summary()))
+            self.link(body, "Latest source batch", self.sources)
             self.link(body, "Open map batches", lambda: links.open_file(links.TOOLS / "MapBatch"))
             return
         if label in ("Recordings", "Transcripts"):
             transcripts = label == "Transcripts"
             self.note(label, "Opening the private recording library…")
             def ready(result):
-                if self.dialog and self.dialog.title() == label:
-                    if transcripts:
-                        self.files(label, result)
-                    else:
-                        self.dismiss()
-                        links.open_file(result)
+                if transcripts:
+                    self.files(label, result)
+                else:
+                    self.dismiss()
+                    links.open_file(result)
             return self.background(label, partial(links.studio, transcripts), ready)
         if label == "Scan settings":
             body = self.sheet(label)
@@ -513,7 +546,19 @@ class App:
             self.link(body, "Scan guide", lambda: self.text("Scan guide",
                       (life.ROOT / "ASCAN.md").read_text(encoding="utf-8")))
             return
-        if label in ("Gameplay display", "Display layout"):
+        if label == "Gameplay display":
+            self.refresh()
+            body = self.sheet(label)
+            self.label(body, "Teleprompter    ·    " + self.signals[label].label, GOLD, True)
+            self.label(body, "Start Playing opens the gameplay panels with the recorder. "
+                       "Right-click a panel to change periods, interval length or the time basis.", DIM)
+            self.label(body, "Ctrl + Shift + F10      Short or long periods")
+            self.label(body, "Ctrl + Shift + F11      Areas or intervals")
+            self.label(body, "Click the currency panel to review its source readings.", DIM)
+            self.link(body, "Display layout", partial(self.open, "Display layout"))
+            self.link(body, "Session status", self.status)
+            return
+        if label == "Display layout":
             body = self.sheet(label)
             self.label(body, "Your displays", GOLD, True)
             for monitor, _, _ in win32api.EnumDisplayMonitors():
@@ -534,3 +579,6 @@ class App:
                 "F10   Performance periods\nF11   Area or interval view")
         return {"Start Playing": self.start_or_end, "Session status": self.status, "Settings": self.settings_sheet}[label]()
 
+    def sources(self):
+        self.note("Collected sources", "Reading the latest indexed batch…")
+        self.background("Collected sources", links.batch_summary, partial(self.text, "Collected sources"))

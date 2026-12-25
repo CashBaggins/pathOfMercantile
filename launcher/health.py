@@ -110,10 +110,14 @@ def desk_ocr(view):
         return Signal("Checking" if block.startswith("Checking") else "Pending", block, "warn")
     if view.get("capture") or view.get("progress"):
         return Signal("Busy", view.get("progress") or "Capturing")
+    if block:
+        return Signal("Review", block, "warn")
     return Signal("Ready", "Arbitrage Alert verified the OCR heartbeat and queue", "ok")
 
 
 def desktop(state, gold, wallet, display, desk):
+    if state.phase == "Unknown":
+        return Signal("Unknown", level="warn")
     if state.phase in ("Idle", "Waiting", "Finishing", "Starting"):
         return Signal(state.phase)
     if not state.recorder or not state.scanner or not display or not desk:
@@ -121,4 +125,3 @@ def desktop(state, gold, wallet, display, desk):
     if any(s.level in ("bad", "warn") for s in (gold, wallet)):
         return Signal("Check", level="warn")
     return Signal("Separate" if state.phase == "Separate" else "Tracking", level="ok")
-

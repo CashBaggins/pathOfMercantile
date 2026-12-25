@@ -6,6 +6,8 @@ Run commands in desktop PowerShell from the project root unless a step says **la
 
 ## Desktop sessions
 
+[Path of Mercantile for Windows](LAUNCHER.md) offers a tray and a **Start Playing** command using the same session supervisor. Use either entry point for a session.
+
 From desktop PowerShell, use one terminal for the gold tracker, teleprompter, ascan alert, wallet reader and arbitrage watcher.
 
 ```powershell

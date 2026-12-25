@@ -32,4 +32,3 @@ if __name__ == "__main__":
     except Exception as error:
         win32gui.MessageBox(0, str(error), windows.TITLE, 0x10)
         raise
-

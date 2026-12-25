@@ -134,4 +134,3 @@ def launch(folder, settings):
 
 if __name__ == "__main__":
     supervise(Path(sys.argv[1]))
-

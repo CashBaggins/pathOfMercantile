@@ -149,6 +149,34 @@ class LauncherTests(unittest.TestCase):
             stop.assert_called_once_with("mine")
             self.assertEqual(app.quitting, "mine")
 
+    def test_launcher_view_failure_never_affects_the_desk(self):
+        import gui
+        desk = Mock()
+        desk.views.update.side_effect = OSError("unavailable")
+        gui.update_views(desk)
+        self.assertIsNone(desk.views)
+        gui.update_views(desk)
+        desk.trigger_scan.assert_not_called()
+
+    def test_hidden_launcher_does_not_probe_or_claim_anything(self):
+        app = Mock(child=None, hide_start=None, quitting=None)
+        app.root.state.return_value = "withdrawn"
+        ui.App.tick(app)
+        app.refresh.assert_not_called()
+        app.background.assert_not_called()
+        app.root.after.assert_called_once()
+
+    def test_quit_leaves_external_owners_and_unsaved_collectors_alone(self):
+        app = Mock(state=life.State("Separate"), jobs=set())
+        app.collectors.active.return_value = ["Collect Maps"]
+        with patch.object(ui.messagebox, "askyesno", return_value=True), patch.object(life, "stop_owned") as stop:
+            ui.App.quit(app)
+            app.root.quit.assert_not_called()
+            app.collectors.active.return_value = []
+            ui.App.quit(app)
+            app.root.quit.assert_called_once()
+            stop.assert_not_called()
+
     def test_placement_uses_trading_display(self):
         screens = [dict(Flags=i==0, Work=box, Monitor=box) for i, box in enumerate(
             [(0,0,2560,1440), (2560,0,4480,1080), (4480,0,5504,600)])]
@@ -270,4 +298,3 @@ os._exit(17)
 
 if __name__ == "__main__":
     unittest.main()
-

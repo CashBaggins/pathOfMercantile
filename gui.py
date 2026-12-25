@@ -148,6 +148,15 @@ def saved_for_alert(alert):
                  if trade_log.key(r) == alert_key(alert)), None)
 
 
+def update_views(overlay):
+    if getattr(overlay, "views", None):
+        try:
+            overlay.views.update(overlay)
+        except Exception as exc:
+            overlay.views = None
+            print(f"Desktop window links unavailable. {exc}", flush=True)
+
+
 class ArbitrageOverlay(tk.Toplevel):
     def __init__(self, master):
         super().__init__(master)
@@ -425,6 +434,7 @@ class ArbitrageOverlay(tk.Toplevel):
             print(f"Failed to launch scan: {error}", flush=True)
             return
         print("Capture requested. Keep Path of Exile 2 focused.", flush=True)
+        update_views(self)
         self.poll_capture()
 
     def poll_capture(self):
@@ -536,12 +546,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.read_alert_file_and_update()
             if self.desk:
                 self.sync_desk()
-                if getattr(self, "views", None):
-                    try:
-                        self.views.update(self)
-                    except Exception as exc:
-                        self.views = None
-                        print(f"Desktop window links unavailable. {exc}", flush=True)
+                update_views(self)
         finally:
             sizing = self.desk and self.desk.progress.startswith(("Funding", "Verifying")) and self.scan_process is None
             self.after(175 if sizing else POLL_INTERVAL_MS, self.update_loop)

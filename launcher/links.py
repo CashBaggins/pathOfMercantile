@@ -9,6 +9,7 @@ import win32api
 import win32gui
 import win32process
 import win32wnet
+import session
 
 from . import lifecycle as life
 
@@ -126,7 +127,7 @@ def collector_window(label):
 def created(pid):
     try:
         with closing(win32api.OpenProcess(0x101000, False, pid)) as handle:
-            if not life.session.signaled(handle):
+            if not session.signaled(handle):
                 return win32process.GetProcessTimes(handle)["CreationTime"].timestamp()
     except win32api.error:
         pass
@@ -140,12 +141,13 @@ class Collectors:
         self.children = {}
 
     def active(self):
-        result = []
+        self.children = {key: child for key, child in self.children.items() if child.poll() is None}
+        result = set(self.children)
         for label, receipt in life.load(self.path).items():
             if (label in COLLECTORS and isinstance(receipt, list) and len(receipt) == 2
                     and type(receipt[0]) is int and receipt[1] and created(receipt[0]) == receipt[1]):
-                result.append(label)
-        return result
+                result.add(label)
+        return sorted(result)
 
     def open(self, label):
         hwnd = collector_window(label)
@@ -154,7 +156,7 @@ class Collectors:
                 win32gui.ShowWindow(hwnd, 9)
             win32gui.SetForegroundWindow(hwnd)
             return
-        if label in self.active() or (label in self.children and self.children[label].poll() is None):
+        if label in self.active():
             return
         script = TOOLS / COLLECTORS[label]
         if not script.is_file():
@@ -165,4 +167,3 @@ class Collectors:
         receipts = life.load(self.path)
         receipts[label] = [child.pid, created(child.pid)]
         life.save(self.path, receipts)
-
