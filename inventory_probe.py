@@ -103,6 +103,11 @@ class Decoder:
         self.cache = {}
         self.last = None
         self.sent = 0
+        self.same = self.snapshot = None
+
+    def invalidate(self):
+        # A dropped delivery or failed decode cannot stand in for a sample.
+        self.same = self.last = None
 
     def _read(self, tile, pos):
         # A stack count requires a first stroke at x<=11. On gear without
@@ -120,6 +125,14 @@ class Decoder:
 
     def decode(self, meta, frame):
         stamp, x0, y0, pixels, pointers = frame
+        # Compare only after all guards. One detached, exact snapshot, never a
+        # perceptual hash. A cursor movement or a newly available row matters
+        # even if the game pixels did not change. Never defer a heartbeat.
+        scope = (meta["opening"], meta.get("generation"), meta["panel"])
+        view = (scope, x0, y0, pixels.shape, pointers)
+        if (self.same == view and 0 <= stamp-self.sent < 3
+                and cv2.norm(self.snapshot, pixels, cv2.NORM_INF) == 0):
+            return None
         rgb = cv2.cvtColor(pixels, cv2.COLOR_BGRA2RGB)
         utc = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
         rows, available = [], {}
@@ -156,8 +169,12 @@ class Decoder:
         # Bound unexplained texture churn (e.g. a tooltip over equipment).
         # Do not emit raw pixels or unstable texture hashes into the trace.
         data.pop("art")
-        signature = meta["opening"], meta["panel"], data
-        if self.last == signature and stamp-self.sent < 3:
+        signature = scope, data
+        if self.snapshot is None or self.snapshot.shape != pixels.shape:
+            self.snapshot = np.empty_like(pixels)
+        np.copyto(self.snapshot, pixels)
+        self.same = view
+        if self.last == signature and 0 <= stamp-self.sent < 3:
             return None
         self.last, self.sent = signature, stamp
         point = dict(meta, utc=utc, **data)
@@ -184,7 +201,7 @@ class Probe:
         self.pending, self.done = Queue(2), Queue(8)
         self.worker = None
         self.opening = self.last_gap = self.key = None
-        self.serial = 0
+        self.generation = self.serial = 0
         self.started = self.next = self.fed = 0.
         self.closed = self.audit = False
         self.lost = self.errors = 0
@@ -202,9 +219,14 @@ class Probe:
                 if packet is None:
                     return
                 meta, frame = packet
+                # An overflow gap is reported before draining queued points.
+                # Fence later deliveries from any pre-loss points still in flight.
+                if self.lost:
+                    meta["loss_epoch"] = self.lost
                 try:
                     point = self.decoder.decode(meta, frame)
                 except Exception as exc:
+                    self.decoder.invalidate()
                     self.errors += 1
                     point = dict(meta, gap="decoder "+type(exc).__name__,
                                  utc=datetime.fromtimestamp(frame[0], timezone.utc).isoformat())
@@ -212,6 +234,7 @@ class Probe:
                     try:
                         self.done.put_nowait(point)
                     except Full:
+                        self.decoder.invalidate()
                         self.lost += 1
             finally:
                 self.pending.task_done()
@@ -254,6 +277,7 @@ class Probe:
 
     def _gap(self, results, reason):
         if self.last_gap != reason:
+            self.generation += 1
             results.append(dict(gap=reason, opening=self.opening,
                                 utc=datetime.now(timezone.utc).isoformat()))
         self.last_gap = reason
@@ -310,7 +334,8 @@ class Probe:
         self.last_gap = None
         self.serial += 1
         meta = dict(id=f"{self.opening}/{self.serial}", opening=self.opening,
-                    context=key, area=area, seed=seed, panel=panel, visibility=visibility)
+                    context=key, area=area, seed=seed, panel=panel, visibility=visibility,
+                    generation=self.generation)
         self.pending.put_nowait((meta, frame))
 
 

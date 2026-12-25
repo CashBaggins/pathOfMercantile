@@ -4,6 +4,7 @@ from functools import lru_cache
 import json
 import math
 from pathlib import Path
+from uuid import uuid4
 import time
 
 import currency_tab as ct
@@ -20,10 +21,12 @@ class Reader(ct.Reader):
     """Tap the existing row-major scan. Keep only the original slot decisions."""
 
     observation = None
-    _collect = None
+    tab_observation = None
+    _tab = _collect = None
 
     def _scan(self, pack, tab=None, **kwargs):
-        self.observation = None
+        self.tab_observation = self.observation = None
+        self._tab = [] if tab is not None and kwargs.get("at") else None
         at = kwargs.get("at")
         self._collect = [] if at else None
         start = time.monotonic()
@@ -31,14 +34,18 @@ class Reader(ct.Reader):
             result = super()._scan(pack, tab, **kwargs)
             if result is not None and self._collect is not None:
                 self.observation = (at, start, self._collect)
+                if self._tab is not None:
+                    self.tab_observation = (result, kwargs.get("tab_layout", 1), self._tab)
             return result
         finally:
-            self._collect = None
+            self._tab = self._collect = None
 
     def read_slot(self, tile, position, fixed, *, bag):
         result = super().read_slot(tile, position, fixed, bag=bag)
         if bag and self._collect is not None:
             self._collect.append((position, result))
+        elif not bag and self._tab is not None:
+            self._tab.append((position, fixed, result))
         return result
 
     def _empty(self, position):
@@ -96,10 +103,43 @@ def _coverage(reader, rows, survivors):
     return dict(mask="".join(mask), items=items, reasons=reasons, art=art)
 
 
+def _paired_tab(reading, observation):
+    # Interpret the very same decisions as paired-cells/v1 after publication.
+    # Never use a totals projection, or a fixed label echoed on an icon failure.
+    from paired_cells import _decision
+    captured, layout, rows = observation
+    grid = (*ct.FIXED.items(), *ct.TIER_SLOTS.items(), *((None, p) for p in ct.FLEX))
+    if (captured is not reading or layout not in (1, 2) or len(rows) != len(grid)
+            or len(grid) != 51):
+        raise ValueError("unpaired tab")
+    cells = []
+    for (pos, fixed, raw), (expected, origin) in zip(rows, grid):
+        if pos != origin or fixed != expected:
+            raise ValueError("unexpected tab slot")
+        try:
+            decision = _decision(raw, fixed)
+            kind = decision["kind"]
+            item, n, reason = decision.get("item"), decision.get("count"), decision.get("reason")
+            score = None
+            if kind in ("stack", "quantity"):
+                score = round(float(raw[3]), 7)
+                if not (0 < score <= 1.00001 and item in ct.stack_marks.LIMITS):
+                    raise ValueError
+            elif kind != "empty":
+                kind = "unknown"
+        except (KeyError, ValueError, TypeError, OverflowError):
+            kind, item, n, reason, score = "unknown", None, None, "invalid decision", None
+        cells.append([*pos, fixed, kind, item, n, reason, score])
+    return dict(layout=layout, cells=cells)
+
+
 def sample(source, reading, interruption, pending):
     """Consume exactly once, after wallet publication and all original guards."""
     reader = source.reader
     observation, reader.observation = reader.observation, None
+    tab = getattr(reader, "tab_observation", None)
+    if tab is not None:
+        reader.tab_observation = None
     status = source.status
     if (interruption and interruption != "feed unavailable") or not observation:
         reason = interruption or status
@@ -127,6 +167,12 @@ def sample(source, reading, interruption, pending):
     result.update(utc=at, mono=mono, guard=status, cursor=filtered,
                   panel=reading.panel if paired else "other_stash" if status == "Check tab" else "bag",
                   held=bool(paired and (pending or reading.warnings or reading.unknown)))
+    if paired and reading.panel == "currency" and not interruption:
+        try:
+            result["tab_v1"] = _paired_tab(reading, tab)
+        except Exception:
+            # Keep bag evidence even if an extension is unavailable.
+            result["tab_gap"] = "unpaired tab"
     return result
 
 
@@ -134,7 +180,7 @@ class Publisher:
     def __init__(self, league, *, buffer=None):
         from inventory_feed import Writer
         self.writer = Writer(league, buffer=buffer)
-        self.gap = None
+        self.gap = self.opening = None
 
     def poll(self, source, reading, interruption, pending):
         try:
@@ -143,8 +189,12 @@ class Publisher:
             row = {"gap": "observer error"}
         gap = row.get("gap")
         if gap:
+            self.opening = None
             if gap == self.gap:
                 return
             row.update(mono=time.monotonic(), utc=datetime.now(timezone.utc).isoformat())
+        else:
+            self.opening = self.opening or uuid4().hex
+            row["opening"] = self.opening
         self.writer.append(row)
         self.gap = gap
