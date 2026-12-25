@@ -173,21 +173,25 @@ def _omissions(plan, state):
     return doc["missing"]
 
 
-def inspect(frame, state, done, shared, check, reader, *, discovery_plan=None):
+def inspect(frame, state, done, shared, check, reader, *, discovery_plan=None, arriving=None):
     """Bind by ordinal first. Never reassign unexpected rows to another pair."""
+    # In-flight discovery is never a terminal receipt, even if every file arrived.
+    preview = arriving is not None
+    if preview and (done is not None or state.get("phase") != "capturing"):
+        raise ValueError("Not an active preview")
     scan = state["last_scan_id"]
     pairs = state["pairs"]
     if not pairs or len(planner.normalize(pairs)) != len(pairs):
         raise ValueError("Invalid or duplicate planned market")
     lots = {f"scan_{scan:06d}_{i:03d}": list(pair) for i, pair in enumerate(pairs)}
     if frame is None:
-        if done["processed"]:
+        if not preview and done["processed"]:
             raise ValueError("Cannot read the scan ledger")
         frame = pd.DataFrame(columns=["lot_id"])
     if not frame.lot_id.isin(lots).all() or (len(frame) and not frame.scan_id.eq(scan).all()):
         raise ValueError("Unexpected capture identity in the scan ledger")
     outcomes, verified = [], {}
-    omissions = _omissions(discovery_plan, state) if done.get("status") == "incomplete" else {}
+    omissions = _omissions(discovery_plan, state) if preview or done.get("status") == "incomplete" else {}
     seen = set()
     for index, (lot, pair) in enumerate(lots.items()):
         item = dict(lot_id=lot, pair=pair, status="excluded", utc=None)
@@ -198,6 +202,9 @@ def inspect(frame, state, done, shared, check, reader, *, discovery_plan=None):
                         reason="Selector skipped" if material in seen else "Selector unresolved")
             seen.add(material)
             continue
+        if preview and lot not in arriving:
+            item["reason"] = "Not verified yet"
+            continue
         rows = frame.loc[frame.lot_id.eq(lot)].copy()
         try:
             _lot(rows, item, state, shared, check, reader)
@@ -205,7 +212,7 @@ def inspect(frame, state, done, shared, check, reader, *, discovery_plan=None):
             item.update(reason=reason(exc), detail=str(exc))
         if item["status"] == "verified":
             verified[lot] = rows
-    if len(verified) > done["processed"]:
+    if not preview and len(verified) > done["processed"]:
         raise ValueError("OCR completion count disagrees with saved books")
     # Rates use only direct Divine-in-Have books. Removing a mark disables
     # every edge touching that currency, including conversions and residuals.
@@ -218,7 +225,7 @@ def inspect(frame, state, done, shared, check, reader, *, discovery_plan=None):
                 item.update(status="blocked", reason="Missing Divine price", missing=sorted(missing))
             else:
                 usable.append(verified[item["lot_id"]])
-    coverage = dict(status="complete" if len(usable) == len(lots) else "partial",
+    coverage = dict(status="complete" if not preview and len(usable) == len(lots) else "partial",
                     requested=len(lots), verified=len(verified), usable=len(usable),
                     session=state["session"], scan_id=scan, league=state["league"],
                     capture_id=state.get("capture_id"), service=state["service"],
