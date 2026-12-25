@@ -108,6 +108,7 @@ def decision(alert, inputs=None, discovery=None, books=()):
         gross=gross,
         portfolio_div=value,
         portfolio_div_per_million=per_million(value, gross),
+        composition_change=loop.get("composition_change"),
         quoted_profit_div=loop.get("profit_benchmark"),
         quoted_efficiency=loop.get("efficiency"),
         trading_surplus=loop.get("trading_surplus"),
@@ -429,6 +430,32 @@ def outcome(view):
     return "no_verified_attempt"
 
 
+def _supported_result(view, prediction):
+    """Paired inventory at frozen marks. Never feed provisional results into settlement totals."""
+    support = view.get("support") or {}
+    if support.get("conversions") != "supported_conversions":
+        return None
+    value = mark(support["wallet"]["delta"], prediction["rates"])
+    gold = support.get("verified_net_gold")
+    quote = prediction.get("quoted_profit_div")
+    composition = prediction.get("composition_change")
+    benchmark = None
+    if (
+        value is not None
+        and type(quote) in (int, float)
+        and type(composition) in (int, float)
+        and math.isclose(value - composition, quote, abs_tol=1e-10)
+    ):
+        benchmark = value - composition
+    return dict(
+        wallet_mark_div=value,
+        verified_net_gold=gold,
+        benchmark_div=benchmark,
+        benchmark_div_per_million=per_million(benchmark, gold) if gold else None,
+        requires_review=True,
+    )
+
+
 def summarize(view, prediction, observed):
     category = outcome(view)
     if observed["unassigned_signals"] and category != "supported_conversions":
@@ -445,6 +472,7 @@ def summarize(view, prediction, observed):
         attempt_id=view["attempt_id"],
         category=category,
         decision=prediction,
+        supported_result=_supported_result(view, prediction),
         observed_gross=view.get("observed_charges"),
         observed_credits=view.get("observed_credits"),
         **observed,
@@ -503,6 +531,7 @@ def cohort(views):
                 disposition=v.get("route", {}).get("disposition"),
                 confidence=v["confidence"],
                 conversion_evidence=(v.get("support") or {}).get("conversions"),
+                supported_result=p.get("supported_result") if p else None,
                 forecast_div=p["decision"]["portfolio_div"] if p else None,
                 marked_div=a["marked_div"] if a else None,
                 net_gold=a["net_gold"] if a else None,

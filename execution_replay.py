@@ -633,6 +633,7 @@ def _candidate(report):
     start = balance
     for r in gold:
         f = r["facts"]
+        require(f.get("net") is not None, "new gold baseline inside execution window")
         require(
             f["segment"] == account["session"]
             and f["context"] == "hideout"

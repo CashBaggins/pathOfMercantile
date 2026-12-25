@@ -1,7 +1,7 @@
 """Evidence for conversions when a complete economic receipt cannot be built.
 
-Only interprets the first independently paired wallet. Observations are never
-orders, allocated charges, collected units, or inputs to the realized cohort.
+Only interprets the first independently paired wallet. A separate debit receipt
+cannot create strict orders, collected units, or inputs to the realized cohort.
 """
 from collections import Counter
 
@@ -136,6 +136,118 @@ def _card_chain(rows, legs, session, problems):
     return observations
 
 
+def _fee_receipt(rows, session, chain, charges, unassigned):
+    """Match observed balance steps to unique personal appearances, never to a quote alone.
+
+    A confirmed opening inside the paired window can be newer than the scan.
+    Require the whole direct debit sequence. This deliberately excludes recovery
+    and refund cases, which need the strict order interpreter.
+    """
+    if not charges or len(charges) != len(chain):
+        return None
+    # A changed amount is visible before its third confirming sample. Tighten
+    # the upper bound with that first print whenever the recorder retained it.
+    confirmations = {}
+    for row in rows:
+        if row["kind"] == "gold_sighting":
+            if row["at"] in confirmations:
+                return None
+            confirmations[row["at"]] = row
+    matched = []
+    for order, charge in zip(chain, charges):
+        lower, upper = order["appearance_bounds"]
+        stamp = charge["at"]
+        sighting = confirmations.get(stamp)
+        first = sighting["facts"].get("first") if sighting else stamp
+        if not isinstance(first, str) or first > stamp:
+            return None
+        overlap = [max(lower, charge["since"]), min(upper, first)]
+        if overlap[0] >= overlap[1]:
+            return None
+        matched.append(dict(**charge, overlap=overlap, sighting=sighting and sighting["id"]))
+    by_id = {d["proof"]: d for d in matched}
+    if unassigned:
+        # The first confirmed balance on return can include earlier gameplay.
+        # Its *change* stays unassigned. Use only the separately confirmed
+        # endpoint, before an empty panel and strictly before the first debit.
+        prior = next(r for r in rows if r["id"] == unassigned[0])
+        if (
+            len(unassigned) != 1
+            or prior["source"] != "wallet"
+            or prior["at"] >= min(chain[0]["appearance_bounds"][0], charges[0]["since"])
+            or not any(
+                r["kind"] == "gold_sighting"
+                and r["at"] == prior["at"]
+                and r["facts"].get("value") == prior["facts"].get("balance")
+                for r in rows
+            )
+        ):
+            return None
+    opening = balance = last = None
+    steps = []
+    for row in rows:
+        kind, f, at = row["kind"], row["facts"], row["at"]
+        if kind == "gap":
+            # A covered badge or closing the panel between orders does not
+            # interrupt the independent gold reader.
+            if row["source"] != "order_cards" or (
+                f.get("reason") != "partial_card" and any(c["since"] <= at <= c["at"] for c in charges)
+            ):
+                return None
+        if kind == "gold_sighting":
+            if row["source"] != "gold_v1" or f.get("session") != session:
+                return None
+            amount = f.get("value")
+            if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+                return None
+            if not isinstance(f.get("n"), int) or f["n"] < 3:
+                return None
+            # Confirmation and wallet change may have the very same timestamp.
+            if any(c["at"] == at for c in charges):
+                if not any(
+                    r["id"] in by_id and r["at"] == at and r["facts"].get("balance") == amount
+                    for r in rows
+                ):
+                    return None
+                continue
+        elif kind == "gold":
+            if row["id"] in unassigned:
+                continue
+            if (
+                row["source"] != "wallet"
+                or f.get("segment") != session
+                or f.get("context") != "hideout"
+                or f.get("crossed_areas") != []
+            ):
+                return None
+            amount = f.get("balance")
+            if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+                return None
+            if row["id"] in by_id:
+                charge = by_id[row["id"]]
+                if balance is None or last > charge["since"] or balance - amount != charge["amount"]:
+                    return None
+                steps.append(dict(**charge, before=balance, after=amount))
+                balance = amount
+            elif f.get("net") is None:
+                if f.get("visibility") != "initial" or steps or f.get("previous_utc"):
+                    return None
+            elif f["net"] != 0 or f.get("visibility") not in ("visible", "gap"):
+                return None
+        else:
+            continue
+        if balance is not None and amount != balance:
+            return None
+        if not steps:
+            opening = dict(proof=row["id"], at=at, balance=amount)
+        balance, last = amount, at
+    if not opening or len(steps) != len(chain):
+        return None
+    return dict(
+        opening=opening, debits=steps, closing_balance=balance, net_gold=opening["balance"] - balance
+    )
+
+
 def assess(report, view, bounds, direct_change):
     """Return bounded evidence, never lift the strict replay's accounting gates."""
     forecast = report["forecast"]
@@ -241,6 +353,9 @@ def assess(report, view, bounds, direct_change):
         level = "supported_conversions"
     elif not problems and not chain and len(charges) >= 2:
         level = "consistent_unconfirmed"
+    receipt = None
+    if level == "supported_conversions":
+        receipt = _fee_receipt(rows, session, chain, charges, other)
     # Preserve individual observations even in a conflict. Never sum duplicate candidates.
     return dict(
         schema="execution-support/v1",
@@ -254,7 +369,8 @@ def assess(report, view, bounds, direct_change):
         if len(set(ordered)) == len(ordered)
         else None,
         missing_fees=[i for i in range(1, len(legs) + 1) if i not in ordered],
-        verified_net_gold=None,
+        fee_receipt=receipt,
+        verified_net_gold=receipt and receipt["net_gold"],
         realized_profit=None,
         forecast_gold=view["prediction"]["gold"],
         issues=sorted(problems),
