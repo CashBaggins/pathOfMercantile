@@ -73,6 +73,15 @@ class RetainedTabs(unittest.TestCase):
         self.assertFalse(self.report([tile(92, 10, 11)], [first, end])[1])
         self.assertFalse(self.report([], [first, dict(end, reader="other")])[1])
 
+    def test_gap_without_count_interrupts_only_its_own_item(self):
+        rows = [retained(92, 10, 12), retained(96, 12, 9)]
+        gap = dict(retained(94, 12, 12), gap=True)
+        del gap["value"]
+        self.assertFalse(self.report([], rows + [gap])[1])
+        other = dict(gap, item="Other", origin=[4, 4])
+        self.assertEqual(self.report([], rows + [other]), self.report([], rows))
+        self.assertFalse(self.report([], rows + [retained(94, 12, 12, previous=["Other", 12, None])])[1])
+
     def test_rotated_native_prefix_does_not_displace_durable_first_step(self):
         def level(n):
             return ("inventory_v1/original", (1, 2), n, None)

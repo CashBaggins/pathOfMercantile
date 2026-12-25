@@ -210,8 +210,15 @@ def retained_tabs(records, session, start, end):
             key = x["reader"], x["id"], slot
             # A named break contradicts this item's chain. A missing
             # observation supplies neither a previous count nor a zero.
-            if x.get("gap") or x.get("held") or x.get("warning"):
-                x = dict(x, reason="held or discontinuous")
+            prior = x.get("previous")
+            if (
+                x.get("gap") or x.get("held") or x.get("warning") or x.get("reason")
+                or (prior is not None and (
+                    not isinstance(prior, list) or len(prior) != 3 or prior[0] != x["item"]
+                    or type(prior[1]) is not int or prior[1] < 0 or prior[2] is not None
+                ))
+            ):
+                x = dict(x, reason="held or discontinuous", value=None)
             fact = (stamp, x["item"], x.get("value"), x.get("previous"),
                     x.get("reason"), x.get("layout"), x.get("icon_score"))
             if key not in facts:
