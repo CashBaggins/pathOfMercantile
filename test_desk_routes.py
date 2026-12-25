@@ -181,6 +181,27 @@ class Routes(TestCase):
         self.assertFalse(self.d.plans.available())
         self.assertEqual(self.events(), [])
 
+    def test_discovery_focus_completion_and_return_keep_manual_search(self):
+        from market_search import document
+        d = self.d = scan_desk.Desk()
+        self.poll(self.first, 1)
+        d.use_search(document("Manual", [("Divine Orb", "Exalted Orb")]))
+        discovery = d.request
+        self.assertEqual(discovery["mode"], "discovery")
+        d.action(0)
+        self.assertEqual(d.start()["selected"], self.pick)
+        self.poll(self.refresh, 2)
+        d.action(("route", self.key))
+        self.publish(projection(self.original, self.key, "completed"))
+        self.poll(self.refresh, 2)
+        self.assertFalse(d.plans.available())
+        d.action("discover")
+        self.poll(self.refresh, 2)
+        self.assertEqual(d.request["mode"], "discovery")
+        self.assertEqual(d.request["pairs"], discovery["pairs"])
+        self.assertIsNone(d.active)
+        self.assertEqual(self.events(), [])
+
     def test_reordered_foreign_or_unlinked_order_is_not_credited(self):
         o = dict(
             self.original["best_loop"]["orders"][0],

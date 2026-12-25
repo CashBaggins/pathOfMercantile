@@ -136,7 +136,8 @@ class ComponentTests(unittest.TestCase):
             view.root.destroy.assert_called_once()
 
     def test_tray_is_passive_and_recovery_rechecks_ownership(self):
-        app = Mock(components={}, noticed={}, state=lifecycle.State("Playing", "one"))
+        app = Mock(components={}, noticed={}, child=None, supervisor_error=None,
+                   state=lifecycle.State("Playing", "one"))
         self.leave("display", 1)
         ui.App.component_updates(app)
         ui.App.component_updates(app)
@@ -164,6 +165,21 @@ class ComponentTests(unittest.TestCase):
             session.recover("display")
         self.run.poll()
         self.assertEqual(self.launch.call_count, 3)
+
+    def test_cli_never_certifies_a_departed_recorder_from_cached_heartbeat(self):
+        self.leave("gold", 1)
+        with (session.scanner_lock(), patch.object(health, "recorder") as prior,
+              patch.object(health, "trade_tracking", return_value=health.Signal("Stopped")) as check,
+              patch("builtins.print")):
+            session.status()
+            prior.assert_not_called()
+            self.assertEqual(check.call_args.args[1], "")
+
+    def test_cli_without_supervisor_or_trackers_has_no_reader(self):
+        with (patch.object(session, "STOP", session.STOP + "-empty"),
+              patch.object(health, "trade_tracking") as check, patch("builtins.print")):
+            session.status()
+            check.assert_not_called()
 
 
 class RecorderTests(unittest.TestCase):

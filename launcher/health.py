@@ -98,29 +98,44 @@ def recorder(profile):
 
 
 def trade_tracking(profile, session_id):
-    """Show journal and order capture health separately from wallet freshness."""
+    """Only a current journal with its own matching observer can claim coverage."""
     try:
         from execution_health import read_health
         info = read_health(profile, session=session_id)
     except (ImportError, OSError, ValueError, TypeError, sqlite3.Error):
-        return Signal("Unknown", "Cannot check the trade journal", "warn")
+        info = {"state": "unknown"}
     state = info["state"]
-    if state in ("stale", "stopped", "absent"):
-        return Signal(state.title(), "Trade journal offline. Check combined session.", "bad")
     if state != "active":
-        return Signal(state.title(), "Trade journal updates unconfirmed", "warn")
-    if not session_id or not info["observer_matches"]:
-        return Signal("Unlinked", "Order capture session unverified", "warn")
+        # A stopped reader's cached copy cannot tell us whether the producer
+        # recovered independently. This diagnostic never authorizes a trade.
+        data = load(profile / "live" / "merchant" / "health.json")
+        source = data.get("exchange")
+        if not isinstance(source, dict) or data.get("gold") != session_id:
+            source = {}
+        elif data.get("state") != "open":
+            source = dict(source, finished=True)
+        _, detail = order_signal(source, data.get("t"), session_id)
+        level = "bad" if state in ("stale", "stopped", "absent") else "warn"
+        return Signal(state.title(), f"Journal {state}   ·   {detail}", level)
     report = info["report"]
-    stamp = report.get("observer_reported")
+    label, detail = order_signal(report.get("observer") or {}, report.get("observer_reported"), session_id)
+    if label != "Running":
+        return Signal(label, "Journal active   ·   " + detail, "warn")
+    return Signal("Running", "Journal active   ·   " + detail, "ok")
+
+
+def order_signal(source, stamp, session_id):
+    if not session_id or source.get("session") != session_id:
+        return "Unlinked", "Order capture unverified"
     if type(stamp) not in (float, int) or not -5 <= time.time() - stamp <= 30:
-        return Signal("Stale", "Journal active. Order capture signal stale.", "warn")
-    source = report["observer"]
+        return "Stale", "Order capture stale"
     status = source.get("status")
     if source.get("finished") or status not in ("observing", "away", "waiting_for_exchange"):
         reason = "stopped" if source.get("finished") else str(status or "unknown").replace("_", " ")
-        return Signal("Check", f"Journal active. Order capture {reason}.", "warn")
-    return Signal("Running", "Journal and order capture connected", "ok")
+        return "Check", f"Order capture {reason}"
+    detail = {"observing": "Order capture connected", "away": "Order capture away",
+              "waiting_for_exchange": "Waiting for exchange"}
+    return "Running", detail[status]
 
 
 def wallet(league, session_id, desk):

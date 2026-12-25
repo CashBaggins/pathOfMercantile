@@ -35,14 +35,19 @@ hook, recording dependency or package installation is required.
 ## Component recovery
 
 **Session status** and `python session.py status` show trade tracking separately
-from the wallet. Running means the journal and order capture are connected for
-this session. Individual fills and fees still need supporting evidence.
+from the wallet. **Running** requires an active journal with a recent order capture
+report for this session. Capture can be waiting for the exchange or away from PoE.
+When the journal is down, status checks the recorder's local report independently.
+**Journal stopped · Order capture connected** means capture is still reporting but
+the journal is offline. Individual fills and fees still need supporting evidence.
 If the journal remains stopped after a separate recorder start, use the combined
 launcher at the next normal startup. Do not start a second session during play.
 
 The supervisor keeps the recorder, ascan and gameplay display independent. An unexpected
 nonzero exit or launch failure updates the tray tooltip and requests a silent Windows
-notification. Windows may suppress the notification. The launcher stays in the background.
+notification. This includes a launcher-started supervisor exiting with an error
+while hidden. Windows may suppress the notification. The launcher stays in the background.
+An open tray menu's session command applies only to the session and phase shown.
 Open **Session status** from the footer. **Failed** indicates a known process error,
 **Stopped** a clean exit and **Unavailable** an unknown outcome after a separate owner left.
 **Degraded** means some functions are affected. **Stale** or **Unverified** readings
@@ -50,7 +55,7 @@ alone never trigger a restart. **Unlinked** means the wallet has a reading but t
 current gameplay session could not be verified.
 
 While paused, select the offered recovery action and confirm. The supervisor reuses its
-original startup environment, including the pilot setting. Check fresh readings afterward.
+original startup environment, including inventory timing. Check fresh readings afterward.
 The launcher cannot adopt a separate process. For a command-line session, follow the
 [terminal recovery steps](ASCAN.md#recover-one-component-during-play).
 
@@ -95,13 +100,18 @@ Open Session status from any footer item. Look for these distinctions.
   Check the scheduled collector and NAS separately with `python automation.py status`.
   The settled hidden launcher does no periodic database or share reads.
 
-**Settings → Experiments** controls the [hybrid inventory timing pilot](INVENTORY_HINT.md).
-Use environment preserves the inherited setting, off by default. Enable or disable
-applies to the next launcher-started session. Settings never restart a recorder or
-change the shell environment. Requested describes the supervisor's startup flag.
-The recorder can fall back to normal timing. Check its final pilot summary in the
-session log for actual checks and faults. Disabling evidence or the inventory probe
-prevents the pilot from running.
+**Settings → Faster inventory checks** shows current and next-start [inventory timing](INVENTORY_HINT.md).
+**Automatic** inherits `POM_INVENTORY_HINT_PILOT`, just like `python session.py start`.
+Unset or `1` makes checks eligible by default. Use `0` for ordinary passive timing.
+Saved **On** and **Off** choices override that variable for launcher starts only.
+Existing preferences carry over. Changes apply next session and leave running
+recorders, component recovery and the shell environment alone.
+
+**Eligible** describes startup settings. With PoE focused, pressing I can prompt
+an earlier check. The recorder still verifies the panel and keeps passive timing
+when hints are unavailable. Disabling evidence (`POM_CAPTURE_EVIDENCE=0`) or
+the inventory probe (`POM_INVENTORY_PROBE=0`) blocks accelerated checks even
+with **On** selected. Separately managed recorders have their own settings.
 
 Preferences live under ~/.config/path-of-mercantile/launcher.json. Private launch logs
 and ownership receipts live under the league's ignored live/launcher directory.

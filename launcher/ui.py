@@ -56,6 +56,7 @@ class App:
         self.league = life.load(PROFILE / "league.json").get("league", PROFILE.name)
         self.collectors = links.Collectors(self.folder)
         self.child = self.hide_start = self.quitting = self.dialog = None
+        self.supervisor_error = None
         self.state = life.State("Idle")
         self.view = {}
         self.jobs = set()
@@ -157,14 +158,20 @@ class App:
             self.refresh()
         else:
             self.component_updates()
-            if self.child and self.child.poll() is not None:
-                self.child = None
 
     def component_updates(self):
+        if self.child is not None:
+            code = self.child.poll()
+            if code is not None:
+                self.child = self.hide_start = None
+                if code:
+                    self.supervisor_error = f"Session supervisor exited ({code}). Check the launcher log."
+                    self.tray.warn(self.supervisor_error)
         self.components = desktop_workers.report()
         failed = {k: v["id"] for k, v in self.components.items() if v.get("failed")}
         names = ", ".join(desktop_workers.LABELS[k] for k in failed)
-        self.tray.update(windows.TITLE + ("   ·   Failed: " + names if names else ""))
+        hint = "Failed: " + names if names else self.supervisor_error
+        self.tray.update(windows.TITLE + ("   ·   " + hint if hint else ""))
         if failed and any(self.noticed.get(k) != v for k, v in failed.items()):
             self.tray.warn(names + " failed. Open Session status when paused to review recovery.")
         self.noticed = failed
@@ -175,14 +182,8 @@ class App:
             self.state = life.inspect(self.folder)
         except win32api.error:
             self.state = life.State("Unknown")
-        if self.child:
-            code = self.child.poll()
-            if code is not None:
-                self.child = self.hide_start = None
-                if code and self.root.state() == "normal":
-                    self.note("Session exited", "See the most recent session log in Settings.")
-            elif self.state.phase == "Idle":
-                self.state = life.State("Starting")
+        if self.child is not None and self.state.phase == "Idle":
+            self.state = life.State("Starting")
         state = self.state
         if self.quitting:
             if state.token == self.quitting:
@@ -210,7 +211,9 @@ class App:
         primary.configure(text=title, font=(self.bold, -16), fg=GOLD, bg=primary.normal,
                           highlightbackground="#655638" if state.phase == "Idle" else BG)
         hint = {"Waiting": "Waiting for PoE 2", "Playing": "Live"}.get(state.phase, "")
-        if self.noticed:
+        if self.supervisor_error:
+            hint = "Supervisor exited"
+        elif self.noticed:
             hint = "Component failed"
         elif state.phase == "Playing" and self.signals["Desktop"].level in ("warn", "bad"):
             hint = "Check status"
@@ -218,16 +221,16 @@ class App:
         self.hints["Trading"].configure(text="Scanning" if self.view.get("capture") else
                                         "Review wallet" if self.signals["Wallet"].label in ("Review", "Prices")
                                         else "OCR offline" if self.signals["Laptop OCR"].level == "bad" else "")
-        pilot = life.pilot_status(life.environment(self.settings))
-        hint = "Pilot next start" if pilot == "Requested" else "Pilot blocked" if pilot != "Off" else ""
-        if state.pilot == "Requested":
-            hint = "Pilot requested"
+        timing = self.current_timing() if state.phase != "Idle" else life.pilot_status(life.environment(self.settings))
+        hint = "Passive only" if timing == "Off" else "Check inventory" if timing.startswith(("Blocked", "Unknown")) else ""
         self.hints["Resources"].configure(text=hint, fg=CYAN)
         for button, key in zip(self.footer, ("Game", "Desktop", "Laptop OCR", "Archive")):
             signal = self.signals[key]
             button.configure(text="●  " + signal.label, fg=COLOR[signal.level])
         if self.dialog and self.dialog.title() == "Session status":
             self.update_status()
+        elif self.dialog and self.dialog.title() == "Settings":
+            self.timing_label.configure(text=self.timing_summary())
 
     def health(self, state):
         game = bool(win32gui.FindWindow(None, "Path of Exile 2"))
@@ -256,7 +259,7 @@ class App:
             desk = health.Signal("No signal", "No recent update from Arbitrage Alert", "warn")
         else:
             desk = health.Signal("Closed")
-        trades = (health.trade_tracking(PROFILE, key) if state.recorder or state.phase == "Playing"
+        trades = (health.trade_tracking(PROFILE, key) if state.recorder or state.phase in ("Playing", "Separate")
                   else health.Signal("Stopped"))
         self.signals = {
             "Game": health.Signal("Open", level="ok") if game else health.Signal("Closed"),
@@ -309,15 +312,21 @@ class App:
         if any(s.level in ("warn", "bad") for s in self.signals.values()):
             summary += "   ·   Check status"
         return [(summary, None),
-                ("Open launcher", self.restore), (run, partial(self.guard, self.start_or_end)),
+                ("Open launcher", self.restore), (run, partial(self.guard, self.start_or_end, self.state)),
                 ("Arbitrage Alert", partial(self.open, "Arbitrage Alert")),
                 ("Wallet estimate", partial(self.open, "Wallet estimate")),
                 ("Session status", self.status), ("", None), ("Quit", self.quit)]
 
-    def start_or_end(self):
+    def start_or_end(self, shown=None):
+        shown = shown or self.state
         self.refresh()
+        # A tray command can sit open across game exit or another launch.
+        # Never turn a stale End / Cancel into a new Start (or the reverse).
+        if (shown.phase, shown.token) != (self.state.phase, self.state.token):
+            return
         if self.state.phase == "Idle":
             self.child = life.launch(self.folder, self.settings)
+            self.supervisor_error = None
             self.hide_start = True
             self.refresh()
         elif self.state.token:
@@ -482,7 +491,9 @@ class App:
             "Idle": "Start Playing before or after opening PoE 2.",
             "Waiting": "Waiting for PoE 2. You can cancel this from Session.",
             "Finishing": "Waiting for the recorder and desktop tools to finish saving.",
-        }.get(self.state.phase, "Combined session   ·   Inventory pilot   " + (self.state.pilot or "Unknown")))
+        }.get(self.state.phase, "Combined session   ·   Faster inventory checks   " + self.current_timing()))
+        if self.supervisor_error:
+            self.ownership.configure(text=self.supervisor_error)
         separate = [desktop_workers.LABELS[k] for k, row in self.components.items() if row.get("separate")]
         if separate:
             self.ownership.configure(text="Managed separately   ·   " + ", ".join(separate))
@@ -535,6 +546,19 @@ class App:
             return "Staged files match. " + health.laptop(shared, self.league).detail
         self.background("Desktop preflight", check, partial(self.note, "Desktop preflight"))
 
+    def current_timing(self):
+        if self.state.phase == "Idle":
+            return "No session"
+        if self.state.phase == "Separate" or self.components.get("gold", {}).get("separate"):
+            return "Managed separately"
+        if self.state.phase == "Playing" and not self.state.recorder:
+            return "Recorder unavailable"
+        return self.state.pilot or ("Unknown" if self.state.phase == "Playing" else self.state.phase)
+
+    def timing_summary(self):
+        value = life.pilot_status(life.environment(self.settings))
+        return f"This session    {self.current_timing()}       ·       Next start    {value}"
+
     def settings_sheet(self):
         body = self.sheet("Settings")
         self.label(body, "During play", GOLD, True)
@@ -542,20 +566,19 @@ class App:
         self.link(body, "After tracking starts     ·     " +
                   ("Hide to tray" if self.settings.get("hide", True) else "Stay open"),
                   lambda: self.change("hide", not self.settings.get("hide", True)))
-        self.label(body, "Experiments     /     Hybrid inventory detection", GOLD, True)
-        self.label(body, "A brief I-key hint can prompt an earlier inventory check. The normal reader still "
-                   "verifies the panel. Requires capture evidence and the inventory probe.", DIM)
-        value = life.pilot_status(life.environment(self.settings))
-        current = self.state.pilot or ("Unknown" if self.state.phase == "Separate" else "No session")
-        self.label(body, f"This session    {current}       ·       Next start    {value}", TEXT)
+        self.label(body, "Faster inventory checks", GOLD, True)
+        self.label(body, "When PoE has focus, pressing I can prompt an earlier check. The reader still "
+                   "verifies the panel. Ordinary passive checks continue if the hint is unavailable.", DIM)
+        self.timing_label = self.label(body, self.timing_summary(), TEXT)
         options = tk.Frame(body, bg=BG)
         options.pack(fill="x")
-        for option, label in ((None, "Use environment"), (True, "Enable pilot"), (False, "Disable pilot")):
+        for option, label in ((None, "Automatic"), (True, "On"), (False, "Off")):
             selected = self.settings.get("pilot") is option
             action(options, ("●   " if selected else "○   ") + label,
                    partial(self.guard, self.change, "pilot", option), (self.bold, -16),
                    GOLD if selected else CYAN).pack(side="left", padx=(0, 16))
-        self.label(body, "Takes effect at the next Start Playing. No live restart. Default is off.", DIM)
+        self.label(body, "Automatic follows the environment and defaults to on. Changes apply next session. "
+                   "Eligible means the recorder can use hints when conditions permit.", DIM)
         self.link(body, "Keyboard shortcuts", partial(self.open, "Keyboard shortcuts"))
         if self.folder.is_dir():
             self.link(body, "Launcher logs", lambda: links.open_file(self.folder))

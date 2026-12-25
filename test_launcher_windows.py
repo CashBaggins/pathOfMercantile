@@ -83,6 +83,13 @@ def exercise(name, folder):
             app.dismiss()
         app.change("pilot", True)
         assert lifecycle.load(app.settings_path)["pilot"] is True
+        with (patch.object(lifecycle, "inspect", return_value=lifecycle.State("Playing", "test", "Off", True)),
+              patch.dict("os.environ", POM_CAPTURE_EVIDENCE="1", POM_INVENTORY_PROBE="1")):
+            app.refresh()
+            assert "This session    Off" in app.timing_label.cget("text")
+            assert "Next start    Eligible" in app.timing_label.cget("text")
+            app.change("pilot", None)
+            assert lifecycle.load(app.settings_path)["pilot"] is None
         app.dismiss()
         app.hide()
         disconnected.set()
