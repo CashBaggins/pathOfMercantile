@@ -43,6 +43,7 @@ class Evidence:
         self.failed = self.skipped = self.written = 0
         self.previous = {}
         self.rejected_pixels = {}
+        self.wallet_tick = self.wallet_reject = None
         self.capacity = 40 if writer == "currency" else 12
         self.tokens = self.capacity
         self.tick = self.next_sample = time.monotonic()
@@ -156,6 +157,15 @@ class Evidence:
             state = item, value, reason
             old = self.previous.get(key) if source != "label" else None
             changed_failure = bool(reason and signature and signature != self.rejected_pixels.get(key))
+            # Re-anchor a still unreadable wallet after a break, even when
+            # the exact same pixels were first seen many minutes earlier.
+            # Keep the existing per-writer token bucket and bounded ring.
+            if source == "wallet":
+                if (reason and self.wallet_reject is not None
+                        and (now - self.wallet_reject >= 60 or
+                             (now - self.wallet_reject >= 5 and now - self.wallet_tick >= 1))):
+                    changed_failure = True
+                self.wallet_tick = now
             if old == state and not changed_failure:
                 # One occasional control across this whole writer, not per slot.
                 if (
@@ -209,9 +219,13 @@ class Evidence:
                 meta["layout"] = layout
             if self.writer == "currency":
                 meta.update(reader=self.reader_revision, skipped=self.skipped, failed=self.failed)
+            if source == "wallet" and reason and signature:
+                meta["print"] = signature.hex()
             self._enqueue(size, data, meta)
             self.tokens -= 1
             self.previous[key] = state
+            if source == "wallet":
+                self.wallet_reject = now if reason else None
             if reason and signature:
                 self.rejected_pixels[key] = signature
             else:

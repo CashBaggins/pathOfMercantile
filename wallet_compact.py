@@ -1,6 +1,6 @@
-"""Exact seven-digit inventory gold at the two observed smaller sizes.
+"""Exact seven-digit inventory gold at four observed compact sizes.
 
-Frozen digit bitmaps from the independently calibrated compact typefaces.
+Frozen digit bitmaps checked against compact typefaces and native wallet controls.
 A test checks agreement. The gold process need not import OCR, OpenCV or
 the exchange scanner. Baselines and commas are specific to the wallet.
 """
@@ -34,16 +34,44 @@ FACES = (
         "8": (9, 14, "3e3198cc6733f0f07e6761f0787633f0"),
         "9": (9, 14, "3e3198f87c1f0f86ff3d81c0c0eee3e0"),
     },
+    {  # fc scale
+        ",": (4, 5, "7726c0"),
+        "0": (11, 14, "0f07f0c7307e0f81f01e03c07c0f83b867187e00"),
+        "1": (6, 14, "09ef861861861861861870"),
+        "2": (9, 14, "387f31d8e07038181c0c0c0c0c0ffff8"),
+        "3": (8, 16, "38fec687060e181e07070707070e3cf0"),
+        "4": (10, 16, "0301c0f03c1f0dc3719c6731cfffff0701c0701c"),
+        "5": (8, 15, "7f4040c0e0fc0e07070707070e3cf0"),
+        "6": (10, 15, "1fcf3301c07019c7fb87e1f8360dc370ce61f0"),
+        "7": (8, 15, "ff7f06060e0c0c18183030706060c0"),
+        "8": (10, 15, "3f1ce61986711fc3e07c2798fc1f07e1d8e3f0"),
+        "9": (10, 16, "0e0fc63987e1f87e0f8371dff01c070180eef1f8"),
+    },
+    {  # 5d00 scale with the narrower native wallet zero
+        ",": (3, 5, "6da8"),
+        "0": (9, 12, "1e1f98f83c1e0f0783c1f0dcc7c0"),
+        "1": (4, 12, "2ff333333333"),
+        "2": (7, 12, "79fa3870e1830c30c30ff0"),
+        "3": (7, 14, "79ba3060c30f070e0c38679c00"),
+        "4": (10, 14, "0301c0f03c1b0cc2318c673ff0300c0300c0"),
+        "5": (7, 14, "7ffb060c1f07070e1c38e79c00"),
+        "6": (9, 13, "1f18580c0e07fb8fc7e1f0d8ee63e0"),
+        "7": (7, 14, "fffc3860c306183061830c1800"),
+        "8": (8, 13, "7e636362763c3e6fc7c3c3e37e"),
+        "9": (9, 14, "1c3f18d86c3e1f8eef3f8180c0cfe3e0"),
+    },
 )
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=len(FACES))
 def _alphabet(scale):
     # Each column is an integer encoding every pixel in the 26-row band.
     out = {}
     for char, (w, h, packed) in FACES[scale].items():
         bits = bytes.fromhex(packed)
         bottom = 23 if char == "," else 22 if char in "34579" else 20
+        # The larger compact face sits one row lower, including both commas.
+        bottom += int(scale == 2)
         cols = [0] * w
         for offset in range(w * h):
             y, x = divmod(offset, w)
@@ -94,6 +122,22 @@ def read_compact(crop):
     start = next((i for i, v in enumerate(cols) if v), None)
     if start is None or not 1 <= start <= 18:
         return None
+    # Every digit and both commas must fit one face and its exact baseline.
     matches = [_decode(cols, _alphabet(scale), start) for scale in range(len(FACES))]
+    # On the 12px face one edge of the four is dim but still gold. Require
+    # that actual edge at its native baseline. A missing pixel, a dark
+    # background or a different glyph cannot substitute for it.
+    if not any(matches):
+        edge = 17
+        alt = cols.copy()
+        four = _alphabet(1)["4"]
+        for x in range(1, len(cols) - len(four) + 1):
+            if cols[x] or cols[x+1:x+len(four)] != four[1:]:
+                continue
+            red, green, blue = pixels[40+x, 20+edge]
+            if 160 <= green < 174 and red > 175 and blue < 170 and red-blue > 65:
+                alt[x] = 1 << edge
+        if alt != cols:
+            matches.append(_decode(alt, _alphabet(1), next(i for i, col in enumerate(alt) if col)))
     found = [n for n in matches if n is not None]
     return found[0] if len(found) == 1 else None

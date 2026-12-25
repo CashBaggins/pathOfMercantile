@@ -305,10 +305,20 @@ class GoldMonitorTest(unittest.TestCase):
             if tick[0] < len(balances):
                 focus[0] = 10 if balances[tick[0]] is not None else 20
 
-        with (
+        for stub in (
             # This fixture only supplies the six wallet strips. The guarded
             # inventory path runs separately in test_inventory_probe.
-            patch.dict("os.environ", POM_INVENTORY_PROBE="0"),
+            # Keep synthetic balances and blank pixels out of real capture rings.
+            patch.object(gold, "PROFILE", self.path.parent),
+            patch("ascan_settings.read_json", return_value={}),
+            patch("capture_evidence.Evidence"),
+            patch("session.desktop_stop", return_value=None),
+            patch("inventory_feed.Recorder", return_value=None),
+            patch("currency_status.CurrencyFeed", return_value=None),
+        ):
+            self.enterContext(stub)
+        with (
+            patch.dict("os.environ", POM_INVENTORY_PROBE="0", POM_DESKTOP_GAME="42"),
             patch("win32gui.FindWindow", return_value=10),
             patch("win32process.GetWindowThreadProcessId", return_value=(3, 42)),
             patch("win32api.OpenProcess", return_value=77),

@@ -22,6 +22,21 @@ Town and hideout headings require two strong, unambiguous matches at least 550 m
 
 **Unreadable** means the gold icon matched but the amount did not. This keeps the last confirmed amount and timestamp intact. **Watching** means the focused reader is waiting for a fresh confirmation. The fixed 1440p font sometimes places characters in consecutive columns with no empty space, as in the 7 and comma in 187,276. The reader checks for a unique sequence of exact glyphs before applying the ordinary single-character tolerance. It still checks comma placement and rejects partial numbers at the edges.
 
+### Gold observations before confirmation
+
+The guarded inventory footer supplies wallet evidence wherever it is visible, including alongside the exchange or stash. The inventory coin selects the inventory layout even if its digits flash white. Panel classification, order recognition and the merchant worker are independent. An exchange fee preview and the map counter cannot establish a wallet change. Seven-digit amounts can change font scale as glyph widths change. Compact reads require a unique full match including alignment, both commas and gold ink.
+
+A rejected number gets two quick retries at the ordinary 80 ms visible cadence. During an exchange candidate or confirmed exchange the normal wait is capped at 100 ms even if merchant evidence is unavailable. The existing bounded diagnostic ring can resample an identical rejection after a break or once a minute when continuously visible. No additional window, recording or capture loop is required.
+
+The optional `gold_states.trace.gold_v1` JSON member preserves source facts. Older states can lack it. Group within a gameplay session by `first` (UTC ISO timestamp). Deduplicate identical records across state updates. Do not count each state row or use its stop time as a fresh sample.
+
+- `seen` holds one or two exact samples. `confirmed` means the existing three-sample ledger check succeeded. `at` is the sample timestamp and `n` saturates at three. Stable repeats leave this object unchanged. `value` is absolute gold.
+- `unreadable` has a null value and a diagnostic `print` for the rejected digit region. This coarse fingerprint can help locate a saved crop. It cannot establish a balance.
+- At a change, optional `previous` is the preceding contiguous sample time, which can itself be unreadable. A `lost` edge carries the preceding `last` sample time and visibility `reason`. Reopening, a context revision, an interruption or recorder recovery starts a new run. Check coverage and gap states separately.
+- Only the existing wallet ledger confirms changes. A short sighting may bracket a change for review. It cannot independently establish a fee, order identity or settlement. Neither a missing observation nor silence proves a zero change.
+
+Run `python -m unittest test_gold_sightings` offline. An optional private `PRIVATE_GOLD_CASES` directory supplies hash-checked native crops via `cases.json` and an ordered `sequence.json` for the simulated recorder. The replay uses repeated native pixels with synthetic timing. It does not require the game or update the real wallet.
+
 ### Teleprompter
 
 The default view shows area efficiency and five short periods. Gold and currency stay on the current session when you change views. The seven panels fit the 1024 × 560 working area on the 1024 × 600 display. Drag a panel to move it, double-click to reset all positions or right-click any panel for options.

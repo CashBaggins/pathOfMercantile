@@ -195,6 +195,52 @@ def wallet_failure_signature(rgb):
     return digest.digest()
 
 
+class WalletSightings:
+    """Small per-run source evidence, independent of a confirmed wallet change.
+
+    Keep the actual first, second and confirmation time. Freeze the record
+    across stable ticks. On an edge the preceding sample time closes the
+    interval, without creating one database row per frame or per heartbeat.
+    """
+
+    def __init__(self):
+        self.last = self.key = self.record = None
+
+    def observe(self, visibility, stamp, value, rejected, revision, confirmed, interrupted):
+        if visibility not in ("visible", "unreadable"):
+            prior = self.last
+            self.last = self.key = self.record = None
+            if prior:
+                return {"state": "lost", "last": prior, "reason": visibility}
+            return None
+        # The activity heading can arrive late, change during a hover or
+        # never be readable. Only a guarded wallet crop is needed here.
+        key = (revision, value, rejected)
+        if interrupted or key != self.key:
+            start = self.last if self.key is not None and self.key[0] == revision else None
+            self.key = key
+            self.record = dict(state="seen" if value is not None else "unreadable",
+                               first=stamp, at=stamp, n=1, value=value)
+            if rejected:
+                self.record["print"] = rejected.hex()
+            if start and not interrupted:
+                self.record["previous"] = start
+        elif self.record["n"] < 3:
+            self.record = dict(self.record, at=stamp, n=self.record["n"] + 1)
+        if confirmed and self.record["state"] == "seen":
+            self.record = dict(self.record, state="confirmed", at=stamp)
+        self.last = stamp
+        return self.record
+
+
+def wallet_delay(visibility, sighting, exchange, default):
+    """Retry a transient flash promptly, then return to ordinary guarded polling."""
+    if visibility == "visible" or (visibility == "unreadable" and sighting
+                                    and sighting["n"] < 3):
+        return min(default, .08)
+    return min(default, .10) if exchange else default
+
+
 @contextmanager
 def inventory_points(session_id):
     service = None
@@ -280,7 +326,8 @@ def observe(db, session, stop=None, merchant=None):
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     context = Context(get_settings().client_log, session.start)
     ledger = Ledger(db, session.id, recorder=session)
-    last_crop = last_value = game = game_pid = None
+    last_crop = last_value = game = game_pid = signature = None
+    wallet_sightings = WalletSightings()
     rejected = "hidden"
     last_tick = next_zone_check = time.time()
     x, y, w, h = BOX
@@ -348,6 +395,7 @@ def observe(db, session, stop=None, merchant=None):
                 return
             previous_gold = ledger.previous
             focus, visibility, confirmed = "unobserved", "unknown", False
+            sampled = None
             panel = map_gold = None
             hwnd = None
             resolution = None
@@ -391,12 +439,16 @@ def observe(db, session, stop=None, merchant=None):
                     continue
                 stamp = datetime.now(timezone.utc)
                 league_clock(config, stamp)
+                sampled = stamp.isoformat()
                 raw = shot.rgb
                 if raw != last_crop:
                     crop = Image.frombytes("RGB", (w, h), raw)
+                    signature = None
                     last_value = read_balance(crop)
                     if last_value is None:
                         rejected = "unreadable" if has_wallet_icon(crop) else "hidden"
+                        if rejected == "unreadable":
+                            signature = wallet_failure_signature(raw)
                     last_crop = raw
                 if last_value is None:
                     visibility = rejected
@@ -406,20 +458,24 @@ def observe(db, session, stop=None, merchant=None):
                     confirmed = ledger.sample(
                         last_value,
                         context.poll(),
-                        stamp.isoformat(),
+                        sampled,
                         level=context.level,
                         crossings=context.crossings,
                     )
-                    delay = 0.08
                 if visibility in ("visible", "unreadable"):
                     # Only when the coin was recognized. Never save a hidden UI.
                     evidence.record("wallet", (x, y), lambda: raw, last_value,
-                                    at=stamp.isoformat(),
+                                    at=sampled,
                                     reason="digits" if last_value is None else None,
-                                    signature=wallet_failure_signature(raw) if last_value is None else None)
+                                    signature=signature)
                 if probe:
                     try:
-                        panel, map_gold = probe.poll(now, context, visibility == "visible", capture)
+                        # The coin establishes inventory geometry even while
+                        # the amount is unreadable. Never publish a bag or
+                        # assign a wallet value from the heading alone.
+                        panel, map_gold = probe.poll(
+                            now, context, visibility in ("visible", "unreadable"), capture
+                        )
                         if panel == "map" and visibility != "visible":
                             delay = .15
                     except (win32gui.error, mss.exception.ScreenShotError):
@@ -449,6 +505,12 @@ def observe(db, session, stop=None, merchant=None):
                         print(f"Bag feed paused. Gold tracking continues. {exc}", flush=True)
                         bag_feed = None
                 trace = context.trace(probe is not None, resolution)
+                sighting = wallet_sightings.observe(
+                    visibility, sampled, last_value, signature, context.revision,
+                    confirmed, interrupted,
+                )
+                if sighting:
+                    trace["gold_v1"] = sighting
                 if partial and bag_feed:
                     trace["bag_items"] = partial
                 key = context.revision if focus == "foreground" and resolution == (2560, 1440) else None
@@ -513,11 +575,12 @@ def observe(db, session, stop=None, merchant=None):
                     # reading compares with the last retained balance only.
                     ledger.previous = previous_gold
                     ledger.interrupt()
+                    wallet_sightings = WalletSightings()
                 if merchant is not None:
                     try:
                         merchant.poll(hwnd, game_pid,
                                       key is not None and visibility in ("visible","hidden","unreadable"),
-                                      panel or ("inventory" if visibility == "visible" else None),
+                                      panel or ("inventory" if visibility in ("visible", "unreadable") else None),
                                       exchange_hint=getattr(probe, "candidate", None) == "exchange",
                                       selector_hint=getattr(probe, "selector_hint", None))
                     except Exception as exc:
@@ -525,9 +588,10 @@ def observe(db, session, stop=None, merchant=None):
                         merchant = None
                 # A hidden inventory or unreadable gold must not throttle
                 # the guarded ticks used by a short exchange burst.
-                if (merchant is not None and focus == "foreground"
-                        and (panel == "exchange" or getattr(probe, "candidate", None) == "exchange")):
-                    delay = min(delay, .10)
+                exchange = focus == "foreground" and (
+                    panel == "exchange" or getattr(probe, "candidate", None) == "exchange"
+                )
+                delay = wallet_delay(visibility, sighting, exchange, delay)
                 if pilot is None:
                     time.sleep(delay)
                 else:
