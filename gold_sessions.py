@@ -54,6 +54,8 @@ class Session:
         self.last = self.flush = self.start = start
         self.state = self.last_read = self.wallet = self.missed = None
         self.finishing = False
+        self.last_sample = None
+        self.arrivals = {}
         gold_persistence.recover(db)
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -80,7 +82,47 @@ class Session:
                 ).fetchone()
         self.writer.ready()
 
-    def update(self, now, focus, visibility, context, read=False, *, panel=None, map_gold=None, bag=None, trace=None):
+    def retain_arrivals(self, stream, events, *, cutoff):
+        """Only completed pre-stop samples. Late delivery never extends play."""
+        if self.finishing or not self.state or stream not in ("inventory_v1", "inventory_probe_v1"):
+            return
+        for event in events:
+            try:
+                point = dict(event, shutdown=True)
+                if point.get("utc"):
+                    at = datetime.fromisoformat(point["utc"]).timestamp()
+                    if at > cutoff:
+                        continue
+                    if at > self.last:
+                        point.update(after_last_tick=True, area=None, seed=None, context_gap="shutdown")
+                json.dumps(point, allow_nan=False)
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                point = dict(gap="invalid final observation", shutdown=True)
+            self.arrivals.setdefault(stream, []).append(point)
+
+    def _snapshot(self, state, sample, reason=None):
+        # Only decorate a checkpoint, never the equality key. The original
+        # gold_v1 observation remains immutable and no extra tick is needed.
+        tail = self.arrivals if reason in ("shutdown", "queue overflow") else None
+        if not sample and not tail:
+            return state
+        encoded = state[-1]
+        if tail:
+            # Only the final drain can modify an existing stream.
+            trace = json.loads(encoded or "{}")
+            for stream, points in tail.items():
+                trace.setdefault(stream, []).extend(points)
+            encoded = json.dumps(trace, separators=(",", ":"))
+        if sample:
+            # The sample guard requires a nonempty trace object serialized
+            # below. Append one encoded member without parsing two potentially
+            # large inventory payloads on each transition.
+            window = dict(run=self.writer.owner, last=sample[0], receipt=sample[1], reason=reason)
+            encoded = encoded[:-1] + ',"gold_window_v1":' + json.dumps(window, separators=(",", ":")) + '}'
+        return (*state[:-1], encoded)
+
+    def update(self, now, focus, visibility, context, read=False, *, panel=None, map_gold=None,
+               bag=None, trace=None, sampled=None):
         if self.finishing:
             raise RuntimeError("Recorder already closing")
         self.writer.pump()
@@ -90,38 +132,59 @@ class Session:
         carried = None
         if focus == "foreground" and visibility == "visible" and bag is not None:
             carried = json.dumps(bag, sort_keys=True, separators=(",", ":"))
+        if trace and "gold_window_v1" in trace:
+            # Checkpoints own the window. Never echo a stale extension.
+            trace = {k: v for k, v in trace.items() if k != "gold_window_v1"}
         state = (focus, visibility, context.code, context.scene, context.level,
                  panel, map_gold if panel == "map" else None, carried,
                  json.dumps(trace, separators=(",", ":")) if trace else None)
+        sight = (trace or {}).get("gold_v1")
+        sample = (sampled, now) if sampled and isinstance(sight, dict) and sight.get("first") else None
         last_read = now if read else self.last_read
         gap = now - self.last > 3 or self.state is None or self.missed is not None
         start = self.start
         rows = []
         if gap or self.state != state:
             if self.state is not None:
-                rows.append((start, self.last if gap else now, *self.state))
+                if self.missed is not None:
+                    reason = "queue overflow"
+                elif gap:
+                    reason = "tick gap"
+                elif focus != "foreground":
+                    reason = focus
+                elif not sample:
+                    reason = visibility
+                else:
+                    reason = "next observation"
+                rows.append((start, self.last if gap else now,
+                             *self._snapshot(self.state, self.last_sample, reason)))
             if gap and now > self.last:
                 rows.append((self.last, now, *UNKNOWN))
             start = now
         elif now - self.flush < 1 and self.wallet is None:
-            self.last, self.last_read = now, last_read
+            self.last, self.last_read, self.last_sample = now, last_read, sample
             return True
         # Close the old interval, publish the transition and any new confirmed
         # wallet atomically. Retry these exact facts, never recompute from time.
-        rows.append((start, now, *state))
+        rows.append((start, now, *self._snapshot(state, sample)))
         accepted = self.writer.submit(now, last_read, rows, self.wallet)
         self.wallet = None
         if not accepted:
             self.missed = now
             return False
         self.start, self.state, self.last_read = start, state, last_read
+        self.last_sample = sample
         self.last = self.flush = now
         self.missed = None
         return True
 
     def finish(self, timeout=.75):
         if not self.finishing:
-            rows = [(self.start, self.last, *self.state)] if self.state else []
+            reason = "queue overflow" if self.missed is not None else "shutdown"
+            rows = []
+            if self.state:
+                snapshot = self._snapshot(self.state, self.last_sample, reason)
+                rows.append((self.start, self.last, *snapshot))
             end = self.missed or self.last
             # A confirmed gold observation may precede an exception in another
             # probe. Keep it without attributing the unobserved portion to play.

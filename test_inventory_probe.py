@@ -325,6 +325,18 @@ class Frames(unittest.TestCase):
         with patch.dict("os.environ", POM_CAPTURE_EVIDENCE="0"):
             self.assertIsNone(ip.optional(self.root, "test"))
 
+    def test_shutdown_drains_last_frame_once_without_another_grab(self):
+        self.draw(12, "Exalted Orb", "8")
+        self.assertFalse(self.tick())
+        calls = len(self.calls)
+        rows = self.p.finish_points()
+        self.assertEqual(self.p.finish_points(), [])
+        self.assertEqual(len(self.calls), calls)
+        self.assertEqual(rows[0]["items"][0][:3], [12, "Exalted Orb", 8])
+        self.assertIsNone(rows[0]["area"])
+        self.assertEqual(rows[0]["source_hint"], ["MapTest", "41"])
+        self.assertIn("receipt", rows[0])
+
     def test_overload_keeps_earlier_work(self):
         self.p.pending.put(1)
         self.p.pending.put(2)

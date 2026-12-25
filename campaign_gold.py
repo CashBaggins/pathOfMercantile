@@ -283,6 +283,26 @@ def inventory_hint(expected_pid, extra):
                 pass  # an optional summary must not affect shutdown
 
 
+@contextmanager
+def final_points(session, inventory, extra):
+    """Drain completed work only. No new capture, sleep or location inference."""
+    try:
+        yield
+    finally:
+        cutoff = time.time()
+        if extra is not None:
+            try:
+                session.retain_arrivals("inventory_probe_v1", extra.finish_points(), cutoff=cutoff)
+            except Exception as exc:
+                print(f"Final inventory probe unavailable ({type(exc).__name__}).", flush=True)
+        if inventory is not None:
+            try:
+                rows = inventory.take(None, None, None, None, "unknown")
+                session.retain_arrivals("inventory_v1", rows, cutoff=cutoff)
+            except Exception as exc:
+                print(f"Final inventory feed unavailable ({type(exc).__name__}).", flush=True)
+
+
 def observe(db, session, stop=None, merchant=None):
     import ctypes
     import mss
@@ -339,7 +359,8 @@ def observe(db, session, stop=None, merchant=None):
     print("Waiting for PoE 2 at 2560 x 1440. Alt-tab freely. End with Ctrl+C.", flush=True)
     with (mss.mss() as grabber, Evidence(PROFILE, "gold", session.id) as evidence,
           inventory_points(session.id) as extra,
-          inventory_hint(expected_pid, extra) as pilot):
+          inventory_hint(expected_pid, extra) as pilot,
+          final_points(session, inventory, extra)):
         if probe:
             probe.evidence = evidence
 
@@ -572,7 +593,7 @@ def observe(db, session, stop=None, merchant=None):
                     trace["xp_bar"] = None
                     print(f"XP strip unavailable: {exc}", flush=True)
                 if session.update(time.time(), focus, visibility, context, confirmed,
-                                  panel=panel, map_gold=map_gold, bag=bag, trace=trace):
+                                  panel=panel, map_gold=map_gold, bag=bag, trace=trace, sampled=sampled):
                     if confirmed:
                         context.crossings.clear()
                 else:

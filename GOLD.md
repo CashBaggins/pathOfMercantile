@@ -37,7 +37,11 @@ The optional `gold_states.trace.gold_v1` JSON member preserves source facts. Old
 - At a change, optional `previous` is the preceding contiguous sample time, which can itself be unreadable. A `lost` edge carries the preceding `last` sample time and visibility `reason`. Reopening, a context revision, an interruption or recorder recovery starts a new run. Check coverage and gap states separately.
 - Only the existing wallet ledger confirms changes. A short sighting may bracket a change for review. It cannot independently establish a fee, order identity or settlement. Neither a missing observation nor silence proves a zero change.
 
-Run `python -m unittest test_gold_sightings` offline. An optional private `PRIVATE_GOLD_CASES` directory supplies hash-checked native crops via `cases.json` and an ordered `sequence.json` for the simulated recorder. The replay uses repeated native pixels with synthetic timing. It does not require the game or update the real wallet.
+A recorder checkpoint can also carry `gold_window_v1`. Its `run` is the recorder owner for that process lifetime. `last` is the latest actual crop UTC including identical repeats. `receipt` is Unix time at the corresponding recorder update. `reason` describes the closing edge (shutdown, tick gap, queue overflow, visibility, loss of focus or next observation). A null reason is an open checkpoint. An abrupt kill can lose uncommitted repeats. Never extend a reading to the next checkpoint, game exit or nominal session boundary.
+
+Use `capture_history.gold_runs(session, states)` on ordered raw `gold_states` rows including `session, focus, trace`, even if `start == stop`. The replay key combines session, recorder run when present and first UTC. Each result preserves the original confirmation state and explicit bounds. `received` is the first available checkpoint receipt and `receipt` the last. Old rows may only have an explicit `previous` or `lost.last` edge. Some saved reports omit gold source traces altogether. Read the original state payload for those. Stable observations add no polling or heartbeat rows. A resumed recorder retains the gameplay ID and uses a new owner.
+
+Run `python -m unittest test_gold_sightings test_capture_history` offline. An optional private `PRIVATE_GOLD_CASES` directory supplies hash-checked native crops via `cases.json` and an ordered `sequence.json` for the simulated recorder. The replay uses repeated native pixels with synthetic timing. It does not require the game or update the real wallet.
 
 ### Teleprompter
 

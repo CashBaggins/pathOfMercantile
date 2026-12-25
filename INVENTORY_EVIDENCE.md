@@ -91,8 +91,8 @@ summing, forecasting, attribution or settlement takes place here.
   does not exclude a transaction. `receipt` is Unix time. `area` and
   `seed` are log hints from the source tick, cleared for invalid context,
   mismatches or a delay beyond 1.5 seconds. A log can lag a transition.
-  Do not inherit the receiving state's location. The last frame can be
-  lost if the recorder exits before another tick.
+  Do not inherit the receiving state's location. Graceful shutdown drains
+  completed results once. An abrupt exit can still lose in-flight work.
 - Decode `mask`, `items` and `reasons` as above. Only a `+` at that
   same slot represents an explicit individual count. No totals, negatives
   or inferences from missing observations. A change could equally be a
@@ -200,3 +200,33 @@ that depends on it. No component here publishes earnings or trade funds.
 After integration use the next normal desktop session start to load both
 the scanner and recorder changes. No other service needs a restart.
 Test with `python -m unittest test_inventory_signals test_inventory_evidence test_inventory_probe`.
+
+## Replaying observations after diagnostic rotation
+
+`capture_history` reads one finite session at a time. Supply the original
+ordered `gold_states` mappings with `session, focus, trace` including
+zero-duration rows, or one equivalent saved inventory state list. Use one
+copy. Include unobserved rows and all gaps. Keep recorder order for
+validation. Any later chronological comparison uses the actual capture UTC.
+
+| Read-only view | Fields and limits |
+| --- | --- |
+| `points(session, states, stream)` | Use `inventory_v1` and `inventory_probe_v1` independently. Deduplicate on session, stream and event `id`. Conflicting IDs become gaps. `event` carries original opening, reader epoch/sequence in ID, capture `utc`, arrival `receipt` in Unix seconds, area and seed or context gap, hold, masks and candidates where supplied. `cells` and `tab` are decoded by the existing History guards. Only explicit empties give zero. |
+| `cell_runs(session, states, surface="bag", stream=...)` | Per-slot observed levels in run-end order. `first` and `last` reference the original points. `fact` preserves item, count, kind and issue. `prior` is the last delivered endpoint, even if held. `boundary` describes breaks such as different openings and coalesced sequence numbers. It never certifies continuous ownership. Tab positions use native coordinates per layout, bag indices start at zero. |
+| `tab_steps(session, states)` | Alternative input to the tab sample argument of the historical consumer. Use instead of matching ring rows or adjacent-only samples. Sorted `(capture_epoch, metadata)` pairs for initial and changed named observations only. `poll` references the parent source ID. `previous` carries only a same-slot, same-item predecessor with its issue. A different item, unknown or vacant predecessor has no implied numeric value. The full vacancy and hold history remains in `cell_runs`. |
+
+Reader changes, corrupted input and transport losses break comparisons.
+A long period between two real observations can still bound a change.
+Use the existing time, transfer, context, quantity and competing-source
+checks before interpreting it. `bag_hold` flags a known unresolved same-item
+quantity. A false flag cannot rule out unknown inventory objects. Use the
+full parent mask. The strict adjacent-only helper remains available for
+consumers requiring continuity. No change to order-card IDs or posting logic.
+
+On graceful exit the recorder drains the existing queues once under the
+normal close budget. Late points keep their original ID and capture time
+with `shutdown=true`. `after_last_tick` flags a capture beyond the last
+accounted tick. Neither extends play. A cleared location can carry an
+unverified `source_hint` for review. Never inherit the containing row's
+location. A still-running decoder produces a gap. An abrupt process exit
+can lose pending results. This needs only the next recorder start.
