@@ -363,9 +363,18 @@ def _match(template, frame, region, confidence=0.9):
         return None
 
 
-def _exchange_layout():
+def _exchange_layout(*, resuming=False):
     """Distinguish the two calibrated 2560x1440 layouts before sending keys."""
     _new_view(selector=True)
+    if resuming:
+        # A picker can hide both exchange anchors. Do not click through it
+        # looking for the trader after an unconfirmed dismissal.
+        frame = _screen()
+        if frame is None:
+            raise FocusLost("Cannot see the game before resuming.")
+        if _all_state(frame) is not None or (_search_point(frame) and labels.picker_side(frame)):
+            return "picker"
+        return _layout_in(frame)
     return _layout_in(pyautogui.screenshot())
 
 
@@ -668,9 +677,58 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
     return False
 
 
+def _diagnose_result(picker, side, currency_name):
+    """Keep the native grid from the last filtered miss, never a second view."""
+    try:
+        profile = get_settings().profile
+        if (not isinstance(profile, Path) or not game_is_focused()
+                or (focus_lost and focus_lost.is_set())
+                or labels.picker_side(picker.frame) != side or _all_state(picker.frame) is not True):
+            return
+        x, y, w, h = config["navigation"]["currency_search_results_region"]
+        if not all(_owns_target((u, v)) for u in (x, x+w//2, x+w-1) for v in (y, y+h//2, y+h-1)):
+            return
+        file = _save_strip(profile, picker.frame, (x, y, x+w, y+h), "picker")
+        print(f"  [GUARD] Unresolved {side} / {currency_name}: {file} {datetime.now(timezone.utc).isoformat()}")
+    except Exception as exc:
+        print(f"  [GUARD] Skipped picker diagnostic: {exc}")
+
+
+class MissingResult(ActionFailedException):
+    """All filtered lookups missed. No result click or reflow occurred."""
+
+    def __init__(self, name, side, picker):
+        super().__init__(f"Cannot find {name} in the requested All picker.")
+        self.side = side
+        self.point = picker.search_point
+
+
+def dismiss_missing_result(miss):
+    """Discovery only. Never send Escape into an unverified window or replay it."""
+    require_game_focus()
+    frame = _screen()
+    if (frame is None or not miss.point or labels.picker_side(frame) != miss.side
+            or _search_point(frame) not in (None, miss.point)
+            or _all_state(frame) is not True or not _owns_target(miss.point)
+            or not _owns_target((1280, 720))):
+        raise FocusLost("Cannot confirm the filtered picker. No dismissal sent.")
+    _check_pointer(miss.point)
+    require_game_focus()
+    pyautogui.press("esc")
+    human_like_delay(0.125, 0.25)  # same handoff as a normal selection
+    require_game_focus()
+    frame = _screen()
+    _check_pointer(miss.point)
+    require_game_focus()
+    return (frame is not None and not labels.picker_side(frame)
+            and _all_state(frame) is None and _layout_in(frame) == "centered")
+
+
 def _select_result(currency_name, side, picker=None, *, filtered=False):
     """Retry only unclicked results. Never type twice or replay a mouse-down."""
     changed = False
+    interrupted = False
+    misses = 0
     established = picker if filtered else None
     for attempt in range(3):
         if attempt:
@@ -679,6 +737,7 @@ def _select_result(currency_name, side, picker=None, *, filtered=False):
             # Allow intermediate search results to settle without retyping
             # or requiring the heading to reappear between frames.
             if established:
+                interrupted |= bool(focus_lost and focus_lost.is_set())
                 picker = _lookup_frame(established)
                 if picker is None:
                     continue
@@ -701,6 +760,12 @@ def _select_result(currency_name, side, picker=None, *, filtered=False):
         else:
             if found or (picker is not None and not filtered and not changed):
                 return found
+            misses += 1
+            if attempt == 2 and filtered and not changed:
+                _diagnose_result(picker, side, currency_name)
+                if (misses == 3 and not interrupted and picker.all_selected
+                        and _observed_side(picker) == side):
+                    raise MissingResult(currency_name, side, picker)
         picker = None
     error = FocusLost if changed else ActionFailedException
     raise error(f"Cannot find {currency_name} in the requested All picker.")

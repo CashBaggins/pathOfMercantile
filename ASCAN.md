@@ -431,7 +431,9 @@ The pointer travels with randomized timing to a point inside the result icon. Th
 
 A result click records the intended currency. When the picker closes, a hover warning can temporarily cover a slot. The scanner locates **I Want** after the base click and **Market Ratio** after the target click. Each saved book must show both exact names in the requested direction and both depth panels together on that frame. A missed base click can therefore lead to one more picker visit, but the wrong market cannot pass the name check. No uncertain click is repeated.
 
-Setup, selection and book failures can pause a live capture at its saved prefix. Cancelling or closing that process ends its checkpoint. Reopen the search as a new scan after the previous scan closes.
+**Discovery only.** If all three filtered lookups miss before a result click, the scanner can dismiss a confirmed same-side **All** picker once. It continues only from a centered exchange. If dismissal is uncertain, close the exchange and resume when prompted. A missing selector and its remaining dependent markets appear as gaps in the original plan. Earlier books keep their original lot numbers. No exclusion carries into the next scan. Repair can retry those markets. A focused verification still requires every book.
+
+Setup, selection and book failures can pause a live capture at its saved prefix. Cancelling or closing that process ends its checkpoint. Reopen the search as a new scan after the previous scan closes. The last six eligible filtered misses can leave private picker crops in `live/navigation/picker-*.png` for diagnosis.
 
 After a final rejected book on a centered exchange, the desktop can keep a strip of the rejected frame showing the two slots under `live/navigation/book-*.png`. It rotates six private files after releasing Alt and skips the strip if focus or ownership is uncertain. The log associates it with the lot, UTC time and failed check. These diagnostics never enter the OCR queue.
 

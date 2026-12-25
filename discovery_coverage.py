@@ -160,7 +160,20 @@ def depth_id(rows):
     return sha256(repr(levels).encode()).hexdigest()
 
 
-def inspect(frame, state, done, shared, check, reader):
+def _omissions(plan, state):
+    """Optional desktop reasons for absent lots, scoped to this exact capture."""
+    if plan is None or not state.get("capture_id"):
+        return {}
+    try:
+        doc = protocol.read(plan.with_suffix(".omissions.json"), {})
+    except (ValueError, OSError):
+        return {}
+    if doc.get("capture_id") != state["capture_id"] or not isinstance(doc.get("missing"), dict):
+        return {}
+    return doc["missing"]
+
+
+def inspect(frame, state, done, shared, check, reader, *, discovery_plan=None):
     """Bind by ordinal first. Never reassign unexpected rows to another pair."""
     scan = state["last_scan_id"]
     pairs = state["pairs"]
@@ -174,9 +187,17 @@ def inspect(frame, state, done, shared, check, reader):
     if not frame.lot_id.isin(lots).all() or (len(frame) and not frame.scan_id.eq(scan).all()):
         raise ValueError("Unexpected capture identity in the scan ledger")
     outcomes, verified = [], {}
-    for lot, pair in lots.items():
+    omissions = _omissions(discovery_plan, state) if done.get("status") == "incomplete" else {}
+    seen = set()
+    for index, (lot, pair) in enumerate(lots.items()):
         item = dict(lot_id=lot, pair=pair, status="excluded", utc=None)
         outcomes.append(item)
+        material = omissions.get(str(index))
+        if material in pair:
+            item.update(material=material,
+                        reason="Selector skipped" if material in seen else "Selector unresolved")
+            seen.add(material)
+            continue
         rows = frame.loc[frame.lot_id.eq(lot)].copy()
         try:
             _lot(rows, item, state, shared, check, reader)
