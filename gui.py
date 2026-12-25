@@ -536,6 +536,12 @@ class ArbitrageOverlay(tk.Toplevel):
             self.read_alert_file_and_update()
             if self.desk:
                 self.sync_desk()
+                if getattr(self, "views", None):
+                    try:
+                        self.views.update(self)
+                    except Exception as exc:
+                        self.views = None
+                        print(f"Desktop window links unavailable. {exc}", flush=True)
         finally:
             sizing = self.desk and self.desk.progress.startswith(("Funding", "Verifying")) and self.scan_process is None
             self.after(175 if sizing else POLL_INTERVAL_MS, self.update_loop)
@@ -1330,6 +1336,12 @@ if __name__ == "__main__":
     overlay = ArbitrageOverlay(root)
     # --- [ NEW ] ---
     wealth_window = WealthTrackerWindow(root, overlay.check_trade)
+    if overlay.desk:
+        try:
+            from desktop_views import DeskViews
+            overlay.views = DeskViews(PROFILE.name, wealth_window)
+        except Exception as exc:
+            print(f"Desktop window links unavailable. {exc}", flush=True)
     open_stack(root, overlay, wealth_window)
     if SETTINGS.profile and not overlay.alert_record:
         root.after(600, overlay.restore_trade)
