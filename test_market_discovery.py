@@ -356,8 +356,16 @@ class DiscoveryTests(unittest.TestCase):
             dict(session="desk-a", scan_id=8, plan=request, best_loop=None),
         )
         result = validation.followup(plan, self.live, [dict(Session="other", ScanID="8")])
-        self.assertFalse(result["survived"])
+        self.assertIsNone(result["survived"])  # ambiguous legacy null
         self.assertEqual(result["journal"], [])
+        terminal = dict(best_loop=None, profitable=False, plan=dict(candidates=[]))
+        self.assertIs(evidence.confirmation(terminal), False)
+        for change in [dict(cancelled=True), dict(phase="aborted"), dict(problem="Retrying"),
+                       dict(plan=dict(candidates=[target]))]:
+            self.assertIsNone(evidence.confirmation({**terminal, **change}))
+        for field in ("recheck", "discovery_ref"):
+            save(self.live / "desk-a-8.json", dict(request={**request, field: {"scan_id": 4}}))
+            self.assertIsNone(validation.followup(plan, self.live, []))
 
 
 if __name__ == "__main__":

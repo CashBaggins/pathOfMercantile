@@ -31,6 +31,25 @@ def depth():
 
 
 class QuoteTest(unittest.TestCase):
+    def test_one_level_margin_is_directional_and_skips_ties(self):
+        # A visible price level gives way to the next distinct price.
+        books = {("D", "C"): [(127, 5, 600), (25, 1, 60)],
+                 ("C", "X"): [(5, 8, 55), (100, 167, 6)],
+                 ("X", "D"): [(1, 13, 3), (1, 13, 5), (1, 20, 24)]}
+        row = risk.depth_sensitivity(["D", "C", "X"], books)
+        self.assertEqual(row["sensitive_leg"], ("X", "D"))
+        self.assertAlmostEqual(row["worst_margin"], -0.20625)
+        self.assertTrue(row["loses_edge"])
+        self.assertEqual(row, risk.depth_sensitivity(["X", "D", "C"], books))
+        self.assertIn("unknown", risk.depth_sensitivity(["D", "X", "C"], books))
+        books["X", "D"][-1] = (1, 14, 24)
+        self.assertFalse(risk.depth_sensitivity(["D", "C", "X"], books)["loses_edge"])
+        books["X", "D"].pop()
+        unknown = risk.depth_sensitivity(["D", "C", "X"], books)
+        self.assertGreater(unknown["top_margin"], 0)
+        self.assertEqual(unknown["missing"], [("X", "D")])
+        self.assertNotIn("loses_edge", unknown)
+
     def test_reverse_stock_and_price_ties(self):
         row = risk.inspect_order(order(), depth())
         self.assertEqual(row["qualifying_shown"], [50, 50])

@@ -29,7 +29,8 @@ def _checked(prior, refresh):
         and refresh["scan"] == prior["scan"] + 1
         and selected
         and selected in prior.get("candidates", [])
-        and refresh.get("survived") is not None
+        and not {"discovery_ref", "recheck"}.intersection(refresh)
+        and isinstance(refresh.get("survived"), bool)
         and prior["completed"] <= refresh.get("first", refresh["completed"])
     )
 

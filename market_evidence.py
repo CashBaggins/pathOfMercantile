@@ -121,6 +121,37 @@ def plan_files(profile, through):
     )
 
 
+def direct_refresh(request):
+    """Only ordinary next-scan requests have implicit discovery ancestry.
+
+    A tracker recheck or saved reference can point farther back, even when
+    terms happen to match. Don't guess the source of a new request shape.
+    """
+    fields = {"previous", "baseline", "selected", "mode", "pairs", "policy", "source", "target"}
+    return (
+        request.get("mode") == "refresh" and request.keys() <= fields
+        and not request.get("source") and not request.get("target")
+    )
+
+
+def confirmation(result):
+    """An absent, interrupted or contradictory decision is not a negative label."""
+    if (
+        any(result.get(k) for k in ("problem", "cancelled", "aborted", "waiting_balance", "replay"))
+        or result.get("phase") in ("cancelled", "aborted") or "best_loop" not in result
+        or {"recheck", "discovery_ref"}.intersection(result.get("plan", {}))
+    ):
+        return None
+    if result["best_loop"]:
+        return True
+    if (
+        result["best_loop"] is None and result.get("profitable") is False
+        and result.get("plan", {}).get("candidates") == []
+    ):
+        return False
+    return None
+
+
 def evidence(share, plan, frame, league, legacy, fees):
     """Require an accepted desktop observation, exact planned coverage and original pixels."""
     import arbitrage_opportunity as engine
@@ -138,6 +169,7 @@ def evidence(share, plan, frame, league, legacy, fees):
     result_file = plan.with_suffix(".result.json")
     inputs = None
     selected = survived = None
+    over_budget = False
     if result_file.is_file():
         result = read_json(result_file)
         if coverage.partial(result):
@@ -156,10 +188,11 @@ def evidence(share, plan, frame, league, legacy, fees):
             if inputs["request"] != request:
                 raise ValueError("Funding inputs disagree with the plan")
             fees = inputs["fees"]
-        if request["mode"] == "refresh" and request.get("selected") == decision.get("selected"):
+        if direct_refresh(request) and request.get("selected") == decision.get("selected"):
             selected = request.get("selected")
-            if selected and "best_loop" in result:
-                survived = bool(result["best_loop"])
+            if selected:
+                survived = confirmation(result)
+                over_budget = bool(result.get("over_budget") or (result.get("search") or {}).get("over_budget"))
         completed = timestamp(result["timestamp"])
     elif not request.get("policy") and scan in legacy:
         # The original desk did not persist every discovery result.
@@ -194,6 +227,7 @@ def evidence(share, plan, frame, league, legacy, fees):
         ],
         selected=selected,
         survived=survived,
+        over_budget=over_budget,
         candidates=decision.get("candidates", []),
         quotes=quotes,
         signals=list(observe(depth, fees)),

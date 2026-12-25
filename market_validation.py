@@ -8,6 +8,7 @@ from contextlib import redirect_stdout
 
 import pandas as pd
 
+import market_evidence
 import market_reliability
 import portfolio
 import trade_log
@@ -87,7 +88,7 @@ def followup(plan, folder, journal):
     session = plan["session"]
     next_plan = folder / f"{session}-{scan}.json"
     request = read(next_plan).get("request", {})
-    if request.get("mode") != "refresh" or request.get("previous") != scan - 1:
+    if not market_evidence.direct_refresh(request) or request.get("previous") != scan - 1:
         return None
     target = request.get("selected")
     discovery = read(folder / f"{session}-{scan-1}.result.json")
@@ -103,7 +104,7 @@ def followup(plan, folder, journal):
     ):
         return answer
     winner = result.get("best_loop")
-    answer.update(survived=bool(winner), div=winner["profit_benchmark"] if winner else None)
+    answer.update(survived=market_evidence.confirmation(result), div=winner["profit_benchmark"] if winner else None)
     trades = [r for r in journal if r.get("Session") == session and r["ScanID"] == str(scan)]
     answer["journal"] = [
         dict(status=r["Status"], net=r["ActualNet"], gold=r["ActualGold"], marked_div=r["MarkDiv"])
@@ -235,7 +236,17 @@ def audit(profile, share):
                     alert=bool(result.get("best_loop")),
                     exposure=exposure(result, captured, observed),
                 )
+                if "discovery_ref" in request:
+                    row["discovery_ref"] = request["discovery_ref"]
                 if request["mode"] == "discovery":
+                    row["execution_model"] = result.get("execution_model")
+                    # Freeze discovery features before linking any subsequent decision.
+                    depth = portfolio.levels(captured)
+                    row["depth_sensitivity"] = [
+                        dict(rank=rank, route=c["route"], investment=c.get("investment"),
+                             **market_reliability.depth_sensitivity(c["route"], depth))
+                        for rank, c in enumerate(sample["candidates"], 1)
+                    ]
                     bound = path.stat().st_mtime
                     snapshot = before(folder, config, scan - 1, bound) if bound <= sample["first"] else None
                     row["forecast"] = snapshot["generated"] if snapshot else None
@@ -243,7 +254,7 @@ def audit(profile, share):
                         dict(kind=d["kind"], pairs=d["pairs"], missing=sorted(books(d["pairs"]) - books(sample["pairs"])))
                         for d in snapshot["suggestions"]
                     ] if snapshot else []
-                elif request["mode"] == "refresh":
+                elif market_evidence.direct_refresh(request):
                     prior = read(path.parent / f"{session}-{scan - 1}.result.json")
                     previous = original_preview(prior, result)
                     if previous:

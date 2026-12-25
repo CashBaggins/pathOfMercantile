@@ -163,6 +163,94 @@ class AdaptiveTests(TestCase):
         second["session"] = "elsewhere"
         self.assertFalse(self.card()["policy_history"]["refresh_retention"])
 
+    def miss(self, units=3):
+        first = observation(hit=True)
+        selected = first["candidates"][0]
+        selected.update(investment=units, funding=0)
+        second = refresh(first, False)
+        self.data["samples"] = [second, first]
+        # A negative hourly log gap represents D -> A -> E -> D.
+        for row in self.data["board"]["rows"]:
+            if row["name"] == A:
+                row.update(gap6=-0.1, gap24=-0.1)
+        return first, second
+
+    def multiplier(self):
+        return next(c["factors"]["miss"] for c in self.card()["comparisons"] if c["anchors"] == (D, E))
+
+    def test_disappeared_quote_retains_hit_and_only_matching_direction_is_discounted(self):
+        first, second = self.miss()
+        stats = self.card()["policy_history"]
+        self.assertEqual((stats["trials"], stats["sized_rate"], stats["refresh_retention"]), (1, 1, [0.0]))
+        self.assertEqual(stats["factors"]["verification"], 1)
+        current = self.card()
+        self.assertTrue(0.99 < self.multiplier() < 1)
+        self.assertTrue(all(c["factors"]["miss"] == 1 for c in current["comparisons"] if c["anchors"] != (D, E)))
+        self.adjust(A, gap6=0.1, gap24=0.1)
+        self.assertEqual(self.multiplier(), 1)
+        self.assertEqual(self.card()["score"], current["score"])  # tied alternative anchors
+
+    def test_miss_influence_fades_without_a_cutoff_and_cannot_stack(self):
+        first, second = self.miss()
+        reference = self.multiplier()
+        for c in first["captures"]:
+            c["at"] -= 500
+        self.assertTrue(reference < self.multiplier() < 1)
+        self.miss(units=100)
+        self.assertTrue(reference < self.multiplier() < 1)
+        first, second = self.miss()
+        self.data["samples"] += [dict(first, scan=3), dict(second, scan=4)]
+        self.assertEqual(self.multiplier(), reference)
+        self.data["capital"] = None
+        self.assertEqual(self.multiplier(), 1)
+
+    def test_no_transfer_for_unobserved_budget_or_funding_failures(self):
+        for changes in [dict(session="other"), dict(scan=10), dict(survived=None), dict(over_budget=True),
+                        dict(pairs=[], captures=[]), dict(captures=[])]:
+            first, second = self.miss()
+            second.update(changes)
+            self.assertEqual(self.multiplier(), 1)
+        first, second = self.miss()
+        second["selected"]["funding"] = 1
+        self.assertEqual(self.multiplier(), 1)
+
+    def test_matching_best_path_changes_slightly_without_leaking_to_a_cross(self):
+        first, second = self.miss()
+        for row in self.data["board"]["rows"]:
+            if row["name"] == A and (row["a"], row["b"]) != policy.signals.HUBS[:2]:
+                row.update(priority=0)
+        pair = desk.book(A, V)
+        indexed = {pair[0]: [{"needs": {pair}, "hours": 24, "priority": 1}]}
+        cards = self.plan()["materials"]
+        self.assertEqual(cards[A]["role"], "regular")
+        second["survived"] = None
+        neutral = self.plan()["materials"]
+        ratio = cards[A]["score"] / neutral[A]["score"]
+        self.assertTrue(0.99 < ratio < 1)
+        for mapping in (neutral, cards):
+            mapping[V]["score"] = 1
+            mapping[V]["comparisons"] = []
+        self.assertAlmostEqual(
+            policy.cross_value(pair, set(), indexed, cards, self.data["board"]),
+            policy.cross_value(pair, set(), indexed, neutral, self.data["board"]),
+        )
+
+    def test_chained_or_referenced_focus_is_not_an_adjacent_trial(self):
+        first, second = self.miss()
+        for key in ("recheck", "discovery_ref"):
+            self.data["samples"] = [dict(second, **{key: {"scan_id": 5}}), first]
+            self.assertFalse(self.card()["policy_history"]["refresh_retention"])
+            self.assertEqual(self.card()["lost"], 0)
+        self.data["samples"] = [dict(second, scan=9), second, first]
+        self.assertEqual(self.card()["policy_history"]["refresh_retention"], [0.0])
+
+    def test_later_confirmation_replaces_miss_on_same_route(self):
+        first, second = self.miss()
+        earlier = [dict(first, scan=3), dict(second, scan=4, completed=T + 70)]
+        second.update(survived=True, candidates=[second["selected"]])
+        self.data["samples"] += earlier
+        self.assertEqual(self.multiplier(), 1)
+
     def test_verified_receipts_once_with_loss_effort_and_unknown_cost(self):
         rows = [receipt(), receipt(), receipt(Status="Pending"), receipt(UpdatedUTC=stamp(T + 200))]
         self.data["settlements"] = policy.journal(rows, T + 100)

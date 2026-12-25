@@ -1,7 +1,7 @@
 """Offline quote exposure. Compare frozen terms, never resize or submit an order."""
 from collections import Counter
 from fractions import Fraction
-from math import isfinite
+from math import isfinite, prod
 
 import portfolio
 
@@ -16,6 +16,41 @@ def _bounds(row):
     if price > 1:
         return price - half_tick, price + half_tick
     return 1 / (1 / price + half_tick), 1 / (1 / price - half_tick)
+
+
+def depth_sensitivity(route, depth):
+    """Discovery-only best-rate product, removing one distinct top price at a time.
+
+    Continuous loop margins exclude funding, size, charges and settlement.
+    A missing second level is unknown, never a zero or an inferred loss.
+    """
+    if len(route) < 3 or len(set(route)) != len(route):
+        return {"unknown": "not a simple cycle"}
+    rates, shocks, missing = [], [], []
+    for edge in zip(route, route[1:] + route[:1]):
+        levels = depth.get(edge)
+        if not levels:
+            return {"unknown": "missing leg", "edge": edge}
+        prices = [Fraction(n, d) for n, d, _ in levels]
+        best = prices[0]
+        worse = next((price for price in prices if price < best), None)
+        rates.append(best)
+        if worse is None:
+            missing.append(edge)
+        else:
+            shocks.append((worse / best, edge))
+    product = prod(rates)
+    result = dict(top_margin=float(product - 1))
+    if missing:
+        return dict(result, unknown="missing next distinct price", missing=missing)
+    ratio, edge = min(shocks)
+    stressed = product * ratio
+    return dict(
+        result,
+        worst_margin=float(stressed - 1),
+        sensitive_leg=edge,
+        loses_edge=product > 1 and stressed <= 1,
+    )
 
 
 def inspect_order(order, depth):

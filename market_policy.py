@@ -12,6 +12,8 @@ import scan_planner as desk
 from market_store import HOUR
 
 HUBS = set(desk.ANCHORS)
+# Advisory budget for one comparison. Historical misses never compound.
+MAX_MISS_DISCOUNT = 0.01
 NAMES = dict(zip(signals.HUBS, desk.ANCHORS))
 
 
@@ -79,11 +81,62 @@ def journal(rows, now):
     return list(unique.values())
 
 
+def _miss_context(first, later):
+    """Only transfer a measured, unambiguous market miss to an hourly triangle."""
+    target = later["selected"]
+    route, units = target["route"], target.get("investment")
+    if (
+        len(route) != 3 or len(set(route)) != 3 or len(set(route) & HUBS) != 2
+        or target.get("funding") or not _positive(units)
+        or later.get("over_budget") or later.get("candidates") != []
+        or first["candidates"].count(target) != 1 or not target.get("legs")
+    ):
+        return None
+    required = desk.dependencies(target)
+    times = []
+    for sample in (first, later):
+        readings = sample.get("captures", [])
+        clock = {desk.book(*r["pair"]): r["at"] for r in readings}
+        if (
+            len(clock) != len(readings) or not required <= clock.keys()
+            or not required <= desk.normalize(sample["pairs"])
+        ):
+            return None
+        times.append(clock)
+    before, after = times
+    delays = [after[p] - before[p] for p in required]
+    if min(delays) < 0:
+        return None
+    return route[0], units, max(delays), themes.seconds(required)
+
+
+def _miss_factor(row, pair, misses, marks, capacity, now):
+    """Bound transfer across size and time. No inferred probability or trade cutoff."""
+    gap = row.get("gap6")
+    if not gap or not _positive(capacity):
+        return 1.0
+    # Positive aggregate gap means B -> material -> A beats B -> A.
+    a, b = pair
+    route = [b, row["name"], a] if gap > 0 else [a, row["name"], b]
+    at, context = misses.get(discovery.rotation(route), (None, None))
+    if not context:
+        return 1.0
+    start, units, delay, pass_seconds = context
+    if not _positive(marks.get(start)):
+        return 1.0
+    # Suggestions have no proposed stake. Large historical sizes relative to
+    # today's resources are less transferable. A slow recheck is weaker evidence.
+    size = _relative(capacity, units * marks[start])
+    timeliness = _relative(pass_seconds, delay)
+    return 1 - MAX_MISS_DISCOUNT * size * timeliness / (1 + (now - at) / (24 * HOUR))
+
+
 def _learning(samples, settlements, checked):
     """Independent trials by accepted discovery, with exposure denominators and dated follow-ups."""
     index = {(s["session"], s["scan"]): s for s in samples}
     prior = defaultdict(list)
     refresh = defaultdict(list)
+    misses = {}
     actual = defaultdict(list)
     for key, s in index.items():
         if s["mode"] != "discovery":
@@ -104,7 +157,14 @@ def _learning(samples, settlements, checked):
         if later and checked(s, later):
             selected = later["selected"]
             retained = None
-            if not later["survived"]:
+            route = discovery.rotation(selected["route"])
+            at = later["completed"]
+            failed = later["survived"] is False
+            context = _miss_context(s, later) if failed else None
+            # An incomplete observation cannot erase earlier usable evidence.
+            if (not failed or context) and (route not in misses or at > misses[route][0]):
+                misses[route] = (at, context)
+            if failed:
                 retained = 0.0
             elif len(later.get("candidates", [])) == 1:
                 revised = later["candidates"][0]
@@ -112,11 +172,11 @@ def _learning(samples, settlements, checked):
                     retained = _retain(selected, revised)
             if retained is not None:
                 for n in set(selected["route"]) - HUBS:
-                    refresh[n].append((later["completed"], retained))
+                    refresh[n].append((at, retained, failed))
     for row in settlements:
         for n in row["names"]:
             actual[n].append(row)
-    return prior, refresh, actual
+    return (prior, refresh, actual), misses
 
 
 def _discount(observations, now):
@@ -150,7 +210,7 @@ def _history(name, card, learning, now):
     # decisions and settlements speak to the later stages.
     factors = dict(
         tests=_discount(prior[name], now),
-        verification=_discount(refresh[name], now),
+        verification=_discount([(t, v) for t, v, failed in refresh[name] if not failed], now),
         settlement=_discount(settled, now),
     )
     ages = [read["age_s"] for read in card["reads"] if read["age_s"] is not None]
@@ -167,7 +227,7 @@ def _history(name, card, learning, now):
     return dict(
         trials=tested,
         sized_rate=rate,
-        refresh_retention=[v for _, v in refresh[name]],
+        refresh_retention=[v for _, v, _ in refresh[name]],
         settlements=len(receipts),
         net_div=net,
         net_gold=paid,
@@ -179,7 +239,7 @@ def _history(name, card, learning, now):
     )
 
 
-def _comparisons(inputs, cards, allowed, blocked):
+def _comparisons(inputs, cards, allowed, blocked, misses, now):
     """Keep discrepancy, persistence, traffic and unit costs on the SAME anchor path."""
     board = inputs.get("board")
     if not board:
@@ -240,6 +300,8 @@ def _comparisons(inputs, cards, allowed, blocked):
         # The share of marked capital left outside a single unit is a buffer
         # for other orders and recovery. No fixed investment cutoff.
         factors["capital"] = max(0.0, 1 - concentration) if concentration else 1.0
+        capacity = min(capital, scale) if scale is not None and _positive(capital) else capital
+        factors["miss"] = _miss_factor(row, pair, misses, marks, capacity, now)
         score = math.prod(factors.values())
         # Below-peer flow and a flat or declining share warrant a probe, not a
         # recurring slot. Growth or strong current participation can qualify any item.
@@ -270,8 +332,8 @@ def assess(inputs, cards, allowed, blocked, now, checked):
         for r in inputs.get("settlements", ())
     ):
         raise ValueError("Future settlement")
-    learning = _learning(inputs["samples"], inputs.get("settlements", ()), checked)
-    comparisons = _comparisons(inputs, cards, allowed, blocked)
+    learning, misses = _learning(inputs["samples"], inputs.get("settlements", ()), checked)
+    comparisons = _comparisons(inputs, cards, allowed, blocked, misses, now)
     for name, card in cards.items():
         history = _history(name, card, learning, now)
         paths = comparisons.get(name, [])
@@ -341,7 +403,18 @@ def cross_value(pair, original, indexed, cards, board):
         (r["hours"] for r in indexed[pair[0]] if r["needs"] - original == {pair} and r["priority"]),
         default=0,
     )
-    return min(cards[n]["score"] for n in pair) * activity / board.get("observed_hours", 24)
+
+    # A material cross has a different route than the failed hourly triangle.
+    def unadjusted(card):
+        regular = [c for c in card["comparisons"] if c["regular"]]
+        paths = regular or card["comparisons"]
+        if not paths:
+            return card["score"]
+        return max(c["score"] / c["factors"]["miss"] for c in paths) * math.prod(
+            card["policy_history"]["factors"].values()
+        )
+
+    return min(unadjusted(cards[n]) for n in pair) * activity / board.get("observed_hours", 24)
 
 
 def _background(board, rows, cards):
