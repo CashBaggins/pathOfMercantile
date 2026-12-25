@@ -574,7 +574,9 @@ def check_captures(rows, scan_id, shared, league, *, session=None, reader=None):
 
 
 def publish_alert(record):
+    protocol.mark("publishing")
     protocol.write(ARBITRAGE_ALERT_FILE, record)
+    protocol.mark("alert_published")
     if record.get("plan"):
         # Desktop evidence only. A subsequent capture replaces the shared alert.
         try:
@@ -710,7 +712,9 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     if evidence and evidence["status"] == "partial":
         inputs["coverage"] = evidence
     protocol.write(base.with_suffix(".input.json"), inputs)
+    protocol.mark("sizing")
     result = portfolio_result(books, rates, fees, paths, inputs, report)
+    protocol.mark("revalidating")
     verify_live(state, checklist, league, oldest, request, evidence)
     latest, outstanding, recheck = funding_snapshot(PROFILE, state, wallet)
     current_fees = load_gold_costs(CURRENCY_GOLD_LOOKUP_FILE)
@@ -719,6 +723,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     if (wallet != read_json(MY_CURRENCY_FILE) or pending != outstanding or held != recheck or
             any(gold[k] != latest[k] for k in ("session", "balance"))):
         raise BalanceChanged("Balances changed during sizing.")
+    protocol.mark("revalidated")
     # Only the ledger join uses the original scan time. Posting can start now.
     ts = datetime.now(timezone.utc).isoformat()
     result.update(scan_id=scan_id, timestamp=ts, session=SETTINGS.session, scan_timestamp=scan_timestamp,
@@ -764,6 +769,7 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
             print(" [SKIP] Completion belongs to a previous run or a superseded scan.")
             return
         try:
+            protocol.mark("verifying")
             checklist, request = scan_planner.resolve(PROFILE, SHARED, state)
             done = coverage.terminal(SHARED, state, checklist, league, request)
             df = load_and_filter_data(DATA_FILE, scan_id)
@@ -787,6 +793,7 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
                     df, oldest = validated_books(df, coverage.usable_pairs(evidence))
                 verify_live(state, checklist, league, oldest, request, evidence)
                 protocol.write(report, evidence)
+                protocol.mark("coverage_saved")
                 if df is None:
                     return publish_alert(coverage.empty_result(evidence, request))
             else:
@@ -1217,7 +1224,9 @@ def _read_arrivals(state):
 def poll_scan():
     """Retire orphaned live requests once, even if the laptop never comes back."""
     previous = get_last_processed_scan()
+    poll = protocol.clock()
     done = get_latest_complete_scan()
+    receipt = protocol.clock()
     if SETTINGS.profile:
         state = protocol.read(SHARED / "run_state.json", {})
         current = state.get("last_scan_id", -1)
@@ -1249,7 +1258,13 @@ def poll_scan():
             return
     if done > previous:
         print(f"[WATCHER] OCR finished scan {done} (last processed: {previous})")
-        run_analysis(done)
+        if SETTINGS.profile and current == done:
+            with protocol.timed(PROFILE / "live", state, "watcher") as trace:
+                trace.mark("poll", at=poll)
+                trace.mark("receipt", at=receipt)
+                run_analysis(done)
+        else:
+            run_analysis(done)
         set_last_processed_scan(done)
 
 

@@ -18,6 +18,58 @@ OFFLINE = "Start laptop OCR, check both clocks and retry."
 PENDING = "Previous scan pending. Check laptop OCR."
 
 
+# Diagnostics only. No trace file participates in readiness or verification.
+def clock():
+    return time.monotonic_ns(), time.time_ns()
+
+
+class Timing:
+    def __init__(self, state, role):
+        self.run = {k: state.get(k) for k in ("league", "session", "last_scan_id", "capture_id", "service")}
+        self.role = role
+        self.events = []
+
+    def mark(self, event, lot=None, *, at=None):
+        # Bound repeated failures even if a file remains locked indefinitely.
+        if len(self.events) < 4096:
+            mono, utc = at or clock()
+            self.events.append(dict(event=event, lot=lot, mono_ns=mono, utc_ns=utc))
+
+    def save(self, folder):
+        """One local write after publication. A truncated file is ignored by the offline reader."""
+        if not self.events or not self.run.get("capture_id"):
+            return
+        try:
+            root = Path(folder) / "timing"
+            root.mkdir(parents=True, exist_ok=True)
+            dest = root / f"{self.role}-{uuid4().hex}.json"
+            with dest.open("x", encoding="utf-8") as file:
+                json.dump(dict(run=self.run, role=self.role, events=self.events), file)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"[TIMING] Could not save {self.role} timings: {exc}")
+
+
+_local = threading.local()
+
+
+def mark(event, lot=None):
+    trace = getattr(_local, "trace", None)
+    if trace is not None:
+        trace.mark(event, lot)
+
+
+@contextmanager
+def timed(folder, state, role):
+    previous = getattr(_local, "trace", None)
+    trace = _local.trace = Timing(state, role)
+    try:
+        yield trace
+    finally:
+        _local.trace = previous
+        if folder:
+            trace.save(folder)
+
+
 class Offline(ValueError):
     exit_code = 20
 
@@ -117,7 +169,7 @@ def _keep_alive(shared, capture_id, stop):
 
 
 @contextmanager
-def capture(shared, scan_id, session, config, league):
+def capture(shared, scan_id, session, config, league, *, local=None):
     """Publish intent before any game input, including a scan with zero frames."""
     service = ready(shared, league)
     path = shared / "run_state.json"
@@ -128,21 +180,24 @@ def capture(shared, scan_id, session, config, league):
                  phase="capturing", capture_id=uuid4().hex)
     stop = threading.Event()
     worker = threading.Thread(target=_keep_alive, args=(shared, state["capture_id"], stop), daemon=True)
-    write(path, state)
-    try:
-        worker.start()
-        yield
-    except BaseException:
-        state["phase"] = "aborted"
-        raise
-    else:
-        state["phase"] = "finished"
-    finally:
-        stop.set()
-        if worker.is_alive():
-            worker.join(timeout=1)
-        if read(path).get("last_scan_id") == scan_id:
-            write(path, state)
+    with timed(local, state, "capture"):
+        write(path, state)
+        mark("capture_started")
+        try:
+            worker.start()
+            yield state
+        except BaseException:
+            state["phase"] = "aborted"
+            raise
+        else:
+            state["phase"] = "finished"
+        finally:
+            stop.set()
+            if worker.is_alive():
+                worker.join(timeout=1)
+            if read(path).get("last_scan_id") == scan_id:
+                write(path, state)
+                mark(state["phase"])
 
 
 def verify_result(shared, state, config, league):

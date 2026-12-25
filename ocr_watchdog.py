@@ -297,7 +297,12 @@ def committed(table, meta):
     return True
 
 
-def process_screenshot_job(png_path, extractor, *, validate=None):
+def process_screenshot_job(png_path, extractor, *, validate=None, trace=None):
+    def mark(name):
+        if trace:
+            trace.mark(name, png_path.stem)
+
+    mark("job_start")
     root = png_path.parent.parent
     table, completed = root / "market_data.csv", root / "completed"
     lot = png_path.stem
@@ -321,7 +326,11 @@ def process_screenshot_job(png_path, extractor, *, validate=None):
                 raise ValueError("Incomplete image")
             print(f"[OCR] Processing {lot}", flush=True)
             started = time.perf_counter()
-            data = extractor.read(png_path)
+            mark("ocr_start")
+            try:
+                data = extractor.read(png_path)
+            finally:
+                mark("ocr_end")
             print(f"[OCR] Extraction took {time.perf_counter() - started:.2f}s.")
             # Single writer. A partial CSV batch must never survive a crash.
             with protocol.replacement(table) as tmp:
@@ -335,8 +344,10 @@ def process_screenshot_job(png_path, extractor, *, validate=None):
     except Exception as error:
         print(f"[FAILED] {lot}: {error}", flush=True)
         archive(files, root / "failed")
+        mark("job_failed")
         return None
     archive(files, completed)
+    mark("job_archived")
     return meta
 
 
@@ -350,6 +361,7 @@ class Queue:
         self.pending, self.completed, self.failed = folder / "pending", folder / "completed", folder / "failed"
         self.signal = folder / "ocr_complete.json"
         self.league = protocol.read(folder / "league.json")["league"]
+        self.trace = None
         self.started = time.time()
         self.progress = time.monotonic()
 
@@ -357,6 +369,7 @@ class Queue:
         # List first, then read the counter. A just-published scan might already
         # have a sidecar by the time we check the directory.
         pending = sorted(self.pending.glob("scan_*"))
+        listed = protocol.clock()
         state = protocol.read(self.folder / "run_state.json", {})
         scan = state.get("last_scan_id", -1)
         done = protocol.read(self.signal, {}).get("latest_complete_scan", -1)
@@ -370,6 +383,18 @@ class Queue:
         if scan == done:
             return
 
+        if self.trace is None or self.trace.run["capture_id"] != state.get("capture_id"):
+            self.trace = protocol.Timing(state, "laptop")
+            self.seen = set()
+
+        def visible(image, stamp):
+            if image.stem not in self.seen:
+                self.seen.add(image.stem)
+                self.trace.mark("png_seen", image.stem, at=stamp)
+
+        for image in pending:
+            if image.name.startswith(prefix) and image.suffix == ".png":
+                visible(image, listed)
         legacy = "service" not in state
         expected = (protocol.pairs(protocol.read(self.folder / "trade_config.json"))
                     if legacy else state["pairs"])
@@ -389,15 +414,19 @@ class Queue:
                 raise ValueError("Wrong capture session or time")
 
         # A closed capture cannot add more work. Re-list after the phase change.
-        for image in sorted(self.pending.glob(prefix + "*.png")):
+        images = sorted(self.pending.glob(prefix + "*.png"))
+        observed = protocol.clock()
+        for image in images:
+            visible(image, observed)
+        for image in images:
             if image.with_suffix(".json").exists() or closed:
-                process_screenshot_job(image, self.extractor, validate=validate)
+                process_screenshot_job(image, self.extractor, validate=validate, trace=self.trace)
                 self.progress = time.monotonic()
         if not closed:
             return
         for path in sorted(self.pending.glob(prefix + "*")):
             if path.suffix == ".json" and (self.completed / path.with_suffix(".png").name).exists():
-                process_screenshot_job(path.with_suffix(".png"), self.extractor, validate=validate)
+                process_screenshot_job(path.with_suffix(".png"), self.extractor, validate=validate, trace=self.trace)
                 self.progress = time.monotonic()
             else:
                 print(f"[INCOMPLETE] Preserving {path.name} in failed")
@@ -409,8 +438,12 @@ class Queue:
         if count == len(lots) and count:
             status = ("complete" if state.get("phase") == "finished"
                       and state.get("service") == self.service else "recovered")
+        self.trace.mark("signal_start")
         protocol.write(self.signal, dict(latest_complete_scan=scan, session=state.get("session"),
                        service=self.service, status=status, processed=count, expected=len(lots)))
+        self.trace.mark("signal_published")
+        self.trace.save(self.folder)
+        self.trace = None
         print(f"[SIGNAL] Scan {scan} {status} ({count}/{len(lots)})", flush=True)
 
 

@@ -99,7 +99,9 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
 
     # --- Close the trade window at the very end of the cycle ---
     print("\n--- All sessions for this cycle are complete. Closing trade window. ---")
+    protocol.mark("closing_exchange")
     nav.close_trade_window()
+    protocol.mark("close_sequence_ended")
 
 if __name__ == '__main__':
     if SETTINGS.profile:
@@ -165,7 +167,7 @@ if __name__ == '__main__':
             try:
                 config = scan_planner.bind(SETTINGS.profile, SHARED, SETTINGS.session,
                                            current_scan_id, request)
-                with protocol.capture(SHARED, current_scan_id, SETTINGS.session, config, league):
+                with protocol.capture(SHARED, current_scan_id, SETTINGS.session, config, league, local=SETTINGS.profile / "live"):
                     scan_pause.run(SETTINGS.profile, SHARED, SETTINGS.session, current_scan_id,
                                    config, request, capture_cycle, nav)
             except (protocol.Offline, protocol.Pending) as exc:

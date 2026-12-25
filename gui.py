@@ -26,6 +26,7 @@ import wealth
 import trade_log
 import alert_panel
 import scan_desk
+import scan_protocol
 import desk_shortlist
 import desk_observer
 import desk_assessment
@@ -224,6 +225,7 @@ class ArbitrageOverlay(tk.Toplevel):
 
         self.scan_process = None
         self.quit_until = 0
+        self.display_trace = None
         self.scan_status = tk.Label(button_frame, text="Ctrl+Shift+F8 to scan", fg=wallet_panel.MUTED,
                                     bg=BACKGROUND_COLOR, font=("Segoe UI", -14))
         self.scan_status.pack(side=tk.LEFT, expand=True)
@@ -593,6 +595,10 @@ class ArbitrageOverlay(tk.Toplevel):
         if not isinstance(record, dict):
             record = {}
         if record != self.alert_record:
+            self.display_trace = None
+            if SETTINGS.profile and record and self.desk and state.get("capture_id"):
+                self.display_trace = scan_protocol.Timing(state, "desk")
+                self.display_trace.mark("alert_read")
             self.alert_record = record
             self.last_alert_timestamp = record.get("timestamp")
             self.dismissed_timestamp = None
@@ -625,6 +631,11 @@ class ArbitrageOverlay(tk.Toplevel):
             panel, self.desk_hits = scan_desk.render(self.desk)
             self.alert_photo = ImageTk.PhotoImage(panel, master=self.canvas)
             self.canvas.create_image(0, 0, image=self.alert_photo, anchor="nw")
+            if (self.display_trace and not self.desk.progress and self.desk.record == self.alert_record
+                    and self.desk.view == "main" and self.winfo_viewable()):
+                trace, self.display_trace = self.display_trace, None
+                trace.mark("canvas_submitted")
+                self.after_idle(trace.save, PROFILE / "live")
             return
         scan_id_text = f" (Scan {self.alert_record['scan_id']})" if "scan_id" in self.alert_record else ""
 

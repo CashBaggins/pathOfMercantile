@@ -8,6 +8,7 @@ from typing import NamedTuple
 import json
 import os
 from pathlib import Path
+import scan_protocol
 import time
 from ascan_settings import get_settings
 from datetime import datetime, timezone
@@ -950,6 +951,7 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have,
         human_like_delay(0.095, 0.13)
 
         file_basename = f"scan_{scan_id:06d}_{screenshot_index:03d}"
+        scan_protocol.mark("book_read", file_basename)
         image, captured, depth = _read_book(currency_have, currency_want, rejected=rejected)
         require_game_focus()
         # The current OCR / execution contract needs both sides. Keep real no-depth
@@ -983,6 +985,7 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have,
         with open(screenshot_path + ".part", "xb") as frame:
             image.save(frame, format="PNG")
         os.rename(screenshot_path + ".part", screenshot_path)
+        scan_protocol.mark("image_published" if min(depth) else "empty_archived", file_basename)
         print(f"  [SUCCESS] Screenshot saved to {screenshot_path}")
         if not min(depth):
             print("  [INCOMPLETE] Confirmed empty side. This market is excluded and its capture preserved.")
