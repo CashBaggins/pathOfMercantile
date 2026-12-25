@@ -458,6 +458,7 @@ def dispute(item, issue):
     item.pop("exchange_only", None)
     if support := item.get("support"):
         support["conversions"] = "disputed"
+        support.update(verified_net_gold=None, fee_receipt=None)
         if issue not in support["issues"]:
             support["issues"].append(issue)
     if route := item.get("route"):
@@ -469,7 +470,9 @@ def dispute(item, issue):
             )
         route["watch"] = True
     if performance := item.get("performance"):
-        performance.update(actual=None, interrupted=None, category="attempt_unresolved")
+        performance.update(
+            actual=None, interrupted=None, supported_result=None, category="attempt_unresolved"
+        )
     if issue not in item["issues"]:
         item["issues"].append(issue)
 

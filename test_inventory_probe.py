@@ -1,6 +1,8 @@
 """Offline tests. No desktop, wallet or session files are opened."""
 from datetime import datetime, timezone
 import json
+import os
+from hashlib import sha256
 from pathlib import Path
 import sqlite3
 import sys
@@ -85,6 +87,93 @@ class Frames(unittest.TestCase):
         self.assertNotIn("counts", result)
         self.assertNotIn("bag", result)
 
+    def test_clear_columns_share_one_capture_and_keep_absolute_slot_ids(self):
+        self.draw(0)
+        self.draw(30, count="7")
+        self.draw(59, count="9")
+        self.clear = lambda x, y: x >= ct.BAG[2][0]
+        point = self.decode()
+        self.assertEqual(point["mask"], ("--"+"o"*10)*2 + "--oooo+ooooo" +
+                         "--oooooooooo" + "--ooooooooo+")
+        self.assertEqual([(r[0], r[2]) for r in point["items"]], [(30, 7), (59, 9)])
+        frames = [(x, y) for x, y, _, _ in self.calls if (x, y) in ct.BAG]
+        self.assertEqual(frames, [ct.BAG[2]])
+        self.clear = lambda x, y: x < ct.BAG[10][0]
+        again = self.decode()
+        self.assertEqual(again["mask"][59], "-")
+        self.assertEqual([r[0] for r in again["items"]], [0, 30])
+
+    def test_post_guard_can_only_narrow_the_original_footprint(self):
+        self.draw(0)
+        self.draw(1)
+        self.draw(59)
+        self.clear = lambda x, y: (x < ct.BAG[11][0] if any(
+            box[:2] == ct.BAG[1] for box in self.calls) else x >= ct.BAG[1][0])
+        point = self.decode()
+        self.assertEqual([r[0] for r in point["items"]], [1])
+        self.assertEqual(point["mask"].count("-"), 10)
+        self.assertEqual(point["mask"][0]+point["mask"][-1], "--")
+        self.assertNotIn(0, self.p.decoder.cache)
+        self.assertNotIn(59, self.p.decoder.cache)
+
+    def test_changing_cover_does_not_expose_previously_hidden_pixels(self):
+        self.clear = lambda x, y: (x < ct.BAG[6][0]) == any(
+            box[:2] == ct.BAG[6] for box in self.calls)
+        self.assertEqual(self.guard(), "covered")
+
+    def test_no_context_borrowing_for_missing_slots_or_cursor_candidates(self):
+        from inventory_signals import History
+        self.draw(0)
+        self.draw(22)
+        self.draw(59)
+        self.cursor = lambda: ct.BAG[21]
+        self.clear = lambda x, y: x >= ct.BAG[1][0]
+        row = self.decode()
+        row.update(id="evidence/1", receipt=0)
+        decoded = History().push("inventory_probe_v1", row)
+        self.assertEqual(decoded["cells"][0]["kind"], "unknown")
+        self.assertEqual(decoded["cells"][22]["kind"], "unknown")
+        self.assertEqual(decoded["cells"][59]["kind"], "stack")
+        self.assertTrue(decoded["evidence_only"])
+
+    def test_registered_body_keeps_native_digit_and_vetoes_close_rivals(self):
+        index = ct.BAG.index(min(ip._EXPANDED))
+        pos = ct.BAG[index]
+        x, y = pos
+        name = "Sanguar Resin"
+        self.draw(index, name, "1")
+        tile = self.screen[y:y+68, x:x+68]
+        tile[6:20] = 28
+        tile[6:19, 7:12][self.reader.digits["1"]] = 255
+        tile[26:62, 8:62] = cv2.resize(self.reader.icons[name], (54, 36))
+        base = self.reader.read_slot(tile, pos, None, bag=True)
+        self.assertEqual(base[:3], (None, 1, "icon"))
+        self.assertEqual(self.decode()["items"][0][:3], [index, name, 1])
+        self.assertEqual(self.reader.read_slot(tile, pos, None, bag=True), base)
+        with patch.object(ct.stack_marks, "LIMITS", {}):
+            self.assertEqual(ip._registered_body(self.reader, tile, pos, base), base)
+        for challenge in (("Vaal Orb", .97, .33), (name, .96, .95), (name, .82, .33)):
+            with patch.object(self.reader, "_rank_icons", return_value=challenge):
+                self.assertEqual(ip._registered_body(self.reader, tile, pos, base), base)
+        with patch.object(self.reader, "read_count", return_value=(None, "digits")):
+            self.assertEqual(ip._registered_body(self.reader, tile, pos, base), base)
+        self.cursor = lambda: pos
+        self.assertEqual(self.decode()["mask"][index], "c")
+        tile[6:20] = 28
+        self.assertIsNone(self.p.decoder._read(tile, pos)[0])
+
+    @unittest.skipUnless(os.getenv("PRIVATE_INVENTORY_CONTROLS"), "optional native history")
+    def test_real_held_art_and_grid_registration(self):
+        from PIL import Image
+        root = Path(os.environ["PRIVATE_INVENTORY_CONTROLS"])
+        for ref in json.loads((root / "probe.json").read_bytes()):
+            raw = (root / ref["file"]).read_bytes()
+            self.assertEqual(sha256(raw).hexdigest(), ref["sha256"])
+            with Image.open(root / ref["file"]) as im:
+                tile = np.array(im.convert("RGB"))
+            pos = ct.BAG[ref["slot"]]
+            self.assertEqual(list(self.p.decoder._read(tile, pos)[:3]), ref["decision"])
+
     def test_distance_is_evidence_quality_not_permission(self):
         self.draw(0)
         self.draw(39)
@@ -152,7 +241,7 @@ class Frames(unittest.TestCase):
                 self.screen[y:b, x:r] = tick
             return self.grab(x, y, r-x, b-y)
 
-        self.enterContext(patch.dict("os.environ", POM_DESKTOP_GAME="42"))
+        self.enterContext(patch.dict("os.environ", POM_DESKTOP_GAME="42", POM_INVENTORY_HINT_PILOT="0"))
         self.enterContext(patch("session.desktop_stop", return_value=None))
         self.enterContext(patch("ascan.league_clock"))
         self.enterContext(patch("ascan_settings.read_json", return_value={}))
@@ -251,6 +340,7 @@ class Frames(unittest.TestCase):
         point, gap = self.tick(2)
         self.assertEqual(point["mask"][24], "+")
         self.assertIsNone(point["area"])
+        self.assertEqual(point["context_gap"], "revision changed")
         self.assertEqual(gap["gap"], "sample ZeroDivisionError")
 
     def test_clean_wallet_feed_suppresses_optional_resampling(self):

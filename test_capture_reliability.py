@@ -56,7 +56,7 @@ def record_ticks(db, reader, publish):
         time=lambda: 10 + tick * 0.25, monotonic=lambda: 10 + tick * 0.25, sleep=sleep
     )
     with (
-        patch.dict("os.environ", POM_DESKTOP_GAME="42"),
+        patch.dict("os.environ", POM_DESKTOP_GAME="42", POM_INVENTORY_HINT_PILOT="0"),
         patch("session.desktop_stop", return_value=None),
         patch.multiple(
             "win32gui",

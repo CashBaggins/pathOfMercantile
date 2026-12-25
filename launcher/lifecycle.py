@@ -47,11 +47,16 @@ def environment(settings):
 
 
 def pilot_status(env):
-    if env.get(PILOT) != "1":
+    """Startup eligibility only. The recorder owns focus and panel verification."""
+    if env.get(PILOT) == "0":
         return "Off"
-    if env.get("POM_CAPTURE_EVIDENCE") == "0" or env.get("POM_INVENTORY_PROBE") == "0":
-        return "Blocked by capture settings"
-    return "Requested"
+    if env.get(PILOT, "1") != "1":
+        return "Blocked · invalid override"
+    if env.get("POM_CAPTURE_EVIDENCE") == "0":
+        return "Blocked · evidence off"
+    if env.get("POM_INVENTORY_PROBE") == "0":
+        return "Blocked · probe off"
+    return "Eligible"
 
 
 def marker(token):
@@ -102,7 +107,8 @@ def inspect(folder):
                 with closing(attached):
                     phase = "Finishing" if session.signaled(stop) else (
                         "Playing" if session.signaled(attached) else "Waiting")
-                    return State(phase, token, info.get("pilot", ""), gold, scanner)
+                    pilot = info.get("pilot")
+                    return State(phase, token, pilot if isinstance(pilot, str) else "", gold, scanner)
         return State("Separate", recorder=gold, scanner=scanner)
 
 

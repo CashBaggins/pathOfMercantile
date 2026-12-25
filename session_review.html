@@ -1084,9 +1084,10 @@
             const route = parts?.map(p => p.scene + (parts.length > 1 ? " × " + p.units : "")).join(" / ");
             const grade = parts?.some(p => p.estimate) ? "Estimate · " : "";
             const match = reviewed && D.enrichment.groups.find(g => g.rows.includes(i));
+            const offset = D.area_offsets?.[i];
             const area = match ? (match.confidence === "estimated" ? "≈ " : "") + match.source :
-              loc?.non_field ? "Exchange interval" : loc?.basis ? "≈ " + (route || loc.scene) : m.scene;
-            const source = parts ? grade + parts.map(p => p.basis + " · " + time(p.observed_at) + (p.tab_at ? " → tab " + time(p.tab_at) : "")).join(" / ") : loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
+              offset ? "Map deposits and outflow" : loc?.non_field ? "Exchange interval" : loc?.basis ? "≈ " + (route || loc.scene) : m.scene;
+            const source = offset ? "Net after " + offset + " out · gross in Areas" : parts ? grade + parts.map(p => p.basis + " · " + time(p.observed_at) + (p.tab_at ? " → tab " + time(p.tab_at) : "")).join(" / ") : loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
             return {
               t: m.t,
               group: m.confirmed == null ? "Estimated" : m.t === m.confirmed ? "At check" : "Earlier inventory",
@@ -1201,7 +1202,9 @@
         if (D.archived_locations?.length) el("p", "Includes " + D.archived_locations.length + " archived locations verified against the original review.", "note", areaBox);
         if (Object.values(D.area_reconstruction || {}).some(x => x.allocation.some(p => p.estimate)))
           el("p", "Includes estimates from returns or intervening activity. Currency timing shows the evidence and split quantities.", "note", areaBox);
-        if (D.area_estimates?.length)
+        if (D.area_offsets)
+          el("p", "Area totals include gross pickups before later outflows. Currency timing shows the single net wallet entry. A tab decrease alone does not identify a purchase.", "note", areaBox);
+        if (D.area_estimates?.some(p => p.provisional))
           el("p", "~ includes provisional amounts awaiting wallet confirmation. They affect area totals and rates only.", "note", areaBox);
         if (D.area_rates.some(r => r.partial))
           el("p", "Partial coverage. Unplaced or unpriced increases are excluded from area totals.", "note", areaBox);
@@ -1213,9 +1216,10 @@
             (r.provisional && r.div != null ? "~ " : r.inferred && r.div != null ? "≈ " : "") + amount(r.div),
             amount(r.focused_rate), amount(r.elapsed_rate)]));
         if (D.area_estimates?.length)
-          grid(areaBox, ["Provisional area", "Stack", "Evidence", "Seen", "Tab", "Div"],
-            D.area_estimates.map(p => [p.scene, p.units + " × " + p.item, p.basis, time(p.observed_at),
-              time(p.tab_at), amount(p.div)]));
+          grid(areaBox, ["Area", "Stack", "Evidence", "Seen", "Tab", "Div"],
+            D.area_estimates.map(p => [(p.provisional ? "~ " : "≈ ") + p.scene,
+              p.units + " × " + p.item, p.basis + (p.before_outflow ? " · before outflow" : ""),
+              time(p.observed_at), p.tab_at == null ? "—" : time(p.tab_at), amount(p.div)]));
       }
       function recovered(e) {
         const box = $("recovered"), p = e.pace, c = D.history.cash, old = e.original.cash;

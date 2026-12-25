@@ -121,6 +121,62 @@ sys.exit(17)
         gold.wait.assert_called_once()
         gold.terminate.assert_not_called()
 
+    def test_cli_one_journal_survives_both_producer_recoveries_and_exits_last(self):
+        import desktop_workers
+        game = Mock(pid=42)
+        game.attach.return_value = True
+        game.ended.return_value = False
+        journal = self.shadow.return_value
+        children = {}
+        launched = []
+
+        def launch(command, **options):
+            role = command[2]
+            launched.append(role)
+            if role == "campaign_gold.py":
+                with patch.dict(os.environ, options["env"]):
+                    desktop_workers.receipt("same-session")
+                if launched.count(role) > 1:
+                    self.assertEqual(command[-2:], ["same-session", "--recover-interrupted"])
+            child = children[role] = Mock()
+            child.poll.return_value = None
+            child.wait.return_value = 0
+            return child
+
+        def step():
+            for name, script in (("gold", "campaign_gold.py"), ("ascan", "ascan.py")):
+                children[script].poll.return_value = 1
+                yield
+                self.assertIn(name, desktop_workers.issues())
+                with patch("builtins.input", return_value="YES"):
+                    session.recover(name)
+                yield
+                self.assertFalse(desktop_workers.issues())
+            game.ended.return_value = True
+            yield
+
+        sequence = step()
+
+        def tick(_):
+            self.shadow.assert_called_once()
+            journal.close.assert_not_called()
+            next(sequence)
+
+        def drained():
+            for child in children.values():
+                child.wait.assert_called_once()
+        journal.close.side_effect = drained
+        with (patch.object(session, "Game", return_value=game),
+              patch.object(session.time, "sleep", side_effect=tick),
+              patch.object(session.subprocess, "Popen", side_effect=launch)):
+            session.start()
+        journal.close.assert_called_once()
+        self.assertEqual(launched, ["campaign_gold.py", "ascan.py", "gold_monitor.py",
+                                    "campaign_gold.py", "ascan.py"])
+        with session.desktop_session() as fresh:
+            self.assertFalse(session.signaled(fresh))
+            self.assertFalse(desktop_workers.issues())
+
     def test_resume_requires_running_game_and_forwards_id_only_to_gold(self):
         with patch.object(session.win32gui, "FindWindow", return_value=0):
             with self.assertRaises(SystemExit):
@@ -167,18 +223,27 @@ sys.exit(17)
     def test_combined_stop_persists_session_end_and_next_launch_starts_fresh(self):
         import campaign_gold as gold
         import ascan
+
+        def first_observation(*_):
+            # End the test at an observed tick. Accelerated and passive timing
+            # need not use the same sleep implementation.
+            session.request_stop()
+            return 0
+
         with (tempfile.TemporaryDirectory() as temp,
               patch.object(gold, "DB", Path(temp) / "observations.sqlite3"),
               patch("merchant_capture.bridge.Bridge") as bridge,
+              patch("character_history.Collector"),
+              patch("inventory_hint.windows"),
               patch.object(gold, "STOP_EVENT", self.prefix + "-gold"),
               patch.object(sys, "argv", ["campaign_gold.py", "--watch", "--no-overlay"]),
               patch.object(gold, "get_settings", return_value=SimpleNamespace(client_log=Path(temp) / "missing")),
               patch.object(ascan, "league_clock"),
               patch("mss.mss"),
-              patch.object(session.win32gui, "FindWindow", return_value=0),
-              patch.object(gold.time, "sleep", side_effect=lambda _: session.request_stop())):
+              patch.object(session.win32gui, "FindWindow", side_effect=first_observation)):
             os.environ["POM_DESKTOP_GAME"] = "42"
-            for _ in range(2):
+            for flag in ("1", "0"):
+                os.environ["POM_INVENTORY_HINT_PILOT"] = flag
                 with closing(win32event.CreateEvent(None, True, False, session.STOP)):
                     gold.main()
             with closing(sqlite3.connect(gold.DB)) as db:

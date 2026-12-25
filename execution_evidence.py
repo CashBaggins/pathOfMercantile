@@ -28,6 +28,7 @@ CLAIMS = {
 }
 READINGS = {
     "gold",
+    "gold_sighting",
     "inventory",
     "ledger",
     "book",

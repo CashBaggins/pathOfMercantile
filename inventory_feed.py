@@ -81,6 +81,7 @@ class Recorder:
         self.boot, self.seq, _, _ = HEADER.unpack(self.header)
         self.start = time.monotonic()
         self.prior = self.signature = None
+        self.brackets = deque(maxlen=32)
         self.repeats = 0
         self.last = self.emitted = 0
         self.bad = False
@@ -114,15 +115,29 @@ class Recorder:
             payload = self._read()
         except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError):
             self.signature = self.prior = None
+            self.brackets.clear()
             if not self.bad:
                 self.bad = True
                 return [{"gap": "invalid inventory window", "receipt": time.time()}]
             return []
         mono, now = time.monotonic(), time.time()
         previous = self.prior
-        self.prior = key, mono, now
+        self.prior = key, mono, now, area, seed
+        # A reader can finish after multiple recorder ticks. Retain only
+        # contiguous, guarded, same-instance clocks. This never extends the
+        # 1.5 second context window or infers continuity between sightings.
         if not previous or previous[0] != key or mono - previous[1] > 1.5:
             self.signature = None
+        stable = (key is not None and area and previous and previous[0] == key
+                  and previous[3:] == (area, seed)
+                  and 0 <= mono - previous[1] <= 1.5 and 0 <= now - previous[2] <= 1.5)
+        if not stable or abs((mono - previous[1]) - (now - previous[2])) > .050:
+            self.brackets.clear()
+        else:
+            self.brackets.append(previous[1:3])
+            while self.brackets and (mono - self.brackets[0][0] > 1.5
+                                     or now - self.brackets[0][1] > 1.5):
+                self.brackets.popleft()
         if not payload:
             return []
         self.bad = False
@@ -130,6 +145,7 @@ class Recorder:
         events = []
         if boot != self.boot:
             if any(self.boot):
+                self.brackets.clear()
                 events.append({"gap": "source restarted", "receipt": now})
             self.boot, self.seq, self.signature = boot, 0, None
         for row in frames:
@@ -139,11 +155,13 @@ class Recorder:
             lost = seq - self.seq - 1
             self.seq = seq
             if lost:
+                self.brackets.clear()
                 events.append({"gap": "overrun", "lost": lost, "receipt": now})
                 self.signature = None
             try:
                 _validate(row)
             except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+                self.brackets.clear()
                 events.append({"gap": "invalid inventory sample", "receipt": now})
                 self.signature = None
                 continue
@@ -155,14 +173,23 @@ class Recorder:
             utc = row.pop("utc")
             wall_age = now - datetime.fromisoformat(utc).timestamp()
             if age < 0 or age > 8 or abs(age-wall_age) > 1:
+                self.brackets.clear()
                 events.append({"gap": "late or clock mismatch", "utc": utc, "receipt": now})
                 self.signature = None
                 continue
             # Context is a bracket from recorder polls. Never assign the new
             # zone to buffered observations from before a transition.
-            bracket = bool(key is not None and area and previous and previous[0] == key
-                           and 0 <= age <= mono-previous[1] <= 1.5
-                           and 0 <= wall_age <= now-previous[2] <= 1.5)
+            bracket = None
+            if stable and wall_age >= 0:
+                if age <= mono - previous[1] and wall_age <= now - previous[2]:
+                    bracket = "adjacent"
+                elif self.brackets and seed is not None and abs(age-wall_age) <= .050:
+                    left, wall = self.brackets[0]
+                    if (age <= mono-left and wall_age <= now-wall
+                            and abs((mono-left) - (now-wall)) <= .050):
+                        bracket = "delayed"
+            if row.get("gap"):
+                self.brackets.clear()
             if stamp - self.last > 1.5:
                 self.signature = None
             self.last = stamp
@@ -172,6 +199,24 @@ class Recorder:
             if self.repeats >= 2 and stamp - self.emitted < 5:
                 continue
             self.emitted = stamp
+            if bracket == "delayed":
+                row = dict(row, context_bracket=bracket)
+            elif not bracket or seed is None:
+                if key is None:
+                    reason = "recorder guard"
+                elif not area or seed is None:
+                    reason = "missing location"
+                elif not previous:
+                    reason = "no prior tick"
+                elif previous[0] != key:
+                    reason = "revision changed"
+                elif previous[3:] != (area, seed):
+                    reason = "location changed"
+                elif mono - previous[1] > 1.5 or now - previous[2] > 1.5:
+                    reason = "tick gap"
+                else:
+                    reason = "outside bracket"
+                row = dict(row, context_gap=reason)
             events.append(dict(row, id=f"{boot.hex()}/{seq}", utc=utc, receipt=now,
                                repeated=self.repeats, area=area if bracket else None,
                                seed=seed if bracket else None, panel_at_receipt=panel,

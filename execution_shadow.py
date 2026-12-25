@@ -11,7 +11,7 @@ import time
 from execution_evidence import Journal, elapsed, key, pack, utc
 from execution_lifecycle import interpret, conflicts, dispute
 from execution_routes import import_decisions
-from execution_sources import import_panel, import_telemetry, import_wallet
+from execution_sources import import_panel, import_telemetry, import_wallet, wallet_tip
 import execution_inputs as inputs
 import execution_performance as measured
 import execution_health
@@ -150,6 +150,7 @@ class Shadow:
         self.last_render = None
         self.health = {}
         self.ledger_version = None
+        self.wallet_version = None
         self.cache = {}
         self.written = {}
         self.editor = inputs.EditorSamples(self.profile, db)
@@ -364,6 +365,7 @@ class Shadow:
                 "inventory",
                 "ledger",
                 "gold",
+                "gold_sighting",
                 "decision",
                 "gap",
                 "editor",
@@ -412,9 +414,13 @@ class Shadow:
         ledger = self.live / "wealth_log.csv"
         version = ledger.stat().st_mtime_ns if ledger.is_file() else 0
         retry = set()
-        for aid, cursor, through, dirty, committed in db.execute(
+        consumers = db.execute(
             "SELECT consumer.*,committed FROM consumer LEFT JOIN telemetry USING(attempt)"
-        ).fetchall():
+        ).fetchall()
+        # Once per poll, before import. A racing commit can only cause an extra
+        # read next time. The recorder checkpoint remains the sole resume clock.
+        tip = wallet_tip(self.profile / "observations.sqlite3") if consumers else None
+        for aid, cursor, through, dirty, committed in consumers:
             alert = self.j._attempt(aid)[1]
             previous = old.get(aid, {})
             try:
@@ -464,6 +470,7 @@ class Shadow:
                 if (
                     not final
                     and self.ledger_version == version
+                    and self.wallet_version == tip
                     and self.health.get("last_sequence", 0) <= (cursor or 0)
                     and 0 < elapsed(through, now) < 30
                 ):
@@ -479,6 +486,7 @@ class Shadow:
                 retry.add(aid)
                 self.errors.append(f"Scan {alert['scan_id']}: {exc}")
         self.ledger_version = version
+        self.wallet_version = tip
         combined = {**old, **updates}
         progress = dict(db.execute("SELECT attempt,committed FROM telemetry"))
         transition = self.health.get("recorder") or {}
@@ -603,7 +611,10 @@ class Shadow:
                 ]
             )
             prediction = view["prediction"]
+            supported = False
             if support := view.get("support"):
+                supported = support["conversions"] == "supported_conversions"
+                fee = support.get("verified_net_gold")
                 terminal = sum(bool(c["terminal"]) for c in support["personal_orders"])
                 badges = sum(bool(c["full_badges_id"]) for c in support["personal_orders"])
                 debits = support["candidate_debits"]
@@ -612,19 +623,57 @@ class Shadow:
                 lines.extend(
                     [
                         f"Wallet movement · {amounts(support['wallet']['delta'])}",
-                        f"Personal cards · {terminal} completed displays · {badges} full counter pairs",
-                        f"Candidate debits · {amount} gold · {support['forecast_gold']:,} forecast",
+                        f"Personal cards · {terminal} completed displays · both counters readable on {badges}",
+                        f"Verified posting debits · {fee:,} gold · {support['forecast_gold']:,} forecast"
+                        if fee is not None
+                        else f"Candidate debits · {amount} gold · {support['forecast_gold']:,} forecast",
                         f"Legs without a matching debit · {missing}",
-                        "Net gold and realized profit unverified. Excluded from settled results.",
+                        "Individual pickups unresolved. Excluded from settled results."
+                        if supported
+                        else "Net gold and realized profit unverified. Excluded from settled results.",
                         "",
                     ]
                 )
-                quote = (view.get("performance") or {}).get("decision", {}).get("quoted_profit_div")
-                if isinstance(quote, (float, int)):
+                performance = view.get("performance") or {}
+                quote = performance.get("decision", {}).get("quoted_profit_div")
+                estimate = performance.get("supported_result") or {}
+                if supported:
+                    decision = performance.get("decision", {})
+                    if (view.get("route") or {}).get("explicit_close"):
+                        lines.extend(
+                            ["The remaining route was closed separately after these observations.", ""]
+                        )
+                    terms = decision.get("terms", [])
+                    funding = decision.get("funding_orders")
+                    debits_by_leg = {d["leg"]: d["amount"] for d in support["fee_candidates"]}
+                    for card, term in zip(support["personal_orders"], terms):
+                        leg = card["leg"]
+                        purpose = " funding" if isinstance(funding, int) and leg <= funding else ""
+                        debit = debits_by_leg.get(leg)
+                        label = "verified" if fee is not None else "candidate"
+                        detail = f"{debit:,} gold {label}" if debit else "fee unknown"
+                        lines.append(
+                            f"- {leg}{purpose} · {term['offered']} {term['give']} → {term['requested']} {term['take']} "
+                            f"· completed card seen {card['terminal']} · {detail}"
+                        )
+                    lines.append("")
+                if estimate.get("wallet_mark_div") is not None:
+                    lines.extend(
+                        [f"Wallet change at alert prices · {estimate['wallet_mark_div']:+.6f} Div", ""]
+                    )
+                if estimate.get("benchmark_div_per_million") is not None:
+                    lines.extend(
+                        [
+                            f"Provisional trading benchmark · {estimate['benchmark_div']:+.6f} Div · "
+                            f"{estimate['benchmark_div_per_million']:.3f} Div per million gold",
+                            "",
+                        ]
+                    )
+                elif isinstance(quote, (float, int)):
                     lines.extend([f"Quoted profit only · {quote:+.6f} Div", ""])
                 if support["issues"]:
                     lines.extend(["Evidence to review · " + " · ".join(support["issues"]), ""])
-            if route := view.get("route"):
+            if (route := view.get("route")) and not supported:
                 lines.extend(
                     [
                         f"Route {route['disposition']} · {len(route['outstanding'])} outstanding orders",
@@ -632,7 +681,7 @@ class Shadow:
                     ]
                 )
             performance = view.get("performance") or {}
-            if performance:
+            if performance and not supported:
                 effort = performance["effort"]
                 lines.extend(
                     [
@@ -668,7 +717,7 @@ class Shadow:
                         "",
                     ]
                 )
-            if view["orders"]:
+            if view["orders"] and not supported:
                 lines.extend(
                     [
                         "| Leg | Posted | Last state | Observed exchange | Returned | Fee | Credit | Market wait | Until pickup | Recovery |",
@@ -693,7 +742,12 @@ class Shadow:
                         "",
                     ]
                 )
-            lines.extend(f"- {issue}" for issue in view["issues"])
+            if supported:
+                lines.append(
+                    "The linked evidence retains the strict order checks and any unresolved steps."
+                )
+            else:
+                lines.extend(f"- {issue}" for issue in view["issues"])
             lines.append("")
         write(self.root / "Journal.md", "\n".join(lines))
         self.last_render = stamp

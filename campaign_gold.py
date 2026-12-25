@@ -262,7 +262,12 @@ def inventory_points(session_id):
 @contextmanager
 def inventory_hint(expected_pid, extra):
     pilot = None
-    if expected_pid > 0 and extra is not None and os.getenv("POM_INVENTORY_HINT_PILOT") == "1":
+    # A missing preference enables the combined recorder. Malformed explicit
+    # values fail closed, as do an unpinned game and either disabled producer.
+    if (expected_pid > 0 and extra is not None
+            and os.getenv("POM_CAPTURE_EVIDENCE") != "0"
+            and os.getenv("POM_INVENTORY_PROBE") != "0"
+            and os.getenv("POM_INVENTORY_HINT_PILOT", "1") == "1"):
         try:
             from inventory_hint import windows
             pilot = windows(expected_pid)

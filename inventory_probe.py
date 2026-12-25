@@ -37,12 +37,31 @@ def _anchor(capture, reader, index):
     return patch is not None and reader.matches(patch, index)
 
 
-def _clear_rows(clear):
-    # The wallet checks the entire panel. Here the unit of exclusion for
-    # external windows is a whole row. Sample each column as well as edges.
-    return tuple(all(clear(x+dx, y+dy) for x, y in ct.BAG[i:i+12]
-                     for dx, dy in ((0, 0), (34, 34), (67, 67)))
-                 for i in range(0, 60, 12))
+def _clear_cells(clear):
+    # Keep the original three ownership samples per tile. A narrow overlap
+    # (e.g. along one column) need not exclude all 12 columns of a row.
+    return tuple(clear(x, y) and clear(x+34, y+34) and clear(x+67, y+67)
+                 for x, y in ct.BAG)
+
+
+def _rectangle(cells):
+    """Largest one-shot rectangle. Never stitch disjoint samples together."""
+    if all(cells):
+        return 0, 59
+    if not any(cells):
+        return None
+    best = (0, 0, 0)
+    for top in range(5):
+        clear = [True] * 12
+        for bottom in range(top, 5):
+            length = 0
+            for col in range(12):
+                clear[col] = clear[col] and cells[bottom*12 + col]
+                length = length + 1 if clear[col] else 0
+                if length:
+                    first = top*12 + col+1-length
+                    best = max(best, ((bottom-top+1)*length, first, bottom*12+col))
+    return best[1:]
 
 
 def _pointer(points):
@@ -59,29 +78,28 @@ def _pointer(points):
 def guarded_frame(capture, cursor, clear, reader):
     """Coin already validated this tick. Recheck after one contiguous grab.
 
-    Do not join rows sampled at different times. Prefer a large clear run to
-    retrying different rectangles. The old top border is optional here.
+    Do not join cells sampled at different times. One guarded rectangle
+    can include a partial row. The old top border is optional here.
     """
     start = time.monotonic()
     if not (_anchor(capture, reader, 3) or _anchor(capture, reader, 4)):
         return "heading and rim unavailable"
     before = cursor()
-    rows = _clear_rows(clear)
-    runs = [(end-i, i) for i in range(5) for end in range(i+1, 6) if all(rows[i:end])]
-    if not runs:
+    region = _rectangle(_clear_cells(clear))
+    if region is None:
         return "covered"
-    length, i = max(runs)
-    x, y = ct.BAG[i*12]
-    r, b = ct.BAG[(i+length)*12-1]
+    first, last = region
+    x, y = ct.BAG[first]
+    r, b = ct.BAG[last]
     width, height = r+68-x, b+68-y
     stamp = time.time()
     shot = capture(x, y, width, height)
     if shot is None:
         return "grid guard"
-    again = _clear_rows(clear)
+    again = _clear_cells(clear)
     after = cursor()
     coin = capture(*BOX)
-    if (not all(again[i:i+length]) or coin is None or
+    if (coin is None or
             not has_wallet_icon(Image.frombytes("RGB", BOX[2:], coin.rgb))):
         return "panel changed"
     if time.monotonic()-start > .100:
@@ -91,7 +109,56 @@ def guarded_frame(capture, cursor, clear, reader):
     pixels = np.asarray(shot)
     if pixels.shape != (height, width, 4) or pixels.dtype != np.uint8:
         return "shape"
+    # Never decode cells lost between the two ownership checks. The second
+    # check can only shrink the original rectangle, never add pixels.
+    if not all(again):
+        safe = _rectangle(tuple(ok and x <= a <= r and y <= d <= b
+                                for ok, (a, d) in zip(again, ct.BAG)))
+        if safe is None:
+            return "covered"
+        left, top = ct.BAG[safe[0]]
+        right, bottom = ct.BAG[safe[1]]
+        if safe != region:
+            pixels = pixels[top-y:bottom-y+68, left-x:right-x+68].copy()
+            x, y = left, top
     return stamp, x, y, pixels, _pointer((before, after))
+
+
+# The horizontal rounding correction already exists in the primary reader.
+# Where the grid advances an extra pixel vertically as well, a wide body can
+# still miss at both original height and corrected width. Derive those cells
+# from the registered geometry. Never rescale the numeral or a tier badge.
+_EXPANDED = frozenset(pos for i, pos in enumerate(ct.BAG)
+                      if i >= 12 and pos in ct.WIDE_BAG_SLOTS
+                      and pos[1] - ct.BAG[i-12][1] > 70)
+
+
+def _registered_body(reader, tile, pos, result):
+    """Evidence-only recovery for a clear number and a weak, distinct body."""
+    name, count, error, score = result
+    if (pos not in _EXPANDED or name or error != "icon" or not count
+            or score is None or not .80 <= score < .89 or ct.stack_marks.badge(tile) != 1):
+        return result
+    # The same read_slot call already compared the original native region.
+    # Its competition tuple is pre-correction. Never rescue a close race,
+    # a singleton/quest alias, badge family or a vetoed named quantity.
+    cached = reader._matches.get(pos)
+    if not cached or len(cached[2]) != 3:
+        return result
+    candidate, best, runner = cached[2]
+    if (not candidate or best < .80 or best - runner < .075
+            or candidate in ct.stack_marks.FAMILIES or ct.stack_marks.LIMITS.get(candidate, 0) <= 1):
+        return result
+    region = tile[20:67, 2:67]
+    height, width = region.shape[:2]
+    for w, h in ((width-1, height), (width, height-1), (width-1, height-1)):
+        fitted = cv2.resize(region, (w, h), interpolation=cv2.INTER_AREA)
+        other, aligned, second = reader._rank_icons(fitted, None, 1, True)
+        if other != candidate or aligned < best or aligned-second < .075:
+            return result
+    if aligned < .89 or reader.read_count(tile, candidate, panel="bag") != (count, None):
+        return result
+    return candidate, count, None, aligned
 
 
 class Decoder:
@@ -121,7 +188,8 @@ class Decoder:
             # catalogue for each interior cell of a large piece of gear.
             if next(self.reader.index.possible(region), (None, 0))[1] < .93:
                 return None, None, None, None
-        return self.reader.read_slot(tile, pos, None, bag=True)
+        raw = self.reader.read_slot(tile, pos, None, bag=True)
+        return _registered_body(self.reader, tile, pos, raw)
 
     def decode(self, meta, frame):
         stamp, x0, y0, pixels, pointers = frame
@@ -140,7 +208,7 @@ class Decoder:
         for i, pos in enumerate(ct.BAG):
             x, y = pos[0]-x0, pos[1]-y0
             result = (None, None, "obscured", None)
-            if y < 0 or y+68 > pixels.shape[0]:
+            if x < 0 or x+68 > pixels.shape[1] or y < 0 or y+68 > pixels.shape[0]:
                 mask[i] = "-"
             elif mask[i] != "c":
                 tile = rgb[y:y+68, x:x+68]
@@ -270,9 +338,19 @@ class Probe:
             # Never project a receipt context onto an earlier observation.
             # A revision change (including a focus break) invalidates the hint.
             age = point["receipt"] - datetime.fromisoformat(point["utc"]).timestamp()
-            if (point.pop("context") != key or key is None or not area
-                    or (point["area"], point["seed"]) != (area, seed) or not 0 <= age <= 1.5):
+            original = point.pop("context")
+            if key is None or original != key:
+                point["context_gap"] = "recorder guard" if key is None else "revision changed"
+            elif not area:
+                point["context_gap"] = "missing location"
+            elif (point["area"], point["seed"]) != (area, seed):
+                point["context_gap"] = "location changed"
+            elif not 0 <= age <= 1.5:
+                point["context_gap"] = "receipt age"
+            if "context_gap" in point:
                 point["area"] = point["seed"] = None
+            elif seed is None:
+                point["context_gap"] = "missing instance"
             results.append(point)
 
     def _gap(self, results, reason):

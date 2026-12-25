@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from execution_evidence import elapsed, key, utc
+from execution_evidence import elapsed, key, units, utc
 from execution_routes import stop_at
 
 
@@ -70,6 +70,38 @@ def posting_hints(report):
     return result
 
 
+def wallet_tip(snapshot):
+    """Cheap invalidation hint for late appends. Never a consumer checkpoint."""
+    try:
+        with closing(
+            sqlite3.connect(Path(snapshot).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
+        ) as db:
+            return db.execute("SELECT rowid,id FROM wallet ORDER BY rowid DESC LIMIT 1").fetchone() or ()
+    except (OSError, sqlite3.Error):
+        return None  # Retain periodic reconciliation even without this optimization.
+
+
+def _confirmed_sighting(row, start, stop):
+    """Use only the recorder's confirmed repeat, never a candidate or a prior edge."""
+    if row["focus"] != "foreground" or row["wallet_state"] != "visible":
+        return None
+    try:
+        record = json.loads(row["sighting"])
+        if not (
+            record["state"] == "confirmed" and start <= utc(record["first"]) < utc(record["at"]) <= stop
+        ):
+            return None
+        return dict(
+            session=row["session"],
+            first=utc(record["first"]),
+            at=utc(record["at"]),
+            n=units(record["n"], 3),
+            value=units(record["value"]),
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def import_telemetry(journal, aid, snapshot, start, stop):
     """Copy observations only, never decide which order they belong to.
 
@@ -92,11 +124,16 @@ def import_telemetry(journal, aid, snapshot, start, stop):
             "SELECT * FROM wallet WHERE observed_utc BETWEEN ? AND ? " "ORDER BY observed_utc",
             (start, stop),
         ).fetchall()
-        checks = db.execute(
-            "SELECT * FROM currency_checks WHERE confirmed_utc BETWEEN ? AND ?", (start, stop)
-        ).fetchall()
+        checks = []
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='currency_checks'").fetchone():
+            checks = db.execute(
+                "SELECT * FROM currency_checks WHERE confirmed_utc BETWEEN ? AND ?", (start, stop)
+            ).fetchall()
+        trace = "NULL"
+        if any(c[1] == "trace" for c in db.execute("PRAGMA table_info(gold_states)")):
+            trace = "CASE WHEN json_valid(trace) THEN json_extract(trace,'$.gold_v1') END"
         states = db.execute(
-            "SELECT session,start,stop,focus,wallet_state,area,scene,panel,bag "
+            f"SELECT session,start,stop,focus,wallet_state,area,scene,panel,bag,{trace} AS sighting "
             "FROM gold_states WHERE stop>=? AND start<=? ORDER BY start",
             limits,
         ).fetchall()
@@ -116,6 +153,10 @@ def import_telemetry(journal, aid, snapshot, start, stop):
         )
     for row in states:
         data = dict(row)
+        # Keep existing immutable context IDs compatible. A repeated observation
+        # is corroboration only. It cannot create a movement or a posting.
+        if data.pop("sighting") and (proof := _confirmed_sighting(row, start, stop)):
+            journal.observe(aid, "gold_sighting", proof["at"], "gold_v1", key(proof), proof)
         data["start"], data["stop"] = stamp(row["start"]), min(stop, stamp(row["stop"]))
         if data["bag"]:
             data["bag"] = json.loads(data["bag"])

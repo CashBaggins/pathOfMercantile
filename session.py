@@ -208,6 +208,7 @@ def request_stop():
 
 
 def status():
+    stop = None
     try:
         stop = win32event.OpenEvent(SYNCHRONIZE, False, STOP)
     except win32api.error as error:
@@ -219,15 +220,16 @@ def status():
             print("Combined launcher stopping" if signaled(stop) else "Combined launcher active")
     from desktop_workers import LABELS, issues, mutex
     missing = issues()
+    present = {name: running(mutex(name)) for name in LABELS}
     for name, label in LABELS.items():
         reason = missing.get(name, {}).get("reason", "stopped")
-        print(label, "running" if running(mutex(name)) else reason)
-        if missing.get(name, {}).get("ticket"):
+        print(label, "running" if present[name] else reason)
+        if not present[name] and missing.get(name, {}).get("ticket"):
             print(f"  To restore only this component: python session.py recover {name}")
-    if running(GOLD) or running(ASCAN):
+    if stop is not None or present["gold"] or present["ascan"]:
         from ascan_settings import PROFILE
         from launcher import health
-        _, session_id = health.recorder(PROFILE)
+        session_id = health.recorder(PROFILE)[1] if present["gold"] else ""
         trades = health.trade_tracking(PROFILE, session_id)
         print("Trade tracking", trades.label, "-", trades.detail)
 

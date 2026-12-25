@@ -54,6 +54,22 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(check(observer=dict(session="game", status="failed")).level, "warn")
         self.assertEqual(check(observer=dict(session="game", status="away", finished=True)).level, "warn")
         self.assertEqual(check(state="retrying").level, "warn")
+        # A separate producer can recover without the combined journal reader.
+        producer = self.home / "live" / "merchant" / "health.json"
+        producer.parent.mkdir(parents=True)
+        source = dict(state="open", gold="game", t=now.timestamp(),
+                      exchange=dict(session="game", status="observing"))
+        for changes, expected in (({}, "connected"), ({"gold": "old"}, "unverified"),
+                                  ({"state": "closed"}, "stopped"),
+                                  ({"t": now.timestamp()-61}, "stale")):
+            life.save(producer, source | changes)
+            stalled = check(stopped=True)
+            self.assertEqual((stalled.label, stalled.level), ("Stopped", "bad"))
+            self.assertIn(expected, stalled.detail)
+        life.save(producer, source)
+        self.assertEqual(check(observer_reported=now.timestamp()-60).label, "Stale")
+        self.assertIn("connected", check(state="retrying").detail)
+        self.assertIn("Waiting for exchange", check().detail)
         path.write_text("{")
         self.assertEqual(health.trade_tracking(self.home, "game").label, "Unreadable")
 
@@ -77,18 +93,61 @@ class LauncherTests(unittest.TestCase):
                 self.assertTrue(life.stop_owned(self.key[6:]))
                 self.assertTrue(session.signaled(stop))
 
-    def test_optional_pilot_inherits_unless_explicitly_changed(self):
+    def test_inventory_timing_inherits_and_preserves_explicit_choices(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertNotIn(life.PILOT, life.environment({}))
-            self.assertEqual(life.pilot_status(life.environment({"pilot": True})), "Requested")
-            self.assertNotIn(life.PILOT, os.environ)
-            os.environ[life.PILOT] = "1"
-            self.assertEqual(life.pilot_status(life.environment({})), "Requested")
-            self.assertEqual(life.pilot_status(life.environment({"pilot": False})), "Off")
-            for flag in ("POM_CAPTURE_EVIDENCE", "POM_INVENTORY_PROBE"):
-                with patch.dict(os.environ, {flag: "0"}):
-                    self.assertIn("Blocked", life.pilot_status(life.environment({})))
-            self.assertEqual(os.environ[life.PILOT], "1")
+            self.assertIn("Blocked", life.pilot_status({life.PILOT: "invalid"}))
+            for inherited in (None, "0", "1"):
+                for saved in (None, False, True):
+                    for disabled in (None, "POM_CAPTURE_EVIDENCE", "POM_INVENTORY_PROBE"):
+                        env = {} if inherited is None else {life.PILOT: inherited}
+                        if disabled:
+                            env[disabled] = "0"
+                        with self.subTest(env=env, choice=saved), patch.dict(os.environ, env, clear=True):
+                            result = life.environment({} if saved is None else {"pilot": saved})
+                            value = inherited if saved is None else str(int(saved))
+                            self.assertEqual(result.get(life.PILOT), value)
+                            expected = "Off" if value == "0" else "Blocked" if disabled else "Eligible"
+                            self.assertTrue(life.pilot_status(result).startswith(expected))
+                            self.assertEqual(dict(os.environ), env)
+
+    def test_inventory_timing_cannot_claim_a_missing_or_separate_recorder(self):
+        app = Mock(components={}, state=life.State("Playing", "a", "Eligible"))
+        self.assertEqual(ui.App.current_timing(app), "Recorder unavailable")
+        app.state = life.State("Playing", "a", "Eligible", recorder=True)
+        self.assertEqual(ui.App.current_timing(app), "Eligible")
+        app.components = {"gold": {"separate": True}}
+        self.assertEqual(ui.App.current_timing(app), "Managed separately")
+
+    def test_old_tray_command_cannot_launch_or_end_a_different_session(self):
+        for previous, current in ((life.State("Playing", "a"), life.State("Idle")),
+                                  (life.State("Idle"), life.State("Playing", "b")),
+                                  (life.State("Playing", "a"), life.State("Playing", "b")),
+                                  (life.State("Waiting", "a"), life.State("Playing", "a"))):
+            app = Mock(state=previous, signals={}, rows={"Start Playing": Mock()})
+            app.guard = lambda fn, *args: fn(*args)
+            app.start_or_end = lambda *args: ui.App.start_or_end(app, *args)
+            command = ui.App.tray_menu(app)[2][1]
+            app.state = current
+            with patch.object(life, "launch") as launch:
+                command()
+                launch.assert_not_called()
+                app.end.assert_not_called()
+
+    def test_hidden_supervisor_failure_is_reported_once_without_restoring_window(self):
+        app = Mock(child=Mock(), quitting=None, hide_start=None, noticed={}, supervisor_error=None)
+        app.child.poll.return_value = 1
+        app.root.state.return_value = "withdrawn"
+        app.component_updates = lambda: ui.App.component_updates(app)
+        with patch.object(desktop_workers, "report", return_value={}):
+            ui.App.tick(app)
+            ui.App.tick(app)
+        app.tray.warn.assert_called_once()
+        app.restore.assert_not_called()
+        app.refresh.assert_not_called()
+        app.note.assert_not_called()
+        self.assertIsNone(app.child)
+        self.assertIn("supervisor", app.tray.update.call_args.args[0].lower())
 
     def test_unavailable_and_stale_archive_do_not_affect_other_checks(self):
         report = self.home / "status.json"

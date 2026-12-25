@@ -53,6 +53,70 @@ def retime_balance(pair):
 
 
 class Evidence(TestCase):
+    def test_distinct_fee_receipt_requires_direct_link_and_stable_balances(self):
+        r = interrupted()
+        find(r, 6, "gold")["facts"].update(
+            context="hideout", previous_utc=t(5.8), net=-12, visibility="visible"
+        )
+        event(
+            r,
+            4,
+            "gold",
+            "wallet",
+            net=None,
+            visibility="initial",
+            segment="run",
+            balance=200,
+            context="hideout",
+            crossed_areas=[],
+        )
+        v = project(r)
+        receipt = v["support"]["fee_receipt"]
+        self.assertEqual(receipt["net_gold"], 47)
+        self.assertEqual([step["amount"] for step in receipt["debits"]], [12, 15, 20])
+        self.assertIsNone(v["totals"])
+        prediction = measured.decision(r["forecast"])
+        v["performance"] = measured.summarize(
+            v, prediction, measured.observations(v, r["evidence"], prediction)
+        )
+        self.assertIsNone(v["performance"]["actual"])
+        self.assertIsNone(v["performance"]["supported_result"]["wallet_mark_div"])
+        self.assertEqual(measured.cohort({"a": v})["priced_settlements"], 0)
+        # The third confirmation can arrive after the order appears. A first
+        # print before the empty panel invalidates the fee link independently.
+        early = deepcopy(r)
+        event(
+            early, 6, "gold_sighting", "gold_v1", session="run", value=188, first=t(5.85), at=t(6), n=3
+        )
+        self.assertEqual(project(early)["support"]["conversions"], "supported_conversions")
+        self.assertIsNone(project(early)["support"]["verified_net_gold"])
+        self.assertEqual(project(dict(r, evidence=r["evidence"] * 2))["support"]["fee_receipt"], receipt)
+        for case in ("reset", "unrelated", "non_overlap", "other_reader", "missing", "credit", "gap"):
+            with self.subTest(case=case):
+                altered = deepcopy(r)
+                if case == "reset":
+                    find(altered, 10, "gold")["facts"]["balance"] += 1
+                elif case == "unrelated":
+                    event(altered, 9, "gold", "wallet", net=-12, segment="run", context="mixed")
+                elif case == "non_overlap":
+                    find(altered, 10, "gold")["at"] = t(9.8)
+                elif case == "other_reader":
+                    find(altered, 4, "gold")["facts"]["segment"] = "elsewhere"
+                elif case == "missing":
+                    altered["evidence"].remove(find(altered, 10, "gold"))
+                elif case == "credit":
+                    event(altered, 12, "gold", "wallet", net=15, segment="run", context="mixed")
+                else:
+                    event(altered, 9.9, "gap", "order_cards", reason="sampling_gap")
+                self.assertIsNone(project(altered)["support"]["verified_net_gold"])
+        other = deepcopy(v)
+        other["attempt_id"] = "other"
+        conflicts({"a": v, "b": other})
+        for item in (v, other):
+            self.assertIsNone(item["support"]["verified_net_gold"])
+            self.assertIsNone(item["performance"]["supported_result"])
+            self.assertEqual(len(item["support"]["personal_orders"]), 3)
+
     def test_explicit_held_route_assets_do_not_prove_coverage(self):
         for when in (1, 17):
             for field in ("held", "overlap", "deferred"):
@@ -109,6 +173,15 @@ class Evidence(TestCase):
         self.assertIsNone(v["performance"]["actual"])
         self.assertEqual(v["performance"]["category"], "supported_conversions")
         self.assertEqual(project(dict(r, evidence=r["evidence"] * 2))["support"], s)
+
+    def test_later_pass_only_closes_remaining_route(self):
+        r = interrupted()
+        before = project(r)
+        choose(r, 999, "pass")
+        after = project(r)
+        self.assertEqual(after["route"]["disposition"], "passed")
+        self.assertEqual(measured.outcome(after), "supported_conversions")
+        self.assertEqual(after["support"], before["support"])
 
     def test_unrelated_opening_balance_and_later_activity(self):
         r = interrupted()
@@ -254,6 +327,31 @@ class Continuity(TestCase):
     setUp = fixtures.PrivateSession.setUp
     packets = fixtures.PrivateSession.packets
     worker = fixtures.PrivateSession.worker
+
+    def test_new_wallet_tip_wakes_idle_consumer_without_busy_polling(self):
+        self.packets(0, 25)
+        with closing(sqlite3.connect(self.source)) as db, self.worker() as worker:
+            with db:
+                db.execute("DROP TABLE currency_checks")
+                db.execute("CREATE TABLE saved AS SELECT * FROM wallet WHERE observed_utc>?", (t(7),))
+                db.execute("DELETE FROM wallet WHERE observed_utc>?", (t(7),))
+            with patch.object(worker, "_inputs", wraps=worker._inputs) as collect:
+                aid, initial = next(iter(worker.tick(t(25)).items()))
+                self.assertIsNone(initial["totals"])
+                self.assertFalse(worker.errors)
+                self.assertEqual(collect.call_count, 1)
+                worker.tick(t(30))
+                self.assertEqual(collect.call_count, 1)
+                with db:
+                    db.execute("INSERT INTO wallet SELECT * FROM saved")
+                self.assertEqual(worker.tick(t(35))[aid]["status"], "reconciled")
+                self.assertEqual(collect.call_count, 2)
+                worker.tick(t(40))
+                self.assertEqual(collect.call_count, 2)
+                worker.tick(t(65))
+                self.assertEqual(collect.call_count, 3)
+                worker.tick(t(66), final=True)
+                self.assertEqual(collect.call_count, 4)
 
     def test_report_and_exclusive_owner(self):
         root = folder(self.profile)
