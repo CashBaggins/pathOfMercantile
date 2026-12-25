@@ -408,6 +408,14 @@ Start the laptop command below and run `python .\ascan.py --check` on the deskto
 
 Desktop `live/plans/` keeps the request by scanner session and scan ID. The desk saves a complete valuation's oldest quote time in `.prices.json`, sizing inputs in `.input.json`, progress in `.progress.json` and completed results in `.result.json`. A refresh pins the selected option. **Skip trade** saves an explicit `.decision.json` separately. Inactivity implies nothing. Only confirmed opportunities enter `opportunity_log.csv`. The shared alert belongs to the current scan.
 
+### Preview and shortlist
+
+During discovery the desk can show up to three estimates from the usable books so far. Rows can move or disappear as books arrive. The two ages are measured from the oldest required capture and the exit capture. Leave the controls clear. Only the finished discovery supplies choices. The optional preview worker can stop or be absent without blocking capture or final analysis.
+
+**Shortlist** keeps the original discovery rows in order through focused checks in the same desk session. A failed check with no replacement opens the list directly. You can also reopen it from Discovery. **At check** compares each row with the last focused evidence. **Missing books** means the check did not cover that route. **No viable size** means the checked books did not support it. Neither an old quote nor a comparison authorizes posting.
+
+Select a row to see missing markets or the changed exit rate. **Ctrl+Shift+F8** manually requests every required book again. The desk verifies the original saved choice and its coverage, then sizes the new check independently. **Latest result** returns to the authoritative outcome. A new discovery replaces the list. Tracked orders and saved trade plans remain separate.
+
 ### Repairing a discovery
 
 - **Review gaps** lists excluded markets and reasons. One bad row excludes both directions of that book. A verified cross is **Held** if either currency lacks its direct Divine price. The verified count includes held books. The usable count excludes them.
@@ -426,6 +434,8 @@ The scanner looks for a visible result on the requested side under **All** befor
 Before opening either slot, the scanner locates its heading and moves to that slot. During uninterrupted movement a shaded heading needs the opposite heading and market ratio together on the centered exchange. Missing evidence gets one further look before clicking. A visible change of side or layout stops input. After interruption the original heading must match independently. If a click has an uncertain outcome, inspect the exchange before resuming. The desktop log identifies the failed check. Up to six small native heading crops rotate in the private profile under `live/navigation` on inconclusive or contradictory opening checks.
 
 The click on a verified **I Have** or **I Want** slot establishes the side for that picker only. Each new opening checks **All** independently. Typing replaces the results. Moving the pointer and showing a tooltip do not switch sides or filters. A visible opposite heading or inactive **All** stops selection. A covered heading, filter or search field during ordinary result hover does not erase a verified selection.
+
+For older native references, a filtered search that misses the whole cell can still locate the complete lettering in the same frame. It checks the full name lane across both lines where applicable, including the space where an extra word or tier could appear. An icon or background change alone cannot identify a currency.
 
 The pointer travels with randomized timing to a point inside the result icon. The scanner checks the text at that position, excluding the icon, favourite control and border. A moved or covered result may be located again before clicking, with at most three attempts. After focus loss it needs independent evidence of the picker and target. Pointer drift, a blocked target or a contradictory control pauses input.
 

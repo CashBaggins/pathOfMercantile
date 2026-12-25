@@ -180,8 +180,9 @@ def empty(p, d, a, age):
     p.text(
         26,
         153,
-        "No qualifying alternative. Nothing to post."
-        if lost
+        "Nothing to post from this check. Recheck other routes in Shortlist."
+        if lost and d.shortlist and d.shortlist.key
+        else "No qualifying alternative. Nothing to post." if lost
         else "No funded, profitable plan in the verified books.",
         18,
         TEXT,

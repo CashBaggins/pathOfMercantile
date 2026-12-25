@@ -77,6 +77,7 @@ def market(result, evidence, inputs):
         pairs != {(b["give"], b["take"]) for b in evidence["books"]}
         or request["selected"] != result["plan"]["selected"]
         or request.get("recheck") != result["plan"].get("recheck")
+        or request.get("discovery_ref") != result["plan"].get("discovery_ref")
         or request["previous"] != result["scan_id"] - 1
         or request["mode"] != result["plan"]["mode"]
     ):
@@ -89,7 +90,7 @@ def market(result, evidence, inputs):
 
 def previous_terms(prior, result):
     plan = result["plan"]
-    source = plan.get("recheck", {})
+    source = plan.get("recheck") or plan.get("discovery_ref", {})
     selected = plan.get("selected")
     if not (
         selected
@@ -248,7 +249,7 @@ def load(profile, result):
     evidence = scan_protocol.read(file.with_suffix(".desk.json"), {})
     prior = {}
     if result["plan"].get("selected"):
-        source = result["plan"].get("recheck", {})
+        source = result["plan"].get("recheck") or result["plan"].get("discovery_ref", {})
         prior = scan_protocol.read(
             scan_planner.path(profile, source.get("session", result["session"]),
                               source.get("scan_id", result["scan_id"] - 1)).with_suffix(".result.json"),

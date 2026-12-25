@@ -26,6 +26,7 @@ import wealth
 import trade_log
 import alert_panel
 import scan_desk
+import desk_shortlist
 import desk_observer
 import desk_assessment
 import desk_sequence
@@ -232,6 +233,7 @@ class ArbitrageOverlay(tk.Toplevel):
         if self.desk:
             self.desk.editor_feed = desk_observer.EditorPoll(PROFILE)
             self.desk.sequence = desk_sequence.Feed(PROFILE, SETTINGS)
+            self.desk.shortlist = desk_shortlist.connect(PROFILE, BASE_SHARED_DIR, SETTINGS.session)
             self.bind("<Destroy>", self.stop_editor_poll, add="+")
             self.after(100, self.poll_editor)
         self.update_loop()
@@ -239,6 +241,8 @@ class ArbitrageOverlay(tk.Toplevel):
     def stop_editor_poll(self, event):
         if event.widget is self:
             self.desk.editor_feed.stop.set()
+            if self.desk.shortlist:
+                self.desk.shortlist.close()
 
     def poll_editor(self):
         """Retire comparisons on their capture clock even between regular GUI polls."""
@@ -489,6 +493,13 @@ class ArbitrageOverlay(tk.Toplevel):
                 editing=False
             focused = desk_observer.showing_orders(self.desk)
             self.markets_button.pack_forget()
+            if self.desk.view == "shortlist" and not (self.desk.progress or saved):
+                if hasattr(self, "plan_button"):
+                    self.plan_button.pack_forget()
+                if self.scan_process is None and not self.quit_until:
+                    self.scan_status.config(text=self.desk.block or (
+                        "Ctrl+Shift+F8 to recheck" if self.desk.request else "Select a route"))
+                return
             plans = self.desk.plans
             key = self.desk.attempt_key
             keys = plans.available()

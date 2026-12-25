@@ -276,6 +276,8 @@ def decision(request, ranked, *, compare_sales=True):
                    previous=request["previous"], selected=selected)
     if "recheck" in request:
         details["recheck"] = request["recheck"]
+    if "discovery_ref" in request:
+        details["discovery_ref"] = request["discovery_ref"]
     if not winner and previews:
         details["previews"] = previews
     return winner, details
@@ -303,7 +305,7 @@ def draft_pairs(draft):
 
 
 def prepare(shared_config, previous, crosses, selected=None, *, source=None, target=None, legacy=False,
-            draft=None, recheck=None):
+            draft=None, recheck=None, discovery_ref=None):
     if target and (not source or target not in ANCHORS or target == source or selected):
         raise ValueError("Choose a different liquidation target")
     if draft is not None:
@@ -334,6 +336,15 @@ def prepare(shared_config, previous, crosses, selected=None, *, source=None, tar
                 or not all(isinstance(recheck[k], str) and recheck[k] for k in ("timestamp", "attempt_id", "plan_id"))):
             raise ValueError("Invalid saved plan identity.")
         request["recheck"] = recheck
+    if discovery_ref is not None:
+        ref = discovery_ref
+        if (not selected or source or legacy or recheck or not isinstance(ref, dict)
+                or set(ref) != {"session", "scan_id", "timestamp", "index"} or not planned(ref["session"])
+                or type(ref["scan_id"]) is not int or not 0 <= ref["scan_id"] < previous
+                or type(ref["index"]) is not int or ref["index"] < 0
+                or not isinstance(ref["timestamp"], str) or not ref["timestamp"]):
+            raise ValueError("Invalid discovery shortlist reference.")
+        request["discovery_ref"] = dict(ref)
     if draft is not None:
         request["draft"] = dict(pairs=[list(p) for p in sorted(chosen)],
                                 pinned=[list(p) for p in sorted(pinned)])
@@ -354,7 +365,7 @@ def effective(request, baseline):
     legacy = "policy" not in request
     if prepare(baseline, request["previous"], crosses, selected, source=request.get("source"),
                target=request.get("target"), legacy=legacy, draft=request.get("draft"),
-               recheck=request.get("recheck")) != request:
+               recheck=request.get("recheck"), discovery_ref=request.get("discovery_ref")) != request:
         raise ValueError("Scan plan changed. Prepare another scan.")
     pairs = set(map(tuple, request["pairs"]))
     exit_pair = book(*selected["legs"][-1]) if selected else None
@@ -387,6 +398,54 @@ def record_skip(profile, record):
                             alert=record["timestamp"], scan_id=record["scan_id"]))
 
 
+def _verify_shortlist(profile, session, request, current):
+    """Pin a saved discovery choice, never a preview, comparison or resized estimate."""
+    ref = request["discovery_ref"]
+    scan, index = ref["scan_id"], ref["index"]
+    if ref["session"] != session or current.get("scan_id") != request["previous"]:
+        raise ValueError("Shortlist superseded. Review the latest scan.")
+    base = path(profile, session, scan)
+    saved = protocol.read(base.with_suffix(".result.json"))
+    plan = saved["plan"]
+    original = snapshot(profile, session, scan)
+    coverage = protocol.read(base.with_suffix(".coverage.json"))
+    if (not discovery(original) or saved.get("session") != session or saved.get("scan_id") != scan
+            or saved.get("timestamp") != ref["timestamp"] or saved.get("problem") or saved.get("replay")
+            or saved.get("waiting_balance") or plan.get("mode") != "discovery"
+            or index >= len(plan["candidates"]) or request["selected"] != plan["candidates"][index]
+            or coverage["session"] != session or coverage["scan_id"] != scan
+            or coverage["status"] not in ("complete", "partial")
+            or ((coverage["status"] == "partial" or "coverage" in saved) and saved.get("coverage") != coverage)
+            or [m["pair"] for m in coverage["markets"]] != original["pairs"]):
+        raise ValueError("Discovery shortlist changed. Review the original result.")
+    # A second ordinary refresh references the first refresh, whose size
+    # may have changed. Follow only the exact saved choices in this chain.
+    while current["scan_id"] > scan:
+        previous = current["plan"]
+        link = previous.get("discovery_ref")
+        number = previous["previous"]
+        if (current.get("problem") or current.get("waiting_balance") or current.get("replay")
+                or previous.get("mode") != "refresh" or previous.get("recheck")
+                or number != current["scan_id"] - 1):
+            raise ValueError("Shortlist superseded. Review the latest scan.")
+        if link:
+            pos = link.get("index")
+            if (type(pos) is not int or not 0 <= pos < len(plan["candidates"])
+                    or link != dict(ref, index=pos) or previous["selected"] != plan["candidates"][pos]):
+                raise ValueError("Shortlist reference changed.")
+            break
+        current = saved if number == scan else protocol.read(path(profile, session, number).with_suffix(".result.json"))
+        if (current["session"] != session or current["scan_id"] != number
+                or previous["selected"] not in current["plan"]["candidates"]):
+            raise ValueError("Unrelated shortlist. Review the latest scan.")
+    candidate = dict(request["selected"])
+    _keep_comparisons(candidate, normalize(original["pairs"]))
+    required = dependencies(candidate)
+    usable = {book(*m["pair"]) for m in coverage["markets"] if m["status"] == "verified"}
+    if not required <= usable or not required <= normalize(request["pairs"]):
+        raise ValueError("Shortlist is missing required markets. Repair discovery.")
+
+
 def bind(profile, shared, session, scan, request):
     """Last gate before capture. Pin a single scanner session and counter."""
     baseline = read_json(shared / "trade_config.json")
@@ -402,6 +461,11 @@ def bind(profile, shared, session, scan, request):
     if "recheck" in request:
         from desk_routes import verify_recheck
         verify_recheck(profile, request)
+    elif "discovery_ref" in request:
+        record = read_json(shared / "arbitrage_alert.json")
+        if not matches_run(record, state, session) or state.get("phase") != "finished":
+            raise ValueError("Shortlist superseded. Review the current scan.")
+        _verify_shortlist(profile, session, request, record)
     elif request["selected"]:
         record = read_json(shared / "arbitrage_alert.json")
         if (not matches_run(record, state, session)
