@@ -25,15 +25,22 @@ def propose(samples):
         if len(examples) < 2:
             continue
         controls = sorted(examples.values(), key=lambda item: item[0][3])
-        (_, _, line, _), _, first = controls[0]
+        (_, _, line, first_end), _, first = controls[0]
         # Two different verified quantities must actually expose the suffix.
         start = controls[1][0][3]+2
+        # Even one earlier exposed strip can veto a false short prefix.
+        # It is insufficient to authorize a new count on its own.
+        veto = first_end+2
         glints = 0
         origins = set()
         for (_, x, y, right), marks, tile in controls:
             # Exact agreement on mutually visible art. Different renderings
             # cannot contribute fragments to a common witness.
-            if (y != line or proof.rails(first) != proof.rails(tile)
+            # Integer rounding can move the text while leaving the sprite
+            # registered. In that case keep the veto but disable recovery.
+            if y != line:
+                line = None
+            if (proof.rails(first) != proof.rails(tile)
                     or proof.seal(first, right+2) != proof.seal(tile, right+2)):
                 break
             origins.add(x)
@@ -41,5 +48,5 @@ def propose(samples):
         else:
             result.setdefault(panel, {}).setdefault(name, {})[body] = dict(
                 rails=proof.rails(first), origins=sorted(origins), line=line, start=start, glints=format(glints, "x"),
-                suffix=[proof.seal(first, x) for x in range(start, proof.LAST+1)])
+                veto=veto, suffix=[proof.seal(first, x) for x in range(veto, proof.LAST+1)])
     return result

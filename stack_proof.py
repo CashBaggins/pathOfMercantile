@@ -13,7 +13,7 @@ from stack_stencils import STENCILS
 
 
 PATH = Path(__file__).with_name("stack_proofs.json")
-PIN = "a1d34812a4e0bba95d2b444091e6c0a7e5cf85f8a897704db3c18bc2bc70cd7e"
+PIN = "d458ebd811e795e940da5a1984ba7228d0f4d5699ba8f353476cf2c1fb0a5a3e"
 # Keep a full additional glyph plus its outline visible after the print.
 LAST = 50
 
@@ -92,6 +92,38 @@ def blocked(tile, end):
     return False
 
 
+def _incoherent_patch(tile, end):
+    """Veto gross RGB noise inside a potential digit, even with intact rails.
+
+    A clean outline can disappear entirely inside an opaque rectangle.
+    Require substantial variation in *all* three channels with no coherent
+    channel pair across an entire minimum-width glyph core. Check only
+    unverified columns, never use a low noise score to recover a count.
+    """
+    if end > 54:
+        return False
+    # Five columns, nine rows shared by all native glyphs, 0..4 px gaps.
+    strip = tile[9:18, end:end+9].astype(np.float32)
+    if np.min(np.ptp(strip, axis=(0, 1))) < 36:
+        return False
+    moments = np.concatenate((strip, strip*strip, strip*strip[:, :, [1, 2, 0]]), axis=2)
+    sums = np.cumsum(moments.sum(axis=0), axis=0)
+    windows = sums[4:].copy()
+    windows[1:] -= sums[:4]
+    windows /= 45
+    mean, square, products = windows[:, :3], windows[:, 3:6], windows[:, 6:]
+    var = square - mean*mean
+    cov = products - mean*mean[:, [1, 2, 0]]
+    if not np.any(np.all((var > 18**2) & (9*cov*cov < var*var[:, [1, 2, 0]]), axis=1)):
+        return False
+    # Only an isolated disruption on otherwise coherent icon artwork.
+    pixels = tile[30:62:2, 5:63:2].reshape(-1, 3).astype(np.float32)
+    pixels -= pixels.mean(axis=0)
+    gram = pixels.T @ pixels
+    idx = [1, 2, 0]
+    return bool(np.any(gram[range(3), idx]**2 > .5*gram.diagonal()*gram.diagonal()[idx]))
+
+
 def conflicting_suffix(tile, panel, name, end):
     """A known background remains a veto even for a perfectly formed prefix."""
     if blocked(tile, end):
@@ -102,10 +134,12 @@ def conflicting_suffix(tile, panel, name, end):
         if proof:
             if rails(tile) != proof["rails"]:
                 return True
-            start = max(end+2, proof["start"])
-            if start <= LAST and seal(tile, start) != proof["suffix"][start-proof["start"]]:
+            start = max(end+2, proof["veto"])
+            if start <= LAST and seal(tile, start) != proof["suffix"][start-proof["veto"]]:
                 return True
-    return False
+            if end+2 >= proof["veto"] and start <= LAST:
+                return False
+    return _incoherent_patch(tile, end)
 
 
 def recover(tile, panel, name, groups, covered, outlined):
@@ -133,7 +167,7 @@ def recover(tile, panel, name, groups, covered, outlined):
             return None
     # One complete reviewed suffix, independently corroborated on overlap.
     # Never splice strips from two different pictures.
-    if seal(tile, start) != proof["suffix"][start-proof["start"]]:
+    if seal(tile, start) != proof["suffix"][start-proof["veto"]]:
         return None
     if glints(tile, marks, start) & ~int(proof["glints"], 16):
         return None

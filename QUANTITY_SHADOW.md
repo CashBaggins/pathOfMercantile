@@ -27,12 +27,16 @@ Run `python -B -m unittest test_quantity_shadow` offline. Set `POM_QUANTITY_REGR
 
 The desktop count reader now checks the next possible digit for full-height
 occlusion and duplicated texture, including the right edge outside the print
-band. On calibrated native artwork it also checks the exposed suffix and
+band. An isolated high-variance patch with incoherent color channels on
+otherwise coherent artwork can veto a prefix where suffix proof is unavailable.
+On calibrated native artwork it also checks the exposed suffix and
 unpainted rails. A segmentation failure can use a separate exact-stencil
 retry with reviewed background witnesses. It requires one continuous native
 integer, origin and baseline evidence, no decimal, conflict or abbreviation,
 verified exposed reflections and one intact trailing strip supported by two
-different prior counts. The print cannot change the selected icon, tier,
+different prior counts. Even a single exposed reference in a verified group
+can veto an obstruction. If the baselines vary, that group is veto-only.
+The print cannot change the selected icon, tier,
 vacancy, caps or any higher-level wallet decision. No new recovery operates
 on dedicated grids or on ambiguous base/second-tier inventory families.
 

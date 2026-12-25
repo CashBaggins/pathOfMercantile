@@ -68,6 +68,26 @@ class StackProofTests(unittest.TestCase):
                     self.assertIsNone(self.read(altered))
             self.assertEqual(self.read(self.tile), 37)
 
+    def test_shortest_control_vetoes_opaque_inner_patch(self):
+        # The longer control cannot witness everything after the narrow 1.
+        # The short control still disproves this specific damaged prefix.
+        controls = [self.controls[0], ("tab", self.name, 338, paint(self.art, "338", x=8))]
+        bank = propose(controls)
+        self.assertTrue(bank)
+        with patch.object(proof, "profiles", return_value=bank):
+            altered = self.tile.copy()
+            altered[4:26, 17:29] = self.art[4:26, 34:46]
+            self.assertIsNone(self.read(altered))
+            self.assertIsNone(self.read(self.tile))  # cannot authorize this recovery
+
+    def test_inner_noise_only_vetoes_near_the_print(self):
+        base = np.arange(68*68, dtype=np.uint8).reshape(68, 68)
+        icon = np.repeat(base[..., None], 3, axis=2)
+        self.assertFalse(proof._incoherent_patch(icon, 15))
+        icon[8:20, 17:25] = np.random.default_rng(30).integers(10, 90, (12, 8, 3), np.uint8)
+        self.assertTrue(proof._incoherent_patch(icon, 15))
+        self.assertFalse(proof._incoherent_patch(icon, 25))
+
     def test_erasure_without_an_art_profile(self):
         for d in "0123456789":
             tile = paint(self.art, "5"+d, x=8)
@@ -114,3 +134,9 @@ class StackProofTests(unittest.TestCase):
                              (case["item"], case["quantity"], None))
             with patch.object(proof, "profiles", return_value={}):
                 self.assertEqual(validation._replay(self.reader, meta, tile)[2], "digits")
+            x, y, digit = proof.stack_guard._print(tile)[-1]
+            h, w = proof.STENCILS[digit].shape
+            damaged = tile.copy()
+            damaged[y-1:y-1+h, x-1:x-1+w] = np.random.default_rng(9).integers(
+                10, 90, (h, w, 3), dtype=np.uint8)
+            self.assertIsNone(validation._replay(self.reader, meta, damaged)[1])
