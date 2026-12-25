@@ -130,3 +130,66 @@ the laptop and the NAS need no new process or database migration.
 Check the first natural inventory opening for a source UTC, 60 mask
 characters, a distinct opening ID and a subsequent gap. Monitor errors,
 queue pressure and capture-to-receipt lag independently of wallet freshness.
+
+## Independent cell history
+
+The desktop scanner now adds an opaque `opening` token to primary points.
+It ends at a gap and belongs to this publisher only. The supplemental
+stream also carries a `generation` after guard failures and, after queue
+loss, a `loss_epoch`. Identical pixels cannot suppress a recovery point
+across these boundaries. Repeated frames use an exact comparison of the
+bounded grid copy, capture rectangle, pointer mask, opening and panel. The
+probe still uses the coin gate, foreground check, post-guard, normal poll
+delays and bounded queue. There is no keyboard observer.
+
+For paired Currency views, `inventory_v1` may contain `tab_v1`. It inherits
+the parent ID, capture time, receipt, context, guard and hold. Its layout
+is 1 or 2. Each of its 51 cells is a tuple in this order.
+
+    [x, y, fixed_name_or_null, kind, item_or_null, count_or_null, issue_or_null, icon_score_or_null]
+
+The first 37 are fixed or tier positions. The final 14 are flexible.
+Coordinates are the native upper left point. A fixed name describes a
+socket, never an inferred identity. Positive `stack` and verified `empty`
+carry counts. `quantity` has identity only. `unknown` resolves neither.
+An unverified vacancy cannot clear an earlier holding. Missing data,
+`tab_gap`, or a different type of stash cannot establish any tab contents.
+The same guard and one-pass slot decisions feed both views. The adapter
+does not read the wallet journal, take another screenshot or rerun OCR.
+
+Use `inventory_signals.History` in recorder order for both streams. Create
+one per gameplay session and reset it on external breaks. Pass through all
+gap rows. The result keeps the original event, zero-based bag slot, one-based
+row and column, current facts, previous facts and their timestamps. A null
+`changed` means the comparison is unresolved. A previous fact describes
+only a point in this stream. A consumer must still check area, time,
+visibility, actions and compatible hidden items. Keep the raw trace,
+including collisions, warnings and masks. Do not infer a new item from a
+different slot, a transfer or a changed badge. The recorder commits a state
+after sampling, so a frame can predate the state start or arrive after close.
+
+```python
+from inventory_signals import History, tab_samples
+
+history = History()
+for trace in session_traces:
+    for stream in ("inventory_v1", "inventory_probe_v1"):
+        for row in trace.get(stream, ()):
+            point = history.push(stream, row)
+            # point["event"] retains holds, gaps and near-pointer candidates.
+            inspect_cells(point)
+            for when, sample in tab_samples(point):
+                inspect_tab_point(when, sample)
+```
+
+The optional adapter emits ring-shaped tab observations. It carries the
+parent hold and never confirms an account balance. A predecessor link
+requires adjacent poll IDs within 1.5 seconds in one guarded context on
+the same item and slot. Compare this stream separately from the native
+diagnostic ring. The same poll can occur in both. Never add them or use one
+to fill a gap in the other. A blocked cell still prevents any conclusion
+that depends on it. No component here publishes earnings or trade funds.
+
+After integration use the next normal desktop session start to load both
+the scanner and recorder changes. No other service needs a restart.
+Test with `python -m unittest test_inventory_signals test_inventory_evidence test_inventory_probe`.
