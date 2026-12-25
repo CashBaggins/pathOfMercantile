@@ -130,11 +130,11 @@ class Pilot(unittest.TestCase):
         sync = BalanceSync(self.root)
         held = Reading({E: 5, B: 0}, {E: 0, B: 0}, ("Tab (Glassblower's Bauble)",))
         good = Reading({E: 5, B: 2}, {E: 0, B: 0}, ())
-        empty = Reading({E: 0, B: 0}, {E: 0, B: 0}, ())
+        incomplete = Reading({E: 0, B: 0}, {E: 0}, ())
         j = self.journal()
         statuses = []
         t = int(time.time() * 1000)
-        for i, reading in enumerate([held] * 3 + [good] * 4 + [empty] * 3, 1):
+        for i, reading in enumerate([held] * 3 + [good] * 4 + [incomplete] * 3, 1):
             before = sync.last_read
             sync.observe(reading)
             c = whole_check(f"test/{i}", reading, sync, before)
@@ -184,6 +184,33 @@ class Pilot(unittest.TestCase):
         self.assertEqual(checked["report"]["items"][E]["carried"], 1)
         with self.assertRaises(ValueError):
             self.journal()
+
+    def test_zero_receipt_then_reload_does_not_lock_out_a_new_positive(self):
+        plan = dict(PLAN, observation_policy="paired-evidence/v2")
+        j = self.journal(plan)
+        for i in range(1, 7):
+            r = j.append(message(i, ex=5 if i <= 3 else 0),
+                         ctrl(i, "failed" if i == 6 else "sampling"))
+        self.assertEqual(r.items[E].retained.total, 0)
+        self.assertEqual(r.items[B].status, "stale")
+        self.assertEqual(j.study.metrics.counts["recovered"], 1)
+        self.assertFalse(r.spendable or r.bookable)
+        j.close()
+        j = self.journal(dict(plan, revision="next"))
+        for i in range(7, 10):
+            r = j.append(message(i, revision="next", ex=99), ctrl(i))
+        self.assertEqual(r.items[E].retained.total, 99)
+        self.assertEqual(r.items[E].status, "first_seen")
+        j.close()
+        self.assertEqual(verify(self.root, all_revisions=True)["revision_retained"], 3)
+
+    def test_empty_only_without_an_opening_does_not_inflate_recovery(self):
+        j = self.journal(dict(PLAN, observation_policy="paired-evidence/v2"))
+        for i in range(1, 4):
+            r = j.append(message(i, ex=0), ctrl(i, "failed" if i == 3 else "sampling"))
+        self.assertEqual(r.items[E].retained.total, 0)
+        self.assertEqual(j.study.metrics.counts["vacancy_confirmations"], 1)
+        self.assertEqual(j.study.metrics.counts["recovered"], 0)
 
     def test_duplicate_control_cannot_inflate_recovery_or_time(self):
         j = self.journal()

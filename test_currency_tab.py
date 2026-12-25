@@ -195,7 +195,6 @@ class CurrencyTabTests(unittest.TestCase):
         saved = good.combined({})
         self.wallet.write_text(json.dumps(saved))
         sync = BalanceSync(self.root)
-        sync.baseline = saved, good.bag
         original = tile.copy()
         for peak in (16, 28, 69, 110, 135):
             tile[:] = original.astype(np.uint16) * peak // 255
@@ -274,16 +273,16 @@ class CurrencyTabTests(unittest.TestCase):
                 self.assertEqual(read_json(self.wallet), self.before)
                 self.assertIsNone(sync.checked)
 
-    def test_transfer_prefix_held_after_restart_and_corrected_without_gain(self):
+    def test_real_transfer_and_spending_can_look_like_a_prefix_after_restart(self):
         import campaign_gold
         item = "Scroll of Wisdom"
         saved = {**self.before,item:38}
         self.wallet.write_text(json.dumps(saved))
         with contextlib.closing(sqlite3.connect(self.root / "observations.sqlite3")) as db:
             campaign_gold.initialize(db)
-        def check(sync, stash, bag):
+        def check(sync, stash, bag, warnings=()):
             sync.observe(None)
-            reading = Reading({item:stash}, {item:bag}, ())
+            reading = Reading({item:stash}, {item:bag}, warnings)
             for _ in range(4):
                 sync.observe(reading)
         sync = BalanceSync(self.root)
@@ -291,15 +290,15 @@ class CurrencyTabTests(unittest.TestCase):
         for stash, bag in ((0,3), (3,0)):
             sync = BalanceSync(self.root)
             last = sync.last_read
-            check(sync, stash, bag)
-            self.assertEqual(sync.audit["warnings"], ["Transfer (Scroll of Wisdom)"])
+            check(sync, stash, bag, ("Bag R1 C1 (Scroll of Wisdom)",))
             self.assertTrue(sync.pending)
             self.assertEqual(sync.last_read, last)
             self.assertEqual(read_json(self.wallet), saved)
-            check(sync, stash and 38, bag and 38)
+            check(sync, stash, bag)
             self.assertFalse(sync.pending)
+            self.assertEqual(read_json(self.wallet)[item], 3)
+            check(sync, stash and 38, bag and 38)
             self.assertEqual(read_json(self.wallet), saved)
-        self.assertFalse(wealth.ledger(self.root).exists())
         check(sync, 28, 8)  # Two genuinely used, ten removed from stash.
         self.assertFalse(sync.pending)
         self.assertEqual(read_json(self.wallet)[item], 36)
@@ -557,11 +556,11 @@ class CurrencyTabTests(unittest.TestCase):
         self.assertEqual((reading.stash[E], reading.warnings), (12, ()))
         tile[22,24] ^= 1
         uncertain = self.reader.from_image(self.frame)
-        self.assertIn("Tab (Exalted Orb)", uncertain.warnings)
+        self.assertIn("Tab (Exalted Orb · count)", uncertain.warnings)
         sync = BalanceSync(self.root)
         for _ in range(3):
             self.assertFalse(sync.observe(uncertain))
-        self.assertEqual(sync.display_status("Reading"), "Check Exalted Orb")
+        self.assertEqual(sync.display_status("Reading"), "Check Exalted Orb · count")
         self.assertEqual(read_json(self.wallet), self.before)
         for _ in range(3):
             saved = sync.observe(reading)
@@ -1332,7 +1331,7 @@ class CurrencyTabTests(unittest.TestCase):
         ambiguous = self.reader.from_image(self.frame)
         self.assertTrue(ambiguous.warnings)
         for reading, auto in [(ambiguous, True), (clear, False),
-                              (Reading({D:0,E:0,A:0}, {D:0,E:0,A:0}, ()), True)]:
+                              (Reading({D:0,E:0,A:0}, {D:0,E:0}, ()), True)]:
             sync = BalanceSync(self.root)
             sync.automatic = auto
             for _ in range(4):
@@ -1340,6 +1339,87 @@ class CurrencyTabTests(unittest.TestCase):
             self.assertTrue(sync.pending)
             self.assertEqual(read_json(self.wallet), self.before)
             self.assertFalse(wealth.ledger(self.root).exists())
+
+    def test_verified_empty_pair_is_a_real_wallet_even_after_restart(self):
+        import stash_coverage
+        wallet = {D:1, E:200, A:30, C:53}
+        self.wallet.write_text(json.dumps(wallet))
+        for name in wallet:
+            x, y = FIXED[name]
+            self.frame[y:y+68, x:x+68] = 28
+        clear = self.reader.from_image(self.frame)
+        self.assertFalse(clear.warnings)
+        self.assertFalse(any(clear.stash.values()) or any(clear.bag.values()))
+        sync = BalanceSync(self.root)
+        for frame in (clear, None, clear, clear):
+            self.assertFalse(sync.observe(frame))
+        self.assertEqual(read_json(self.wallet), wallet)
+        self.assertTrue(sync.observe(clear))
+        zero = read_json(self.wallet)
+        self.assertEqual(zero, dict.fromkeys(wallet, 0))
+        self.assertEqual(stash_coverage.funding_counts(zero, sync.coverage), {})
+        self.assertEqual(wealth.value_wallet(zero, {}, {})["TotalDiv"], 0)
+        sync = BalanceSync(self.root)
+        for _ in range(3):
+            self.assertFalse(sync.observe(clear))
+        self.assertFalse(sync.pending)
+        self.assertEqual(sync.checked[1], zero)
+        self.assertEqual(len(wealth.report(self.root).history), 1)
+
+    def test_observations_can_change_without_an_explanation(self):
+        import stash_coverage
+        before = {D:5, E:900, A:120, C:20, "Manual":7}
+        self.wallet.write_text(json.dumps(before))
+        sync = BalanceSync(self.root)
+        # Many sales, windfall, purchase, large crafting spend, empty bag.
+        for i, (d, ex, alc, chaos) in enumerate(((0,0,0,37), (300,8200,294,500),
+                                                (3,82,294,10), (0,0,1,0), (0,0,0,0))):
+            totals = {D:d, E:ex, A:alc, C:chaos}
+            grid = Reading(totals, dict.fromkeys(totals, 0), ())
+            if i == 2:
+                sync = BalanceSync(self.root)
+            for _ in range(2):
+                self.assertFalse(sync.observe(grid))
+            self.assertTrue(sync.observe(grid))
+            self.assertFalse(sync.pending)
+            self.assertEqual(read_json(self.wallet), {**totals, "Manual":7})
+            self.assertEqual(stash_coverage.funding_counts(totals, sync.coverage),
+                             {k:v for k,v in totals.items() if v})
+        self.assertEqual(len(wealth.report(self.root).history), 5)
+
+    def test_missing_or_invalid_pair_cannot_generate_a_zero(self):
+        bag_only = self.reader._scan(crop(self.frame, PACK))
+        for reading in (bag_only, Reading({}, {}, ()), Reading({E:0}, {}, ()),
+                        Reading({}, {D:0}, ()), Reading({E:0}, {E:0}, (), panel="unknown"),
+                        Reading({D:0}, {D:0}, (), unknown=(D,)),
+                        Reading({D:False}, {D:0}, ()), Reading({D:0}, {D:-1}, ()),
+                        Reading({D:0}, {D:0}, ("Tab obscured",))):
+            sync = BalanceSync(self.root)
+            for _ in range(3):
+                self.assertFalse(sync.observe(reading))
+            self.assertTrue(sync.pending)
+            self.assertIsNone(sync.checked)
+            self.assertIsNone(sync.last_read)
+            self.assertNotEqual(sync.display_status("Reading"), "Check reading")
+            self.assertEqual(reading.combined(self.before), self.before)
+            self.assertEqual(read_json(self.wallet), self.before)
+        self.assertFalse(wealth.ledger(self.root).exists())
+
+    def test_revisit_cannot_refresh_a_wallet_changed_by_another_writer(self):
+        sync = BalanceSync(self.root)
+        pair = self.reader.from_image(self.frame)
+        for _ in range(3):
+            sync.observe(pair)
+        stamp = sync.last_read
+        sync.observe(None)
+        edit = {**read_json(self.wallet), E:345}
+        self.wallet.write_text(json.dumps(edit))
+        for _ in range(4):
+            self.assertFalse(sync.observe(pair))
+        self.assertEqual(sync.last_read, stamp)
+        self.assertIsNone(sync.checked)
+        self.assertEqual(sync.display_status("Reading"), "Wallet changed · review")
+        self.assertEqual(read_json(self.wallet), edit)
 
     def test_preserve_legacy_rows_and_guard_simultaneous_edits(self):
         path = wealth.ledger(self.root)

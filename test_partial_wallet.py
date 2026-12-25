@@ -195,17 +195,23 @@ class Decisions(unittest.TestCase):
         ):
             m = trial(seed={"Ex": prior(qty, bag)})
             a = check(m, 1, dict(proposed, b=("B", 3)))
-            self.assertEqual(a.items["Ex"].retained, prior(qty, bag))
-            self.assertIn("decrease needs review", a.items["Ex"].reasons)
+            self.assertEqual(a.items["Ex"].retained.total, sum(v for _, v in proposed.values()))
+            self.assertEqual(a.items["Ex"].status, "changed")
         m = trial("Ex", "B", "C", "D", seed={n: prior(1) for n in ("Ex", "B", "C")})
         for i, key in enumerate(("ex", "b", "c")):
             view = dict(ex=None, b=None, c=None, flex=("D", i + 1))
             view[key] = 0
             a = check(m, 1 + 3 * i, view, scanner=f"scanner{i}")
-        self.assertEqual(a.guard, "multiple disappearances")
-        self.assertEqual(a.items["D"].retained.total, 2)
-        self.assertEqual(a.items["C"].retained, prior(1))
-        self.assertEqual(check(trial(), 1, {}).guard, "empty or unreadable pair")
+        self.assertFalse(a.guard)
+        self.assertEqual(a.items["D"].retained.total, 3)
+        self.assertEqual(a.items["C"].retained.total, 0)
+        self.assertEqual(a.items["Ex"].status, "stale")
+        a = check(trial(), 1, {})
+        self.assertFalse(a.guard)
+        self.assertEqual(a.items["Ex"].retained.total, 0)
+        self.assertEqual(a.items["Ex"].status, "first_seen")
+        self.assertEqual(check(trial(observation_policy="legacy/v1"), 1, {}).guard,
+                         "empty or unreadable pair")
 
     def test_hidden_owner_misc_overflow_and_manual(self):
         m = Shadow(
@@ -253,12 +259,16 @@ class Decisions(unittest.TestCase):
         self.assertIn("other storage observed", r.items["B"].reasons)
         self.assertEqual(r.items["Ex"].retained.total, 5)
 
-    def test_manual_with_unknown_time_and_unsighted_currency(self):
+    def test_manual_with_unknown_time_and_verified_empty_currency(self):
         pinned = Confirmed(7, None, None, "", "")
         m = trial("Ex", "B", "C", seed={"B": pinned}, blocked={"B": "manual"})
         r = check(m, 1, {"b": ("B", 1), "ex": ("Ex", 3)})
         self.assertEqual(r.items["B"].retained, pinned)
-        self.assertIsNone(r.items["C"].retained)
+        self.assertEqual(r.items["C"].retained.total, 0)
+        self.assertEqual(r.items["C"].status, "first_seen")
+        r = check(m, 4, {"b": ("B", 1), "ex": ("Ex", 3), "c": None})
+        self.assertEqual(r.items["C"].status, "stale")
+        self.assertEqual(r.items["C"].retained.at_ms, 10750)
         self.assertEqual(r.kind, "partial")
         self.assertEqual(r.last_full_ms, 500)
 

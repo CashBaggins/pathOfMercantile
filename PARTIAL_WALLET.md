@@ -13,7 +13,7 @@ For large files call `partial_replay.replay(lines)` with a UTF-8 file iterator. 
 ## Why the boundary matters
 
 - `Reader._scan` projects counters across its catalog. A failed slot may contribute zero. A sparse diagnostic ring or a positive bag sighting cannot reconstruct all the omissions. Capture the original slot decisions before projection.
-- `BalanceSync.observe` confirms repeated whole readings and protects the save with warnings, review, transfer and disappearance checks. It can already defer some Essence cells. Preserve this path as the control. Pass global vetoes to the experiment, including mass disappearance even if incomplete counters caused the warning.
+- `BalanceSync.observe` confirms repeated paired readings. It checks panel coverage, optical warnings, hidden storage and manual review. It can already defer some Essence cells. Preserve this path as the control. An extra scope or integrity failure vetoes the experiment. Movement size, direction and explanation do not determine observation quality.
 - `CurrencyFeed` carries presentation and bag evidence. The wallet CSV audit and SQLite currency checks describe confirmed coverage. Existing inventory, settlement and trade readers can infer broad coverage from a paired Currency check. Publishing a subset there as a clean read would silently change the meaning of absence. The normal funding filter also cannot express all partial exclusions.
 
 ## Input contract
@@ -26,7 +26,11 @@ For large files call `partial_replay.replay(lines)` with a UTF-8 file iterator. 
 
 ## Decisions
 
-Require three distinct, adjacent guarded polls with identical per-currency stacks, positions and quantities in one scope. A gap over 1.5 seconds in either clock restarts the streak. This is an experimental limit. A poll includes both bag and stash, never an older complementary panel. A locked hole blocks its item. An unbounded bag or flexible hole blocks the proposal. Unknown tiers block all plausible variants. All decreases are deferred, including a prefix that resembles spending. Track positive-to-empty disappearances across partial checks, clearing each only after positive reconfirmation. Three outstanding disappearances or an empty pair veto the check.
+Require three distinct, adjacent guarded polls with identical per-currency stacks, positions and quantities in one scope. A gap over 1.5 seconds in either clock restarts the streak. This is an experimental limit. A poll includes both bag and stash, never an older complementary panel. A locked hole blocks its item. An unbounded bag or flexible hole blocks the proposal. Unknown tiers block all plausible variants.
+
+New runtime plans carry `observation_policy="paired-evidence/v2"`. Within the declared owner scope, the same proof applies to increases, decreases and confirmed zeros. A zero requires a clear fixed position and coverage of every possible additional stack, including the bag. A missing seed supplies no evidence. Historical plans without this field replay with the original decrease and disappearance rules so their stored receipts remain reproducible. Unknown policies fail closed. The study remains observational.
+
+For failed whole checks, `vacancy_confirmations` counts confirmed zeros without a prior positive observation separately from useful recoveries. A confirmed drop to zero from a positive amount still counts as a recovery. Inspect the individual receipts for the complete set of decisions. These counts describe evidence coverage, not earnings or measured accuracy.
 
 `partial-wallet-shadow/v1` references the input polls and gives previous and retained evidence, visible lower bounds, positions, stale reasons, guard and timestamps. Stale retains the old amount and date. Read the receipt status before displaying anything. First_seen makes no claim about opening capital. Rebase breaks continuity after a gap, character switch or reload. Refreshed is a same-value check. Redistributed records a changed bag split at the same total. Changed is an unattributed difference. No status settles an inventory sighting or credits a transaction.
 

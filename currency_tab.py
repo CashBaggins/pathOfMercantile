@@ -217,9 +217,29 @@ class Reading:
     panel: str = "currency"
     unknown: tuple = ()
     layout: int = 1
+    paired: bool = True
+
+    def scope_issue(self):
+        """A zero requires two inspected locations. Bag-only scans use zero-filled
+        counters internally too, so the values themselves cannot prove coverage.
+        """
+        if not self.paired:
+            return "Missing paired stash"
+        if self.panel != "currency" and self.panel not in dedicated_tabs.SLOTS:
+            return "Unknown stash panel"
+        if not self.bag or not self.stash.keys() <= self.bag.keys():
+            return "Missing inventory coverage"
+        if self.panel == "currency" and self.stash.keys() != self.bag.keys():
+            return "Missing currency coverage"
+        if self.stash.keys() & self.unknown:
+            return "Unresolved stash quantity"
+        if any(type(n) is not int or n < 0 for part in (self.stash, self.bag) for n in part.values()):
+            return "Invalid stack quantity"
 
     def combined(self, saved):
         """One-frame preview without assuming anything about hidden tabs."""
+        if self.warnings or self.scope_issue():
+            return saved.copy()
         return stash_coverage.reconcile(self, saved, {}, None)[0]
 
 
@@ -923,7 +943,9 @@ class Reader:
                 if issue == "highlighted" and totals is bag and hints is not None:
                     hints[name] += count
                 digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).hexdigest()
-                detail = f" · {issue}" if issue and issue not in ("digits", "icon") else ""
+                detail = f" · {issue}" if issue not in ("digits", "icon") else ""
+                if fixed and issue in ("digits", "icon"):
+                    detail = " · count" if issue == "digits" else " · icon"
                 warnings.append(f"{location} ({fixed or name or 'unknown stack'}{detail})")
                 match = f"{score:.3f}" if score is not None else "unavailable"
                 diagnostics.append(f"{location} icon={digest[:12]} match={match} count={count}{detail}")
@@ -944,7 +966,7 @@ class Reader:
         for i, pos in enumerate(BAG):
             visit(pack, PACK, f"Bag R{i//12+1} C{i%12+1}", pos, bag, slot=i)
         return Reading({k: stash[k] for k in self.tracked}, {k: bag[k] for k in self.tracked},
-                       tuple(warnings), tuple(diagnostics))
+                       tuple(warnings), tuple(diagnostics), paired=tab is not None)
 
     def from_image(self, image):
         if not self.matches(crop(image, ANCHORS[3]), 3):
@@ -1152,9 +1174,6 @@ class BalanceSync:
         self.previous = self.handled = None
         self.checked = None
         self.last_read = self.audit["at"] if self.audit and not self.audit["warnings"] else None
-        # A prior split can flag suspicious transfers. Only a new clear pair
-        # can update the saved wallet. Never create an opening gain from it.
-        self.baseline = None
         saved = read_json(folder / "my_currency.json") if (folder / "my_currency.json").is_file() else {}
         # An older paired audit lists zeroes too. A saved holding absent from
         # that catalog was manually maintained and may live in another tab.
@@ -1162,13 +1181,6 @@ class BalanceSync:
                              if v and self.audit and k not in self.audit["stash"]
                              and not self.coverage}
         self.prior_manual.update(self.coverage.get("manual", ()))
-        if self.last_read:
-            try:
-                carry = inventory_value.paired(self.audit, saved)
-            except (TypeError, ValueError):
-                carry = None
-            if carry is not None:
-                self.baseline = saved, carry
         self.visit = None
         self.db_path = folder / "observations.sqlite3"
         if self.db_path.exists():
@@ -1180,11 +1192,6 @@ class BalanceSync:
                     if row[2]:
                         self.coverage = json.loads(row[2])
                         self.prior_manual = set(self.coverage.get("manual", ()))
-                    self.baseline = None
-                    if row[1]:
-                        carry = inventory_value.counts(json.loads(row[1]))
-                        if all(saved.get(k, 0) >= n for k, n in carry.items()):
-                            self.baseline = saved, carry
             except (sqlite3.Error, ValueError) as error:
                 print(f"Could not load last currency check: {error}", flush=True)
         self.matches = 0
@@ -1215,31 +1222,9 @@ class BalanceSync:
             self.visit = self.last_read
             panel = self.previous.panel
             self.coverage["views"][panel]["at"] = self.visit
-            self.baseline = balances, self.previous.bag
             self.visit_bag = json.dumps({k:n for k,n in self.previous.bag.items() if n},
                                         sort_keys=True, separators=(",", ":"))
             self._checkpoint()
-
-    def _transfer_warnings(self, reading, saved, updated, confirmed):
-        """Guard either direction without forcing conservation across gameplay."""
-        if not self.baseline or self.baseline[0] != saved:
-            return
-        previous_bag = self.baseline[1]
-        for item, stash in confirmed.items():
-            total = saved.get(item, 0)
-            # A prior manual total has no measured stash/bag split to compare.
-            # A change to it already requires explicit review.
-            if item in self.prior_manual or updated.get(item, 0) >= total:
-                continue
-            old_bag, bag = previous_bag.get(item, 0), reading.bag[item]
-            if (bag - old_bag) * (stash - (total - old_bag)) >= 0:
-                continue
-            # A valid-looking prefix in either slot can mimic spending during
-            # a withdrawal/deposit. Hold it for a fresh view or an F5 audit.
-            for seen, expected in ((bag, total - stash), (stash, total - bag)):
-                if seen > 0 and str(expected).startswith(str(seen)):
-                    yield f"Transfer ({item})"
-                    break
 
     def display_status(self, source_status):
         if source_status == "Reading" and self.matches < 3:
@@ -1255,12 +1240,10 @@ class BalanceSync:
                 if all(loc.startswith(("Extra ", "Bag R")) for loc in locations):
                     return "Check " + " + ".join(locations)
             if len(warnings) > 1:
-                return f"Check {len(warnings)} slots"
+                return f"Check {len(warnings)} slots · {warnings[0]}"
             place, _, item = warnings[0].removesuffix(")").partition(" (")
             if place == "Tab" and item:
                 return "Check " + item
-            if place == "Transfer" and item:
-                return "Check transfer · " + item
             if place.startswith("Bag ") and item:
                 name, _, detail = item.partition(" · ")
                 if detail == "unverified vacancy":
@@ -1271,7 +1254,7 @@ class BalanceSync:
                 return f"{prefix} {place[4:]} {reason}"
             if place.startswith(("Bag ", "Extra ")):
                 return "Check " + place
-            return "Check reading"
+            return warnings[0]
         if source_status == "Reading":
             if self.previous and self.previous.unknown:
                 return f"Check {len(self.previous.unknown)} {self.previous.panel} slots"
@@ -1307,25 +1290,35 @@ class BalanceSync:
         if reading == self.handled:
             # Recheck the timestamp without reapplying a view the user already corrected.
             if not self.pending and self.checked:
+                if read_json(self.folder / "my_currency.json") != self.checked[1]:
+                    self.checked = None
+                    self.pending = True
+                    self.status = "Wallet changed · review"
+                    self.audit = dict(self.audit, at=now.isoformat(), warnings=[self.status])
+                    self._log_hold(self.audit["at"], self.audit["warnings"], ())
+                    return False
                 self._confirm(now, self.checked[1])
                 if self.matches == 3:
                     self.status = "Checked " + now.astimezone().strftime("%H:%M")
             return False
         saved = read_json(self.folder / "my_currency.json")
-        updated, stash, bag, coverage, opening = stash_coverage.reconcile(
-            reading, saved, self.coverage, now.isoformat())
-        if self.prior_manual:
+        # Verify the scope before projecting any zeros. A complete current
+        # pair is authoritative even after an unexplained liquidation. Digit
+        # clipping is checked on the pixels, never by guessing a previous total.
+        warnings = list(reading.warnings)
+        issue = reading.scope_issue()
+        if issue:
+            warnings.append(issue)
+            updated, stash, bag, coverage, opening = saved, {}, {}, self.coverage, {}
+        else:
+            updated, stash, bag, coverage, opening = stash_coverage.reconcile(
+                reading, saved, self.coverage, now.isoformat())
+        if self.prior_manual and not issue:
             coverage["manual"] = sorted(self.prior_manual)
             for name in self.prior_manual.intersection(reading.stash):
                 if name not in stash and not self.coverage.get("views"):
                     stash[name], bag[name] = reading.stash[name], reading.bag[name]
                     updated[name] = stash[name] + bag[name]
-        warnings = list(reading.warnings)
-        if not warnings:
-            warnings.extend(self._transfer_warnings(reading, saved, updated, stash))
-        removed = [k for k, n in saved.items() if n and not updated[k]]
-        if len(removed) >= 3 or not any(updated.values()):
-            warnings.append("Several stacks disappeared or the wallet is empty")
         self.audit = dict(at=now.isoformat(), before=saved, stash=stash, bag=bag,
                           carried={k: n for k, n in reading.bag.items() if n},
                           coverage=coverage, warnings=warnings)
@@ -1339,7 +1332,7 @@ class BalanceSync:
         self.pending = bool(warnings) or manual_change or (not self.automatic and updated != saved)
         changed = False
         if self.pending:
-            self.status = "Check reading" if warnings else "Review changes"
+            self.status = self.display_status("Reading")
             if warnings:
                 self._log_hold(self.audit["at"], warnings, reading.diagnostics)
         else:
@@ -1371,7 +1364,7 @@ class BalanceSync:
 
     def accept_review(self, values):
         """Only take over manual names whose visible totals were approved."""
-        self.checked = self.baseline = None
+        self.checked = None
         if audit := self.reviewed_audit(values):
             self.audit = audit
             self.coverage = audit["coverage"]

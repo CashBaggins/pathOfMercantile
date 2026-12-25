@@ -63,6 +63,7 @@ def plan(league, saved, holds):
     }
     return dict(
         schema="partial-wallet-plan/v1",
+        observation_policy="paired-evidence/v2",
         league=league,
         revision=uuid4().hex,
         scope="conditional-visible-pair/v1",

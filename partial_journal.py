@@ -189,6 +189,7 @@ class Study:
             seed={k: Confirmed(**v) for k, v in data["seed"].items()},
             blocked=data["blocked"],
             last_full_ms=data["full"],
+            observation_policy=obj.plan.get("observation_policy", "legacy/v1"),
         )
         s.watermark = data["watermark"]
         if data["previous"]:
@@ -357,11 +358,18 @@ class Journal:
                 raise ValueError("retired revision")
         before, after = old.shadow, new.shadow
         after.watermark = max(before.watermark, after.watermark)
-        after.disappeared.update(before.disappeared)
+        if after.legacy:
+            after.disappeared.update(before.disappeared)
         for name in before.confirmed.keys() & after.owners.keys():
             if name not in after.confirmed:
-                after.confirmed[name] = before.confirmed[name]
-                after.blocked.setdefault(name, "missing revised baseline")
+                # Plans deliberately omit zeros. An omitted seed isn't proof
+                # of a new zero or grounds to reject future guarded evidence.
+                if after.legacy:
+                    after.confirmed[name] = before.confirmed[name]
+                    after.blocked.setdefault(name, "missing revised baseline")
+                elif before.confirmed[name].total:
+                    after.confirmed[name] = before.confirmed[name]
+                    after.rebase.add(name)
         for name in before.blocked.keys() & after.owners.keys():
             after.blocked.setdefault(name, before.blocked[name])
         new.interrupt()

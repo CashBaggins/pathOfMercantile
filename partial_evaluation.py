@@ -172,7 +172,16 @@ class Evaluation:
                     _inc(self.items, name, "held")
                     if d.retained is not None:
                         _inc(self.items, name, "carried")
-            if not any(fresh.values()):
+            # Do not turn dozens of never-owned empty slots into a recovery.
+            # Keep all decisions on the receipt. A verified liquidation of a
+            # previously positive holding is useful even if nothing remains.
+            vacancies = [k for k, n in fresh.items() if not n and
+                         not (r.items[k].previous and r.items[k].previous.total)]
+            if vacancies:
+                c["vacancy_confirmations"] += len(vacancies)
+                for name in vacancies:
+                    del fresh[name]
+            if not fresh:
                 return
             c["recovered"] += 1
             _inc(self.clutter, bucket, "recovered")

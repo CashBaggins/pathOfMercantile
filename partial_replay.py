@@ -106,6 +106,7 @@ def reducer(plan):
         seed={k: Confirmed(**v) for k, v in plan["seed"].items()},
         blocked=ownership(owners, plan["coverage"]),
         last_full_ms=plan.get("last_full_ms"),
+        observation_policy=plan.get("observation_policy", "legacy/v1"),
     )
 
 

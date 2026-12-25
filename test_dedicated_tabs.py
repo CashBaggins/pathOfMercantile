@@ -343,9 +343,30 @@ class Balances(unittest.TestCase):
         self.assertEqual(self.check(b)[ICE], 5)
         self.assertEqual(self.check(a)[ICE], 5)
         self.assertEqual(self.sync.coverage["overlap"], [ICE])
+        self.assertEqual(scope.funding_counts(json.loads(self.wallet.read_text()), self.sync.coverage),
+                         {DIV: 1})
         self.assertEqual(self.check(view("currency", {DIV:1, ICE:0}))[ICE], 5)
         self.assertEqual(self.check(view("essence", {ICE:7}))[ICE], 7)
         self.assertFalse(self.sync.coverage["overlap"])
+        self.assertEqual(scope.funding_counts(json.loads(self.wallet.read_text()), self.sync.coverage),
+                         {DIV: 1, ICE: 7})
+
+    def test_partial_dedicated_sale_preserves_unresolved_balance_without_funding_it(self):
+        self.check(view("essence", {ICE:1, FIRE:3}))
+        after = self.check(view("essence", {ICE:0}, unknown=(FIRE,)))
+        self.assertEqual(after, {DIV:1, ICE:0, FIRE:3})
+        self.assertEqual(scope.funding_counts(after, scope.latest(self.root)), {DIV:1})
+        self.assertEqual(self.check(view("essence", {ICE:0, FIRE:0}))[FIRE], 0)
+
+    def test_deferred_funding_is_not_restored_by_an_unrelated_page(self):
+        self.check(view("essence", {ICE:4}))
+        saved = self.check(view("currency", {ICE:0, DIV:1}))
+        self.assertEqual(saved[ICE], 4)
+        self.assertIn(ICE, self.sync.coverage["deferred"])
+        self.check(view("ritual", {OMEN:2}))
+        self.assertNotIn(ICE, scope.funding_counts(saved, scope.latest(self.root)))
+        self.check(view("essence", {ICE:4}))
+        self.assertEqual(scope.funding_counts(saved, scope.latest(self.root))[ICE], 4)
 
     def test_portable_liquid_withdrawal_deposit_and_hidden_owner(self):
         first = self.check(view("essence", {ICE: 0, IRE: 3}, {IRE: 2}))
