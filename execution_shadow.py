@@ -14,6 +14,7 @@ from execution_routes import import_decisions
 from execution_sources import import_panel, import_telemetry, import_wallet, wallet_tip
 import execution_inputs as inputs
 import execution_performance as measured
+import execution_competition
 import execution_health
 
 
@@ -226,7 +227,7 @@ class Shadow:
             json.loads(db.execute("SELECT body FROM readings WHERE id=?", (rid,)).fetchone()[0])
             for rid in source.pop("books", [])
         ]
-        return measured.decision(alert, books=books, **source)
+        return measured.decision(alert, books=books, **source), books
 
     def summaries(self):
         return {a: json.loads(v) for a, v in self.j.db.execute("SELECT attempt,result FROM latest")}
@@ -385,13 +386,18 @@ class Shadow:
             ),
             now,
         )
+        books = ()
         try:
-            prediction = self._prediction(aid, alert)
+            prediction, books = self._prediction(aid, alert)
             observed = measured.observations(view, [*readings, *context.values()], prediction)
             view["performance"] = measured.summarize(view, prediction, observed)
         except (ValueError, KeyError, TypeError, IndexError, ArithmeticError) as exc:
             # Optional context must never suppress a supported order or an unresolved attempt.
             view["measurement_error"] = str(exc)
+        try:
+            view["competition"] = execution_competition.measure(view, alert, books, context.values(), readings)
+        except (ValueError, KeyError, TypeError, IndexError, ArithmeticError, AttributeError) as exc:
+            view["competition_error"] = str(exc)
         return view
 
     def tick(self, now=None, *, final=False):

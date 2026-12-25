@@ -24,6 +24,9 @@ class SessionTests(unittest.TestCase):
                                          GOLD=self.prefix + "-g", DISPLAY=self.prefix + "-d"))
         self.enterContext(patch.dict(os.environ, POM_DESKTOP_GAME="", POM_ASCAN_STOP="", POM_ASCAN_OWNER=""))
         self.shadow = self.enterContext(patch.object(session, "start_shadow"))
+        # Earlier suites may have cached handles before this test installed its own environment.
+        session.scan_stop.cache_clear()
+        session.scan_owner.cache_clear()
         self.addCleanup(session.scan_stop.cache_clear)
         self.addCleanup(session.scan_owner.cache_clear)
 

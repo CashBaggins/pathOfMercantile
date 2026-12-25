@@ -470,6 +470,8 @@ def dispute(item, issue):
     """Remove economic attribution without discarding independent observations."""
     item.update(status="review", confidence="conflict", totals=None)
     item.pop("exchange_only", None)
+    if evidence := item.get("competition"):
+        evidence.update(disputed=True, posts=[])
     if collection := item.get("collection"):
         collection.update(disputed=True, withdrawals=[], complete=False)
         for order in collection["orders"]:
