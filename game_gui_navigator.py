@@ -611,7 +611,7 @@ def _result_geometry(location, text_x):
     return column, y + h // 2, h // 2 - (1 if h > 65 else 5)
 
 
-def _find_and_click_currency(currency_name, picker=None, *, side=None):
+def _find_and_click_currency(currency_name, picker=None, *, side=None, filtered=False):
     """Internal function to find and click a specific currency template."""
     print(f"[INFO] Searching for currency template '{currency_name}'...")
     template_path = config['currency_name_templates'].get(currency_name)
@@ -629,6 +629,10 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
         location = labels._row(picker.frame, target, None)
     else:
         location = _match(template_path, picker.frame, search_region)
+        if not location and filtered:
+            location = books.locate_native_name(picker.frame, currency_name, template_path, search_region)
+            if location:
+                print("  [INFO] Matched the complete filtered name on the original frame.")
         if location:
             text_x = books.native_row(picker.frame, location, currency_name, template_path)
             if text_x is None:
@@ -742,7 +746,10 @@ def _select_result(currency_name, side, picker=None, *, filtered=False):
                 if picker is None:
                     continue
                 established = picker
-            found = _find_and_click_currency(currency_name, picker, side=side)
+            if filtered:
+                found = _find_and_click_currency(currency_name, picker, side=side, filtered=True)
+            else:
+                found = _find_and_click_currency(currency_name, picker, side=side)
         except _ResultChanged as exc:
             if attempt == 2:
                 raise

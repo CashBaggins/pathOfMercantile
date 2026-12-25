@@ -34,7 +34,7 @@ def _ink(gray):
     return labels.lettering(gray[y:y+h, x:x+w])
 
 
-def _row_ink(name, gray):
+def _row_bounds(name, gray):
     # Original full-resolution picker cells have differing icon margins.
     left = 30 if name in ("Perfect Exalted Orb", "Omen of Homogenising Exaltation") else 25
     margin = 1 if gray.shape[0] > 65 else 3
@@ -42,23 +42,32 @@ def _row_ink(name, gray):
     # rule. Keep the lettering lane (including any tier or suffix) only.
     lane = gray[margin:-margin, left:-2][:, :labels.NAME_LANE]
     x, y, w, h = _letter_bounds(lane)
+    return left + x, margin + y, w, h
+
+
+def _row_ink(name, gray):
+    x, y, w, h = _row_bounds(name, gray)
     if not w or not h:
         return None, None
-    return labels.lettering(lane[y:y+h, x:x+w]), left + x
+    return labels.lettering(gray[y:y+h, x:x+w]), x
 
 
 @lru_cache(maxsize=64)
-def _native(name, path):
+def _native_cell(name, path):
     slug = re.sub("[^a-z0-9_]", "", name.lower().replace(" ", "_"))
     if Path(path).name != f"currency_{slug}.png":
         raise ValueError(f"Selector file does not match {name}")
     gray = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if gray is None:
         raise ValueError(f"Missing selector for {name}")
-    target, _ = _row_ink(name, gray)
-    if target is None or target.size < 200:
+    x, y, w, h = _row_bounds(name, gray)
+    if w * h < 200:
         raise ValueError(f"Invalid selector for {name}")
-    return target
+    return labels.lettering(gray[y:y+h, x:x+w]), x, y, gray.shape[1], gray.shape[0]
+
+
+def _native(name, path):
+    return _native_cell(name, path)[0]
 
 
 def _same_name(sample, target):
@@ -74,6 +83,30 @@ def native_row(frame, location, name, path):
     gray = np.asarray(frame.crop((x, y, x+w, y+h)).convert("L"))
     mask, start = _row_ink(name, gray)
     return x + start if _same_name(mask, _native(name, path)) else None
+
+
+def locate_native_name(frame, name, path, region):
+    """Recover a filtered row when the icon or background spoils the cell score."""
+    target, dx, dy, width, height = _native_cell(name, path)
+    left, top, w, h = region
+    margin = 1 if height > 65 else 3
+    for column in labels.COLUMNS:
+        # Same first-stroke bounds as the native click geometry. Correlation
+        # proposes an origin only. Require the entire lane, including any
+        # extra prefix, suffix or second line, as well as the original cell.
+        x = column * 4 // 3 - 1
+        gray = np.asarray(frame.crop((x, top, x + labels.NAME_LANE, top+h)).convert("L"))
+        band = labels.lettering(gray[:, :target.shape[1] + 9])
+        scores = cv2.matchTemplate(band, target, cv2.TM_CCORR_NORMED)
+        for sy, sx in np.argwhere(scores >= .96):
+            start, row = x + int(sx), int(sy) - dy
+            if not (left <= start-dx <= left+w-width and 0 <= row <= h-height):
+                continue
+            location = (start-dx, top+row, width, height)
+            if (_same_name(_ink(gray[row+margin:row+height-margin]), target)
+                    and native_row(frame, location, name, path) == start):
+                return location
+    return None
 
 
 def selected(frame, side, name, path):

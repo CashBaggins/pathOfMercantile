@@ -427,6 +427,8 @@ Before opening either slot, the scanner locates its heading and moves to that sl
 
 The click on a verified **I Have** or **I Want** slot establishes the side for that picker only. Each new opening checks **All** independently. Typing replaces the results. Moving the pointer and showing a tooltip do not switch sides or filters. A visible opposite heading or inactive **All** stops selection. A covered heading, filter or search field during ordinary result hover does not erase a verified selection.
 
+For older native references, a filtered search that misses the whole cell can still locate the complete lettering in the same frame. It checks the full name lane across both lines where applicable, including the space where an extra word or tier could appear. An icon or background change alone cannot identify a currency.
+
 The pointer travels with randomized timing to a point inside the result icon. The scanner checks the text at that position, excluding the icon, favourite control and border. A moved or covered result may be located again before clicking, with at most three attempts. After focus loss it needs independent evidence of the picker and target. Pointer drift, a blocked target or a contradictory control pauses input.
 
 A result click records the intended currency. When the picker closes, a hover warning can temporarily cover a slot. The scanner locates **I Want** after the base click and **Market Ratio** after the target click. Each saved book must show both exact names in the requested direction and both depth panels together on that frame. A missed base click can therefore lead to one more picker visit, but the wrong market cannot pass the name check. No uncertain click is repeated.
