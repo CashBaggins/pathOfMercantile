@@ -1,7 +1,7 @@
 """Version closed session reviews in the existing desktop queue. Never execute archived HTML."""
 import argparse
 import base64
-from contextlib import closing
+from contextlib import closing, ExitStack
 import csv
 from datetime import datetime, timedelta
 import gzip
@@ -19,6 +19,7 @@ import zlib
 
 from archive_wire import digest, encode, now, pack, record
 import session_review
+from observation_snapshot import read_snapshot
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / "nas/inbox/automation"
@@ -111,7 +112,8 @@ def capture(db, profile, league, status, reconcile=False):
     }
     count = 0
     committed = None
-    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as obs:
+    with ExitStack() as stack:
+        obs = None
         for sid in sorted(sids):
             try:
                 files = inputs(folder, sid)
@@ -142,11 +144,9 @@ def capture(db, profile, league, status, reconcile=False):
                     )
                     if prev and prev[0] == fingerprint:
                         continue
-                obs.execute("BEGIN")
-                try:
-                    current = session_review.review(obs, profile, sid)
-                finally:
-                    obs.rollback()
+                if obs is None:
+                    obs = stack.enter_context(read_snapshot(source))
+                current = session_review.review(obs, profile, sid)
                 if not current:
                     raise ValueError("Unknown session")
                 if not current["ended"]:

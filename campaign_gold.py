@@ -15,6 +15,7 @@ from ascan_settings import PROFILE, get_settings
 from gold_sessions import Session, install, periods, add_lifetime, show_summary
 from gold_activities import activity, show
 import gameplay_log
+import gold_persistence
 from wallet_reader import BOX, has_wallet_icon, read_balance
 
 DB = PROFILE / "observations.sqlite3"
@@ -122,12 +123,13 @@ def initialize(db):
 class Ledger:
     """Three matching samples establish a reading. Interruptions discard partial samples only."""
 
-    def __init__(self, db, session_id=None):
+    def __init__(self, db, session_id=None, *, recorder=None):
         self.db = db
+        self.recorder = recorder
         self.reset()
         if session_id is not None:
             self.segment = session_id
-            last = db.execute(
+            last = recorder.previous_wallet if recorder is not None else db.execute(
                 """SELECT balance,area,scene,observed_utc FROM gold_events
                    WHERE session=? ORDER BY seq DESC LIMIT 1""", (session_id,)
             ).fetchone()
@@ -165,27 +167,16 @@ class Ledger:
             if old and self.interrupted:
                 visibility = "interrupted"
             category = activity(code) if not old or zone == old[1] else "mixed"
-            with self.db:
-                self.db.execute(
-                    """INSERT INTO wallet
-                                (id,segment,observed_utc,balance,previous_utc,net,area,scene,
-                                 context,visibility,area_level,crossed_areas)
-                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        uuid4().hex,
-                        self.segment,
-                        stamp,
-                        value,
-                        old[2] if old else None,
-                        net,
-                        code,
-                        scene,
-                        category,
-                        visibility,
-                        level,
-                        json.dumps(list(crossings)) if old else "[]",
-                    ),
-                )
+            entry = (
+                uuid4().hex, self.segment, stamp, value, old[2] if old else None, net,
+                code, scene, category, visibility, level,
+                json.dumps(list(crossings)) if old else "[]",
+            )
+            if self.recorder is None:  # Standalone historical import or test.
+                with self.db:
+                    self.db.execute(gold_persistence.WALLET, entry)
+            else:
+                self.recorder.wallet = entry
             print(stamp, value, net, category, scene, visibility, flush=True)
         self.previous = value, zone, stamp
         self.hidden = self.interrupted = False
@@ -288,7 +279,7 @@ def observe(db, session, stop=None, merchant=None):
     league_clock(config, datetime.now(timezone.utc))
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     context = Context(get_settings().client_log, session.start)
-    ledger = Ledger(db, session.id)
+    ledger = Ledger(db, session.id, recorder=session)
     last_crop = last_value = game = game_pid = None
     rejected = "hidden"
     last_tick = next_zone_check = time.time()
@@ -355,6 +346,7 @@ def observe(db, session, stop=None, merchant=None):
                     merchant.game_ended = True
                 print("PoE closed. Ending session.")
                 return
+            previous_gold = ledger.previous
             focus, visibility, confirmed = "unobserved", "unknown", False
             panel = map_gold = None
             hwnd = None
@@ -418,8 +410,6 @@ def observe(db, session, stop=None, merchant=None):
                         level=context.level,
                         crossings=context.crossings,
                     )
-                    if confirmed:
-                        context.crossings.clear()
                     delay = 0.08
                 if visibility in ("visible", "unreadable"):
                     # Only when the coin was recognized. Never save a hidden UI.
@@ -514,9 +504,15 @@ def observe(db, session, stop=None, merchant=None):
                     # Optional evidence must never take down gold or bag observation.
                     trace["xp_bar"] = None
                     print(f"XP strip unavailable: {exc}", flush=True)
-                session.update(time.time(), focus, visibility, context, confirmed,
-                               panel=panel, map_gold=map_gold, bag=bag,
-                               trace=trace)
+                if session.update(time.time(), focus, visibility, context, confirmed,
+                                  panel=panel, map_gold=map_gold, bag=bag, trace=trace):
+                    if confirmed:
+                        context.crossings.clear()
+                else:
+                    # A bounded queue overflow is a real evidence gap. The next
+                    # reading compares with the last retained balance only.
+                    ledger.previous = previous_gold
+                    ledger.interrupt()
                 if merchant is not None:
                     try:
                         merchant.poll(hwnd, game_pid,
@@ -568,6 +564,46 @@ def save_review(db, session_id=None):
     print(f"Session review saved to {path}" if path else "No matching session found.", flush=True)
 
 
+def start_recorder(db, start, resume_id, stopping):
+    """Bound each startup attempt. A locked schema must not terminate the launcher."""
+    next_notice = 0
+    while True:
+        try:
+            db.execute("PRAGMA busy_timeout=25")
+            initialize(db)
+            return Session(db, start, resume_id)
+        except sqlite3.OperationalError as exc:
+            if not gold_persistence.busy(exc):
+                raise
+            db.rollback()
+            if time.monotonic() >= next_notice:
+                next_notice = time.monotonic() + 5
+                gold_persistence.starting(DB, resume_id, start)
+            if stopping():
+                return None
+
+
+def finish_recorder(db, session, characters, merchant):
+    """Independent cleanup even if finalization or another observer fails."""
+    try:
+        saved = session.finish()
+    finally:
+        for label, service in (("Character history", characters), ("Merchant", merchant)):
+            if service is not None:
+                try:
+                    service.close()
+                except Exception as exc:
+                    print(f"{label} shutdown deferred. {exc}", flush=True)
+    if not saved:
+        print("Gold finalization pending. Check persistence status before resuming. "
+              "The next recorder startup retries saved checkpoints.", flush=True)
+        return
+    try:
+        save_review(db, session.id)
+    except Exception as exc:
+        print(f"Session saved. Could not write review. {exc}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
@@ -616,9 +652,18 @@ def main():
         _mutex = win32event.CreateMutex(None, False, GOLD)
         if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
             parser.error("The wallet observer is already running")
-        with closing(win32event.CreateEvent(None, True, False, STOP_EVENT)) as stop, closing(sqlite3.connect(DB)) as db:
-            initialize(db)
-            session = Session(db, time.time(), args.resume_session)
+        with (closing(win32event.CreateEvent(None, True, False, STOP_EVENT)) as stop,
+              closing(sqlite3.connect(DB, timeout=.025)) as db):
+            from session import desktop_stop, signaled
+            parent = desktop_stop()
+
+            def stopping():
+                return (win32event.WaitForSingleObject(stop, 200) == 0 or
+                        (parent is not None and signaled(parent)))
+
+            session = start_recorder(db, time.time(), args.resume_session, stopping)
+            if session is None:
+                return
             characters = None
             try:
                 from character_history import Collector
@@ -640,27 +685,18 @@ def main():
             except KeyboardInterrupt:
                 print("Stopped.")
             finally:
-                session.finish()
-                if characters is not None:
-                    characters.close()
-                if merchant is not None:
-                    try:
-                        merchant.close()
-                    except Exception as exc:
-                        print(f"Merchant shutdown deferred. {exc}",flush=True)
-                try:
-                    save_review(db, session.id)
-                except Exception as exc:
-                    print(f"Session saved. Could not write review. {exc}", flush=True)
+                finish_recorder(db, session, characters, merchant)
     elif DB.exists():
-        with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
-            db.execute("BEGIN")
+        from observation_snapshot import read_snapshot
+        with read_snapshot(DB) as db:
             if args.review is not None:
                 return save_review(db, args.review or None)
             if args.summary:
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='gold_sessions'").fetchone():
                     return print("Run --watch once to initialize session tracking.")
-                result = periods(db, datetime.now())
+                from session_eligibility import assess
+                now = datetime.now()
+                result = periods(db, now, cohort=assess(db, DB.parent, until=now.timestamp()))
                 add_lifetime(result, DB)
                 return show_summary(result)
             if args.activities:

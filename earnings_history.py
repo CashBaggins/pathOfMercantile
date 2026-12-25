@@ -11,6 +11,7 @@ import earnings_attribution as attribution
 import inventory_value
 import session_review as sr
 import wealth
+from observation_snapshot import read_snapshot
 
 
 def value(counts, rates):
@@ -204,11 +205,13 @@ def collect(folder, account, league, events, *, selected=None, measurement=None,
     history = list(sr.csv_rows(wealth.ledger(folder)))
     observations, sessions, marks = [], [], []
     uri = (folder / "observations.sqlite3").resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+    # A full historical report can take minutes. Only the live, bounded
+    # selection uses short statements directly against the recorder.
+    source = (read_snapshot(folder / "observations.sqlite3") if selected is None
+              else closing(sqlite3.connect(uri, uri=True, timeout=0.25)))
+    with source as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
-        if selected is None:
-            db.execute("BEGIN")
         available = list(db.execute("SELECT * FROM gold_sessions ORDER BY start"))
         vendors = attribution.vendor_evidence(
             measurement,

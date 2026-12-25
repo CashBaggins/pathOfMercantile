@@ -2,6 +2,8 @@
 
 ## Desktop
 
+See [recorder persistence and recovery](GOLD_PERSISTENCE.md) for contention handling, delayed checkpoints and supervisor signals.
+
 For ordinary play, run [`python .\session.py start`](ASCAN.md#desktop-sessions) from the desktop checkout. It waits for the game, starts both trackers and closes them when that game process exits. The next ordinary launch starts fresh. The [restart guide](ASCAN.md#what-to-restart) distinguishes the display, ascan, recorder and laptop. The archive task runs independently.
 
 **Gold alone.** Standalone `python .\campaign_gold.py --watch` starts a recorder and seven widgets immediately, even while waiting for the game. Use `--no-overlay` to omit the widgets. A standalone launch by itself supplies no ascan bag feed. Ctrl+C in that terminal, `python .\campaign_gold.py --stop` or exit of the attached game ends observation. Stopping gold in a combined session also shuts down the combined launcher and its attached ascan.

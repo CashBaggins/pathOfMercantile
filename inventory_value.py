@@ -1,9 +1,8 @@
 """Replay the existing wallet and bag evidence. No writes or trading inputs."""
 from collections import Counter, defaultdict
-from contextlib import closing
 from datetime import datetime
 import json
-import sqlite3
+from observation_snapshot import read_snapshot
 
 from gold_activities import map_scene
 
@@ -339,10 +338,7 @@ def recent(folder, changes):
     """Include closed sessions crossing a rolling cutoff, but never carry estimates across sessions."""
     if not changes.session or not changes.receipts:
         return []
-    path = (folder / "observations.sqlite3").resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(path, uri=True, timeout=0.1)) as db:
-        db.execute("BEGIN")
-        db.row_factory = sqlite3.Row
+    with read_snapshot(folder / "observations.sqlite3") as db:
         return recent_in_snapshot(db, changes)
 
 

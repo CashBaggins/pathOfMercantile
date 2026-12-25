@@ -4,9 +4,7 @@ import json
 import logging
 import math
 import sqlite3
-import time
 from bisect import bisect_right
-from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -16,6 +14,7 @@ import area_evidence
 import inventory_value
 import wealth
 from gold_activities import map_scene
+from observation_snapshot import read_snapshot
 from gold_sessions import iso, period_starts, periods
 from monitor_xp import XP
 from session_review import differences, epoch, observed_states, partition_receipts, timeline
@@ -466,23 +465,6 @@ def attach_wallet(board, view, feed, start, end):
         change_div=m["ChangeEx"] * factor if m.get("ChangeEx") is not None else None,
     )
     return events
-
-
-@contextmanager
-def read_snapshot(path):
-    """Release the recorder's rollback-journal lock before calculations and CSV I/O."""
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.12)) as source:
-        with closing(sqlite3.connect(":memory:")) as db:
-            deadline = time.monotonic() + 0.25
-
-            def check(status, remaining, count):
-                if status != sqlite3.SQLITE_DONE and time.monotonic() > deadline:
-                    raise sqlite3.OperationalError("Busy recorder")
-
-            source.backup(db, pages=512, progress=check, sleep=0.01)
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA query_only=ON")
-            yield db
 
 
 def play_states(source, states, seen):
