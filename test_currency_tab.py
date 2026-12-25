@@ -15,6 +15,7 @@ from unittest.mock import patch
 import numpy as np
 
 import ascan
+import bag_units
 import currency_catalog
 import stack_marks
 import stack_stencils
@@ -427,7 +428,17 @@ class CurrencyTabTests(unittest.TestCase):
             tile[:] = 28
             self.stack(BAG[0], name, 1)
             tile[26:61,8:61] = icon
-            self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), {name: 1}, name)
+            if name in bag_units.references()[1]:
+                # Keep testing the original winner and the printed numeral.
+                # A fabricated count on an incomplete quest sprite cannot
+                # establish that a tradable instance is in the bag.
+                self.assertEqual(self.reader.identify(tile, None, bag=True)[0], name)
+                self.assertEqual(self.reader.read_count(tile, name, panel="bag"), (1, None))
+                self.assertIsNone(self.reader.read_bag(crop(self.frame, PACK)), name)
+                self.assertEqual(self.reader.read_slot(tile, BAG[0], None, bag=True)[:3],
+                                 (name, None, "unverified unit"))
+            else:
+                self.assertEqual(self.reader.read_bag(crop(self.frame, PACK)), {name: 1}, name)
 
     def test_wider_bag_columns_retry_icon_only_and_require_a_clear_leader(self):
         import cv2

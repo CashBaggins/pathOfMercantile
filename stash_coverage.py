@@ -80,6 +80,14 @@ def reconcile(reading, saved, prior, at):
         for item in views.get(panel, {}).get("stacks", {}):
             if item not in reading.stash and saved.get(item):
                 held.add(item)
+    # Do not let a synthetic overflow zero or a dedicated page erase
+    # unresolved ownership. Hold only those names, including from funding.
+    aliases = set(getattr(reading, "bag_aliases", ()))
+    if aliases:
+        held.update(aliases)
+        current["unknown"] = sorted(aliases.union(current.get("unknown", ())))
+        for item in aliases:
+            visible_stash.pop(item, None)
     updated = saved.copy()
     stash, bag, opening = {}, {}, {}
     for item, count in visible_stash.items():
@@ -153,6 +161,8 @@ def reconcile(reading, saved, prior, at):
     held.update(k for k in reading.unknown if saved.get(k))
     coverage = dict(panel=panel, views={**views, panel: current}, held=sorted(held),
                     overlap=sorted(overlap))
+    if aliases:
+        coverage["bag_aliases"] = sorted(aliases)
     if portable:
         coverage["portable"] = sorted(portable)
     # A visit to an unrelated page must not restore funding for an

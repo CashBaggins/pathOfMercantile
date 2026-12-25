@@ -475,8 +475,9 @@ def scan(reader, panel, tab, pack, evidence, at, *, layout=1):
             totals.setdefault(fixed, 0)
     # An auxiliary stack cannot prove the complete amount if the fixed
     # slot for the same item was unreadable.
-    for name in unknown:
+    for name in (*unknown, *bag.bag_aliases):
         totals.pop(name, None)
     if panel == "essence" and not totals and not warnings:
         return None
-    return Reading(dict(totals), bag.bag, tuple(warnings), tuple(details), panel, tuple(unknown), layout)
+    return Reading(dict(totals), bag.bag, tuple(warnings), tuple(details), panel, tuple(unknown), layout,
+                   bag_aliases=bag.bag_aliases)

@@ -16,6 +16,8 @@ from archive_wire import atomic, digest, now, read, save
 ROOT = Path(__file__).resolve().parent
 INPUTS = (
     "currency_tab.py",
+    "bag_units.py",
+    "bag_units.npz",
     "currency_layout.py",
     "dedicated_tabs.py",
     "dedicated_layout.json",
@@ -168,7 +170,14 @@ def synthetic(reader):
                 left += w + 2
             got, count, issue, _ = reader.read_slot(tile, ct.BAG[0], None, bag=True)
             expected = (n, None) if n <= cap else (None, f"over limit {n}/{cap}")
-            if got != name or (count, issue) != expected:
+            if name in ct.bag_units.references()[1]:
+                # Synthetic lower icon and painted number exercise the
+                # parser, but cannot identify an exchangeable quest twin.
+                valid = ((count, issue) == (None, "unverified unit")
+                         and reader.read_count(tile, name, panel="bag") == expected)
+            else:
+                valid = (count, issue) == expected
+            if got != name or not valid:
                 failed.append(name)
                 break
     return failed
@@ -178,7 +187,8 @@ def _diagnosis(reader, meta, tile, issue):
     """Triage hints for a human. Never supply a label or change a live decision."""
     if not issue:
         return None
-    if issue in ("unverified vacancy", "obscured"):
+    if issue in ("unverified vacancy", "obscured", "shared quest artwork",
+                 "unverified unit", "unit calibration"):
         return issue
     if issue.startswith(("abbreviated ", "decimal ", "over limit ")):
         return "quantity format or limit"

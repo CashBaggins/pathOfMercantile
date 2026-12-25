@@ -25,6 +25,7 @@ import stack_marks
 import stack_stencils
 import stack_guard
 import stack_proof
+import bag_units
 import dedicated_tabs
 import stash_coverage
 import wallet_review
@@ -221,6 +222,9 @@ class Reading:
     layout: int = 1
     paired: bool = True
     review: wallet_review.Evidence | None = None
+    # A physically recognized object may have a quest alias. No tradable zero
+    # or positive amount for this name can be inferred from the bag.
+    bag_aliases: tuple = ()
 
     def scope_issue(self):
         """A zero requires two inspected locations. Bag-only scans use zero-filled
@@ -234,6 +238,8 @@ class Reading:
             return "Missing inventory coverage"
         if self.panel == "currency" and self.stash.keys() != self.bag.keys():
             return "Missing currency coverage"
+        if self.bag.keys() & self.bag_aliases or self.stash.keys() & self.bag_aliases:
+            return "Unresolved inventory ownership"
         if self.stash.keys() & self.unknown:
             return "Unresolved stash quantity"
         if any(type(n) is not int or n < 0 for part in (self.stash, self.bag) for n in part.values()):
@@ -770,11 +776,15 @@ class Reader:
                 return name, scores[name], other
         return name, best, second
 
-    def identify(self, tile, fixed, *, bag=False, position=None):
+    def identify(self, tile, fixed, *, bag=False, position=None, competition=None):
         expected, expected_tier = stack_marks.TIERS.get(fixed, (fixed, 1))
         region = tile[20:67, 2:67]
         tier = stack_marks.badge(tile) if not fixed or expected in stack_marks.FAMILIES else 1
         name, best, second = self._rank_icons(region, expected, tier, bag)
+        if competition is not None:
+            # Reuse this full-catalog competition, including runner-up. Never
+            # infer an unprinted unit from the narrower rescaled retry.
+            competition.extend((name, best, second))
         # Hover tint changes the background. Require both a distinct normal
         # leader and every pixel of the reviewed icon below the count.
         if (bag and name == "Scroll of Wisdom" and .80 <= best < .89
@@ -867,10 +877,10 @@ class Reader:
         # Unambiguous positive cells survive an unrelated failure as lower
         # bounds. Never return those bounds as a complete bag or a balance.
         self.sightings = ({name: n for name, n in result.bag.items() if n}
-                          if result is not None and result.warnings else {})
+                          if result is not None and (result.warnings or result.bag_aliases) else {})
         for name, n in hints.items():
             self.sightings[name] = self.sightings.get(name, 0) + n
-        if result is not None and not result.warnings:
+        if result is not None and not result.warnings and not result.bag_aliases:
             return {name: n for name, n in result.bag.items() if n}
 
     def _vacancy(self, tile, position, fixed, bag):
@@ -919,9 +929,17 @@ class Reader:
         digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).digest()
         cached = self._matches.get(position)
         if not cached or digest != cached[0]:
-            match = self.identify(tile, fixed, bag=bag, position=position)
-            cached = self._matches[position] = (digest, match)
+            ranks = []
+            match = self.identify(tile, fixed, bag=bag, position=position, competition=ranks)
+            cached = self._matches[position] = (digest, match, tuple(ranks))
         name, score = cached[1]
+        if bag and not fixed and position in BAG and stack_marks.LIMITS.get(name) == 1:
+            # The count band and complete shape are checked on every view.
+            unit = bag_units.verify(self, tile, name, score, cached[2])
+            if unit is not None:
+                return name, *unit, score
+            if name in bag_units.references()[1]:
+                return name, None, "unverified unit", score
         count, reason = self.read_count(tile, name, panel="bag" if bag else "tab")
         if name and count:
             if bag and name == "Scroll of Wisdom" and score < .89:
@@ -937,6 +955,7 @@ class Reader:
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
 
         review_rows = []
+        aliases = []
 
         def visit(surface, origin, location, position, totals, fixed=None, slot=None):
             x, y = position
@@ -955,7 +974,10 @@ class Reader:
                 evidence.record("bag" if totals is bag else "tab", position, tile.tobytes,
                                 count, at=at, item=name, reason=issue, match=score, paired=paired or tab is not None,
                                 signature=signature, layout=tab_layout if totals is stash else None)
-            if issue == "obscured":
+            if totals is bag and name and issue == bag_units.SHARED:
+                aliases.append(name)
+                diagnostics.append(f"{location} {name} · {issue}")
+            elif issue == "obscured":
                 warnings.append(f"{location} obscured")
             elif issue:
                 if issue == "highlighted" and totals is bag and hints is not None:
@@ -983,8 +1005,10 @@ class Reader:
                 visit(tab, TAB, f"Extra {i+1}", pos, stash)
         for i, pos in enumerate(BAG):
             visit(pack, PACK, f"Bag R{i//12+1} C{i%12+1}", pos, bag, slot=i)
-        return Reading({k: stash[k] for k in self.tracked}, {k: bag[k] for k in self.tracked},
+        scope = [k for k in self.tracked if k not in aliases] if aliases else self.tracked
+        return Reading({k: stash[k] for k in scope}, {k: bag[k] for k in scope},
                        tuple(warnings), tuple(diagnostics), paired=tab is not None,
+                       bag_aliases=tuple(sorted(aliases)),
                        review=wallet_review.evidence(review_rows, warnings, tab_layout)
                        if tab is not None and warnings else None)
 
@@ -1136,7 +1160,7 @@ class ScreenSource:
                 self.bag = dict(counts=counts, stash=True)
             return None
         self.status = "Reading"
-        if reading is not None and not reading.warnings:
+        if reading is not None and not reading.warnings and not reading.bag_aliases:
             self.bag = dict(counts={k: n for k, n in reading.bag.items() if n}, stash=True)
         return reading
 
@@ -1271,7 +1295,9 @@ class BalanceSync:
                 return "Check " + item
             if place.startswith("Bag ") and item:
                 name, _, detail = item.partition(" · ")
-                if detail == "unverified vacancy":
+                if detail in ("unverified unit", "unit calibration"):
+                    reason = "identity"
+                elif detail == "unverified vacancy":
                     reason = "vacancy"
                 else:
                     reason = "icon" if name == "unknown stack" else "count"
@@ -1283,6 +1309,8 @@ class BalanceSync:
         if source_status == "Reading":
             if self.previous and self.previous.unknown:
                 return f"Check {len(self.previous.unknown)} {self.previous.panel} slots"
+            if self.previous and self.previous.bag_aliases:
+                return f"Checked · {len(set(self.previous.bag_aliases))} held"
             if self.previous and self.previous.panel != "currency":
                 return self.previous.panel.title() + " checked"
             return self.status.split(" ", 1)[0] if self.status.startswith(("Saved", "Checked")) else "Checked"

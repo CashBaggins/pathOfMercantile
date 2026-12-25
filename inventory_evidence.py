@@ -77,7 +77,7 @@ def _coverage(reader, rows, survivors):
             # The standard filter only tells us which positives survived.
             # Never expose a vetoed identity, count or vacancy.
             code = "c" if positive else "~"
-        elif name in _shared():
+        elif issue == ct.bag_units.SHARED or name in _shared():
             code = "s"
         elif issue in ("obscured", "unverified vacancy", "icon"):
             code = {"obscured": "o", "unverified vacancy": "u", "icon": "i"}[issue]
@@ -166,7 +166,7 @@ def sample(source, reading, interruption, pending):
         result["warning"] = interruption
     result.update(utc=at, mono=mono, guard=status, cursor=filtered,
                   panel=reading.panel if paired else "other_stash" if status == "Check tab" else "bag",
-                  held=bool(paired and (pending or reading.warnings or reading.unknown)))
+                  held=bool(paired and (pending or reading.warnings or reading.unknown or reading.bag_aliases)))
     if paired and reading.panel == "currency" and not interruption:
         try:
             result["tab_v1"] = _paired_tab(reading, tab)
