@@ -102,6 +102,7 @@ def digest(view):
         view.get("unassigned_cards"),
         view.get("unassigned_wallet"),
         view.get("support"),
+        view.get("collection"),
         view.get("competing_attempts"),
         [
             (o["order_id"], o["state"], len(o["partials"]), len(o["pickups"]), o.get("credit_proof"))
@@ -366,6 +367,7 @@ class Shadow:
                 "ledger",
                 "gold",
                 "gold_sighting",
+                "inventory_point",
                 "decision",
                 "gap",
                 "editor",
@@ -521,6 +523,7 @@ class Shadow:
                     view.get("totals")
                     or view.get("exchange_only")
                     or (view.get("support") or {}).get("claims")
+                    or (view.get("collection") or {}).get("claims")
                 ):
                     dispute(view, "source catch-up pending")
         for aid in invalid_choices & combined.keys():
@@ -611,6 +614,18 @@ class Shadow:
                 ]
             )
             prediction = view["prediction"]
+            collection = view.get("collection") or {}
+            if collection.get("withdrawals"):
+                lines.extend(["**Collection evidence** · observation bounds in UTC", ""])
+                lines.append(" · ".join(f"Leg {o['leg']} {o['progress']}" for o in collection["orders"]))
+                lines.append("")
+                for movement in collection["withdrawals"]:
+                    lower, upper = movement["bounds"]
+                    lines.append(
+                        f"- Leg {movement['leg']} · {movement['quantity']} {movement['currency']} "
+                        f"{movement['role']} · {lower} – {upper} · {movement['basis']}"
+                    )
+                lines.append("")
             supported = False
             if support := view.get("support"):
                 supported = support["conversions"] == "supported_conversions"
@@ -628,7 +643,7 @@ class Shadow:
                         if fee is not None
                         else f"Candidate debits · {amount} gold · {support['forecast_gold']:,} forecast",
                         f"Legs without a matching debit · {missing}",
-                        "Individual pickups unresolved. Excluded from settled results."
+                        "Pickup evidence is provisional. Excluded from settled results."
                         if supported
                         else "Net gold and realized profit unverified. Excluded from settled results.",
                         "",

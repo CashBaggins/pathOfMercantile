@@ -80,7 +80,7 @@ def feed(profile, src, recorder):
     return stream
 
 
-def replay_gold(db, r, folder, repeats, lock, warm):
+def replay_gold(db, r, folder, repeats, lock, warm, points=None):
     """No future-looking labels. Simulated repeats at the original context transitions.
 
     The native archive kept changes, not all consecutive identical prints.
@@ -91,6 +91,10 @@ def replay_gold(db, r, folder, repeats, lock, warm):
     from PIL import Image
     from wallet_reader import read_balance
 
+    from execution_sources import stamp as stamp_utc
+
+    # Preserve independent bag observations at their original recorder ticks.
+    traces = {stamp_utc(s["start"]): json.loads(s["trace"]) for s in points or () if s.get("trace")}
     frames = {}
     names = set(json.loads((folder / "sequence.json").read_bytes())["sequence"])
     with (folder.parent / "replay.csv").open(encoding="utf-8-sig") as f:
@@ -146,13 +150,19 @@ def replay_gold(db, r, folder, repeats, lock, warm):
             ok = False
         trace = seen.observe(mode, at, value, None, 1, ok, False)
         recorded = recorder.update(
-            dt(at), row["focus"], mode, zone, ok, panel=row["panel"], trace={"gold_v1": trace}
+            dt(at),
+            row["focus"],
+            mode,
+            zone,
+            ok,
+            panel=row["panel"],
+            trace={**traces.get(at, {}), "gold_v1": trace},
         )
         assert recorded
     return recorder
 
 
-def exercise(root, fixture, stream, repeats, *, contention=False, warm=False):
+def exercise(root, fixture, stream, repeats, *, contention=False, warm=False, points=None):
     r = fixture["original"]
     now = fixture["through"]
     plans = root / "live" / "plans"
@@ -170,7 +180,13 @@ def exercise(root, fixture, stream, repeats, *, contention=False, warm=False):
         StringIO()
     ):
         recorder = replay_gold(
-            db, r, Path(os.environ["PRIVATE_GOLD_CASES"]), repeats, lock if contention else None, warm
+            db,
+            r,
+            Path(os.environ["PRIVATE_GOLD_CASES"]),
+            repeats,
+            lock if contention else None,
+            warm,
+            points,
         )
         with Shadow(root, now=shifted(now, -180), stream=stream) as worker:
             with worker.j.db:

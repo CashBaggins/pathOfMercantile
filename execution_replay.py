@@ -433,6 +433,22 @@ def _orders(report, cards, debits, end, *, pending=False):
     return orders
 
 
+def _safe_exchange(f):
+    from gold_activities import activity
+
+    # Older interval sources have no area or an opaque home identifier.
+    area = f.get("area") or ""
+    bag = f.get("bag") or {}
+    return (
+        f.get("panel") == "exchange"
+        and f.get("focus") == "foreground"
+        and not any(bag.get(k) for k in ("held", "warnings", "cursor_filtered", "partial", "stash"))
+        and bag.get("complete") is not False
+        and not area.lower().startswith("map")
+        and activity(area) in ("hideout", "town", "unknown", "other area")
+    )
+
+
 def _pickups(orders, rows, currencies, *, gaps=None):
     """A pickup needs a bag increase beside its own terminal card.
 
@@ -444,17 +460,16 @@ def _pickups(orders, rows, currencies, *, gaps=None):
             r
             for r in rows
             if r["kind"] == "context"
-            and r["facts"].get("panel") == "exchange"
-            and r["facts"].get("focus") == "foreground"
+            and _safe_exchange(r["facts"])
             and r["facts"].get("bag")
             and not r["facts"]["bag"].get("stash")
         ),
         key=lambda r: r["facts"]["start"],
     )
     other_panels = [
-        r["facts"]["start"]
+        (r["facts"]["start"], r["facts"]["stop"])
         for r in rows
-        if r["kind"] == "context" and r["facts"].get("panel") not in (None, "exchange")
+        if r["kind"] == "context" and not _safe_exchange(r["facts"])
     ]
     for before, after in zip(bags, bags[1:]):
         a, b = before["facts"], after["facts"]
@@ -466,8 +481,9 @@ def _pickups(orders, rows, currencies, *, gaps=None):
                 continue
             if not (
                 a["session"] == b["session"]
+                and a.get("area") == b.get("area")
                 and -0.001 <= elapsed(a["stop"], at) <= 5
-                and not any(a["stop"] <= t < at for t in other_panels)
+                and not any(start < at and stop > a["start"] for start, stop in other_panels)
             ):
                 require(gaps is not None, "bag change across an observation gap")
                 gaps.append(dict(currency=currency, proof=[before["id"], after["id"]]))
