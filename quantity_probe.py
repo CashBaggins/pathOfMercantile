@@ -13,11 +13,9 @@ from stack_stencils import STENCILS
 
 # Only the audited, offline-built private snapshot can supply background pixels.
 SNAPSHOT = "c3c0ecab59ba3eaf960c1973419c36c5798413227f5edac24e66361c5fea6f81"
-# The frozen snapshot contains only Currency and bag controls. Replayed
-# unchanged after the Augments and stack guard updates. Record the actual reader
-# in the journal. Any other code/calibration change still fails closed.
-REPLAYED = {("601933c58c4c173a", "7db25ef6ba7f0439"),
-            ("601933c58c4c173a", "c92ad3dee3209128")}
+# Frozen reference geometry. The diagnostic reader ID includes unrelated code.
+# Validate the actual installed reader against the pack instead of listing IDs.
+GEOMETRY = "2876bc58e4413cb3ab5c2dc2af89fd4b8c9e78dad81b63558c67ec08a99c94cb"
 RENDER = "native-2560x1440-en-1x-v1"
 MAX_BYTES = 4 * 1024 * 1024
 FIXED = {xy: name for name, xy in {**ct.FIXED, **ct.TIER_SLOTS}.items()}
@@ -113,15 +111,26 @@ class References:
         if hashlib.sha256(raw).hexdigest() != SNAPSHOT:
             raise ValueError("Unverified snapshot")
         doc = json.loads(raw)
-        if (not reader or doc["render"] != RENDER
-                or (doc["reader"] != reader and (doc["reader"], reader) not in REPLAYED)):
-            raise ValueError("Calibration drift")
+        import currency_validation
+        geometry = (sorted(FIXED.items()), sorted(ct.BAG), sorted(ct.FLEX),
+                    ct.TAB, ct.PACK, ct.ANCHORS)
+        if (not reader or reader != currency_validation.revision()
+                or doc["render"] != RENDER
+                or hashlib.sha256(repr(geometry).encode()).hexdigest() != GEOMETRY):
+            raise ValueError("Calibration drift: reader or native geometry")
+        # Run once on the detached study worker. Never touch a live Reader,
+        # inspect either evaluation cohort, or authorize unpinned controls.
+        replay = ct.Reader()
         refs = cls()
         for row in doc["reviewed"]:
             rgb = base64.b64decode(row["rgb"], validate=True)
             if hashlib.sha256(rgb).hexdigest() != row["id"]:
                 raise ValueError("Damaged reference")
             tile = np.frombuffer(rgb, np.uint8).reshape(68, 68, 3)
+            xy = tuple(row["xy"])
+            result = replay.read_slot(tile, xy, FIXED.get(xy), bag=row["surface"] == "bag")
+            if result[:3] != (row["item"], row["quantity"], None):
+                raise ValueError("Calibration drift: reviewed control " + row["id"][:12])
             refs._add(tile, row["surface"], row["layout"], tuple(row["xy"]),
                       row["item"], row["quantity"], row["id"])
         refs.digest = SNAPSHOT

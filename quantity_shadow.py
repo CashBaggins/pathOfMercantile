@@ -227,16 +227,19 @@ class Study:
     def _worker(self):
         started = time.monotonic()
         model = hashlib.sha256(Path(probe.__file__).read_bytes()+Path(__file__).read_bytes()).hexdigest()
+        calibration_error = None
         try:
             bank = probe.References.load(self.root/"controls.json", self.reader)
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            print(f"Quantity shadow glyphs only: {exc}", flush=True)
+            calibration_error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            print(f"Quantity shadow glyphs only: {calibration_error}", flush=True)
             bank = probe.References()
         session = _session(self.live)
         split = partition(self.root, session)
         journal = Ring(self.root / split) if session else None
         info = dict(run=self.run, session=session, scanner=self.scanner, reader=self.reader,
-                    model=model, calibration=bank.digest, render=probe.RENDER, split=split)
+                    model=model, calibration=bank.digest, calibration_error=calibration_error,
+                    render=probe.RENDER, split=split)
         print(f"Quantity shadow initialized ({split}, {len(bank.empty)} vacancy controls, "
               f"{len(bank.strips)} artwork groups).", flush=True)
         next_tile = next_health = 0

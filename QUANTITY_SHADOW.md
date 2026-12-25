@@ -6,7 +6,7 @@ Desktop ascan starts one low-priority worker with the normal currency reader. It
 
 The private league folder `live/quantity-shadow` contains the audited `controls.json`, session assignments, worker health and two separate rings. No NAS path is read during gameplay. Keep this directory out of Git. Check the UTC epoch heartbeat and state in `health.json`. Expect an update within roughly ten seconds during play. An unknown session waits for an active gold session ID. A missing, untrusted or mismatched calibration permits glyph comparisons only. A stopped worker, stale heartbeat or missing records represent lost coverage. To opt out for a future launch use `POM_QUANTITY_SHADOW=0`. The existing `POM_CAPTURE_EVIDENCE=0` also disables the study.
 
-One launch reads one digest-pinned snapshot. Its reader fingerprint includes local calibration. Rebuild and audit privately after a change. Use only independently checked native controls that agree with the original reader and exact count stencils. Never import a proposed correction, a wallet prediction, or a test target into its own support set. There is no online learning. Bound support to four distinct counts per panel, render, layout, name, tier and exact icon body. Verify suffix overlap, require another count exposing the suffix, and explain residual bright pixels against one earlier observation. A pristine replacement of every hidden pixel can defeat the check. An unsupported bag tier is numeric evidence only. Confirm vacancies only against a reviewed interior at the same position and class, with at most 48 single-level channel changes. Dedicated grids without vetted matching controls stay unsupported.
+One launch reads one digest-pinned snapshot. Its reader fingerprint includes local calibration. The worker checks that ID against the installed build, checks native geometry, then replays every reviewed control through a separate reader before allowing any background checks. This lets compatible builds reuse the same audited snapshot. A failed control, metadata mismatch, missing private dependency or changed snapshot retains glyph-only operation. Check calibration_error in the heartbeat. Rebuild and audit privately if the controls no longer hold. Use only independently checked native controls that agree with the original reader and exact count stencils. Never import a proposed correction, a wallet prediction, or a test target into its own support set. There is no online learning. Bound support to four distinct counts per panel, render, layout, name, tier and exact icon body. Verify suffix overlap, require another count exposing the suffix, and explain residual bright pixels against one earlier observation. A pristine replacement of every hidden pixel can defeat the check. An unsupported bag tier is numeric evidence only. Confirm vacancies only against a reviewed interior at the same position and class, with at most 48 single-level channel changes. Dedicated grids without vetted matching controls stay unsupported.
 
 - A changed hold (including a changed rejected pixel digest) enters the challenge set. Controls sample 1 in 24 changed successful stacks and 1 in 80 vacant cells. Visit boundaries restart sampling. Same decisions on accepted stacks are not rehashed each poll. Unnumbered equipment and frames blocked before slot recognition are outside this denominator.
 - There are 16 pending tiles at most, with controls limited to the first four places, a separate 32-entry check queue, a five-per-second limit and two-second expiry. Drops, shutdown losses and errors are coverage gaps. No catch-up from other sources.
@@ -22,3 +22,29 @@ The first subsequent distinct gameplay session is reserved as a whole, even acro
 The promotion gate includes no new wrong accepted item, tier, count, vacancy or unsafe truncation across blinded data and damage tests. Require demonstrable complete-pair benefit and a separately agreed error budget. Even 2,995 independent representative recoveries without an error only put the one-sided 95% upper error bound near 0.1%. Synthetic edits, calibration crops and repeated frames cannot support that claim. No automatic promotion exists.
 
 Run `python -B -m unittest test_quantity_shadow` offline. Set `POM_QUANTITY_REGRESSION` to the private extracted study directory with its verified controls to include the native joined-reflection case, the held suffix, the restored-art limit and the leading-seven positive control.
+
+## Production count protection
+
+The desktop count reader now checks the next possible digit for full-height
+occlusion and duplicated texture, including the right edge outside the print
+band. On calibrated native artwork it also checks the exposed suffix and
+unpainted rails. A segmentation failure can use a separate exact-stencil
+retry with reviewed background witnesses. It requires one continuous native
+integer, origin and baseline evidence, no decimal, conflict or abbreviation,
+verified exposed reflections and one intact trailing strip supported by two
+different prior counts. The print cannot change the selected icon, tier,
+vacancy, caps or any higher-level wallet decision. No new recovery operates
+on dedicated grids or on ambiguous base/second-tier inventory families.
+
+stack_proof_review.propose compiles the pinned count-free verification file
+offline. Use only reviewed calibration views with independently checked item,
+layout and complete print. Group by panel, exact item, body and render rail.
+Keep differing renderings separate and omit inconsistent groups. Check the
+compiled digest with LF line endings. Re-test full reads and damaged examples
+before changing the pin. Never include the failed reading in its own controls.
+
+The shadow's tolerant printed-pixel comparisons, suggested alternatives and
+vacancy experiments remain observational. Production never consults shadow
+results, cohorts or the private snapshot. Test with python -B -m unittest
+test_stack_proof test_stack_guard test_quantity_shadow. POM_PRINT_CASES
+optionally points to a private folder with cases.json and original PNGs.

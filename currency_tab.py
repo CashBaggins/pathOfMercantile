@@ -24,6 +24,7 @@ import vacancy_proof
 import stack_marks
 import stack_stencils
 import stack_guard
+import stack_proof
 import dedicated_tabs
 import stash_coverage
 from ascan_settings import PROFILE, read_json
@@ -644,12 +645,16 @@ class Reader:
         if exact and any(not digits or x < 4 for x, _, _, digits in groups):
             return None, "digits"
         base = stack_marks.TIERS.get(name, (name, 1))[0]
-        value = self._integer(tile, base, panel, groups, raw=raw)
+        value = self._integer(tile, base, panel, groups, raw=raw, item=name)
         if value is None and not exact:
             value = self.reflected_suffix(tile, base, panel, groups)
         if not exact and raw is None:
             # A registered body requires intact artwork beyond the last
             # digit even if segmentation alone accepted a shorter prefix.
+            if (value is None and panel in ("tab", "bag") and name
+                    and not (panel == "bag" and base in stack_marks.FAMILIES
+                             and stack_marks.TIERS.get(name, (name, 1))[1] < 3)):
+                value = stack_proof.recover(tile, panel, name, groups, covered_suffix, trailing_outline)
             value = stack_guard.verify(tile, panel, name, groups, value, covered_suffix, trailing_outline)
         if value is None:
             return None, "digits"
@@ -657,7 +662,7 @@ class Reader:
             return None, f"over limit {value}/{stack_marks.LIMITS[name]}"
         return value, None
 
-    def _integer(self, tile, name, panel, groups, *, raw=None):
+    def _integer(self, tile, name, panel, groups, *, raw=None, item=None):
         """Reject gaps, unknown glyphs and leading zeroes instead of guessing digits."""
         text = ""
         end = 0
@@ -684,6 +689,8 @@ class Reader:
         original = tile if raw is None else raw
         if (panel in ("tab", "bag", "essence", "ritual", "runes")
                 and (covered_suffix(original, end) or trailing_outline(original, end))):
+            return None
+        if panel in ("bag", "tab") and stack_proof.conflicting_suffix(original, panel, item or name, end):
             return None
         # Match one alignment for the entire count. Never combine a glint
         # from one view with a background from another. Offline callers can

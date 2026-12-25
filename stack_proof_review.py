@@ -1,0 +1,45 @@
+"""Build count-free print witnesses OFFLINE from independently reviewed controls.
+
+Call propose() with native controls only. Never use a current hold, prediction,
+regression target, live calibration proposal or quantity-shadow evaluation set.
+Changes require separate review, negative replays and a new pin.
+"""
+from collections import defaultdict
+
+import stack_guard
+import stack_proof as proof
+
+
+def propose(samples):
+    groups = defaultdict(dict)
+    for panel, name, value, tile in samples:
+        marks = stack_guard._print(tile)
+        read = stack_guard.text(tile, marks)
+        if (not read or int(read[0]) != value or not name or
+                panel not in ("tab", "bag") or read[3]+2 > proof.LAST):
+            continue
+        key = (panel, name, proof.body(tile))
+        groups[key].setdefault(value, (read, marks, tile))
+    result = {}
+    for (panel, name, body), examples in sorted(groups.items()):
+        if len(examples) < 2:
+            continue
+        controls = sorted(examples.values(), key=lambda item: item[0][3])
+        (_, _, line, _), _, first = controls[0]
+        # Two different verified quantities must actually expose the suffix.
+        start = controls[1][0][3]+2
+        glints = 0
+        origins = set()
+        for (_, x, y, right), marks, tile in controls:
+            # Exact agreement on mutually visible art. Different renderings
+            # cannot contribute fragments to a common witness.
+            if (y != line or proof.rails(first) != proof.rails(tile)
+                    or proof.seal(first, right+2) != proof.seal(tile, right+2)):
+                break
+            origins.add(x)
+            glints |= proof.glints(tile, marks, proof.LAST)
+        else:
+            result.setdefault(panel, {}).setdefault(name, {})[body] = dict(
+                rails=proof.rails(first), origins=sorted(origins), line=line, start=start, glints=format(glints, "x"),
+                suffix=[proof.seal(first, x) for x in range(start, proof.LAST+1)])
+    return result

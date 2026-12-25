@@ -24,6 +24,8 @@ INPUTS = (
     "stack_stencils.py",
     "stack_guard.py",
     "stack_guards.json",
+    "stack_proof.py",
+    "stack_proofs.json",
     "currency_slot_samples.npz",
     "currency_stack_samples.npz",
     "currency_panel_art.npz",
