@@ -164,8 +164,8 @@ class WholePlans(TestCase):
         original = scan.phases
         for n, affected in ((31, 4), (32, 1)):
 
-            def frames(name, side, returned, number):
-                seq = original(name, side, returned, number)
+            def frames(name, side, opening, number):
+                seq = original(name, side, opening, number)
                 initial = next(seq)
                 if side == WANT and number == affected:
                     yield hidden(side)

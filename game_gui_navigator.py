@@ -210,6 +210,15 @@ def _slot_evidence(frame, side, location, confidence):
     return None
 
 
+def _save_strip(profile, frame, box, kind):
+    folder = profile / "live" / "navigation"
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = [folder / f"{kind}-{i}.png" for i in range(6)]
+    dest = min(paths, key=lambda p: p.stat().st_mtime_ns if p.exists() else -1)
+    frame.crop(box).save(dest)
+    return dest.name
+
+
 def _diagnose_opening(frame, side, point):
     """At most six native header strips in the existing ignored desktop log directory."""
     profile = get_settings().profile
@@ -219,12 +228,8 @@ def _diagnose_opening(frame, side, point):
     if not all(_owns_target(p) for p in (point, (x, y), (x+width-1, y+height-1), (x+width//2, y+height//2))):
         return
     try:
-        folder = profile / "live" / "navigation"
-        folder.mkdir(parents=True, exist_ok=True)
-        paths = [folder / f"opening-{i}.png" for i in range(6)]
-        dest = min(paths, key=lambda p: p.stat().st_mtime_ns if p.exists() else -1)
-        frame.crop((x,y,x+width,y+height)).save(dest)
-        print(f"  [GUARD] {side} at {point}: native header {dest.name} {datetime.now(timezone.utc).isoformat()}")
+        name = _save_strip(profile, frame, (x, y, x+width, y+height), "opening")
+        print(f"  [GUARD] {side} at {point}: native header {name} {datetime.now(timezone.utc).isoformat()}")
     except OSError as exc:
         print(f"  [GUARD] Could not save opening diagnostic: {exc}")
 
@@ -714,25 +719,8 @@ def open_trade_window():
     print("[SUCCESS] Trade window is open.")
 
 
-def _verify_selected(requested):
-    """Confirm the returned exchange and the actual slot in one observation."""
-    paths = config["currency_name_templates"]
-
-    def confirmed():
-        _new_view()
-        frame = pyautogui.screenshot()
-        return (_layout_in(frame) == "centered" and
-                all(books.selected(frame, side, name, paths[name]) for side, name in requested.items()))
-
-    try:
-        retry_action(confirmed, delay=0.2)
-    except ActionFailedException as exc:
-        names = ", ".join(requested.values())
-        raise ActionFailedException(f"Cannot verify selected currency ({names}). Capture stopped.") from exc
-
-
 def select_currency(currency_name, window_config_key):
-    """Selects a currency in either the 'want' or 'have' window."""
+    """Click one verified picker result. Only the book frame establishes the pair."""
     print(f"\n--- Selecting '{currency_name}' in '{window_config_key}' ---")
     path = config["currency_name_templates"].get(currency_name)
     if not path:
@@ -776,11 +764,28 @@ def select_currency(currency_name, window_config_key):
         human_like_delay(0.125, 0.25)
         _select_result(currency_name, window_config_key, picker, filtered=True)
     human_like_delay(0.125, 0.25)
-    _verify_selected({window_config_key: currency_name})
-    print(f"[SUCCESS] Selected '{currency_name}'.")
+    # The picker can close under the pointer and shade the returned names.
+    # The next action locates its own target (Want or Market Ratio). Do not
+    # re-click or require readable slots until the normal hover has moved away.
+    print(f"[ACTION] Clicked '{currency_name}' in {window_config_key}.")
 
 
-def _read_book(have, want):
+def _diagnose_book(lot, frame, captured, reason):
+    """Keep only the last rejected exchange strip. Never take a second screenshot."""
+    try:
+        profile = get_settings().profile
+        if not isinstance(profile, Path) or not game_is_focused() or (focus_lost and focus_lost.is_set()):
+            return
+        if not all(_owns_target((x, y)) for y in (218, 320, 355) for x in (848, 960, 1280, 1600, 1733)):
+            return
+        point = tuple(pyautogui.position())
+        name = _save_strip(profile, frame, (848, 218, 1734, 356), "book")
+        print(f"  [GUARD] {lot} {captured.isoformat()} at {point}: {reason} ({name})")
+    except Exception as exc:
+        print(f"  [GUARD] Skipped book diagnostic: {exc}")
+
+
+def _read_book(have, want, *, rejected=None):
     """One read on the normal path. Never use an anchor from another frame."""
     references = config["currency_name_templates"]
     blank = None
@@ -798,7 +803,8 @@ def _read_book(have, want):
             continue
         require_game_focus()
         try:
-            if _layout_in(frame) != "centered":
+            centered = _layout_in(frame) == "centered"
+            if not centered:
                 raise books.Unverified("Exchange missing or displaced")
             image, depth = books.verified(frame, have, want, references)
         except books.Unverified as exc:
@@ -806,6 +812,9 @@ def _read_book(have, want):
             print(f"  [WARN] {have} / {want} frame {attempt}/3: {exc}")
             if attempt == 2:
                 _retry_tooltip(frame, have, want, references)
+            elif attempt == 3 and centered and rejected is not None:
+                # Defer diagnostic I/O until Alt has been released.
+                rejected.append((frame, captured, str(exc)))
             continue
         if min(depth) or depth == blank:
             print(f"  [CAPTURE] Verified {have} / {want} on frame {attempt}, levels {depth}")
@@ -840,9 +849,10 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
     """Only publish the image whose selected markets and two depth panels passed."""
     print("\n--- Capturing Market Data ---")
     alt_down = False
+    rejected = []
     try:
-        # Slot selection checked the returned field. The only authoritative
-        # pair check is on the exact frame being saved, for both selector types.
+        # A ratio anchor permits navigation only. _read_book verifies both
+        # requested names and depth on the exact frame to be published.
         retry_action(_find_and_click, config_key="pre_screenshot_hover_target", action='hover')
         require_game_focus()
         random_x_movement = random_int(1,10)
@@ -866,14 +876,14 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
         alt_down = True
         human_like_delay(0.095, 0.13)
 
-        image, captured, depth = _read_book(currency_have, currency_want)
+        file_basename = f"scan_{scan_id:06d}_{screenshot_index:03d}"
+        image, captured, depth = _read_book(currency_have, currency_want, rejected=rejected)
         require_game_focus()
         # The current OCR / execution contract needs both sides. Keep real no-depth
         # evidence out of model fallback and the executable CSV, and finish the scan.
         destination = "pending" if min(depth) else "failed"
         screenshots_dir = str(get_settings().active_share / destination)
         os.makedirs(screenshots_dir, exist_ok=True)
-        file_basename = f"scan_{scan_id:06d}_{screenshot_index:03d}"
         screenshot_path = os.path.join(screenshots_dir, f'{file_basename}.png')
         metadata = {
             "scan_id": scan_id,
@@ -907,6 +917,8 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have)
         if alt_down:
             pyautogui.keyUp('alt')
             print("  [INFO] ALT key up.")
+        if rejected:
+            _diagnose_book(file_basename, *rejected[0])
 
 def close_trade_window():
     """Presses the Escape key to close the main trade window."""

@@ -80,7 +80,7 @@ class Picker(TestCase):
         hidden.paste("black", (1520, 1220, 1600, 1288))
         blank.paste("black", (690, 120, 1350, 237))
         target = obscure(screens.picker("Chaos Orb", side=WANT))
-        self.screen.side_effect = [hidden, blank, blank, target, target, screens.exchange(1514, "Chaos Orb", WANT)]
+        self.screen.side_effect = [hidden, blank, blank, target, target]
         with patch.object(nav, "_find_and_click"):
             nav.select_currency("Chaos Orb", WANT)
         self.down.assert_called_once()

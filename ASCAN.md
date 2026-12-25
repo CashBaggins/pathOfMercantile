@@ -395,7 +395,11 @@ The click on a verified **I Have** or **I Want** slot establishes the side for t
 
 The pointer travels with randomized timing to a point inside the result icon. The scanner checks the text at that position, excluding the icon, favourite control and border. A moved or covered result may be located again before clicking, with at most three attempts. After focus loss it needs independent evidence of the picker and target. Pointer drift, a blocked target or a contradictory control pauses input.
 
-A result click is followed by a read of the returned exchange slot. The scanner keeps the selected base through the group. Every saved book still requires independent verification of both names and the market data in the same frame. Selection history cannot authorize a quote. Setup, selection and book failures can pause a live capture at its saved prefix. Cancelling or closing that process ends its checkpoint. Reopen the search as a new scan after the previous scan closes.
+A result click records the intended currency. When the picker closes, a hover warning can temporarily cover a slot. The scanner locates **I Want** after the base click and **Market Ratio** after the target click. Each saved book must show both exact names in the requested direction and both depth panels together on that frame. A missed base click can therefore lead to one more picker visit, but the wrong market cannot pass the name check. No uncertain click is repeated.
+
+Setup, selection and book failures can pause a live capture at its saved prefix. Cancelling or closing that process ends its checkpoint. Reopen the search as a new scan after the previous scan closes.
+
+After a final rejected book on a centered exchange, the desktop can keep a strip of the rejected frame showing the two slots under `live/navigation/book-*.png`. It rotates six private files after releasing Alt and skips the strip if focus or ownership is uncertain. The log associates it with the lot, UTC time and failed check. These diagnostics never enter the OCR queue.
 
 **Passive reference collection.** Normal session startup enables the [picker collector](selector_capture.py) in the merchant worker. It uses the existing activity probe and foreground guard, with no OBS dependency or separate launch. It can recognize the centered and inventory-open picker layouts for reference collection. The scanner still requires the centered layout and All. This only collects evidence. It cannot change the registry, editor, scan plan or orders.
 

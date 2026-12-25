@@ -86,9 +86,7 @@ class PickerTests(unittest.TestCase):
     def test_new_search_waits_for_results_without_typing_twice(self):
         frame = result()
         blank = fixtures.picker(side=WANT)
-        self.screen.side_effect = [
-            blank, blank, OSError("transition"), frame, frame,
-            fixtures.exchange(1514), fixtures.exchange(1514, EX, WANT)]
+        self.screen.side_effect = [blank, blank, OSError("transition"), frame, frame]
         with patch.object(nav, "_find_and_click"):
             nav.select_currency(EX, WANT)
         self.assertEqual("".join(c.args[0] for c in self.typewrite.call_args_list), EX)
@@ -138,19 +136,21 @@ class PickerTests(unittest.TestCase):
 
     def test_wrong_returned_slot_never_reclicks_or_advances_checkpoint(self):
         before = result()
-        wrong = fixtures.exchange(1514, "Divine Orb", WANT)
+        from test_book_capture import fixture, screen
+        wrong = screen(fixture(), have="Divine Orb", want="Perfect Exalted Orb")
         self.screen.side_effect = [before, before, wrong, wrong, wrong]
         groups = [{"base_currency": "Divine Orb", "target_currencies": [EX]}]
         saved = [("Divine Orb", "Vaal Orb")]
         select = nav.select_currency
-        with (patch.object(nav, "open_trade_window"), patch.object(nav, "_find_and_click"),
+        with (patch.object(nav, "open_trade_window"), patch.object(nav, "_find_and_click", return_value=True),
               patch.object(nav, "select_currency", side_effect=lambda name, side:
                            select(name, side) if side == WANT else None),
-              patch.object(nav, "capture_market_data") as publish):
-            with self.assertRaisesRegex(nav.FocusLost, "verify selected"):
+              patch.object(nav.pyautogui, "moveRel"), patch.object(nav.pyautogui, "keyDown"),
+              patch.object(nav.pyautogui, "keyUp") as release):
+            with self.assertRaises(nav.BookUnverified):
                 fixtures.scanner.capture_cycle(27, groups, saved)
         self.down.assert_called_once()
-        publish.assert_not_called()
+        release.assert_called_with("alt")
         self.assertEqual(saved, [("Divine Orb", "Vaal Orb")])
 
     @unittest.skipUnless(PRIVATE, "Private native picker strips")
@@ -164,7 +164,7 @@ class PickerTests(unittest.TestCase):
                 self.assertEqual(nav.books._ink(np.asarray(strip)[3:-3]).shape, shape)
                 frame.paste(strip, (1036, 725))
             frames.append(frame)
-        self.screen.side_effect = frames + [fixtures.exchange(1514, EX, WANT)]
+        self.screen.side_effect = frames
         with patch.object(nav, "_find_and_click"):
             nav.select_currency(EX, WANT)
         self.down.assert_called_once()

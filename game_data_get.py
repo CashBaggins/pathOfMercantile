@@ -58,7 +58,6 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
         print(f"\n--- Starting Trade Session: Base Currency = {base_currency} ---")
 
         select(base_currency, "currency_have_window")
-        print(f"[SUCCESS] Base currency '{base_currency}' selected.")
 
         # --- Data Collection for the current session ---
         for target_currency in target_currencies:

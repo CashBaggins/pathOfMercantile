@@ -33,7 +33,7 @@ class Evidence(unittest.TestCase):
 
     def test_verified_click_establishes_side_until_interruption(self):
         initial = screens.picker("Chaos Orb", side=None)
-        self.screen.side_effect = [initial, obscure(initial), screens.exchange(1514, "Chaos Orb", WANT)]
+        self.screen.side_effect = [initial, obscure(initial)]
         with patch.object(nav, "_find_and_click", return_value=True):
             nav.select_currency("Chaos Orb", WANT)
         self.down.assert_called_once()
@@ -54,7 +54,7 @@ class Evidence(unittest.TestCase):
     def test_visible_result_does_not_need_a_clear_button(self):
         before = screens.picker("Chaos Orb", side=WANT)
         before.paste("black", (1520, 1220, 1600, 1288))
-        self.screen.side_effect = [before, obscure(before), screens.exchange(1514, "Chaos Orb", WANT)]
+        self.screen.side_effect = [before, obscure(before)]
         with patch.object(nav, "_find_and_click"):
             nav.select_currency("Chaos Orb", WANT)
         self.down.assert_called_once()
@@ -63,8 +63,7 @@ class Evidence(unittest.TestCase):
     def test_typed_search_can_settle_with_the_heading_covered(self):
         blank = screens.picker(side=WANT)
         target = obscure(screens.picker("Chaos Orb", side=WANT))
-        self.screen.side_effect = [blank, blank, obscure(blank), target, target,
-                                   screens.exchange(1514, "Chaos Orb", WANT)]
+        self.screen.side_effect = [blank, blank, obscure(blank), target, target]
         with patch.object(nav, "_find_and_click"):
             nav.select_currency("Chaos Orb", WANT)
         self.down.assert_called_once()
@@ -154,8 +153,8 @@ def exchange(have=None, want=None):
     return frame
 
 
-def phases(name, side, returned, number):
-    yield exchange()  # the selected slot banner
+def phases(name, side, opening, number):
+    yield opening  # the selected slot banner
     if number % 2:
         owned = screens.picker(side=side, light=100)
         yield owned
@@ -173,7 +172,6 @@ def phases(name, side, returned, number):
             result.paste(cell, (x, 237))
     yield result
     yield obscure(result)
-    yield returned
 
 
 def observations(groups):
@@ -182,27 +180,20 @@ def observations(groups):
     number = 0
     for group in groups:
         have = group["base_currency"]
-        yield from phases(have, HAVE, exchange(have), number)
+        yield from phases(have, HAVE, exchange(), number)
         for want in group["target_currencies"]:
             number += 1
-            returned = exchange(have, want)
-            yield from phases(want, WANT, returned, number)
-            book = returned.copy()
+            yield from phases(want, WANT, exchange(have), number)
+            book = exchange(have, want)
             book.paste(books.fixture(), nav.books.BOOK)
             yield book
 
 
-class WholeScan(unittest.TestCase):
-    def exercise(self, pairs, scan_id=28):
-        groups = []
-        for have, want in pairs:
-            if not groups or have != groups[-1]["base_currency"]:
-                groups.append(dict(base_currency=have, target_currencies=[]))
-            groups[-1]["target_currencies"].append(want)
+class OfflineScan(unittest.TestCase):
+    def desktop(self):
         # Replace the entire device and button modules. Only in-memory
         # template comparisons and temporary publication files are real.
         device = Mock(locate=nav.pyautogui.locate, ImageNotFoundException=nav.pyautogui.ImageNotFoundException)
-        device.screenshot.side_effect = observations(groups)
         positions = {HAVE: (1514, 245), WANT: (848, 245),
                      "pre_screenshot_hover_target": (1181, 218)}
         def locate(path, **kwargs):
@@ -224,6 +215,18 @@ class WholeScan(unittest.TestCase):
         self.enterContext(patch.object(nav, "human_like_delay"))
         self.enterContext(patch.object(nav, "get_settings", return_value=SimpleNamespace(
             profile=None, active_share=root)))
+        return device, buttons, root
+
+
+class WholeScan(OfflineScan):
+    def exercise(self, pairs, scan_id=28):
+        groups = []
+        for have, want in pairs:
+            if not groups or have != groups[-1]["base_currency"]:
+                groups.append(dict(base_currency=have, target_currencies=[]))
+            groups[-1]["target_currencies"].append(want)
+        device, buttons, root = self.desktop()
+        device.screenshot.side_effect = observations(groups)
         saved = []
         scanner.capture_cycle(scan_id, groups, saved)
         self.assertEqual(saved, list(map(tuple, pairs)))

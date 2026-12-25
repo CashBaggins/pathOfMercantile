@@ -217,14 +217,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(self.mouseDown.call_count, 3 if visible else 0)
             self.mouseDown.reset_mock()
 
-    def test_zero_owned_filters_then_confirms_exact_result_before_and_after(self):
+    def test_zero_owned_filters_then_clicks_exact_result_without_reading_return_slot(self):
         for side in labels.SLOTS:
             self.mouseDown.reset_mock()
             correct = opened(PERFECT, side, 2)
-            result = closed(PERFECT, SIMILAR) if side == labels.HAVE else closed(SIMILAR, PERFECT)
             self.screenshot.side_effect = [
                 opened(PERFECT, side, light=100), opened(PERFECT, side, light=100),
-                opened(SIMILAR, side), opened(SIMILAR, side), correct, correct, result, result]
+                opened(SIMILAR, side), opened(SIMILAR, side), correct, correct]
             nav.select_currency(PERFECT, side)
             self.assertEqual(self.typewrite.call_args.args[0], PERFECT)
             self.mouseDown.assert_called_once()
@@ -252,17 +251,19 @@ class WorkflowTests(unittest.TestCase):
         nav._find_and_click.assert_not_called()
         self.screenshot.assert_not_called()
 
-    def test_wrong_slot_after_click_and_changed_base_on_capture_stop(self):
+    def test_wrong_target_or_changed_base_after_click_stops_at_book(self):
         side = labels.WANT
         page = opened(PERFECT, side)
-        wrong = closed(PERFECT, SIMILAR)
-        self.screenshot.side_effect = [page, page, wrong, wrong, wrong, wrong]
-        with self.assertRaisesRegex(nav.ActionFailedException, "verify selected"):
-            nav.select_currency(PERFECT, side)
-        self.screenshot.side_effect = None
-        self.screenshot.return_value = wrong
-        # The final gate is the frame itself, even if an earlier check passed.
+        wrong = closed(ECHOES, SIMILAR)
+        self.screenshot.side_effect = [page, page]
+        nav.select_currency(PERFECT, side)
+        self.mouseDown.assert_called_once()
+        # A complete book for a different pair must fail on identity alone.
+        from test_book_capture import fixture
+        wrong.paste(fixture(), nav.books.BOOK)
+        self.screenshot.side_effect = [wrong] * 6
         with patch.object(nav.pyautogui, "keyDown") as hotkey:
-            with self.assertRaises(nav.BookUnverified):
-                nav._read_book(GREATER, SIMILAR)
+            for have, want in ((ECHOES, PERFECT), (GREATER, SIMILAR)):
+                with self.subTest(have=have, want=want), self.assertRaises(nav.BookUnverified):
+                    nav._read_book(have, want)
             hotkey.assert_not_called()

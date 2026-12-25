@@ -245,7 +245,7 @@ class FocusTests(unittest.TestCase):
 
     def test_keyboard_waits_for_the_expected_click_to_restore_focus(self):
         self.focus.return_value = False
-        self.screen.side_effect = [picker()] * 4 + [picker("Chaos Orb")] * 2 + [exchange(1514, "Chaos Orb")]
+        self.screen.side_effect = [picker()] * 4 + [picker("Chaos Orb")] * 2
 
         def activate(*point):
             self.typewrite.assert_not_called()
@@ -343,7 +343,7 @@ class ExchangeTests(unittest.TestCase):
         self.press.assert_not_called()
 
     def test_visible_currency_needs_no_typing(self):
-        self.screenshot.side_effect = [picker("Divine Orb")] * 2 + [exchange(1514, "Divine Orb")]
+        self.screenshot.side_effect = [picker("Divine Orb")] * 2
         nav.select_currency("Divine Orb", "currency_have_window")
         self.typewrite.assert_not_called()
         self.click.assert_not_called()
@@ -356,7 +356,7 @@ class ExchangeTests(unittest.TestCase):
                 self.delay.reset_mock()
                 owned = picker("Chaos Orb", light=100, side=selector)
                 ready = picker("Chaos Orb", side=selector)
-                self.screenshot.side_effect = [owned, owned, ready, ready, exchange(1514, "Chaos Orb", selector)]
+                self.screenshot.side_effect = [owned, owned, ready, ready]
                 with patch.object(nav, "_find_and_click_currency",
                                   wraps=nav._find_and_click_currency) as lookup:
                     nav.select_currency("Chaos Orb", selector)
@@ -371,7 +371,7 @@ class ExchangeTests(unittest.TestCase):
 
     def test_zero_owned_chaos_rechecks_all_before_and_after_typing(self):
         self.screenshot.side_effect = [picker(light=100)] * 2 + [picker()] * 2 + [
-            picker("Chaos Orb"), picker("Chaos Orb"), exchange(1514, "Chaos Orb")]
+            picker("Chaos Orb"), picker("Chaos Orb")]
         with patch.object(nav, "get_settings", return_value=SimpleNamespace(profile=True)):
             nav.select_currency("Chaos Orb", "currency_have_window")
         self.assertEqual(self.click.call_args_list, [call(), call()])
@@ -428,7 +428,7 @@ class ExchangeTests(unittest.TestCase):
         owned = {side: nav.Picker(picker(side=side, light=100), (1393, 1253), False)
                  for side in (have, want)}
         ready = {side: nav.Picker(picker(side=side), (1393, 1253), True, side) for side in (have, want)}
-        for method in ("open_trade_window", "close_trade_window", "capture_market_data", "_verify_selected"):
+        for method in ("open_trade_window", "close_trade_window", "capture_market_data"):
             self.enterContext(patch.object(nav, method, return_value=True))
         for config in configs:
             groups = config["trade_sessions"]
@@ -454,7 +454,7 @@ class ExchangeTests(unittest.TestCase):
         self.typewrite.assert_not_called()
         self.click.assert_not_called()
         self.screenshot.side_effect = [picker(side=nav.labels.WANT)] * 2 + [
-            picker("Chaos Orb", side=nav.labels.WANT)] * 2 + [exchange(1514, "Chaos Orb", nav.labels.WANT)]
+            picker("Chaos Orb", side=nav.labels.WANT)] * 2
         nav.select_currency("Chaos Orb", "currency_want_window")
         self.assertEqual(self.typewrite.call_args.args[0], "Chaos Orb")
         self.mouseDown.assert_called_once()
