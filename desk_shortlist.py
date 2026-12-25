@@ -201,8 +201,9 @@ def progress(p, desk, value, now):
                    (-680, 88, _age(item.get("oldest_utc"), now), MUTED),
                    (-774, 85, _age(item.get("exit_utc"), now), MUTED)])
     p.rule(286)
-    p.text(26, 311, "Discovery continues    ·    Keep PoE focused and the controls clear.", 16, TEXT, BOLD)
-    p.text(26, 339, "Estimates can change. Select a route after discovery for a focused recheck.", 15, MUTED)
+    keys = "    ·    ".join(f"F{i+1}  {chr(65+i)}" for i in range(len(value["items"])))
+    p.text(26, 311, f"{keys}     /     Stop after this market and recheck the chosen route", 16, TEXT, BOLD)
+    p.text(26, 339, "Estimates only. Keep PoE focused. Discovery continues unless you choose.", 15, MUTED)
 
 
 def _exit_change(desk, index):

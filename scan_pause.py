@@ -1,5 +1,5 @@
 """Process-local capture checkpoints. No paused plan can outlive its scanner."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from threading import Event, Thread
 import time
 import uuid
@@ -24,6 +24,7 @@ class DiscoveryProgress:
         self.identity = dict(capture_id=capture_id, service=service) if capture_id and service else {}
         self.missing = {}
         self.visited = 0
+        self.handoff = None
 
     def __len__(self):
         return self.visited
@@ -163,31 +164,54 @@ def revalidate(profile, shared, state, config, request, count, missing=()):
                 raise ValueError("Capture identity changed. Check saved evidence.")
 
 
-def run(profile, shared, session, scan, config, request, cycle, nav):
+def run(profile, shared, session, scan, config, request, cycle, nav, *, handoff=None, incoming=None):
     state = protocol.read(shared / "run_state.json")
     if (state["session"], state["last_scan_id"]) != (session, scan):
         raise ValueError("Scan superseded")
     discovery = planner.discovery(request)
     checkpoint = (DiscoveryProgress(state["pairs"], capture_id=state.get("capture_id"),
                                     service=state.get("service")) if discovery else [])
+    if discovery:
+        checkpoint.handoff = handoff
     missing = checkpoint.missing if discovery else {}
     total = len(protocol.pairs(config))
     groups = config["trade_sessions"]
     resuming = False
     while True:
         try:
-            with watching(nav):
+            with ExitStack() as guard:
+                # Retain the original focus latch across the queue drain and the run switch.
+                if incoming:
+                    guard.enter_context(incoming.guard.pop_all())
+                    paused = incoming.interrupted
+                    incoming = None
+                    if paused:
+                        raise FocusLost("Close the exchange before the focused check.")
+                    nav.require_game_focus()
+                    nav.verify_closed_exchange()
+                else:
+                    guard.enter_context(watching(nav))
                 if resuming:
                     time.sleep(1)  # Give the operator time to release the trigger chord.
                     revalidate(profile, shared, state, config, request, len(checkpoint), missing)
                     if nav._exchange_layout(resuming=True):
                         raise FocusLost("Close the exchange before resuming.")
                 nav.require_game_focus()
-                cycle(scan, groups, checkpoint)
+                if not (resuming and handoff and handoff.boundary(checkpoint, interrupted=True)):
+                    try:
+                        cycle(scan, groups, checkpoint)
+                    except FocusLost:
+                        if not handoff or not handoff.boundary(checkpoint, interrupted=True):
+                            raise
+                if handoff and handoff.info:
+                    handoff.guard = guard.pop_all()
                 break
         except FocusLost as exc:
             if len(checkpoint) == total:
                 break  # Only the optional closing Escape was interrupted.
+            if request.get("preview_ref"):
+                from early_check import note_pause
+                note_pause(profile, state, request)
             saved = len(checkpoint) - sum(i < len(checkpoint) for i in missing)
             print(f"[PAUSED] Scan {scan}, {saved}/{total} saved: {exc}", flush=True)
             groups = remaining(config["trade_sessions"], len(checkpoint))

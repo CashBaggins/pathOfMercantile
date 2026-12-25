@@ -577,6 +577,9 @@ def publish_alert(record):
     protocol.mark("publishing")
     protocol.write(ARBITRAGE_ALERT_FILE, record)
     protocol.mark("alert_published")
+    if SETTINGS.profile and (record.get("plan") or {}).get("preview_ref"):
+        import early_check
+        early_check.outcome(PROFILE, record)
     if record.get("plan"):
         # Desktop evidence only. A subsequent capture replaces the shared alert.
         try:
@@ -587,6 +590,15 @@ def publish_alert(record):
 
 
 def reject_scan(scan_id, reason):
+    if SETTINGS.profile and scan_planner.planned(SETTINGS.session):
+        try:
+            plan = scan_planner.snapshot(PROFILE, SETTINGS.session, scan_id)
+            if plan.get("preview_ref"):
+                import early_check
+                early_check.outcome(PROFILE, dict(session=SETTINGS.session, scan_id=scan_id,
+                                    plan=plan, problem=str(reason), timestamp=early_check.now()))
+        except (KeyError, TypeError, ValueError, OSError):
+            pass
     print(f" [STOP] Scan {scan_id}: {reason}")
     publish_alert(dict(scan_id=scan_id, session=SETTINGS.session, timestamp=datetime.now(timezone.utc).isoformat(),
                        profitable=False, best_loop=None, problem=str(reason)))
@@ -792,6 +804,12 @@ def run_analysis(scan_id, *, replay_limits=None, balance_retry=0, scan_timestamp
                 if df is not None:
                     df, oldest = validated_books(df, coverage.usable_pairs(evidence))
                 verify_live(state, checklist, league, oldest, request, evidence)
+                if state.get("handoff"):
+                    import early_check
+                    history = early_check.archive_only(PROFILE, state, evidence, request)
+                    protocol.write(report, evidence)
+                    protocol.mark("coverage_saved")
+                    return publish_alert(history)
                 protocol.write(report, evidence)
                 protocol.mark("coverage_saved")
                 if df is None:
@@ -1266,6 +1284,9 @@ def poll_scan():
         else:
             run_analysis(done)
         set_last_processed_scan(done)
+        if SETTINGS.profile and current == done and state.get("handoff"):
+            import early_check
+            early_check.notify(state)
 
 
 # --- Main Watcher Loop ---

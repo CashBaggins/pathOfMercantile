@@ -102,6 +102,13 @@ def previous_terms(prior, result):
         and not prior.get("problem")
     ):
         return
+    if plan.get("preview_ref"):
+        import early_check
+        pick = prior.get("preliminary")
+        if (pick and early_check.reference(pick) == plan["preview_ref"]
+                and pick["item"]["candidate"] == selected):
+            return pick["item"]["terms"]
+        return
     p = prior.get("plan", {})
     choices = p.get("candidates", [])
     if choices.count(selected) != 1:

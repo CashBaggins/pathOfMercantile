@@ -192,6 +192,11 @@ def inspect(frame, state, done, shared, check, reader, *, discovery_plan=None, a
         raise ValueError("Unexpected capture identity in the scan ledger")
     outcomes, verified = [], {}
     omissions = _omissions(discovery_plan, state) if preview or done.get("status") == "incomplete" else {}
+    stop = (state.get("handoff") or {}).get("boundary", len(lots))
+    if type(stop) is not int or not 0 < stop <= len(lots):
+        raise ValueError("Invalid capture boundary")
+    if stop < len(lots) and frame.lot_id.isin(list(lots)[stop:]).any():
+        raise ValueError("Unexpected OCR rows after early stop")
     seen = set()
     for index, (lot, pair) in enumerate(lots.items()):
         item = dict(lot_id=lot, pair=pair, status="excluded", utc=None)
@@ -201,6 +206,9 @@ def inspect(frame, state, done, shared, check, reader, *, discovery_plan=None, a
             item.update(material=material,
                         reason="Selector skipped" if material in seen else "Selector unresolved")
             seen.add(material)
+            continue
+        if index >= stop:
+            item.update(status="unvisited", reason="Stopped for focused check")
             continue
         if preview and lot not in arriving:
             item["reason"] = "Not verified yet"

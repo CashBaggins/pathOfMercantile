@@ -158,6 +158,8 @@ def history(profile, shared=None):
             report = protocol.read(path.with_suffix(".coverage.json"), {})
             label = (f"Partial {report['verified']}/{report['requested']} · "
                      if report.get("status") == "partial" else "")
+            if report.get("status") == "early_stop":
+                label = f"Stopped at {report['handoff']['boundary']}/{report['requested']} · "
             title = f"Scan {scan} · {label}{draft.get('title') or request['mode']}"
             collection[int(scan)] = document(
                 title[:96],

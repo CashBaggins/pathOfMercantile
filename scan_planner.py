@@ -276,6 +276,8 @@ def decision(request, ranked, *, compare_sales=True):
                    previous=request["previous"], selected=selected)
     if "recheck" in request:
         details["recheck"] = request["recheck"]
+    if "preview_ref" in request:
+        details["preview_ref"] = request["preview_ref"]
     if "discovery_ref" in request:
         details["discovery_ref"] = request["discovery_ref"]
     if not winner and previews:
@@ -305,7 +307,7 @@ def draft_pairs(draft):
 
 
 def prepare(shared_config, previous, crosses, selected=None, *, source=None, target=None, legacy=False,
-            draft=None, recheck=None, discovery_ref=None):
+            draft=None, recheck=None, discovery_ref=None, preview_ref=None):
     if target and (not source or target not in ANCHORS or target == source or selected):
         raise ValueError("Choose a different liquidation target")
     if draft is not None:
@@ -336,6 +338,12 @@ def prepare(shared_config, previous, crosses, selected=None, *, source=None, tar
                 or not all(isinstance(recheck[k], str) and recheck[k] for k in ("timestamp", "attempt_id", "plan_id"))):
             raise ValueError("Invalid saved plan identity.")
         request["recheck"] = recheck
+    if preview_ref is not None:
+        if (not selected or source or legacy or recheck or discovery_ref
+                or set(preview_ref) != {"scan_id", "capture_id", "revision", "index", "digest"}
+                or preview_ref["scan_id"] != previous):
+            raise ValueError("Invalid preliminary reference.")
+        request["preview_ref"] = dict(preview_ref)
     if discovery_ref is not None:
         ref = discovery_ref
         if (not selected or source or legacy or recheck or not isinstance(ref, dict)
@@ -365,7 +373,8 @@ def effective(request, baseline):
     legacy = "policy" not in request
     if prepare(baseline, request["previous"], crosses, selected, source=request.get("source"),
                target=request.get("target"), legacy=legacy, draft=request.get("draft"),
-               recheck=request.get("recheck"), discovery_ref=request.get("discovery_ref")) != request:
+               recheck=request.get("recheck"), discovery_ref=request.get("discovery_ref"),
+               preview_ref=request.get("preview_ref")) != request:
         raise ValueError("Scan plan changed. Prepare another scan.")
     pairs = set(map(tuple, request["pairs"]))
     exit_pair = book(*selected["legs"][-1]) if selected else None
@@ -446,7 +455,7 @@ def _verify_shortlist(profile, session, request, current):
         raise ValueError("Shortlist is missing required markets. Repair discovery.")
 
 
-def bind(profile, shared, session, scan, request):
+def bind(profile, shared, session, scan, request, *, handoff=None):
     """Last gate before capture. Pin a single scanner session and counter."""
     baseline = read_json(shared / "trade_config.json")
     if request.get("policy") != POLICY:
@@ -458,7 +467,12 @@ def bind(profile, shared, session, scan, request):
     if (previous != scan - 1 or state.get("last_scan_id", -1) != previous
             or processed.get("last_processed_id", -1) != previous):
         raise ValueError("Wait for the prior result and review the plan.")
-    if "recheck" in request:
+    if "preview_ref" in request:
+        from early_check import check_source
+        if state.get("session") != session:
+            raise ValueError("Discovery session changed.")
+        check_source(profile, state, request, handoff)
+    elif "recheck" in request:
         from desk_routes import verify_recheck
         verify_recheck(profile, request)
     elif "discovery_ref" in request:

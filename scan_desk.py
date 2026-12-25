@@ -97,6 +97,8 @@ class Desk:
         self.leg = 0
         self.evidence = {}
         self.editor_feed = None
+        self.capture_state = {}
+        self.queued = self.rendered_preview = None
         self.rendered_check = None
         self.attempt_key = None
         self.plans = desk_routes.Plans()
@@ -212,6 +214,13 @@ class Desk:
                 self.warn("Shared checklist changed · Selection kept")
             self.baseline = config
             state = protocol.read(shared / "run_state.json", {})
+            self.capture_state = state
+            if (self.queued and state.get("session") == self.queued["session"]
+                    and state.get("last_scan_id") == self.queued["scan_id"] + 1
+                    and not (self.active or {}).get("preview_ref")):
+                focused = planner.snapshot(profile, state["session"], state["last_scan_id"])
+                if focused.get("preview_ref"):
+                    self.active = focused
             if self.shortlist:
                 self.shortlist.poll(state, self.record if not invalid else {})
             done = protocol.read(shared / "ocr_complete.json", {})
@@ -222,7 +231,9 @@ class Desk:
                     self.interrupted_choice = None
             last = protocol.read(profile / "live" / "last_processed.json", {}).get("last_processed_id", -1)
             complete = done.get("latest_complete_scan", -1) == self.previous
-            if self.partial and key[0] == self.previous:
+            if state.get("handoff") and complete:
+                self.note = f"Scan {self.previous}   ·   Early stop   ·   History only"
+            elif self.partial and key[0] == self.previous:
                 self.note = f"Scan {self.previous}   ·   Partial discovery"
             elif done.get("status") in ("recovered", "incomplete") and complete:
                 self.note = (f"Scan {self.previous}   ·   {done['status'].capitalize()} "
@@ -235,6 +246,9 @@ class Desk:
                 self.block = "OCR offline  ·  Check laptop watchdog"
             if complete and not self.block and any((shared / "pending").glob("scan_*")):
                 self.block = "Check pending laptop captures"
+            if capturing and state.get("handoff") and (self.block or last == self.previous):
+                import early_check
+                early_check.notify(state)
             if capturing or not complete or last != self.previous:
                 self.progress = "Preparing capture"
                 if not complete:
@@ -288,6 +302,11 @@ class Desk:
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
             if self.shortlist:
                 self.shortlist.poll({}, {})
+            if capturing and self.queued:
+                # The share may have vanished before we saw the boundary. Wake only
+                # our own waiting child, which still needs the real OCR and desk receipts.
+                import early_check
+                early_check.notify(self.queued)
             self.block = "Check shared files  ·  Run ascan --check"
             self.request = None
 
@@ -569,6 +588,7 @@ class Desk:
 
 def render(desk, now=None):
     """Return the panel and its actual hit regions in unscaled design coordinates."""
+    desk.rendered_preview = None
     image = Image.new("RGB", (WIDTH, HEIGHT), BG)
     draw = ImageDraw.Draw(image)
     hits = []
@@ -771,8 +791,20 @@ def render(desk, now=None):
     selected = result.get("selected")
     number = record.get("scan_id")
     if desk.progress:
+        if desk.queued and not desk.pause and not (plan or {}).get("preview_ref"):
+            item = desk.queued["item"]
+            candidate = item["candidate"]
+            text(26, 130, f"Focused check queued   ·   {chr(65 + item['index'])}", 22, TEAL, BOLD, limit=343)
+            quote = desk_decision.figure(candidate["profit"], 5)
+            text(774, 130, f"{quote} Div quoted   ·   {candidate['gold']:,} gold", 17, BLUE, BOLD,
+                 right=True, limit=390)
+            text(26, 184, desk_shortlist._route(candidate), 18, TEXT, BOLD, limit=748)
+            text(26, 230, "Keep PoE focused. Finishing this market and saving the captured books.", 16, MUTED)
+            text(26, 309, desk.block or desk.progress, 16, GOLD)
+            return image, hits
         if (desk.shortlist and desk.shortlist.preview and not desk.pause
                 and plan and planner.discovery(plan) and not desk.block):
+            desk.rendered_preview = desk.shortlist.preview
             desk_shortlist.progress(paint, desk, desk.shortlist.preview, current)
             return image, hits
         text(26, 128, desk.progress, 22, TEXT, BOLD)

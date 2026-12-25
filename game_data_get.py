@@ -1,6 +1,7 @@
 import scan_protocol as protocol
 import scan_planner
 import scan_pause
+import early_check
 import sys
 import os
 import json
@@ -31,6 +32,12 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
     resumable = checkpoint is not None
     checkpoint = [] if checkpoint is None else checkpoint
     discovery = isinstance(checkpoint, scan_pause.DiscoveryProgress)
+
+    def stop_here():
+        if discovery and checkpoint.handoff and checkpoint.handoff.boundary(checkpoint):
+            checkpoint.handoff.close_exchange(nav)
+            return True
+        return False
 
     def select(name, side):
         try:
@@ -71,16 +78,22 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
         have_selected = False
         for target_currency in target_currencies:
             if discovery and checkpoint.skip():
+                if stop_here():
+                    return
                 continue
             if not have_selected:
                 if not select(base_currency, "currency_have_window"):
                     checkpoint.skip()
+                    if stop_here():
+                        return
                     continue
                 have_selected = True
             print(f"\n--- Processing Pair: {target_currency} vs. {base_currency} ---")
             try:
                 if not select(target_currency, "currency_want_window"):
                     checkpoint.skip()
+                    if stop_here():
+                        return
                     continue
                 nav.human_like_delay(0.35, 0.50)
                 nav.capture_market_data(
@@ -97,11 +110,40 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
                     raise nav.BookUnverified(f"Cannot locate book for {target_currency} vs {base_currency}: {e}") from e
                 sys.exit(f"Capture stopped at '{target_currency}' vs '{base_currency}': {e}")
 
+            if stop_here():
+                return
+
     # --- Close the trade window at the very end of the cycle ---
     print("\n--- All sessions for this cycle are complete. Closing trade window. ---")
     protocol.mark("closing_exchange")
     nav.close_trade_window()
     protocol.mark("close_sequence_ended")
+
+def run_plan(profile, shared, session, scan, config, league, request, device, cycle):
+    """One manual discovery may carry exactly one explicit request for a fresh check."""
+    handoff = None
+    try:
+        with protocol.capture(shared, scan, session, config, league, local=profile / "live") as state:
+            if scan_planner.discovery(request):
+                handoff = early_check.Handoff(profile, state)
+            scan_pause.run(profile, shared, session, scan, config, request, cycle, device, handoff=handoff)
+        if handoff and handoff.info:
+            focused, selected = handoff.focused(shared, request)
+            with protocol.capture(shared, scan+1, session, focused, league, local=profile / "live",
+                                  expected=state) as check:
+                handoff.event("focused", scan_id=scan+1, capture_id=check["capture_id"])
+                scan_pause.run(profile, shared, session, scan+1, focused, selected, cycle, device,
+                               incoming=handoff)
+            handoff.event("awaiting_result", scan_id=scan+1)
+    except BaseException as exc:
+        if handoff and handoff.info:
+            handoff.event("interrupted" if isinstance(exc, SystemExit) else "unavailable",
+                          reason=type(exc).__name__)
+        raise
+    finally:
+        if handoff:
+            handoff.close()
+
 
 if __name__ == '__main__':
     if SETTINGS.profile:
@@ -167,9 +209,8 @@ if __name__ == '__main__':
             try:
                 config = scan_planner.bind(SETTINGS.profile, SHARED, SETTINGS.session,
                                            current_scan_id, request)
-                with protocol.capture(SHARED, current_scan_id, SETTINGS.session, config, league, local=SETTINGS.profile / "live"):
-                    scan_pause.run(SETTINGS.profile, SHARED, SETTINGS.session, current_scan_id,
-                                   config, request, capture_cycle, nav)
+                run_plan(SETTINGS.profile, SHARED, SETTINGS.session, current_scan_id, config,
+                         league, request, nav, capture_cycle)
             except (protocol.Offline, protocol.Pending) as exc:
                 print(f"Scan stopped: {exc}")
                 sys.exit(exc.exit_code)

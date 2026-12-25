@@ -998,6 +998,34 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have,
         if rejected:
             _diagnose_book(file_basename, *rejected[0])
 
+
+def _handoff_layout():
+    # Unlike resuming after explicit consent, never clear a prior focus interruption here.
+    require_game_focus()
+    frame = _screen()
+    try:
+        if (frame is None or _all_state(frame) is not None or _search_point(frame)
+                or labels.picker_side(frame)):
+            raise FocusLost("Unclear exchange or open picker.")
+        layout = _layout_in(frame)
+    except (ActionFailedException, OSError) as exc:
+        raise FocusLost("Cannot confirm the exchange layout.") from exc
+    require_game_focus()
+    return layout
+
+
+def verify_closed_exchange():
+    if _handoff_layout() is not None:
+        raise FocusLost("Close the exchange before the focused check.")
+    # The regular opening sequence must still locate the actual NPC before any input.
+
+
+def close_for_handoff():
+    if _handoff_layout() != "centered" or not _owns_target((1280, 720)):
+        raise FocusLost("Cannot confirm the centered exchange.")
+    close_trade_window()
+
+
 def close_trade_window():
     """Presses the Escape key to close the main trade window."""
     print("\n--- Closing Trade Window ---")

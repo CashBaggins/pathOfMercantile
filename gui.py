@@ -28,6 +28,7 @@ import alert_panel
 import scan_desk
 import scan_protocol
 import desk_shortlist
+import early_check
 import desk_observer
 import desk_assessment
 import desk_sequence
@@ -171,6 +172,7 @@ class ArbitrageOverlay(tk.Toplevel):
         self.current_alert_data = None
         self.alert_record = {}
         self.desk = scan_desk.Desk() if scan_planner.planned(SETTINGS.session) else None
+        self.preview_keys = None
         self.desk_hits = []
         self.editor = None
 
@@ -402,6 +404,20 @@ class ArbitrageOverlay(tk.Toplevel):
                 self.scan_status.config(text="Ctrl+Shift+F8 to scan")
         self.after(3100, clear)
 
+    def pick_preview(self, snapshot, index, pressed):
+        # The hook captured the old object. A repaint cannot redirect this choice.
+        if self.scan_process is None or self.desk.queued:
+            return
+        try:
+            pick = early_check.choose(snapshot, index, pressed)
+            if not early_check.queue(PROFILE, self.desk.capture_state, pick):
+                self.desk.warn("Discovery closed · Select a result to recheck")
+            else:
+                self.desk.queued = pick
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            self.desk.warn("Check not queued · Select a result after discovery")
+        self.update_display()
+
     def trigger_scan(self):
         self.quit_until = 0
         if self.scan_process is not None:
@@ -461,12 +477,18 @@ class ArbitrageOverlay(tk.Toplevel):
             self.after(250, self.poll_capture)
             return
         self.scan_process = None
+        self.preview_keys = None
         status = {0: "Capture ended. Check results.",
                   protocol.EXIT_CANCELLED: "Scan cancelled. Saved captures kept for history.",
                   protocol.Offline.exit_code: protocol.OFFLINE,
                   protocol.Pending.exit_code: protocol.PENDING,
                   protocol.EXIT_PREFLIGHT: "Check share and staged code. Run ascan --check."}
         message = status.get(code, "Capture stopped. Check focus and desktop log.")
+        if self.desk and self.desk.queued:
+            if code:
+                message = ("Check cancelled · Captures retained" if code == protocol.EXIT_CANCELLED
+                           else "Check interrupted · Close exchange and choose a fresh scan")
+            self.desk.queued = None
         self.scan_status.config(text=message)
         if code and self.desk:
             self.desk.warn(message)
@@ -620,6 +642,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.update_display()
 
     def update_display(self):
+        self.preview_keys = None
         if self.desk and self.desk.editor_feed:
             self.desk.rendered_check = None
             self.desk.editor_feed.select(desk_observer.editor_key(self.desk))
@@ -631,6 +654,13 @@ class ArbitrageOverlay(tk.Toplevel):
             panel, self.desk_hits = scan_desk.render(self.desk)
             self.alert_photo = ImageTk.PhotoImage(panel, master=self.canvas)
             self.canvas.create_image(0, 0, image=self.alert_photo, anchor="nw")
+            if (self.scan_process and self.desk.rendered_preview and self.winfo_viewable()):
+                # Do not rebind a key while Tk is still replacing the rendered rows.
+                displayed = self.desk.rendered_preview
+                def ready():
+                    if self.desk.rendered_preview is displayed and self.scan_process and not self.editor:
+                        self.preview_keys = displayed
+                self.after_idle(ready)
             if (self.display_trace and not self.desk.progress and self.desk.record == self.alert_record
                     and self.desk.view == "main" and self.winfo_viewable()):
                 trace, self.display_trace = self.display_trace, None
@@ -1388,7 +1418,38 @@ def shortcut_handler(action, pending):
     return handle
 
 
-def install_shortcuts(root, actions):
+def preview_foreground():
+    hwnd = win32gui.GetForegroundWindow()
+    pid = os.environ.get("POM_DESKTOP_GAME") or os.environ.get("POM_CAPTURE_PID")
+    # The navigator itself may be holding Alt to expose depth. Do not require modifiers.
+    return (bool(hwnd and pid) and win32process.GetWindowThreadProcessId(hwnd)[1] == int(pid)
+            and win32gui.GetWindowText(hwnd) == "Path of Exile 2"
+            and not any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (
+                win32con.VK_CONTROL, win32con.VK_SHIFT, win32con.VK_LWIN, win32con.VK_RWIN)))
+
+
+def preview_handler(overlay, index, pending):
+    """Plain keys avoid injecting modifiers into a picker search. No Tk or file I/O in the hook."""
+    taken = None
+
+    def handle(released):
+        nonlocal taken
+        if released:
+            allow = not taken
+            taken = None
+            return allow
+        if taken is None:
+            taken = False
+            snapshot = overlay.preview_keys
+            if snapshot and index < len(snapshot["items"]):
+                if preview_foreground():
+                    taken = True
+                    pending.put((snapshot, index, early_check.now()))
+        return not taken
+    return handle
+
+
+def install_shortcuts(root, actions, overlay=None):
     pending = SimpleQueue()
     for key, (label, action) in actions.items():
         print(f"  Ctrl+Shift+{key.upper()}: {label}")
@@ -1398,12 +1459,18 @@ def install_shortcuts(root, actions):
         root.after(60, dispatch)
         if not pending.empty():
             key = pending.get()
+            if isinstance(key, tuple):
+                overlay.pick_preview(*key)
+                return
             label, action = actions[key]
             print(f"Ctrl+Shift+{key.upper()} received: {label}", flush=True)
             action()
 
     root.after(60, dispatch)
-    return Shortcuts({key: shortcut_handler(key, pending) for key in actions})
+    handlers = {key: shortcut_handler(key, pending) for key in actions}
+    if overlay and overlay.desk:
+        handlers.update({f"f{i+1}": preview_handler(overlay, i, pending) for i in range(3)})
+    return Shortcuts(handlers)
 
 
 # --- Main Execution & Hotkey Setup ---
@@ -1452,7 +1519,7 @@ if __name__ == "__main__":
             "f7": ("Toggle Wealth Tracker", toggle_wealth_window),
             "f8": ("Start Game Scan" if SETTINGS.profile else "Confirm Game Scan", overlay.trigger_scan),
             "f9": ("Press twice within 3 seconds to quit", lambda: overlay.request_quit(root.quit)),
-        })
+        }, overlay)
         print("------------------------------------")
         root.mainloop()
     except KeyboardInterrupt:

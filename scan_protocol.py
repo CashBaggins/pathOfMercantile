@@ -169,11 +169,14 @@ def _keep_alive(shared, capture_id, stop):
 
 
 @contextmanager
-def capture(shared, scan_id, session, config, league, *, local=None):
+def capture(shared, scan_id, session, config, league, *, local=None, expected=None):
     """Publish intent before any game input, including a scan with zero frames."""
     service = ready(shared, league)
     path = shared / "run_state.json"
-    if read(path, {}).get("last_scan_id", -1) != scan_id - 1:
+    prior = read(path, {})
+    if expected and (prior != expected or service != expected["service"]):
+        raise ValueError("Early recheck superseded.")
+    if prior.get("last_scan_id", -1) != scan_id - 1:
         raise Pending(PENDING)
     state = dict(last_scan_id=scan_id, session=session, league=league, service=service,
                  started=time.time(), pairs=pairs(config), trade_limits=config.get("trade_limits"),
@@ -195,7 +198,8 @@ def capture(shared, scan_id, session, config, league, *, local=None):
             stop.set()
             if worker.is_alive():
                 worker.join(timeout=1)
-            if read(path).get("last_scan_id") == scan_id:
+            latest = read(path)
+            if (latest.get("last_scan_id") == scan_id and latest.get("capture_id") == state["capture_id"]):
                 write(path, state)
                 mark(state["phase"])
 
