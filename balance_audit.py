@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 import wealth
+import wallet_review
 from ascan_settings import read_json
 from wallet_panel import BG, HEADER, RULE, GOLD, TEXT, MUTED, TEAL, AMBER, WIDTH
 
@@ -33,6 +34,9 @@ class AuditWindow(tk.Toplevel):
         audit = sync.audit
         warnings = audit["warnings"] if audit else []
         pending = sync.pending and not warnings
+        review = wallet_review.current(audit, saved) if sync.pending else None
+        proposed = wallet_review.fields(saved, audit) if review else {}
+        verified = tk.BooleanVar(value=False)
         entries = {}
         regular = ("Segoe UI", -15)
         strong = ("Segoe UI", -15, "bold")
@@ -69,7 +73,18 @@ class AuditWindow(tk.Toplevel):
                          ", ".join(coverage["overlap"][:3]), AMBER)
         else:
             line("Open a supported stash tab and inventory together for a few seconds.")
-        if warnings:
+        if review:
+            line("Enter the missing count at the top. Check the highlighted changes before saving. "
+                 "Held rows keep their saved amounts. A clear read is still required for funding.", AMBER)
+            if review["verify"]:
+                tk.Checkbutton(self, variable=verified, bg=BG, fg=TEXT, font=strong,
+                               selectcolor=HEADER, activebackground=BG, activeforeground=GOLD,
+                               text="I checked these bag cells for extra currency and found none",
+                               anchor="w").pack(fill="x")
+                line(", ".join(review["verify"]), AMBER)
+        elif audit and audit.get("partial_edit"):
+            line("Partial review saved. Waiting for a clear Currency and bag check.", AMBER)
+        elif warnings:
             line("Incomplete reading. Saved balances kept. Check " + ", ".join(warnings[:3]) +
                  (" and other slots." if len(warnings) > 3 else "."), AMBER)
         elif pending:
@@ -78,6 +93,11 @@ class AuditWindow(tk.Toplevel):
             line("Edit the last column to correct any balance. Reading pauses while this window is open.")
 
         rows = list(audit_rows(saved, audit))
+        if review:
+            details = {row[0]: row for row in rows}
+            names = sorted(proposed, key=lambda n: (proposed[n] is not None, proposed[n] == saved.get(n), n))
+            rows = [details.get(n, (n, None, None, None, None, saved.get(n, 0))) for n in names]
+            rows.extend(details[n] for n in details if n not in proposed)
         colors = (BG, HEADER)
         widths = (233, 67, 68, 78, 81, 82, 93)
 
@@ -93,7 +113,7 @@ class AuditWindow(tk.Toplevel):
         body.pack(fill="x", pady=6)
         header = tk.Frame(body, bg=RULE, width=sum(widths), height=28)
         header.pack(anchor="w")
-        cells(header, 0, ("Currency", "Stash", "Bag", "Total", "Before", "Saved", "Set to"), GOLD, RULE, True)
+        cells(header, 0, ("Currency", "Stash", "Bag", "Total", "Before", "Saved", "Review" if review else "Set to"), GOLD, RULE, True)
         self.update_idletasks()
         height = min(len(rows)*28, max(120, bottom-top-self.winfo_reqheight()-135))
         view = tk.Canvas(body, width=sum(widths), height=height, bg=BG, highlightthickness=0)
@@ -107,22 +127,35 @@ class AuditWindow(tk.Toplevel):
             self.bind("<MouseWheel>", lambda e: view.yview_scroll(-1 if e.delta > 0 else 1, "units"))
         for i, (name, stash, bag, total, before, current) in enumerate(rows):
             color = AMBER if warnings else TEAL if total != before else TEXT
+            if review and name not in review["enter"]:
+                active = name in proposed
+                color = (TEAL if total != current else TEXT) if active else MUTED
+                cells(grid, i, (name, stash, bag, total, before, current,
+                                proposed[name] if active else "Held"), color, colors[i % 2])
+                continue
             cells(grid, i, (name, stash, bag, total, before, current), color, colors[i % 2])
             entry = tk.Entry(grid, font=strong, justify="right", bg="#242e32", fg=TEXT,
                              insertbackground=TEXT, relief="flat")
-            entry.insert(0, str(total if pending and total is not None else current))
+            if not review:
+                entry.insert(0, str(total if pending and total is not None else current))
             entry.place(x=sum(widths[:-1])+10, y=i*28+2, width=77, height=24)
             entries[name] = entry
 
         def save():
             try:
+                if review and any(not e.get().strip() for e in entries.values()):
+                    raise ValueError("Enter the missing counts before saving.")
                 values = {k: int(e.get()) for k, e in entries.items()}
-                evidence = sync.reviewed_audit(values) if pending else None
-                wealth.save_balances(sync.folder, saved, values, audit=evidence)
+                if review:
+                    sync.save_partial_review(saved, audit, {**proposed, **values}, verified.get())
+                else:
+                    evidence = sync.reviewed_audit(values) if pending else None
+                    wealth.save_balances(sync.folder, saved, values, audit=evidence)
             except (ValueError, OSError, csv.Error, KeyError) as exc:
                 messagebox.showerror("Balances unchanged", str(exc), parent=self)
                 return
-            sync.accept_review(values)
+            if not review:
+                sync.accept_review(values)
             refresh()
             self.destroy()
 
@@ -138,6 +171,7 @@ class AuditWindow(tk.Toplevel):
         tk.Checkbutton(footer, text="Auto-save clear reads this session", variable=auto, command=set_mode,
                        font=regular, bg=BG, fg=TEXT, selectcolor=HEADER, activebackground=BG,
                        activeforeground=GOLD).pack(side="left")
-        for title, action, bg, fg in (("Save balances", save, GOLD, BG), ("Close", self.destroy, RULE, TEXT)):
+        save_label = "Approve totals" if review else "Save balances"
+        for title, action, bg, fg in ((save_label, save, GOLD, BG), ("Close", self.destroy, RULE, TEXT)):
             tk.Button(footer, text=title, command=action, font=strong, bg=bg, fg=fg,
                       relief="flat", padx=16, pady=5).pack(side="right", padx=4)

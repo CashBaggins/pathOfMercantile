@@ -27,6 +27,7 @@ import stack_guard
 import stack_proof
 import dedicated_tabs
 import stash_coverage
+import wallet_review
 from ascan_settings import PROFILE, read_json
 
 
@@ -219,6 +220,7 @@ class Reading:
     unknown: tuple = ()
     layout: int = 1
     paired: bool = True
+    review: wallet_review.Evidence | None = None
 
     def scope_issue(self):
         """A zero requires two inspected locations. Bag-only scans use zero-filled
@@ -934,12 +936,21 @@ class Reader:
             return None
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
 
+        review_rows = []
+
         def visit(surface, origin, location, position, totals, fixed=None, slot=None):
             x, y = position
             tile = crop(surface, (x, y, x+68, y+68), origin)
             name, count, issue, score = self.read_slot(tile, position, fixed, bag=totals is bag)
             # Changed artwork can produce the same failure code and count.
             signature = blake2b(np.ascontiguousarray(tile), digest_size=12).digest() if issue else None
+            if tab is not None:
+                stamp = signature
+                if warnings and totals is bag and not issue and (
+                        count is None or count == 0 and self._vacant.get((position, None, True), (None, None, None))[2] == "g"):
+                    # A gear interior cannot certify the entire object.
+                    stamp = blake2b(np.ascontiguousarray(tile), digest_size=12).digest()
+                review_rows.append((location, fixed, name, count, issue, score, stamp))
             if evidence is not None and (issue or count is not None):
                 evidence.record("bag" if totals is bag else "tab", position, tile.tobytes,
                                 count, at=at, item=name, reason=issue, match=score, paired=paired or tab is not None,
@@ -973,7 +984,9 @@ class Reader:
         for i, pos in enumerate(BAG):
             visit(pack, PACK, f"Bag R{i//12+1} C{i%12+1}", pos, bag, slot=i)
         return Reading({k: stash[k] for k in self.tracked}, {k: bag[k] for k in self.tracked},
-                       tuple(warnings), tuple(diagnostics), paired=tab is not None)
+                       tuple(warnings), tuple(diagnostics), paired=tab is not None,
+                       review=wallet_review.evidence(review_rows, warnings, tab_layout)
+                       if tab is not None and warnings else None)
 
     def from_image(self, image):
         if not self.matches(crop(image, ANCHORS[3]), 3):
@@ -1181,6 +1194,8 @@ class BalanceSync:
         self.previous = self.handled = None
         self.checked = None
         self.last_read = self.audit["at"] if self.audit and not self.audit["warnings"] else None
+        if self.audit and self.audit.get("partial_edit"):
+            self.last_read = self.audit.get("last_clear")
         saved = read_json(folder / "my_currency.json") if (folder / "my_currency.json").is_file() else {}
         # An older paired audit lists zeroes too. A saved holding absent from
         # that catalog was manually maintained and may live in another tab.
@@ -1196,7 +1211,8 @@ class BalanceSync:
                 if row and (not self.last_read or datetime.fromisoformat(row[0]) >
                             datetime.fromisoformat(self.last_read)):
                     self.last_read = row[0]
-                    if row[2]:
+                    if row[2] and not (self.audit and self.audit.get("partial_edit")
+                                       and datetime.fromisoformat(row[0]) <= datetime.fromisoformat(self.audit["at"])):
                         self.coverage = json.loads(row[2])
                         self.prior_manual = set(self.coverage.get("manual", ()))
             except (sqlite3.Error, ValueError) as error:
@@ -1238,6 +1254,8 @@ class BalanceSync:
             return f"Reading {self.matches}/3"
         if self.pending:
             warnings = self.audit["warnings"]
+            if self.audit.get("partial_edit"):
+                return "Reviewed · awaiting clear read"
             if not warnings:
                 return "Review changes"
             if source_status in ("Move cursor", "Covered", "Open inventory", "Check panels", "Check tab"):
@@ -1284,6 +1302,12 @@ class BalanceSync:
 
     def observe(self, reading):
         if reading is None or reading != self.previous:
+            if (reading is not None and self.pending and self.audit and self.audit.get("review")
+                    and reading != self.handled and not self.audit.get("partial_edit")):
+                # A different visible pair retires the old form before the
+                # new three-view streak. An open audit itself pauses polling.
+                self.audit.pop("review")
+                self.handled = None
             if self.visit and self.last_read != self.visit:
                 self._checkpoint()
             self.visit = None
@@ -1329,6 +1353,12 @@ class BalanceSync:
         self.audit = dict(at=now.isoformat(), before=saved, stash=stash, bag=bag,
                           carried={k: n for k, n in reading.bag.items() if n},
                           coverage=coverage, warnings=warnings)
+        if warnings and not issue and reading.review:
+            review = wallet_review.proposal(reading, saved, self.coverage, self.prior_manual, stash, bag)
+            if review:
+                self.audit = dict(at=self.audit["at"], before=saved, warnings=warnings, review=review,
+                                  stash={n: stash[n] for n in review["visible"]},
+                                  bag={n: bag[n] for n in review["visible"]}, coverage=self.coverage)
         if reading.panel != "currency":
             self.audit["source"] = reading.panel
         if opening:
@@ -1351,6 +1381,21 @@ class BalanceSync:
             self.status = "Saved" if changed else "Checked"
         self.status += now.astimezone().strftime(" %H:%M")
         self.handled = reading
+        return changed
+
+    def save_partial_review(self, saved, audit, entries, verified=False):
+        """Explicit approval only. Never publish this as a clear paired read."""
+        if not self.pending or audit is not self.audit or not self.handled or not self.handled.review:
+            raise ValueError("Review expired. Reopen Currency.")
+        updated, edit = wallet_review.approval(saved, audit, entries, verified, self.coverage, self.last_read)
+        changed = wealth.save_balances(self.folder, saved, updated, audit=edit)
+        self.audit = edit
+        if changed:
+            self.coverage = edit["coverage"]
+        self.checked = None
+        self.status = "Reviewed · awaiting clear read"
+        # Keep the pending flag to suppress publication of an incomplete
+        # bag on repeated polls. A fresh complete pair resumes normal sync.
         return changed
 
     def reviewed_audit(self, values):

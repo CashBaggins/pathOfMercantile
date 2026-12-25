@@ -291,7 +291,8 @@ def save_balances(folder, previous, updated, *, audit=None):
             tmp.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
             tmp.replace(path)
             try:
-                record(folder, updated, "Inventory" if audit else "Edit", audit=audit)
+                event = "Inventory" if audit and not audit.get("partial_edit") else "Edit"
+                record(folder, updated, event, audit=audit)
             except Exception:
                 if read_json(path) == updated:
                     tmp.write_bytes(original)
