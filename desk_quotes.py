@@ -90,7 +90,7 @@ def market(result, evidence, inputs):
 
 def previous_terms(prior, result):
     plan = result["plan"]
-    source = plan.get("recheck") or plan.get("discovery_ref", {})
+    source = (plan.get("option") or {}).get("source") or plan.get("recheck") or plan.get("discovery_ref", {})
     selected = plan.get("selected")
     if not (
         selected
@@ -102,6 +102,8 @@ def previous_terms(prior, result):
         and not prior.get("problem")
     ):
         return
+    if plan.get("option"):
+        return plan["option"]["terms"]
     if plan.get("preview_ref"):
         import early_check
         pick = prior.get("preliminary")
@@ -256,7 +258,8 @@ def load(profile, result):
     evidence = scan_protocol.read(file.with_suffix(".desk.json"), {})
     prior = {}
     if result["plan"].get("selected"):
-        source = result["plan"].get("recheck") or result["plan"].get("discovery_ref", {})
+        source = ((result["plan"].get("option") or {}).get("source") or result["plan"].get("recheck")
+                  or result["plan"].get("discovery_ref", {}))
         prior = scan_protocol.read(
             scan_planner.path(profile, source.get("session", result["session"]),
                               source.get("scan_id", result["scan_id"] - 1)).with_suffix(".result.json"),

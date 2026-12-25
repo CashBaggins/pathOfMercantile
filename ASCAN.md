@@ -422,6 +422,17 @@ Under desktop `live/plans/`, the discovery's `.choice.json` holds either a pinne
 
 Select a row to see missing markets or the changed exit rate. **Ctrl+Shift+F8** manually requests every required book again. The desk verifies the original saved choice and its coverage, then sizes the new check independently. **Latest result** returns to the authoritative outcome. A new discovery replaces the list. Tracked orders and saved trade plans remain separate.
 
+### Optional choices after a result
+
+The three ranked rows and the F1 through F3 preview keys keep their usual meaning. When the desk has a comparison, open **Same route** or **Backup route**. **Size / Backup** offers both.
+
+- **Same route** compares another size or funding plan for the selected route. Compare quoted Div, gold, posts and how many requests would lose coverage if all stock at the best price disappeared. These figures cannot predict fills or realized earnings.
+- **Backup route** avoids a book shared by the original choices. The desk names that book and shows the gap to its next price at discovery. Other markets may overlap. After a failed recheck, open **Shortlist** and choose **Backup route** there. It retains the original scan and quote age. Checking a separate option leaves the three original rows unassessed.
+
+Review the exact give, request and fee for each step. **Stage** prepares the displayed number of markets. **Ctrl+Shift+F8** starts the independent focused check. It needs every required book again and uses current eligible funds, commitments, fees and gold. If the exact terms no longer work, the desk explains the change. Choose and check any replacement separately. All posting is manual.
+
+Missing comparisons leave the normal scan controls available. Partial discovery can only offer independently supported options. An interrupted capture, an unvisited market or a saved estimate cannot confirm terms.
+
 ### Repairing a discovery
 
 - **Review gaps** lists excluded markets and reasons. One bad row excludes both directions of that book. A verified cross is **Held** if either currency lacks its direct Divine price. The verified count includes held books. The usable count excludes them.

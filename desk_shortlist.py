@@ -115,7 +115,7 @@ class Feed:
             self.source = (scan, record["timestamp"])
             self.picked = None
             return
-        if (plan.get("mode") != "refresh" or plan.get("recheck") or not plan.get("selected")
+        if (plan.get("mode") != "refresh" or plan.get("option") or plan.get("recheck") or not plan.get("selected")
                 or plan.get("previous") != scan - 1):
             return
         ref = plan.get("discovery_ref") or {}
@@ -148,6 +148,18 @@ class Feed:
             checked = self.choices.index(plan["selected"])
         self.checked = checked
         self.key = (self.session, *self.source, scan, record["timestamp"])
+        if self.picked and self.picked[0] != self.key:
+            self.picked = None
+
+    def restore_choices(self, state, record, original):
+        if (state.get("phase") != "finished" or state.get("session") != self.session
+                or record["session"] != self.session or original["session"] != self.session
+                or state.get("last_scan_id") != record["scan_id"]):
+            return
+        self.source = original["scan_id"], original["timestamp"]
+        self.choices = original["plan"]["candidates"]
+        self.checked = self.shelf = None
+        self.key = (self.session, *self.source, record["scan_id"], record["timestamp"])
         if self.picked and self.picked[0] != self.key:
             self.picked = None
 
@@ -269,7 +281,7 @@ def draw(p, desk, now):
                    (-488, 84, f"{c['gold']:,}", GOLD), (-568, 70, checked, TEXT), (-774, 198, status, color)])
     p.rule(245)
     item = feed.shelf["items"][selected] if feed.shelf else None
-    detail = _exit_change(desk, selected)
+    detail = _exit_change(desk, selected) if selected is not None else None
     if item and item.get("missing"):
         detail = "Missing    ·    " + "     ".join(" / ".join(map(planner.label, pair)) for pair in item["missing"])
     p.text(26, 264, detail or "Original estimates only. A recheck collects every required market again.",
@@ -278,9 +290,16 @@ def draw(p, desk, now):
         groups = planner.effective(staged, desk.baseline)["trade_sessions"]
         action = (f"Recheck {chr(65+selected)}    ·    All {len(staged['pairs'])} markets"
                   f"    ·    ~{desk_pages.duration(planner.estimate(groups))}")
+    elif feed.checked is None:
+        action = "Separate terms checked    ·    Select an original route to recheck"
     else:
         action = f"Checked {chr(65+feed.checked)}    ·    No recheck staged"
     p.text(26, 294, action, 16, TEAL if staged else MUTED, BOLD)
-    p.text(26, 336, "Comparison only    ·    Fresh verification required", 14, MUTED, limit=428)
+    if "backup" in getattr(desk, "extras", {}):
+        import desk_choice_panel
+        pair = desk_choice_panel.pair_name(desk.extras["backup"]["avoided"]["pair"])
+        p.button(26, 320, 434, f"Backup route    ·    Avoid {pair}", desk_choice_panel.target(desk, "backup"))
+    else:
+        p.text(26, 336, "Comparison only    ·    Fresh verification required", 14, MUTED, limit=428)
     p.button(476, 320, 151, "Latest result", "latest_result")
     p.button(638, 320, 136, "Discovery", "discover")

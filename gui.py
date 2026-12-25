@@ -517,7 +517,7 @@ class ArbitrageOverlay(tk.Toplevel):
                 editing=False
             focused = desk_observer.showing_orders(self.desk)
             self.markets_button.pack_forget()
-            if self.desk.view == "shortlist" and not (self.desk.progress or saved):
+            if self.desk.view in ("shortlist", "options") and not (self.desk.progress or saved):
                 if hasattr(self, "plan_button"):
                     self.plan_button.pack_forget()
                 if self.scan_process is None and not self.quit_until:

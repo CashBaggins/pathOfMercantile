@@ -394,3 +394,11 @@ def draw(p, d, now, age, expired, warning):
     if (state == "short" and d.shortlist and d.shortlist.key and x + 92 <= 606
             and not (d.saved or activity or settled or check)):
         p.button(x, 322, 92, "Shortlist", ("shortlist", d.shortlist.key))
+        x += 100
+    if (getattr(d, "extras", {}) and not (d.saved or activity or settled or check)
+            and x + 116 <= (606 if any(box[0] >= 606 and box[1] >= 320 for box, _ in p.hits) else 774)):
+        import desk_choice_panel
+        key = desk_choice_panel.target(d)
+        if key:
+            p.button(x, 322, 116, "Size / Backup" if len(d.extras) > 1 else
+                     "Same route" if key[2] != "backup" else "Backup route", key)

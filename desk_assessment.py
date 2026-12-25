@@ -96,6 +96,8 @@ def _validate(record):
             or any(ideas[0][k] != value for k, value in summarize(winner).items())
         ):
             return False
+        if plan.get("option") and plan["option"]["terms"] != winner["orders"]:
+            return False
         groups = [winner["orders"]]
     else:
         expected = (

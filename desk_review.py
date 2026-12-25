@@ -72,7 +72,8 @@ def candidates(p, d, a, age, expired, warning):
     if lost:
         selected = d.record["plan"]["selected"]
         action = "Choose a replacement" if d.awaiting_choice else "Recheck staged"
-        title = f"Original {div(selected['profit'])} unavailable    ·    {action}"
+        title = (f"Exact terms unavailable    ·    {action}" if d.record["plan"].get("option_change")
+                 else f"Original {div(selected['profit'])} unavailable    ·    {action}")
     p.text(
         26, 90, f"Scan {d.record['scan_id']}    /    {title}", 16, AMBER if lost else TEAL, BOLD, limit=537
     )
@@ -151,7 +152,7 @@ def candidates(p, d, a, age, expired, warning):
     if not fits(path, 650):
         path = f"{item['postings']} postings including {item['funding_orders']} prep    ·    Full amounts in Summary"
     p.line(279, [(26, 80, "PREVIEW"), (116, 655, path, TEXT)])
-    note = exposure(item)
+    note = d.record["plan"].get("option_change") or exposure(item)
     if expired or not age:
         note = "Older prices. Recheck required.    " + note
     p.text(26, 302, d.notice if warning else note, 14, AMBER if warning or expired else MUTED, BOLD)
@@ -175,12 +176,14 @@ def candidates(p, d, a, age, expired, warning):
 
 def empty(p, d, a, age):
     lost = a["status"] == "selection_unavailable"
-    p.text(26, 110, "Selected route lost" if lost else "No supported profit", 22, AMBER, SERIF)
+    change = d.record.get("plan", {}).get("option_change")
+    p.text(26, 110, "Terms unavailable" if change else "Selected route lost" if lost else "No supported profit",
+           22, AMBER, SERIF)
     p.text(774, 110, age or "Quote time unknown", 15, MUTED, BOLD, right=True)
     p.text(
         26,
         153,
-        "Nothing to post from this check. Recheck other routes in Shortlist."
+        change if change else "Nothing to post from this check. Recheck other routes in Shortlist."
         if lost and d.shortlist and d.shortlist.key
         else "No qualifying alternative. Nothing to post." if lost
         else "No funded, profitable plan in the verified books.",
@@ -396,6 +399,11 @@ def details(p, d, a, age):
     p.button(26, 43, 94, "Back", "detail" if not d.record.get("profitable") else ("page", "main"))
     for j, key in enumerate(tabs):
         p.button(131 + j * 127, 43, 119, key, ("review", key), key == d.section)
+    if getattr(d, "extras", {}) and not d.saved and len(tabs) <= 4:
+        import desk_choice_panel
+        key = desk_choice_panel.target(d)
+        if key:
+            p.button(644, 43, 130, "Other choices", key)
     rows = [
         (name if n == 0 else "", part, color)
         for name, line, color in lines

@@ -54,6 +54,7 @@ def _context(session, state, record):
         and record.get("session") == session
         and record.get("scan_id") == state["last_scan_id"]
         and (record.get("plan") or {}).get("mode") == "refresh"
+        and not record["plan"].get("option")  # This check belongs to no ranked index.
         and not record.get("problem")
         and not record.get("waiting_balance")
     ):

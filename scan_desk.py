@@ -11,6 +11,8 @@ import alert_panel
 import desk_decision
 import desk_assessment
 import desk_review
+import desk_choice_panel
+import desk_choices
 import desk_journal
 import desk_observer
 import desk_orders
@@ -68,6 +70,11 @@ class Desk:
         self.draft = None
         self.sequence = None
         self.shortlist = None
+        self.extras = {}
+        self.option_source = {}
+        self.variant = None
+        self.staged = False
+        self.return_view = "main"
         self.pause = None
         self.edit = None
         self.choice = None
@@ -130,6 +137,8 @@ class Desk:
 
     def observations(self, profile, changed):
         if changed:
+            self.option_source = {}
+            self.extras = desk_choices.options(profile, self.record, restore=self.option_source)
             self.evidence = {}
             self.attempt_key = None
             self.journal_at = 0
@@ -180,7 +189,11 @@ class Desk:
             keep_shortlist = (self.view == "shortlist" and self.shortlist and not (saved or dismissed or capturing)
                               and (not self.record or (self.shortlist.picked
                                    and self.shortlist.picked[0][-2:] == key)))
-            if not keep_shortlist and self.view not in ("journal","posting","exits","route","prices"):
+            keep_option = self.view == "options" and not (saved or dismissed or capturing) and (
+                not self.record or self.variant and self.variant[1] == key)
+            if not keep_option:
+                self.variant, self.staged = None, False
+            if not keep_option and not keep_shortlist and self.view not in ("journal","posting","exits","route","prices"):
                 self.view,self.offset,self.leg="main",0,0
             self.tested = ""
             if self.model and key[0] is not None and self.model[0] != key and not self.record.get("waiting_balance"):
@@ -223,6 +236,8 @@ class Desk:
                     self.active = focused
             if self.shortlist:
                 self.shortlist.poll(state, self.record if not invalid else {})
+                if self.option_source and not invalid:
+                    self.shortlist.restore_choices(state, self.record, self.option_source)
             done = protocol.read(shared / "ocr_complete.json", {})
             self.previous = state.get("last_scan_id", -1)
             if state and self.interrupted_choice:
@@ -285,7 +300,8 @@ class Desk:
             if (self.shortlist and self.shortlist.key and self.shortlist.presented != self.shortlist.key
                     and self.view == "main"
                     and not (self.ideas or saved or self.edit is not None or self.record.get("profitable"))
-                    and self.show_outcome and assessment.get("status") == "selection_unavailable"):
+                    and not self.option_source and self.show_outcome
+                    and assessment.get("status") == "selection_unavailable"):
                 self.shortlist.presented = self.shortlist.key
                 self.view = "shortlist"
             if self.record and self.record.get("scan_id") != self.previous:
@@ -312,6 +328,9 @@ class Desk:
 
     def prepare(self):
         self.request = None
+        if self.view == "options":
+            desk_choice_panel.prepare(self)
+            return
         if self.view == "shortlist":
             if self.shortlist and self.baseline and not self.progress and self.edit is None:
                 self.request = self.shortlist.request(self.baseline, self.previous)
@@ -384,6 +403,8 @@ class Desk:
                     scan_pause.request_resume(*self.pause, cancel=True)
                 except (OSError, ValueError):
                     self.warn("Could not cancel. Check capture status.")
+            return
+        if desk_choice_panel.action(self, target):
             return
         if isinstance(target, tuple) and target[0] == "shortlist":
             feed = self.shortlist
@@ -567,7 +588,7 @@ class Desk:
         self.prepare()
 
     def start(self):
-        if self.awaiting_choice and self.view not in ("prices", "shortlist"):
+        if self.awaiting_choice and self.view not in ("prices", "shortlist", "options"):
             self.warn("Select an alternative to stage its recheck.")
             return None
         if self.review_only:
@@ -577,7 +598,7 @@ class Desk:
             return None
         self.notice_until = 0
         self.active = self.request
-        if self.view in ("prices", "shortlist"):
+        if self.view in ("prices", "shortlist", "options"):
             self.view = "main"
             self.model = None
         if self.sequence:
@@ -702,6 +723,9 @@ def render(desk, now=None):
         expired = not 0 <= seconds < protocol.QUOTE_TTL
         age = f"Oldest quote {desk_pages.duration(seconds)} ago" if seconds >= 0 else "Check quote clock"
     paint = desk_pages.Paint(text,button,rule,draw,hits)
+    if desk.view == "options" and not desk.progress and not desk.saved:
+        desk_choice_panel.draw(paint, desk, current)
+        return image, hits
     if desk.view == "shortlist" and desk.shortlist and desk.shortlist.key and not desk.progress and not desk.saved:
         desk_shortlist.draw(paint, desk, current)
         return image, hits
@@ -777,13 +801,27 @@ def render(desk, now=None):
         if not desk.record.get("reserved"):
             gold = f"Sized with {desk.record['gold_read']['balance']:,} gold   ·   Read {desk_pages.duration(seconds)} ago"
     report = desk.partial
+    option = desk_choice_panel.target(desk) if (
+        desk.view == "main" and not desk.progress and not warning
+        and (desk.choice is not None or desk.show_outcome)) else None
+    if option:
+        both = "backup" in desk.extras and desk.choice in desk.extras
+        label = "Size / Backup" if both else "Backup route" if option[2] == "backup" else "Same route"
+        button(432, 37, 144, label, option)
     if report and not desk.progress and (not warning or desk.view == "coverage"):
         summary = f"Partial discovery    {report['verified']}/{report['requested']} verified"
-        button(444, 37, 330, summary + "    ·    Review gaps", ("page", "coverage"), True)
+        if option:
+            button(584, 37, 190, f"Partial {report['verified']}/{report['requested']}   ·   Gaps", ("page", "coverage"), True)
+        else:
+            button(444, 37, 330, summary + "    ·    Review gaps", ("page", "coverage"), True)
     elif (desk.shortlist and desk.shortlist.key and desk.view == "main"
           and not (desk.progress or desk.saved or warning)):
         button(584, 37, 190, f"Shortlist    ·    Scan {desk.shortlist.source[0]}",
                ("shortlist", desk.shortlist.key), True)
+    elif option:
+        if stamp and not desk.record.get("reserved"):
+            gold = f"{desk.record['gold_read']['balance']:,} gold  ·  {desk_pages.duration(seconds)} ago"
+        text(774, 55, gold, 14, MUTED, right=True, limit=188)
     else:
         text(774, 55, desk.notice if warning else gold, 14, AMBER if warning else MUTED,
              right=True, limit=326)

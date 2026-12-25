@@ -208,7 +208,7 @@ def marginal(ideas, index):
     return i, extra, (current["profit"] - profit)*1e6/extra
 
 
-def decision(request, ranked, *, compare_sales=True):
+def decision(request, ranked, *, compare_sales=True, review_only=False):
     """Only the selected directed route and funding legs can clear refresh."""
     selected = request.get("selected")
     distinct = {}
@@ -261,7 +261,7 @@ def decision(request, ranked, *, compare_sales=True):
             previews.append(row["orders"])
             if len(ideas) == 3:
                 break
-    if matches:
+    if matches and not review_only:
         winner = matches[0]
         if selected.get("preference") == "profit":
             winner = max(matches, key=lambda r: (r["profit_benchmark"], -r["gold_cost"]))
@@ -276,6 +276,8 @@ def decision(request, ranked, *, compare_sales=True):
                    previous=request["previous"], selected=selected)
     if "recheck" in request:
         details["recheck"] = request["recheck"]
+    if "option" in request:
+        details["option"] = request["option"]
     if "preview_ref" in request:
         details["preview_ref"] = request["preview_ref"]
     if "discovery_ref" in request:
@@ -307,7 +309,7 @@ def draft_pairs(draft):
 
 
 def prepare(shared_config, previous, crosses, selected=None, *, source=None, target=None, legacy=False,
-            draft=None, recheck=None, discovery_ref=None, preview_ref=None):
+            draft=None, recheck=None, discovery_ref=None, preview_ref=None, option=None):
     if target and (not source or target not in ANCHORS or target == source or selected):
         raise ValueError("Choose a different liquidation target")
     if draft is not None:
@@ -338,6 +340,13 @@ def prepare(shared_config, previous, crosses, selected=None, *, source=None, tar
                 or not all(isinstance(recheck[k], str) and recheck[k] for k in ("timestamp", "attempt_id", "plan_id"))):
             raise ValueError("Invalid saved plan identity.")
         request["recheck"] = recheck
+    if option is not None:
+        if (not selected or source or legacy or recheck or discovery_ref or preview_ref
+                or set(option) != {"kind", "source", "revision", "terms"}
+                or option["kind"] not in ("backup", "same") or not option["revision"]
+                or not option["terms"] or [[o["give"], o["take"]] for o in option["terms"]] != selected["legs"]):
+            raise ValueError("Invalid focused alternative.")
+        request["option"] = option
     if preview_ref is not None:
         if (not selected or source or legacy or recheck or discovery_ref
                 or set(preview_ref) != {"scan_id", "capture_id", "revision", "index", "digest"}
@@ -374,7 +383,7 @@ def effective(request, baseline):
     if prepare(baseline, request["previous"], crosses, selected, source=request.get("source"),
                target=request.get("target"), legacy=legacy, draft=request.get("draft"),
                recheck=request.get("recheck"), discovery_ref=request.get("discovery_ref"),
-               preview_ref=request.get("preview_ref")) != request:
+               preview_ref=request.get("preview_ref"), option=request.get("option")) != request:
         raise ValueError("Scan plan changed. Prepare another scan.")
     pairs = set(map(tuple, request["pairs"]))
     exit_pair = book(*selected["legs"][-1]) if selected else None
@@ -437,6 +446,11 @@ def _verify_shortlist(profile, session, request, current):
                 or previous.get("mode") != "refresh" or previous.get("recheck")
                 or number != current["scan_id"] - 1):
             raise ValueError("Shortlist superseded. Review the latest scan.")
+        if previous.get("option"):
+            import desk_choices
+            if desk_choices.shortlist_source(profile, session, current) != saved:
+                raise ValueError("Alternative is unrelated to this shortlist.")
+            break
         if link:
             pos = link.get("index")
             if (type(pos) is not int or not 0 <= pos < len(plan["candidates"])
@@ -467,7 +481,13 @@ def bind(profile, shared, session, scan, request, *, handoff=None):
     if (previous != scan - 1 or state.get("last_scan_id", -1) != previous
             or processed.get("last_processed_id", -1) != previous):
         raise ValueError("Wait for the prior result and review the plan.")
-    if "preview_ref" in request:
+    if "option" in request:
+        import desk_choices
+        record = read_json(shared / "arbitrage_alert.json")
+        if not matches_run(record, state, session) or state.get("phase") != "finished":
+            raise ValueError("Alternative superseded. Review the latest result.")
+        desk_choices.validate(profile, session, request, record, state)
+    elif "preview_ref" in request:
         from early_check import check_source
         if state.get("session") != session:
             raise ValueError("Discovery session changed.")
@@ -523,4 +543,7 @@ def resolve(profile, shared, state):
     if not planned(state.get("session")):
         return baseline, None
     request = snapshot(profile, state["session"], state["last_scan_id"])
+    if "option" in request:
+        import desk_choices
+        desk_choices.validate(profile, state["session"], request)
     return effective(request, baseline), request

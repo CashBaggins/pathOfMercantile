@@ -621,7 +621,7 @@ def verify_live(state, checklist, league, oldest, request=None, evidence=None):
         raise ValueError("Quotes expired. Run a new scan.")
 
 
-def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None):
+def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None, *, discovery_pool=None):
     """Run the same pure decision for a desktop scan and its offline replay."""
     request = inputs["request"]
     partial = coverage.partial(inputs)
@@ -642,6 +642,8 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
     posted = version == execution_planning.VERSION and request["mode"] != "consolidate"
     factory = execution_planning.PostedExchange if posted else portfolio.Exchange
     market = factory(books, rates, fees, cash, inputs["gold"]["balance"])
+    if "option" in request and (not posted or request["mode"] != "refresh" or partial):
+        raise ValueError("A selected alternative needs a full focused check.")
     if posted:
         execution_planning.validate(market, request, partial)
     if request["mode"] == "consolidate":
@@ -662,7 +664,17 @@ def portfolio_result(books, rates, fees, paths, inputs, progress=lambda *_: None
             if posted:
                 independent, _ = coverage.independent(request, market.inventory_only.values(), usable)
                 market.inventory_only = dict(enumerate(independent))
-        winner, plan = scan_planner.decision(request, ranked, compare_sales=current)
+        if posted and discovery_pool is not None and scan_planner.discovery(request):
+            discovery_pool.update(ranked=ranked, market=market)
+        if "option" in request:
+            import desk_choices
+            exact, reason = desk_choices.check_exact(market, request)
+            winner, plan = scan_planner.decision(request, [exact] if exact else ranked,
+                                                 review_only=not exact)
+            if reason:
+                plan["option_change"] = reason
+        else:
+            winner, plan = scan_planner.decision(request, ranked, compare_sales=current)
     result = dict(policy=request["policy"], best_loop=winner, profitable=bool(winner),
                 plan=plan, rates=rates, search=market.stats, gold_cap=market.gold,
                 gold_read=inputs["gold"], over_budget=market.stats["over_budget"],
@@ -725,7 +737,8 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
         inputs["coverage"] = evidence
     protocol.write(base.with_suffix(".input.json"), inputs)
     protocol.mark("sizing")
-    result = portfolio_result(books, rates, fees, paths, inputs, report)
+    pool = {}
+    result = portfolio_result(books, rates, fees, paths, inputs, report, discovery_pool=pool)
     protocol.mark("revalidating")
     verify_live(state, checklist, league, oldest, request, evidence)
     latest, outstanding, recheck = funding_snapshot(PROFILE, state, wallet)
@@ -740,6 +753,10 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     ts = datetime.now(timezone.utc).isoformat()
     result.update(scan_id=scan_id, timestamp=ts, session=SETTINGS.session, scan_timestamp=scan_timestamp,
                   oldest_utc=oldest, gold_read=latest)
+    if pool or result["best_loop"]:
+        import desk_choices
+        desk_choices.attach(books, inputs, result, evidence, pool)
+        pool.clear()
     if winner := result["best_loop"]:
         result["sizing_wallet_id"] = trade_log.wallet_id(wallet)
         append_to_csv(OPPORTUNITY_LOG_FILE,
