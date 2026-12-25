@@ -1,7 +1,9 @@
 """One private, local reader for the combined session. No game, GUI or ledger writes."""
 from datetime import datetime, timedelta, timezone
+from contextlib import closing
 import json
 import os
+import sqlite3
 from pathlib import Path
 import threading
 import time
@@ -12,6 +14,7 @@ from execution_routes import import_decisions
 from execution_sources import import_panel, import_telemetry, import_wallet
 import execution_inputs as inputs
 import execution_performance as measured
+import execution_health
 
 
 def clock():
@@ -98,6 +101,7 @@ def digest(view):
         view.get("unlinked_debits"),
         view.get("unassigned_cards"),
         view.get("unassigned_wallet"),
+        view.get("support"),
         view.get("competing_attempts"),
         [
             (o["order_id"], o["state"], len(o["partials"]), len(o["pickups"]), o.get("credit_proof"))
@@ -126,6 +130,8 @@ class Shadow:
           CREATE TABLE IF NOT EXISTS queue(seq INTEGER PRIMARY KEY, at TEXT, payload TEXT);
           CREATE TABLE IF NOT EXISTS consumer(
             attempt TEXT PRIMARY KEY REFERENCES attempts, cursor INTEGER, through TEXT, dirty INTEGER);
+          CREATE TABLE IF NOT EXISTS telemetry(
+            attempt TEXT PRIMARY KEY REFERENCES attempts, committed TEXT);
           CREATE TABLE IF NOT EXISTS latest(
             attempt TEXT PRIMARY KEY REFERENCES attempts, result TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS changes(
@@ -225,7 +231,7 @@ class Shadow:
 
     def _stage(self):
         """Acknowledge only durable, complete packets. Older attempts consume from their own cursor."""
-        from order_cards.archive import spool_path, read_events
+        from order_cards.archive import spool_path, read_events, readonly
 
         stream = self.stream or spool_path(self.profile)
         status = self.live / "merchant" / "health.json"
@@ -255,17 +261,22 @@ class Shadow:
             if events:
                 db.execute("INSERT OR REPLACE INTO settings VALUES('sequence',?)", (str(cursor),))
         last = db.execute("SELECT at FROM queue ORDER BY seq DESC LIMIT 1").fetchone()
+        with closing(readonly(stream)) as feed:
+            head = feed.execute(
+                "SELECT seq,at,body IS NULL FROM events WHERE seq>? ORDER BY seq LIMIT 1", (cursor,)
+            ).fetchone()
         self.health.update(
             last_sequence=cursor,
             capture="available",
             last_packet_utc=last[0] if last else None,
-            backlog=len(events) == 512,
+            backlog=len(events) == 512 or bool(head and not head[2]),
+            decode_pending_utc=utc(head[1]) if head and head[2] else None,
         )
         loss = db.execute("SELECT value FROM settings WHERE k='lost_before'").fetchone()
         if loss:
             self.health["expired_before"] = loss[0]
 
-    def _inputs(self, aid, alert, cursor, through, now):
+    def _inputs(self, aid, alert, cursor, committed, now):
         db = self.j.db
         start = utc(alert.get("scan_timestamp", alert["timestamp"]))
         events = [
@@ -293,24 +304,30 @@ class Shadow:
                 db.execute("UPDATE consumer SET cursor=?,dirty=1 WHERE attempt=?", (cursor, aid))
             if len(events) == 512:
                 self.health["backlog"] = True
-        with db:
-            db.execute("BEGIN")
-            self.editor.link(self.j, aid, utc(alert["timestamp"]), now)
-            ledger = self.live / "wealth_log.csv"
-            if ledger.is_file():
-                import_wallet(self.j, aid, ledger, now)
-            else:
-                self.errors.append("Waiting for the wallet ledger")
+        try:
+            with db:
+                db.execute("BEGIN")
+                self.editor.link(self.j, aid, utc(alert["timestamp"]), now)
+                import_wallet(self.j, aid, self.live / "wealth_log.csv", now)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.errors.append(f"Wallet {alert['scan_id']}: {exc}")
         snapshot = self.profile / "observations.sqlite3"
-        if snapshot.is_file():
-            lower = max(start, shifted(through, -30)) if through else start
-            if lower < now:
+        # 'through' is a polling clock. Resume at the recorder checkpoint
+        # even after a long stall, crash, or upgrade from a wall-clock cursor.
+        lower = max(start, shifted(committed, -30)) if committed else start
+        if lower < now:
+            try:
                 with db:
                     db.execute("BEGIN")
-                    import_telemetry(self.j, aid, snapshot, lower, now)
-                    db.execute("UPDATE consumer SET through=?,dirty=1 WHERE attempt=?", (now, aid))
-        else:
-            self.errors.append("Waiting for the gold recorder")
+                    point = import_telemetry(self.j, aid, snapshot, lower, now)
+                    if point and (not committed or point > committed):
+                        db.execute("INSERT OR REPLACE INTO telemetry VALUES(?,?)", (aid, point))
+                        committed = point
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.errors.append(f"Recorder {alert['scan_id']}: {exc}")
+        with db:
+            db.execute("UPDATE consumer SET through=?,dirty=1 WHERE attempt=?", (now, aid))
+        return committed
 
     def _project(self, aid, now):
         # An in-progress gold interval can be extended by the next recorder
@@ -328,6 +345,20 @@ class Shadow:
                 k = (c["session"], c["start"])
                 if k not in context or context[k]["at"] < r["at"]:
                     context[k] = r
+            elif r["kind"] == "panel":
+                f = r["facts"]
+                # Preserve transitions without caching copies of all card payloads.
+                readings.append(
+                    dict(
+                        r,
+                        facts=dict(
+                            session=f["session"],
+                            empty_counter=f.get("empty_counter"),
+                            visible_count=f.get("visible_count"),
+                            cards=[None] * len(f["cards"]),
+                        ),
+                    )
+                )
             elif r["kind"] in (
                 "card",
                 "inventory",
@@ -356,13 +387,17 @@ class Shadow:
             view["performance"] = measured.summarize(view, prediction, observed)
         except (ValueError, KeyError, TypeError, IndexError, ArithmeticError) as exc:
             # Optional context must never suppress a supported order or an unresolved attempt.
-            self.errors.append(f"Measurement {alert['scan_id']}: {exc}")
+            view["measurement_error"] = str(exc)
         return view
 
     def tick(self, now=None, *, final=False):
         now = utc(now or clock())
         self.errors = []
-        self.health = dict(at=now, started=self.start, stopped=final, backlog=False)
+        self.health = dict(
+            **execution_health.heartbeat(now, self.start, "active"),
+            recorder=execution_health.recorder(self.profile, now),
+            backlog=False,
+        )
         db = self.j.db
         self._discover(now)
         try:
@@ -376,7 +411,10 @@ class Shadow:
         invalid_choices = set()
         ledger = self.live / "wealth_log.csv"
         version = ledger.stat().st_mtime_ns if ledger.is_file() else 0
-        for aid, cursor, through, dirty in db.execute("SELECT * FROM consumer").fetchall():
+        retry = set()
+        for aid, cursor, through, dirty, committed in db.execute(
+            "SELECT consumer.*,committed FROM consumer LEFT JOIN telemetry USING(attempt)"
+        ).fetchall():
             alert = self.j._attempt(aid)[1]
             previous = old.get(aid, {})
             try:
@@ -388,20 +426,28 @@ class Shadow:
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 self.errors.append(f"Decision {alert['scan_id']}: {exc}")
                 invalid_choices.add(aid)
+                retry.add(aid)
                 dirty = True
             route = previous.get("route")
             if not route:  # Migrate old projections, including previously hidden timeouts.
                 dirty = True
-            if previous and (aid in self.refresh or "performance" not in previous):
+            if previous and (
+                aid in self.refresh
+                or ("performance" not in previous and "measurement_error" not in previous)
+            ):
                 try:
                     updates[aid] = self._project(aid, through or now)
                 except Exception as exc:
                     self.errors.append(f"Measurement {alert['scan_id']}: {exc}")
-            if not dirty and through:
+            if not dirty and through and committed and self.health.get("capture") == "available":
                 # Allow lagging producers a drain period. It can never close a
                 # choice, an outstanding order, or a recovery in progress.
-                settled = route["closed_at"] or previous.get("bounds", {}).get("end")
-                if not route["watch"] and settled and elapsed(settled, through) > 90:
+                settled = (
+                    route["closed_at"]
+                    or route.get("evidence_end")
+                    or previous.get("bounds", {}).get("end")
+                )
+                if not route["watch"] and settled and elapsed(settled, committed) > 90:
                     self.cache.pop(aid, None)
                     continue
                 # Dormant offers have no posting, choice or conflicting proof.
@@ -410,10 +456,11 @@ class Shadow:
                 if (
                     previous["status"] == "awaiting_post"
                     and not route["selection"]
-                    and elapsed(previous["alert_utc"], through) > 900
+                    and elapsed(previous["alert_utc"], committed) > 900
                 ):
                     self.cache.pop(aid, None)
                     continue
+            if not dirty and through:
                 if (
                     not final
                     and self.ledger_version == version
@@ -422,18 +469,59 @@ class Shadow:
                 ):
                     continue
             try:
-                self._inputs(aid, alert, cursor, through, now)
+                count = len(self.errors)
+                self._inputs(aid, alert, cursor, committed, now)
+                if len(self.errors) != count:
+                    retry.add(aid)
                 updates[aid] = self._project(aid, now)
             except Exception as exc:
                 self.cache.pop(aid, None)
+                retry.add(aid)
                 self.errors.append(f"Scan {alert['scan_id']}: {exc}")
         self.ledger_version = version
         combined = {**old, **updates}
+        progress = dict(db.execute("SELECT attempt,committed FROM telemetry"))
+        transition = self.health.get("recorder") or {}
+        behind = transition.get("state") in (
+            "starting",
+            "buffering",
+            "memory only",
+            "deferred",
+            "gap",
+            "undurable shutdown",
+        )
+        # Never publish interim economic attribution as final while draining.
+        # Keep independently supported personal order observations available.
+        for aid, view in updates.items():
+            support = view.get("support") or {}
+            cutoff = (view.get("bounds") or support.get("wallet") or {}).get("end", now)
+            pending = self.health.get("decode_pending_utc")
+            # A pending recorder transition only matters to this observation
+            # window if it is the same recorder and we have not passed it.
+            if behind and transition.get("session") and progress.get(aid, "") < cutoff:
+                producer = self.j._attempt(aid)[1].get("gold_read") or {}
+                if producer.get("session") == transition["session"]:
+                    retry.add(aid)
+            if (
+                aid in retry
+                or self.health["backlog"]
+                or self.health["capture"] == "unavailable"
+                or (pending and pending <= cutoff)
+            ):
+                retry.add(aid)
+                if (
+                    view.get("totals")
+                    or view.get("exchange_only")
+                    or (view.get("support") or {}).get("claims")
+                ):
+                    dispute(view, "source catch-up pending")
         for aid in invalid_choices & combined.keys():
             dispute(combined[aid], "invalid or conflicting desk decision")
             updates[aid] = combined[aid]
         collisions = conflicts(combined)
         with db:
+            for aid in retry:
+                db.execute("UPDATE consumer SET dirty=1 WHERE attempt=?", (aid,))
             if final:
                 db.execute(
                     "UPDATE runs SET stopped=?,last_sequence=? WHERE started=?",
@@ -447,14 +535,31 @@ class Shadow:
                 db.execute("INSERT OR REPLACE INTO latest VALUES(?,?)", (aid, body))
                 db.execute(
                     "UPDATE consumer SET dirty=? WHERE attempt=?",
-                    (int(bool(self.errors) or self.health["backlog"]), aid),
+                    (int(aid in retry or self.health["backlog"]), aid),
                 )
-            if not self.errors and not self.health["backlog"]:
+            if not retry and not self.errors and not self.health["backlog"]:
                 # The producer owns crop retention. Keep only a short late-alert buffer here.
                 db.execute("DELETE FROM queue WHERE at<?", (shifted(now, -900),))
                 db.execute("DELETE FROM stable_edits WHERE at<?", (shifted(now, -900),))
         self.refresh.difference_update(updates)
         self.health.update(
+            state="draining"
+            if final and self.health["backlog"]
+            else "stopped"
+            if final
+            else "degraded"
+            if self.errors or self.health["backlog"] or self.health["capture"] != "available" or retry
+            else "active",
+            stopped=final and not self.health["backlog"],
+            retry_attempts=sorted(retry),
+            telemetry_committed=progress,
+            measurement_errors={
+                aid: v["measurement_error"] for aid, v in combined.items() if "measurement_error" in v
+            },
+            supported_conversions=sum(
+                (s.get("support") or {}).get("conversions") == "supported_conversions"
+                for s in combined.values()
+            ),
             stable_editor_samples=self.editor.accepted,
             editor_read_errors=self.editor.errors,
             errors=sorted(set(self.errors)),
@@ -498,6 +603,27 @@ class Shadow:
                 ]
             )
             prediction = view["prediction"]
+            if support := view.get("support"):
+                terminal = sum(bool(c["terminal"]) for c in support["personal_orders"])
+                badges = sum(bool(c["full_badges_id"]) for c in support["personal_orders"])
+                debits = support["candidate_debits"]
+                amount = f"{debits:,}" if debits is not None else "ambiguous"
+                missing = ", ".join(str(n) for n in support["missing_fees"]) or "none"
+                lines.extend(
+                    [
+                        f"Wallet movement · {amounts(support['wallet']['delta'])}",
+                        f"Personal cards · {terminal} completed displays · {badges} full counter pairs",
+                        f"Candidate debits · {amount} gold · {support['forecast_gold']:,} forecast",
+                        f"Legs without a matching debit · {missing}",
+                        "Net gold and realized profit unverified. Excluded from settled results.",
+                        "",
+                    ]
+                )
+                quote = (view.get("performance") or {}).get("decision", {}).get("quoted_profit_div")
+                if isinstance(quote, (float, int)):
+                    lines.extend([f"Quoted profit only · {quote:+.6f} Div", ""])
+                if support["issues"]:
+                    lines.extend(["Evidence to review · " + " · ".join(support["issues"]), ""])
             if route := view.get("route"):
                 lines.extend(
                     [
@@ -511,7 +637,7 @@ class Shadow:
                 lines.extend(
                     [
                         f"{performance['category'].replace('_',' ').capitalize()} · "
-                        f"{effort['observed_posts']} observed / {effort['planned_posts']} planned postings · "
+                        f"{effort['observed_posts']} fee-linked / {effort['planned_posts']} planned postings · "
                         f"{effort['cancellations']} cancellation{'s' if effort['cancellations'] != 1 else ''} · "
                         f"{effort['relist_links']} relist{'s' if effort['relist_links'] != 1 else ''}",
                         "",
@@ -586,7 +712,23 @@ class Supervisor:
         error = None
         while True:
             try:
-                with Shadow(self.profile) as shadow:
+                root = folder(self.profile)
+                with execution_health.owner(root):
+                    self._observe(root)
+                return
+            except Exception as exc:
+                if str(exc) != error:
+                    print(f"Execution shadow waiting for ownership. {exc}", flush=True)
+                    error = str(exc)
+                if self.stop.wait(5):
+                    return
+
+    def _observe(self, root):
+        error = None
+        while True:
+            start = clock()
+            try:
+                with Shadow(self.profile, now=start) as shadow:
                     while True:
                         final = self.stop.is_set()
                         shadow.tick(final=final)
@@ -602,6 +744,11 @@ class Supervisor:
                                 break
                             self.stop.wait(min(0.15, remaining))
             except Exception as exc:
+                try:
+                    report = execution_health.heartbeat(clock(), start, "retrying")
+                    write(root / "health.json", json.dumps(dict(report, errors=[str(exc)])))
+                except OSError:
+                    pass  # The previous heartbeat goes stale if the disk is unavailable.
                 if str(exc) != error:
                     print(f"Execution shadow delayed. {exc}", flush=True)
                     error = str(exc)

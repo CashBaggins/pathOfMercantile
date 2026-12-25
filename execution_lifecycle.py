@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 
 from execution_evidence import elapsed, utc
 import execution_routes as routes
+import execution_support
 from execution_replay import (
     _orders,
     _pickups,
@@ -419,15 +420,34 @@ def interpret(report, now):
             "conflicting evidence id" if duplicates else "unsupported posting schedule"
         )
     routes.attach(result, report, rows)
-    if result.get("unassigned_cards"):
-        result["issues"].extend(strict["issues"])
+    if not result["totals"] and not result.get("exchange_only"):
+        if result.get("unassigned_cards"):
+            result["issues"].extend(strict["issues"])
         currencies = {p[k] for p in alert["best_loop"]["orders"] for k in ("give", "take")}
         try:
             # Keep independently observed movements visible for audit. No
             # postings, fee allocation or profit follow from wallet agreement.
-            result["unassigned_wallet"] = _boundaries(report, currencies)
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-            pass  # The strict replay issue already records the failed join.
+            bounds = _boundaries(report, currencies)
+            if result.get("unassigned_cards"):
+                result["unassigned_wallet"] = bounds
+            support = execution_support.assess(report, result, bounds, _direct_change)
+            if support:
+                result["support"] = support
+                if support["conversions"] == "supported_conversions":
+                    result.update(status="review", confidence="conversions supported")
+                    # The paired observation closes this evidence window, not
+                    # an outstanding order or explicit user selection.
+                    if not result["route"]["outstanding"] and not result["route"]["selection"]:
+                        result["route"].update(watch=False, evidence_end=bounds["end"])
+                    result["issues"].append(
+                        "personal cards and wallet agree, economic receipt incomplete"
+                    )
+                elif support["conversions"] == "consistent_unconfirmed":
+                    result.update(status="review", confidence="consistent only")
+        except Incomplete:
+            pass  # No usable paired boundary.
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            result["issues"].append(f"incomplete supporting evidence: {exc}")
     result["issues"] = list(dict.fromkeys(result["issues"]))
     return result
 
@@ -436,6 +456,10 @@ def dispute(item, issue):
     """Remove economic attribution without discarding independent observations."""
     item.update(status="review", confidence="conflict", totals=None)
     item.pop("exchange_only", None)
+    if support := item.get("support"):
+        support["conversions"] = "disputed"
+        if issue not in support["issues"]:
+            support["issues"].append(issue)
     if route := item.get("route"):
         if route["disposition"] == "completed":
             route.update(
@@ -454,6 +478,12 @@ def conflicts(summaries):
     """A single debit, card, credit or observed withdrawal cannot fund two attempts."""
     owners = defaultdict(set)
     for aid, s in summaries.items():
+        support = s.get("support") or {}
+        for rid in support.get("claims", ()):
+            owners[rid].add(aid)
+        bounds = support["wallet"] if support.get("claims") else s.get("bounds")
+        if bounds and bounds.get("end"):
+            owners[("inventory", bounds["end"])].add(aid)
         if s.get("first_debit_id"):
             owners[s["first_debit_id"]].add(aid)
         for order in s["orders"]:
