@@ -678,6 +678,16 @@ class BalanceChanged(ValueError):
     pass
 
 
+def funding_snapshot(profile, state, wallet):
+    """Identical session, reservation and held-balance rules for preview and final sizing."""
+    gold = trade_gold.confirmed(profile, state["started"], manual_age=True)
+    pending = [json.loads(r["Prediction"])["best_loop"]["orders"]
+               for r in trade_log.history(profile) if r.get("Status") == "Pending"]
+    eligible = stash_coverage.funding_counts(wallet, stash_coverage.latest(profile))
+    held = sorted(k for k, n in wallet.items() if n and k not in eligible)
+    return gold, pending, held
+
+
 def live_portfolio(scan_id, state, checklist, league, oldest, request, books, paths, rates, fees,
                    wallet, scan_timestamp, rows=None, evidence=None):
     base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
@@ -690,16 +700,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
             protocol.write(base.with_suffix(".progress.json"),
                            dict(route=i, total=total, sizes=count))
 
-    def balances():
-        gold = trade_gold.confirmed(PROFILE, state["started"], manual_age=True)
-        pending = [json.loads(r["Prediction"])["best_loop"]["orders"]
-                   for r in trade_log.history(PROFILE) if r.get("Status") == "Pending"]
-        coverage = stash_coverage.latest(PROFILE)
-        eligible = stash_coverage.funding_counts(wallet, coverage)
-        held = sorted(k for k, n in wallet.items() if n and k not in eligible)
-        return gold, pending, held
-
-    gold, pending, held = balances()
+    gold, pending, held = funding_snapshot(PROFILE, state, wallet)
     if not wallet or any(type(n) is not int or n < 0 for n in wallet.values()):
         raise ValueError("Check wallet quantities before sizing")
     inputs = dict(wallet=wallet, gold=gold, pending=pending, held=held, request=request,
@@ -711,7 +712,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     protocol.write(base.with_suffix(".input.json"), inputs)
     result = portfolio_result(books, rates, fees, paths, inputs, report)
     verify_live(state, checklist, league, oldest, request, evidence)
-    latest, outstanding, recheck = balances()
+    latest, outstanding, recheck = funding_snapshot(PROFILE, state, wallet)
     current_fees = load_gold_costs(CURRENCY_GOLD_LOOKUP_FILE)
     if any(current_fees.get(k) != v for k, v in inputs["fees"].items()):
         raise ValueError("Exchange fees changed. Rescan.")
