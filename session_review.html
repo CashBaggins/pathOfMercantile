@@ -415,7 +415,11 @@
         <div id="date"></div>
       </header>
       <p id="warning"></p>
-      <section class="stats" id="stats" aria-label="Full session totals"></section>
+      <section class="stats" id="stats" aria-label="Session measurements"></section>
+      <section class="box" id="goldBridge" hidden></section>
+      <details class="box" id="goldWindow" hidden>
+        <summary id="goldExtent"></summary>
+      </details>
       <section class="box" id="recovered" hidden></section>
       <details class="box" id="areaRates" hidden>
         <summary>Area earnings at closing prices</summary>
@@ -618,7 +622,11 @@
         " → " +
         (day(D.start) === day(D.end) ? "" : day(D.end) + "  ") +
         time(D.end);
-      const measured = D.readings.length > 1;
+      const windowGold = D.gold_coverage;
+      const measured = windowGold ? windowGold.net != null : D.readings.length > 1;
+      const stampGold = t => (day(D.start) === day(D.end) ? "" : day(t) + " ") + time(t);
+      const bounds = measured ? stampGold(D.readings[0][0]) + " – " + stampGold(D.readings.at(-1)[0]) : "";
+      const partialGold = windowGold?.status === "partial";
       const coverage = D.eligibility;
       const note = coverage && !coverage.included ? "Outside performance totals. " + coverage.reason : "";
       const gaps = coverage?.included ? coverage.issues.filter(s => s.startsWith("Merchant")) : [];
@@ -631,11 +639,11 @@
         el("div", value, "big " + cls, cell);
         el("small", detail, null, cell);
       }
-      stat("Gold reserve", num(D.closing), "Opened at " + num(D.opening));
+      stat("Last recorded gold", num(D.closing), D.readings.length ? "First reading " + num(D.readings[0][1]) : "No readings");
       stat(
-        "Net gold",
-        measured ? signed(income + out) : "—",
-        measured ? "Raw · " + num(income) + " in  /  " + num(-out) + " out" : "No measured interval",
+        partialGold ? "Recorded net · partial" : "Recorded net gold",
+        measured ? signed(windowGold?.net ?? (income + out)) : "—",
+        measured ? bounds : windowGold?.status === "break" ? "Check wallet continuity" : "No measured interval",
         tone(income + out),
       );
       stat("Time in focus", D.states.some(s=>s.focus !== "unobserved") ? dur(fg) : "—", dur(D.end - D.start) + " elapsed");
@@ -828,7 +836,7 @@
         const marks = D.readings,
           before = marks.findLast((v) => v[0] < lo);
         const points = marks.filter((v) => v[0] >= lo && v[0] <= hi);
-        if (before) points.unshift([lo, before[1]]);
+        if (before && lo <= marks.at(-1)[0]) points.unshift([lo, before[1]]);
         let min = Infinity,
           max = -Infinity;
         for (const [, n] of points) {
@@ -952,8 +960,9 @@
               " in focus  ·  " +
               sub.length +
               " gold changes  ·  " +
-              (measured ? signed(sum(sub, (c) => c.net)) : "—") +
-              " net gold";
+              (measured && D.readings.filter(([t]) => t >= lo && t <= hi).length >= 2
+                ? signed(sum(sub.filter(c => c.a >= lo), c => c.net)) + " gold between readings"
+                : "No bounded gold interval");
         pin = bound(pin, lo, hi);
         draw();
         if (limited) render();
@@ -1195,6 +1204,40 @@
           values.forEach((v,j)=>el(i ? "td":"th",v,j ? "num" : null,tr));
         }
       }
+      if (measured && windowGold) {
+        const G = windowGold, box = $("goldWindow");
+        box.hidden = false;
+        const edges = [G.lead && dur(G.lead) + " before", G.tail && dur(G.tail) + " after"].filter(Boolean);
+        $("goldExtent").textContent = partialGold
+          ? "Outside the gold interval · " + edges.join(" · ") + " · change unknown"
+          : "Gold readings span both session endpoints";
+        const rows = [[G.before,G.lead,"Before first"],[G.after,G.tail,"After last"]]
+          .filter(([,t]) => t > 0).map(([e,t,label]) =>
+            [label, dur(t), dur(e.focus), dur(e.background), dur(e.unknown), dur(e.unreadable)]);
+        if (rows.length) grid(box, ["Unmeasured","Time","Focus","Background","No tracking","Unreadable in focus"], rows);
+        el("p", "Recorded increases " + num(income) + " · decreases " + num(-out) +
+          ". " + G.mixed + " changes cross contexts. A balance change can include both income and costs.", "note", box);
+      }
+      if (D.gold_bridge && measured) {
+        const B = D.gold_bridge, box = $("goldBridge");
+        box.hidden = false;
+        el("h2", signed(B.net) + " gold · reviewed interval", null, box);
+        el("p", stampGold(B.first) + " – " + stampGold(B.last) +
+          ". The recorded statement below stays unchanged. " +
+          [B.first > D.start && dur(B.first - D.start) + " before",
+           B.last < D.end && dur(D.end - B.last) + " after"].filter(Boolean).join(" and ") +
+          (B.first > D.start || B.last < D.end ? " remain unknown." : ""), "note", box);
+        const steps = [["Recorded interval",bounds,signed(windowGold.net),"Original readings"]];
+        if (B.opening) steps.unshift([B.opening.label, stampGold(B.first), signed(B.before), B.opening.source]);
+        if (B.closing) steps.push([B.closing.label, stampGold(B.last), signed(B.after), B.closing.source]);
+        grid(box, ["Component","Boundary","Gold","Evidence"], steps);
+        const parts = Object.entries(B.splits).flatMap(([seq,parts]) =>
+          parts.map(p => [p.label, time(p.at), signed(p.delta), num(p.balance), seq, p.source]));
+        if (parts.length) {
+          el("p","Already inside the recorded net. Each group replaces one wallet difference.", "note", box);
+          grid(box, ["Included movement","Time","Gold","Balance","Read","Evidence"], parts);
+        }
+      }
       if (D.area_rates?.length) {
         const areaBox = $("areaRates");
         areaBox.hidden = false;
@@ -1323,7 +1366,7 @@
           else el("span", label, null, tr);
           el("strong", value, null, tr);
         };
-        const earned = card("Receipts · gold"), paid = card("Costs · gold"), rates = card("Full session");
+        const earned = card("Receipts · gold"), paid = card("Costs · gold"), rates = card(partialGold ? "Partial gold interval" : "Recorded interval");
         const amount = (k) => c.totals[k] || 0;
         for (const k of ["Vendor receipts", "Pickup sample", "Rewards", "Field residual", "Other gains"])
           if (amount(k)) row(earned, categoryName(k), fmt(amount(k)), k);
@@ -1339,9 +1382,10 @@
             "Merchant fees", "Recruitment", "Campaign map", "Strongbox", "Vendor purchases", "Passive respec", "Unassigned costs"])
           if (amount(k)) row(paid, categoryName(k), fmt(-amount(k)), k);
         row(paid, "Spending after credits", fmt(c.costs), "", "subtotal gold");
-        row(rates, "Opening gold", fmt(D.opening));
-        row(rates, "Net gold", fmt(c.net), "", "subtotal " + tone(c.net));
-        row(rates, "Closing gold", fmt(D.closing));
+        row(rates, "First reading", fmt(D.opening));
+        row(rates, "Recorded net gold", fmt(c.net), "", "subtotal " + tone(c.net));
+        row(rates, "Last reading", fmt(D.closing));
+        if (partialGold) el("p", bounds + " · Receipts cover this interval. Rates use session focus.", "note", rates);
         row(rates, "Focus · min", minutes(H.focus[0]));
         row(rates, "Est. receipts / focus hr", fmt(H.rates[0]), "", "subtotal gold");
         if (H.focus[1] < H.focus[0]) {
@@ -1404,7 +1448,7 @@
       }
       if (H) {
         $("historyModes").hidden = false;
-        if (H.cash) financials(H.cash);
+        if (H.cash && measured) financials(H.cash);
         const withSamples = H.instances.filter(g => g.samples.length).length;
         addView("Instances", "Instances",
           withSamples + " of " + H.instances.length + " candidate instances have eligible changes. Only focused intervals within one area, level and seed count. Blank means insufficient evidence. Rates use at least one minute and can miss loot sold later. Filters use first entry.",

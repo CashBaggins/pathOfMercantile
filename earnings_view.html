@@ -198,7 +198,7 @@ function statement(session){
  const labels=k=>amounts(Object.fromEntries(flows.filter(([,v])=>v[k]!=null).map(([a,v])=>[a,v[k]])));
  const currency=el(work,'div',null,'status');
  const cash=session.gold_statement;
- if(cash?.net!=null){
+ if(cash?.net!=null && (!session.gold_coverage || session.gold_coverage.net!=null)){
    const paid=cash.lines.filter(x=>x.amount<0);
    const explained=paid.filter(x=>x.status!=='unknown');
    el(currency,'b',paid.length?'Gold · '+fmt(explained.length)+' of '+fmt(paid.length)+' debits assigned':'Gold · no observed debits',cash.unknown_out?'uncertain':'');
@@ -217,12 +217,12 @@ function statement(session){
  line(activity,'Linked to sales',labels('linked'));
  line(activity,'Source unresolved',labels('unlinked'));
  note(activity,'Sales count when observed. A payout moves the money into the wallet and can settle an earlier session.');
- if(cash?.net!=null){
-   line(gold,'Opening balance',fmt(session.gold_open));
+ if(cash?.net!=null && (!session.gold_coverage || session.gold_coverage.net!=null)){
+   line(gold,'First recorded balance',fmt(session.gold_open));
    line(gold,'Gross income',fmt(cash.receipts));
    line(gold,'Spending after returns',fmt(-cash.costs));
-   line(gold,'Net gold',fmt(cash.net),true);
-   line(gold,'Closing balance',fmt(session.gold_close));
+   line(gold,'Recorded net gold',fmt(cash.net),true);
+   line(gold,'Last recorded balance',fmt(session.gold_close));
    note(gold,'After reversals. Select a category below for individual readings and supporting evidence.');
    cashDetail(cash);
  }else note(gold,'A continuous series of gold readings is needed to separate receipts and expenses.');
@@ -310,7 +310,10 @@ function draw(){
  }
  const gaps=session.eligibility?.issues?.filter(s=>s.startsWith('Merchant'))||[];
  if(gaps.length)by('context').textContent+='  '+gaps.join(' ');
- const cards=m?[['Merchant sales · Ex',fmt(m.assets[ex]?.sales)],['Collected · Ex',fmt(m.assets[ex]?.collected)],['Net gold',fmt(session.gold_statement?.net)],['Last priced net · Ex',fmt(m.net,2)]]:
+ const windowGold=session.gold_coverage;
+ if(windowGold?.status==='partial')by('context').textContent+='  Gold only covers '+clock(windowGold.first)+' – '+clock(windowGold.last)+'. Changes outside those readings are unknown.';
+ if(windowGold?.status==='break')by('context').textContent+='  Gold readings do not reconcile.';
+ const cards=m?[['Merchant sales · Ex',fmt(m.assets[ex]?.sales)],['Collected · Ex',fmt(m.assets[ex]?.collected)],[windowGold?.status==='partial'?'Gold · partial interval':'Recorded net gold',fmt(windowGold?windowGold.net:session.gold_statement?.net)],['Last priced net · Ex',fmt(m.net,2)]]:
  [['Sales · Ex',sales.some(r=>ex in r.revenue)?fmt(add(sales,r=>r.revenue[ex])):'—'],['Collections · Ex',collections.some(r=>ex in r.flows)?fmt(add(collections,r=>r.flows[ex])):'—'],['Unlinked · Ex',collections.some(r=>ex in r.flows)?fmt(add(collections,r=>r.unassigned[ex])):'—'],['Last priced net · Ex',fmt(last?.session_ex,2)]];
  for(let [name,v] of cards){
  let box=el(by('summary'),'div');el(box,'small',name);el(box,'strong',v)}
@@ -373,7 +376,7 @@ function draw(){
    note(work,'Each component belongs to one wallet reading. A reading may include several actions. Expand a category in Statement for supporting evidence.');
    const row=table(['Time','Reading','Category','Status','Change','Balance'],[2,3]);
    for(const x of cash.lines)row([clock(x.t),x.seq,x.category,x.status,fmt(x.amount),fmt(x.balance)]);
-   row(['Total','','','',fmt(cash.net),fmt(session.gold_close)],true);
+   row(['Recorded interval','','','',fmt(windowGold?windowGold.net:cash.net),fmt(session.gold_close)],true);
    return
  }
  const row=table(['Time','Balance','Opening stock','Change','Expected','Residual','Residual Ex']);

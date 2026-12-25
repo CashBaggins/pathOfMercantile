@@ -16,6 +16,7 @@ from gold_sessions import iso
 import wealth
 import inventory_value
 import historical_analysis
+import gold_coverage
 import session_eligibility
 import session_performance
 
@@ -799,6 +800,7 @@ def review(db, folder, session_id=None, *, enriched=True):
         opening=opening,
         closing=closing,
         readings=[[epoch(r["observed_utc"]), r["balance"]] for r in rows],
+        gold_coverage=gold_coverage.describe(start, end, rows, states, changes),
     )
     if enriched and data["ended"] and eligibility["included"]:
         root = folder / "live" / "reviews"

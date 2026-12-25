@@ -609,7 +609,7 @@ def _paired(states, starts):
                 history.reset()
 
 
-def _series(ring, paired, lo, hi):
+def _series(ring, paired, lo, hi, opening=None):
     """One chain per item and wallet interval. Never splice or sum sources."""
     if not paired:
         return ring
@@ -638,6 +638,25 @@ def _series(ring, paired, lo, hi):
         return {}
     if a.keys() <= paired.keys() and all(paired[t][3] for t in a if a[t][3]):
         return paired
+    # Prefer a complete native chain. A diagnostic link can arrive *after*
+    # the durable series has already seen that level. Do not graft it onto
+    # a repeated level as though another change took place.
+    if a.keys() <= paired.keys() and opening is not None:
+        first = a[min(a)]
+        prefix = [x[2] for t, x in sorted(paired.items()) if lo < t < min(a)]
+        if (isinstance(first[3], list) and len(first[3]) == 3 and first[3][2] is None
+                and prefix and first[3][1] == prefix[-1] != opening):
+            # The buffer starts late. The durable series independently
+            # proves the missing levels. Keep its full chronology. Only
+            # attach corroborating links at actual observed changes.
+            previous = opening
+            result = dict(paired)
+            for at, stamp in sorted(b.items()):
+                link = a[at][3] if at in a else None
+                if link and not stamp[3] and previous != stamp[2]:
+                    result[at] = (*stamp[:3], link)
+                previous = stamp[2]
+            return result
     if all(t in ring or not x[3] for t, x in b.items()):
         return ring
     return {}  # disjoint positive changes require a continuous observer
@@ -653,8 +672,8 @@ def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing, ex
     debt = 0
     for at, stamp in sorted(ticks.items()):
         if at <= lo:
-            if stamp:
-                scope = stamp[:2]
+            # A covered wallet starts a new comparison. Never let a stale
+            # reader ID before that boundary veto a linked opening step.
             continue
         if at > hi:
             break
@@ -954,7 +973,7 @@ def project(states, rows, anchors, samples, prices):
                     or m["t"] != hi
                 ):
                     continue
-            ticks = _series(tabs[name], paired[name], lo, hi)
+            ticks = _series(tabs[name], paired[name], lo, hi, old - carried)
             parts = []
             if not carried and not remaining:
                 parts = _match(

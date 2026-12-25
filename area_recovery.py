@@ -183,6 +183,55 @@ def _ring(folder, stamp, session, start):
     return tuple(rows)
 
 
+def retained_tabs(records, session, start, end):
+    """Adapt optional durable copies of native tab metadata to _tab inputs.
+
+    Capture UTC determines context. Receipt only controls availability. The
+    owner supplies a scoped iterable, never a second wallet or a new launch.
+    Repeated deliveries of one poll cannot create a second transition.
+    """
+    facts, collisions = {}, set()
+    for x in records:
+        try:
+            if (x["session"] != session or not session or x["source"] != "tab"
+                    or x["paired"] is not True or not all(isinstance(x[k], str) and x[k]
+                                                          for k in ("id", "reader", "item"))):
+                continue
+            at = datetime.fromisoformat(x["utc"])
+            if at.utcoffset() is None:
+                continue
+            stamp = at.timestamp()
+            receipt = x["receipt"]
+            if type(receipt) not in (float, int) or not start <= stamp <= receipt <= end:
+                continue
+            slot = tuple(x["origin"])
+            if len(slot) != 2 or any(type(v) is not int or v < 0 for v in slot):
+                continue
+            key = x["reader"], x["id"], slot
+            # A named break contradicts this item's chain. A missing
+            # observation supplies neither a previous count nor a zero.
+            prior = x.get("previous")
+            if (
+                x.get("gap") or x.get("held") or x.get("warning") or x.get("reason")
+                or (prior is not None and (
+                    not isinstance(prior, list) or len(prior) != 3 or prior[0] != x["item"]
+                    or type(prior[1]) is not int or prior[1] < 0 or prior[2] is not None
+                ))
+            ):
+                x = dict(x, reason="held or discontinuous", value=None)
+            fact = (stamp, x["item"], x.get("value"), x.get("previous"),
+                    x.get("reason"), x.get("layout"), x.get("icon_score"))
+            if key not in facts:
+                facts[key] = (fact, x)
+            elif facts[key][0] != fact:
+                collisions.add(key)
+                yield stamp, dict(x, reason="conflicting poll")
+        except (KeyError, TypeError, ValueError, OSError, OverflowError):
+            continue
+    for key, (fact, x) in facts.items():
+        yield fact[0], dict(x, reason="conflicting poll") if key in collisions else x
+
+
 def recent_tabs(folder, session, start, end):
     ring = folder / "live" / "capture-evidence" / "currency"
     try:
