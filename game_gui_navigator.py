@@ -668,6 +668,23 @@ def _find_and_click_currency(currency_name, picker=None, *, side=None):
     return False
 
 
+def _diagnose_result(picker, side, currency_name):
+    """Keep the native grid from the last filtered miss, never a second view."""
+    try:
+        profile = get_settings().profile
+        if (not isinstance(profile, Path) or not game_is_focused()
+                or (focus_lost and focus_lost.is_set())
+                or labels.picker_side(picker.frame) != side or _all_state(picker.frame) is not True):
+            return
+        x, y, w, h = config["navigation"]["currency_search_results_region"]
+        if not all(_owns_target((u, v)) for u in (x, x+w//2, x+w-1) for v in (y, y+h//2, y+h-1)):
+            return
+        file = _save_strip(profile, picker.frame, (x, y, x+w, y+h), "picker")
+        print(f"  [GUARD] Unresolved {side} / {currency_name}: {file} {datetime.now(timezone.utc).isoformat()}")
+    except Exception as exc:
+        print(f"  [GUARD] Skipped picker diagnostic: {exc}")
+
+
 def _select_result(currency_name, side, picker=None, *, filtered=False):
     """Retry only unclicked results. Never type twice or replay a mouse-down."""
     changed = False
@@ -701,6 +718,8 @@ def _select_result(currency_name, side, picker=None, *, filtered=False):
         else:
             if found or (picker is not None and not filtered and not changed):
                 return found
+            if attempt == 2 and filtered and not changed:
+                _diagnose_result(picker, side, currency_name)
         picker = None
     error = FocusLost if changed else ActionFailedException
     raise error(f"Cannot find {currency_name} in the requested All picker.")
