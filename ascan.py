@@ -226,14 +226,21 @@ def live():
                PYTHONIOENCODING="utf-8:backslashreplace", PYTHONUNBUFFERED="1")
     root = PROFILE.parents[1]
     env["POM_ASCAN_STOP"] = "Local\\PathOfMercantileScan-" + env["POM_SESSION"]
+    env["POM_ASCAN_OWNER"] = str(os.getpid())
     stop = win32event.CreateEvent(None, True, False, env["POM_ASCAN_STOP"])
-    watcher = subprocess.Popen([sys.executable, "arbitrage_opportunity.py"], cwd=root, env=env)
+    watcher = None
     try:
+        try:
+            watcher = subprocess.Popen([sys.executable, "arbitrage_opportunity.py"], cwd=root, env=env)
+        except OSError as exc:
+            print(f"Analysis unavailable. Wallet remains available. {exc}", flush=True)
+        env = dict(env, POM_ANALYSIS_PID=str(watcher.pid) if watcher else "unavailable")
         subprocess.run([sys.executable, "gui.py"], cwd=root, env=env, check=True)
     finally:
         win32event.SetEvent(stop)
         try:
-            watcher.wait(timeout=8)
+            if watcher is not None:
+                watcher.wait(timeout=8)
         except subprocess.TimeoutExpired:
             watcher.terminate()
             watcher.wait()

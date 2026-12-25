@@ -105,6 +105,16 @@ class Tray:
             return gui.DefWindowProc(hwnd, msg, wparam, lparam)
         return 0
 
+    def warn(self, text):
+        """Best-effort, silent shell notification. Never raise the launcher."""
+        if self.installed:
+            data = (self.hwnd, 1, gui.NIF_INFO, TRAY, self.icon, self.tip, text[:240],
+                    0, TITLE, gui.NIIF_WARNING | gui.NIIF_NOSOUND)
+            try:
+                self.notify(gui.NIM_MODIFY, data)
+            except (gui.error, TypeError, ValueError):
+                pass  # The tooltip and Session status remain available.
+
     def menu(self):
         entries = self.commands()
         menu = gui.CreatePopupMenu()

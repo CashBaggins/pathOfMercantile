@@ -17,9 +17,25 @@ python .\session.py start
 
 Leave the terminal open. Start PoE 2 before or after the command. The launcher waits for the game window before starting a fresh session. Switching focus, minimizing or zoning keeps the same session. Exiting or crashing the attached game process ends it, flushes the gold history and closes the desktop trackers. Run the command again after a crash. For a final balance, let the currency tab and inventory reach **Checked** or **Saved** before quitting.
 
-Use Ctrl+C in the launcher or `python .\session.py stop` in another terminal to finish early. `python .\session.py status` reports the combined launcher, gold recorder and desktop ascan separately. The combined launcher refuses to duplicate an existing tracker. If the gold recorder exits, the launcher ends the combined session. If ascan exits, gold continues.
+Use Ctrl+C in the session terminal or `python .\session.py stop` in another terminal to finish early. The combined supervisor owns three independent components. A recorder, ascan or display exit leaves the other two and the evidence writer running. No component restarts automatically. An analysis watcher failure leaves the wallet available and blocks new scans until ascan is reloaded. Existing gold and execution checks still apply to financial recommendations.
 
 Desktop ascan needs the laptop processing share even for passive balance updates. When a shared file is inaccessible at startup, the combined launcher can retry every 30 seconds while gold tracking continues. A failed configuration or code comparison needs attention. The laptop OCR process is needed only for exchange scans. Start it [on the laptop](#optional-in-game-scan) and confirm **SERVICE RUNNING** before Ctrl+Shift+F8. The desktop launcher leaves laptop OCR, recording, transcription and scheduled archive jobs alone.
+
+### Recover one component during play
+
+Pause play and trading. Check [Session status](LAUNCHER.md#component-recovery) or run `python .\session.py status`. The terminal reports process presence and exits. Verify actual readings on the displays. Resolve any pending captures, analysis or orders before restoring ascan.
+
+Use only the command offered for the missing component and confirm with `YES` when ready.
+
+| Component | Command | Check after recovery |
+| --- | --- | --- |
+| Recorder | `python .\session.py recover gold` | Same gameplay ID, opening time and balance. Check a fresh reading. Missed time remains unobserved. |
+| Display | `python .\session.py recover display` | The teleprompter reopens. Tracking continues throughout. |
+| Ascan | `python .\session.py recover ascan` | New scanner ID, current wallet feed and OCR readiness. Review saved orders and unsaved desk work. |
+
+The original supervisor starts only the requested component, using its startup environment. A request expires on a new exit, separate replacement or session shutdown. Acceptance means requested. Check for fresh evidence before continuing. If the recorder ran without confirming its ID, inspect the logs first. An ordinary fresh start creates a new session.
+
+Separately launched replacements keep their own stop controls. To keep combined ownership after an intentional component stop, use the same recovery command while the supervisor is still running.
 
 ### What to restart
 
@@ -29,10 +45,10 @@ Finish capture, wait for desktop analysis and reconcile any outstanding trade fi
 | --- | --- |
 | Read balances or check the archive | No restart or exchange scan. Use [Wallet estimate](#wallet-estimate) or [Scheduled archive](GOLD.md#scheduled-archive). |
 | Change coverage between scans | No restart. **Edit search** changes discovery coverage for this desktop session. Check the search title, timing and readiness before pressing Ctrl+Shift+F8. Each capture saves the ordered pairs and effective policy. |
-| Reload only desktop ascan or its arb watcher | Press Ctrl+Shift+F9 twice within three seconds, wait for ascan to stop, then run `python .\ascan.py --live` in a separate desktop terminal. Keep the original gold recorder running. This standalone replacement follows game exit but has its own stop controls. |
+| Reload only desktop ascan or its arb watcher | Press Ctrl+Shift+F9 twice within three seconds, wait for ascan to stop, then [recover ascan](#recover-one-component-during-play). For standalone operation use `python .\ascan.py --live`. Keep the original gold recorder running. |
 | Reload just the teleprompter | Use **Close overlays** and [reopen the display](GOLD.md#teleprompter) against the existing recorder. |
 | Change staged OCR code or number templates | Review and stage matching files between scans. Restart the laptop watchdog to load them. Run `python .\ascan.py --check` on the desktop. Reload any affected long-running desktop code separately. |
-| Reload the gold recorder during the same play session | Use the resume procedure below. A display reload leaves recorder code in memory. |
+| Reload the gold recorder during the same play session | Use `python .\campaign_gold.py --stop`, wait for the recorder to finish and [recover gold](#recover-one-component-during-play). The supervisor keeps its original settings. Use the full resume procedure below if the supervisor itself needs replacement. |
 
 For a recorder upgrade, keep PoE running. Note the latest `gold_sessions.id` in the league's `observations.sqlite3` before stopping the combined launcher. Wait for the trackers to exit, then run `python .\session.py start --resume-session ID` with that ID and the same wallet. Only the most recent stopped session is eligible. This preserves the opening time and balance and records the interruption as unobserved. Use ordinary `start` after game exit or for a new play session.
 
@@ -42,9 +58,15 @@ ascan is private desktop automation with laptop OCR. Ted controls capture, trade
 
 Use the league paths below. Some root-level files belong to the older workflow and remain tracked by Git. Avoid launching `gui.py` directly or using the root-level wallet, counter or CSVs for this league. The [private PostgreSQL archive](GOLD.md#nas-setup) receives desktop history. Local observation can continue during NAS downtime. The laptop share is a separate dependency.
 
-Use the established Windows desktop Python 3.11 environment. For a fresh desktop run `python -m pip install -r .\requirements.txt` from the repository. This includes the keyboard hook, PyAutoGUI, image and time libraries. The laptop uses its existing OCR venv. Keep DocStrange, torch and its CUDA stack separate from the desktop requirements. No new laptop packages are needed for v9.
+Use the established Windows desktop Python 3.11 environment. For a fresh desktop run `python -m pip install -r .\requirements.txt` from the repository. This includes pywin32, PyAutoGUI, image and time libraries. The laptop uses its existing OCR venv. Keep DocStrange, torch and its CUDA stack separate from the desktop requirements. No new laptop packages are needed for v9.
+
+Desktop ascan owns its [function-key listener](desk_shortcuts.py). On exit it removes the Windows hook on the installing thread and joins that thread before destroying Tk. The optional launcher and the command line use the same exit path. No need to uninstall an existing `keyboard` package. If the parent reports a child error after “Overlay Shutdown Complete”, keep the error and Windows Application events. The last GUI message only confirms application cleanup.
 
 ## Wallet estimate
+
+**Feed health.** The displayed balance time is the last successful check. An old balance can coexist with a current heartbeat. **Away** and **Audit open** still publish while capture pauses. **Reader retrying** means a read failed and normal scheduling continues. **No feed** means there is no readable sample yet. **Feed stale** means the last heartbeat is over five seconds old. The last valuation remains visible with its original timestamp. **Reader offline** indicates a reported initialization failure and **Reader stopped** indicates orderly reader shutdown. Use `python session.py status` to check process ownership separately.
+
+If the feed stalls, the next clear paired check can reconcile balances, but it cannot reconstruct missed pickup times. Clear any stash search that dims the icons. The desktop writes private diagnostics only on a gap or recovery to the league's `live/reader-health.jsonl` (UTC, rotates at 32 KiB with one previous file). A gap sample records the reader stage, time since Tk dispatched the game check and the last reader poll, Windows menu or move/resize flags, exception class and up to eight code locations. No keystrokes, local variable values or images. A recovery alone can mean the process could not sample itself during the gap. There is no automatic restart.
 
 The desktop overlay and terminal share `leagues/conquerors-of-wraeclast/my_currency.json`, [one calculation](wealth.py) and `live/wealth_log.csv` under that league. An exchange scan updates prices. [Log Trade](#trade-history) compares a forecast with observed results and leaves quantities alone.
 

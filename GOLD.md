@@ -6,7 +6,9 @@ See [recorder persistence and recovery](GOLD_PERSISTENCE.md) for contention hand
 
 For ordinary play, run [`python .\session.py start`](ASCAN.md#desktop-sessions) from the desktop checkout. It waits for the game, starts both trackers and closes them when that game process exits. The next ordinary launch starts fresh. The [restart guide](ASCAN.md#what-to-restart) distinguishes the display, ascan, recorder and laptop. The archive task runs independently.
 
-**Gold alone.** Standalone `python .\campaign_gold.py --watch` starts a recorder and seven widgets immediately, even while waiting for the game. Use `--no-overlay` to omit the widgets. A standalone launch by itself supplies no ascan bag feed. Ctrl+C in that terminal, `python .\campaign_gold.py --stop` or exit of the attached game ends observation. Stopping gold in a combined session also shuts down the combined launcher and its attached ascan.
+**Gold alone.** Standalone `python .\campaign_gold.py --watch` starts a recorder and seven widgets immediately, even while waiting for the game. Use `--no-overlay` to omit the widgets. A standalone launch by itself supplies no ascan bag feed. Ctrl+C in that terminal, `python .\campaign_gold.py --stop` or exit of the attached game ends observation. A standalone display follows its recorder.
+
+**Combined session.** The display follows the supervisor and can continue showing independent currency updates during a recorder failure. Stopping gold alone keeps the display and ascan running. Use [single-component recovery](ASCAN.md#recover-one-component-during-play) while the same game is running. The recorder confirms its ID after taking its exclusive lock and opening the session. The supervisor can then use `--recover-interrupted` with that exact ID if the latest record was left open by a crash. A superseding session or a checkpoint ahead of the requested start prevents resume. Routine `--resume-session` still requires a stopped record.
 
 **Wallet and character scope.** A recording assumes one wallet and one league. Stop and start fresh before switching to an unrelated wallet. Gold, bag and area history have no automatic character identifier. `POM_CHARACTER` selects only the XP log messages for the display. Set it before launching for another character. A session ID alone cannot prove who played. A normal focus change clears incomplete samples but keeps the last confirmed balance, as do menus and zoning. The first confirmed reading in a new session sets its baseline.
 
@@ -48,7 +50,7 @@ The default view shows area efficiency and five short periods. Gold and currency
 
 The teleprompter registers Ctrl+Shift+F10 and Ctrl+Shift+F11 globally while open. The menu still works if Windows reserves a shortcut. [ascan's Ctrl+Shift+F5 through F9](ASCAN.md#run-a-scan) require the game or ascan to have focus. The previous display is preserved at Git tag `previous-ui-v1`.
 
-**Display-only reload.** Choose **Close overlays** on the teleprompter. The recorder stays running. To find its PID from desktop PowerShell, run the following read-only check.
+**Display-only reload.** Choose **Close overlays** on the teleprompter. The recorder stays running. In a combined session use [recover display](ASCAN.md#recover-one-component-during-play). For a standalone recorder only, find its PID from desktop PowerShell with this read-only check.
 
 ```powershell
 Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" |

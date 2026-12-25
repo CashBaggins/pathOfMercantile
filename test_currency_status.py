@@ -60,7 +60,7 @@ class DisplayTest(unittest.TestCase):
     def test_only_display_data_shared_and_stale_reader_is_visible(self):
         buf = bytearray(CurrencyFeed.SIZE)
         writer, reader = CurrencyFeed("x", buffer=buf), CurrencyFeed("x", buffer=buf)
-        self.assertEqual(reader.read()["state"], "ascan offline")
+        self.assertEqual(reader.read()["state"], "No feed")
         with patch("currency_status.time.monotonic", return_value=200):
             writer.publish(REPORT, "Checked", STAMP)
             sample = reader.read()
@@ -72,7 +72,8 @@ class DisplayTest(unittest.TestCase):
             buf[4:8] = b"{{{{"
             self.assertEqual(reader.read()["state"], "Move cursor")
         with patch("currency_status.time.monotonic", return_value=206):
-            self.assertEqual(reader.read()["state"], "ascan offline")
+            self.assertEqual(reader.read()["state"], "Feed stale")
+            self.assertEqual(reader.read()["last_read"], sample["last_read"])
 
     @unittest.skipUnless(sys.platform == "win32", "Windows session mapping")
     def test_both_open_orders(self):

@@ -21,10 +21,11 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         self.prefix = "Local\\MercantileTest-" + uuid4().hex
         self.enterContext(patch.multiple(session, STOP=self.prefix, ASCAN=self.prefix + "-a",
-                                         GOLD=self.prefix + "-g"))
-        self.enterContext(patch.dict(os.environ, POM_DESKTOP_GAME="", POM_ASCAN_STOP=""))
+                                         GOLD=self.prefix + "-g", DISPLAY=self.prefix + "-d"))
+        self.enterContext(patch.dict(os.environ, POM_DESKTOP_GAME="", POM_ASCAN_STOP="", POM_ASCAN_OWNER=""))
         self.shadow = self.enterContext(patch.object(session, "start_shadow"))
         self.addCleanup(session.scan_stop.cache_clear)
+        self.addCleanup(session.scan_owner.cache_clear)
 
     def event(self):
         return self.enterContext(closing(win32event.CreateEvent(None, True, False, session.STOP)))
@@ -88,7 +89,7 @@ sys.exit(17)
         stop = self.event()
         popen = subprocess.Popen
         with tempfile.TemporaryDirectory() as temp:
-            marks = [str(Path(temp) / name) for name in ("campaign_gold.py", "ascan.py")]
+            marks = [str(Path(temp) / name) for name in ("campaign_gold.py", "ascan.py", "gold_monitor.py")]
             def launch(command, **options):
                 self.assertEqual(options["env"]["POM_DESKTOP_GAME"], str(source.pid))
                 return popen([sys.executable, "-B", "-c", worker, session.STOP, str(Path(temp) / command[2])],
@@ -106,13 +107,17 @@ sys.exit(17)
                 self.assertEqual(source.wait(), 17)
                 self.assertTrue(all(Path(p + ".closed").exists() for p in marks))
 
-    def test_failed_second_launch_signals_and_joins_first(self):
+    def test_failed_second_launch_keeps_first_and_display_until_game_exit(self):
         stop = self.event()
-        gold = Mock()
-        with patch.object(session.subprocess, "Popen", side_effect=[gold, OSError("failed")]):
-            with self.assertRaises(OSError):
-                session.start_pair(Mock(pid=20, ended=lambda: False), stop)
+        gold, display = Mock(), Mock()
+        gold.poll.return_value = display.poll.return_value = None
+        gold.wait.return_value = display.wait.return_value = 0
+        game = Mock(pid=20, ended=Mock(side_effect=[False]*4 + [True]))
+        with (patch.object(session.subprocess, "Popen", side_effect=[gold, OSError("failed"), display]),
+              patch.object(session.time, "sleep", side_effect=lambda _: self.assertFalse(session.signaled(stop)))):
+            session.start_pair(game, stop)
         self.assertTrue(session.signaled(stop))
+        display.wait.assert_called_once()
         gold.wait.assert_called_once()
         gold.terminate.assert_not_called()
 
@@ -120,12 +125,13 @@ sys.exit(17)
         with patch.object(session.win32gui, "FindWindow", return_value=0):
             with self.assertRaises(SystemExit):
                 session.start("existing")
-        game = Mock(pid=20, ended=Mock(side_effect=[False, False, True]))
+        game = Mock(pid=20, ended=Mock(side_effect=[False, False, False, True]))
         with (patch.object(session, "Game", return_value=game),
               patch.object(session.subprocess, "Popen") as launch):
             session.start("existing")
-        gold, scanner = launch.call_args_list
-        self.assertEqual(gold.args[0][2:], ["campaign_gold.py", "--watch", "--resume-session", "existing"])
+        gold, scanner, display = launch.call_args_list
+        self.assertEqual(gold.args[0][2:], ["campaign_gold.py", "--watch", "--no-overlay", "--resume-session", "existing"])
+        self.assertEqual(display.args[0][2:], ["gold_monitor.py", "--owner", str(os.getpid())])
         self.assertEqual(scanner.args[0][2:], ["ascan.py", "--live"])
 
     def test_gui_ends_on_game_exit_or_manual_stop(self):
@@ -188,6 +194,7 @@ sys.exit(17)
         import ascan
         worker = Mock()
         def launch(*args, **kwargs):
+            self.assertEqual(kwargs["env"]["POM_ASCAN_OWNER"], str(os.getpid()))
             stop = self.enterContext(closing(win32event.OpenEvent(
                 session.SYNCHRONIZE, False, kwargs["env"]["POM_ASCAN_STOP"])))
             self.assertFalse(session.signaled(stop))
@@ -202,6 +209,43 @@ sys.exit(17)
             ascan.live()
         worker.wait.assert_called_once()
         worker.terminate.assert_not_called()
+
+    def test_ascan_parent_exit_also_releases_waiting_worker(self):
+        # No GUI or hook. The owner exits without signalling its private event.
+        with subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(.25)"],
+                              creationflags=subprocess.CREATE_NO_WINDOW) as owner:
+            os.environ.update(POM_ASCAN_OWNER=str(owner.pid), POM_ASCAN_STOP=self.prefix)
+            stop = self.event()
+            self.assertTrue(session.wait_or_stop(4))
+            self.assertFalse(session.signaled(stop))
+            self.assertTrue(session.scan_stopping())
+
+    def test_analysis_failure_leaves_wallet_and_only_blocks_new_scans(self):
+        import ascan
+        import gui
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(ascan, "PROFILE", Path(temp) / "league" / "test"),
+              patch.object(ascan, "check_live"),
+              patch.object(ascan.subprocess, "Popen", side_effect=OSError("unavailable")),
+              patch.object(ascan.subprocess, "run") as wallet):
+            ascan.PROFILE.mkdir(parents=True)
+            ascan.live()
+            self.assertEqual(wallet.call_args.kwargs["env"]["POM_ANALYSIS_PID"], "unavailable")
+        with subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(.35)"],
+                              creationflags=subprocess.CREATE_NO_WINDOW) as watcher:
+            os.environ["POM_ANALYSIS_PID"] = str(watcher.pid)
+            self.assertFalse(session.analysis_unavailable())
+            watcher.wait()
+            self.assertTrue(session.analysis_unavailable())
+            self.assertFalse(session.scan_stopping())
+            ui = Mock(scan_process=None, editor=None, desk=Mock(spec=gui.scan_desk.Desk))
+            gui.ArbitrageOverlay.trigger_scan(ui)
+            ui.desk.start.assert_not_called()
+            ui.scan_status.config.assert_called_once()
+
+    def test_already_missing_scan_owner_cannot_leave_a_running_child(self):
+        os.environ["POM_ASCAN_STOP"] = self.prefix
+        self.assertTrue(session.scan_stopping())
 
     def test_no_input_to_a_relaunched_game_or_after_cancellation(self):
         import game_gui_navigator as nav

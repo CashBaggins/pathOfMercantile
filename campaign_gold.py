@@ -628,14 +628,14 @@ def save_review(db, session_id=None):
     print(f"Session review saved to {path}" if path else "No matching session found.", flush=True)
 
 
-def start_recorder(db, start, resume_id, stopping):
+def start_recorder(db, start, resume_id, stopping, *, interrupted=False):
     """Bound each startup attempt. A locked schema must not terminate the launcher."""
     next_notice = 0
     while True:
         try:
             db.execute("PRAGMA busy_timeout=25")
             initialize(db)
-            return Session(db, start, resume_id)
+            return Session(db, start, resume_id, interrupted=interrupted)
         except sqlite3.OperationalError as exc:
             if not gold_persistence.busy(exc):
                 raise
@@ -677,6 +677,8 @@ def main():
     modes.add_argument("--stop", action="store_true", help="Stop the running gold watcher and its widgets")
     parser.add_argument("--resume-session", metavar="ID",
                         help="With --watch, restore the latest stopped session after a reader reload")
+    parser.add_argument("--recover-interrupted", action="store_true",
+                        help="Allow the exact latest session to be unclosed after a recorder crash")
     modes.add_argument(
         "--activities", action="store_true", help="Summarize net gold by location and map level"
     )
@@ -689,6 +691,8 @@ def main():
     args = parser.parse_args()
     if args.resume_session is not None and not args.watch:
         parser.error("--resume-session requires --watch")
+    if args.recover_interrupted and not args.resume_session:
+        parser.error("--recover-interrupted requires --watch --resume-session ID")
     if args.stop:
         if os.name != "nt":
             parser.error("Stopping the wallet observer requires Windows")
@@ -725,9 +729,16 @@ def main():
                 return (win32event.WaitForSingleObject(stop, 200) == 0 or
                         (parent is not None and signaled(parent)))
 
-            session = start_recorder(db, time.time(), args.resume_session, stopping)
+            session = start_recorder(db, time.time(), args.resume_session, stopping,
+                                     interrupted=args.recover_interrupted)
             if session is None:
                 return
+            if os.environ.get("POM_RECORDER_RECEIPT"):
+                try:
+                    from desktop_workers import receipt
+                    receipt(session.id)
+                except Exception as exc:
+                    print(f"Recorder recovery link unavailable ({type(exc).__name__}).", flush=True)
             characters = None
             try:
                 from character_history import Collector

@@ -49,7 +49,7 @@ UNKNOWN = ("unobserved", "unknown", "", "", None, None, None, None, None)
 class Session:
     """Transitions close intervals. A periodic checkpoint bounds time after a crash."""
 
-    def __init__(self, db, start, resume_id=None):
+    def __init__(self, db, start, resume_id=None, *, interrupted=False):
         self.db, self.id = db, uuid4().hex
         self.last = self.flush = self.start = start
         self.state = self.last_read = self.wallet = self.missed = None
@@ -61,7 +61,7 @@ class Session:
                 row = db.execute(
                     "SELECT id,seen,last_read,ended FROM gold_sessions ORDER BY start DESC LIMIT 1"
                 ).fetchone()
-                if not row or row[0] != resume_id or row[3] is None or row[1] > start:
+                if not row or row[0] != resume_id or (row[3] is None and not interrupted) or row[1] > start:
                     raise ValueError("Only the latest stopped session can be resumed")
                 self.id = row[0]
                 # First update marks the downtime unobserved, even for a short reload.

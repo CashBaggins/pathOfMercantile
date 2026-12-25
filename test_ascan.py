@@ -128,7 +128,8 @@ class LiveTests(unittest.TestCase):
               patch.object(ascan.subprocess, "run") as overlay):
             ascan.live()
             env = watcher.call_args.kwargs["env"]
-            self.assertEqual(overlay.call_args.kwargs["env"], env)
+            self.assertEqual(overlay.call_args.kwargs["env"],
+                             dict(env, POM_ANALYSIS_PID=str(watcher.return_value.pid)))
         route = "Divine Orb → Chaos Orb → Orb of Alchemy"
         output = subprocess.check_output([sys.executable, "-B", "-c", f"print({route!a})"], env=env)
         self.assertEqual(output.decode("utf-8").strip(), route)
@@ -220,10 +221,7 @@ class ShortcutTests(unittest.TestCase):
         root, close = Mock(), Mock()
         window = Mock(scan_process=None, quit_until=0)
         keys = {}
-        def register(key, callback, suppress):
-            keys[key] = callback
-
-        with (patch.object(gui.keyboard, "hook_key", register),
+        with (patch.object(gui, "Shortcuts", keys.update),
               patch.object(gui, "overlay_shortcut_active", return_value=True),
               patch.object(gui.time, "monotonic") as clock):
             clock.return_value = 100
@@ -234,7 +232,7 @@ class ShortcutTests(unittest.TestCase):
             dispatch = root.after.call_args.args[1]
             def press(key):
                 for state in ("down", "down", "up"):
-                    self.assertFalse(keys[key](SimpleNamespace(event_type=state)))
+                    self.assertFalse(keys[key](state == "up"))
                     dispatch()
 
             press("f8")
@@ -324,8 +322,7 @@ class ShortcutTests(unittest.TestCase):
         keys = set()
         pending = SimpleQueue()
         handler = gui.shortcut_handler("scan", pending)
-        down = SimpleNamespace(event_type="down")
-        up = SimpleNamespace(event_type="up")
+        down, up = False, True
         with (patch.object(gui.win32api, "GetAsyncKeyState", lambda k: 0x8000 if k in keys else 0),
               patch.object(gui.win32gui, "GetForegroundWindow", return_value=10),
               patch.object(gui.win32gui, "GetWindowText", return_value="Path of Exile 2") as title,

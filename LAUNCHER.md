@@ -32,6 +32,22 @@ pins the stop event and verifies the original run again after confirmation. Old 
 and process IDs alone cannot authorize a stop. No task, shortcut, service, new keyboard
 hook, recording dependency or package installation is required.
 
+## Component recovery
+
+The supervisor keeps the recorder, ascan and gameplay display independent. An unexpected
+nonzero exit or launch failure updates the tray tooltip and requests a silent Windows
+notification. Windows may suppress the notification. The launcher stays in the background.
+Open **Session status** from the footer. **Failed** indicates a known process error,
+**Stopped** a clean exit and **Unavailable** an unknown outcome after a separate owner left.
+**Degraded** means some functions are affected. **Stale** or **Unverified** readings
+alone never trigger a restart. **Unlinked** means the wallet has a reading but the
+current gameplay session could not be verified.
+
+While paused, select the offered recovery action and confirm. The supervisor reuses its
+original startup environment, including the pilot setting. Check fresh readings afterward.
+The launcher cannot adopt a separate process. For a command-line session, follow the
+[terminal recovery steps](ASCAN.md#recover-one-component-during-play).
+
 ## Navigation
 
 Use the arrow keys or Tab and Enter. Gameplay display explains the existing teleprompter
@@ -53,9 +69,18 @@ Open Session status from any footer item. Look for these distinctions.
 
 - A recorder mutex means the recorder is running. A current gold session heartbeat
   establishes tracking. The last confirmed gold reading can be older.
+  Where available, the recorder's current same-session persistence report can explain
+  **Buffering**, **Saving**, **In memory** or **Gap**. Leave a buffering recorder running.
+  A persistence report cannot confirm a new balance.
+  With the recorder stopped, **Deferred** marks a queued save at the last reported exit.
+  **Check save** indicates possible lost readings. Check the session log before resuming.
 - The wallet uses the existing currency feed, matching session, confirmation, pricing
   coverage and pending audit. **Review** can appear with a healthy heartbeat. Open the
   tab with inventory visible, or use the existing balance audit for an unresolved reading.
+  **Paused** means away or auditing, **Retrying** follows a read error and **Stale**
+  reports the last heartbeat separately from the last balance check. **No signal**
+  means no sample, **Unavailable** a reported reader failure and **Stopped** a closed
+  reader or absent scanner. See [feed diagnostics](ASCAN.md#wallet-estimate).
 - The active desk supplies its existing OCR and scan checks. Without a desk signal,
   the visible launcher checks the configured laptop heartbeat and queue in the background
   about every ten seconds. **Check staged files and OCR** runs the read-only preflight.
