@@ -614,7 +614,9 @@ def area_projection(states, projected, *, settled, estimates=()):
             reconstructed[str(i)] = {k: m[k] for k in ("scene", "basis", "observed_at", "allocation")}
         elif m.get("inferred") or m.get("non_field"):
             locations[str(i)] = {k: m[k] for k in ("scene", "basis", "observed_at", "non_field") if k in m}
+    offsets = {str(i): m["area_offset"] for i, m in enumerate(projected) if m.get("area_offset")}
     return dict(locations=locations, area_reconstruction=reconstructed,
+                **({"area_offsets": offsets} if offsets else {}),
                 area_rates=area_performance(states, [*projected, *estimates], settled=settled),
                 **({"area_estimates": estimates} if estimates else {}))
 

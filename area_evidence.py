@@ -281,8 +281,11 @@ def opening_for(anchors, t, item):
 def exchange_interval(spans, item, target):
     """Separate hub-only changes with item evidence. This does not establish a fill."""
     seen = False
+    observations = {}
+    unique, conflicts = {}, set()
+    starts = [s["a"] for s in spans]
     last = None
-    for s in spans:
+    for i, s in enumerate(spans):
         if (
             s["kind"] not in HUBS
             or not s["code"]
@@ -297,7 +300,33 @@ def exchange_interval(spans, item, target):
             view = json.loads(s["bag"])
             if not view["stash"] and view["counts"].get(item, 0) >= target:
                 seen = True
-    return seen
+        if s.get("panel") != "exchange":
+            continue
+        for row in s.get("inventory_probe_v1", ()):
+            try:
+                key = row["id"]
+                if not isinstance(key, str) or not key:
+                    continue
+                if unique.setdefault(key, row) != row:
+                    conflicts.add(key)
+                    continue
+                if (row.get("gap") or row.get("held") or row.get("warning")
+                        or row["panel"] != "exchange" or not row["seed"]
+                        or row["visibility"] not in {"visible", "unreadable"}):
+                    continue
+                at = area_probe._utc(row)
+                j = bisect_right(starts, at) - 1
+                if (j < 0 or j > i or not 0 <= row["receipt"] - at <= 1.5
+                        or row["receipt"] > spans[-1]["b"]
+                        or any(z.get("panel") != "exchange" or z["focus"] != "foreground"
+                               or z["code"] != row["area"] or z.get("seed") != row["seed"]
+                               for z in spans[j:i+1])):
+                    continue
+                if area_probe._counts(row).get(item) == target:
+                    observations.setdefault(row["id"], at)
+            except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError):
+                continue
+    return seen or len({at for key, at in observations.items() if key not in conflicts}) >= 2
 
 
 def _conflict_after(window, observed, item, target, points, closing_bag):
@@ -923,7 +952,7 @@ def area_parts(moves):
                        inferred=bool(part["area"]))
 
 
-def summary(moves):
+def summary(moves, estimates=()):
     def gross(group):
         ups = [m["div"] for m in group if m["delta"] > 0]
         return math.fsum(ups) if None not in ups else None
@@ -933,16 +962,18 @@ def summary(moves):
                  and p.get("inferred") is False]
     hub = [m for m in moves if m.get("non_field")]
     inferred = [m for m in moves if m.get("inferred")]
+    offsets = [p for p in estimates if p.get("outflow") and not p.get("provisional")]
     direct = [m for m in moves if m["area"] and not m.get("inferred")]
-    missing = [m for m in moves if not m["area"] and not m.get("allocation") and not m.get("non_field")]
+    missing = [m for m in moves if not m["area"] and not m.get("allocation")
+               and not m.get("non_field") and not m.get("area_offset")]
     missing.extend(residuals)
     positive = [m for m in missing if m["delta"] > 0]
     priced = [m for m in positive if m["div"] is not None]
     return dict(
         increases=len(positive),
         decreases=len(missing) - len(positive),
-        inferred=len(inferred),
-        inferred_gross=gross(p for p in area_parts(inferred) if p["area"]),
+        inferred=len(inferred) + sum(bool(m.get("area_offset")) for m in moves),
+        inferred_gross=gross(p for p in area_parts(inferred + offsets) if p["area"]),
         hub=len(hub),
         hub_gross=gross(hub),
         direct=len(direct),

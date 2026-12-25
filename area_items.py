@@ -1,12 +1,12 @@
 """Reversible map estimates. Nothing here books a wallet movement.
 
-Use positive, separately captured stack and tab evidence. An empty cell is
-a prerequisite for a trajectory, never proof that the bag lacked an item.
+Use item-level bag and tab state. A single vacant slot cannot establish
+inventory-wide absence. A covered balance can independently bound a gain.
 Rebuild from the current prefix so a receipt can replace or cancel estimates.
 """
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 import json
 
@@ -44,10 +44,17 @@ class Stack:
     seed: str
     scene: str
     at: float
-    units: int
+    units: int | None
     field: int
     interrupted: bool
-    vacancy: float
+    vacancy: float | None
+    repeated: bool
+    on_tab: bool
+    slot: int
+    digit_hold: bool = False
+    competing_until: float | None = None
+    carry_reset: float | None = None
+    episode_start: float | None = None
 
     def part(self, tab):
         source = (
@@ -57,15 +64,18 @@ class Stack:
             if self.field
             else "First return"
         )
-        if self.interrupted:
+        if self.digit_hold:
+            source = "Repeated item identity, quantity from linked deposit"
+        if self.interrupted and self.field:
             source = "Field portion before interrupted return"
         return dict(
             area=self.area,
             scene=self.scene,
-            units=self.field if self.interrupted else self.units,
+            units=self.field if self.interrupted and self.field else self.units,
             observed_at=self.at,
             tab_at=tab,
-            basis=source + " and tab change",
+            basis=("First stash view" if self.on_tab else source)
+            + (" and tab change" if tab is not None else " and wallet change"),
             estimate=True,
         )
 
@@ -106,15 +116,29 @@ def _capture(row, stream, states, starts, delivery):
             raise ValueError
         points, mask = list(_cells(row)), ""
     else:
+        guarded_tab = (
+            stream == "inventory_v1"
+            and row.get("panel") == "currency"
+            and row.get("guard") == "Reading"
+            and row.get("cursor") is False
+            and row.get("panel_at_receipt") in (None, "stash")
+            and states[j].get("panel") == "stash"
+            and states[j]["kind"] in HOME
+            and row.get("area") in (None, states[j]["code"])
+            and row.get("seed") in (None, states[j].get("seed"))
+        )
         if (
             not 0 <= row["receipt"] - at <= 1.5
             or row["receipt"] > states[-1]["b"]
-            or row.get("held")
             or row.get("warning")
-            or not row["area"]
-            or not row["seed"]
-            or row["area"] != states[j]["code"]
-            or row["seed"] != states[j].get("seed")
+            or not guarded_tab
+            and (
+                row.get("held")
+                or not row["area"]
+                or not row["seed"]
+                or row["area"] != states[j]["code"]
+                or row["seed"] != states[j].get("seed")
+            )
         ):
             raise ValueError
         if stream == "inventory_probe_v1":
@@ -144,7 +168,7 @@ def _capture(row, stream, states, starts, delivery):
             and (s.get("entry") or states[k - 1]["b"] != s["a"])
         ):
             raise ValueError
-    # Currency panels can show a vacancy or a carried item, never a pickup.
+    # A paired bag is a snapshot of holdings, never a withdrawal or pickup by itself.
     currency = row.get("panel") == "currency"
     if states[j].get("panel") and not (currency and states[j]["panel"] == "stash"):
         raise ValueError
@@ -177,22 +201,44 @@ def _frames(states, starts):
 
 
 def _trips(states):
-    """Only map → first return. Stop before any possible hub interaction."""
+    """Index field segments, first returns and the first paired stash.
+
+    Count an excursion to a different instance as a competing source even
+    when it has no observations. A returning parent keeps earlier evidence.
+    """
     groups = []
     for i, s in enumerate(states):
         key = s["code"], s.get("seed"), s["kind"]
         if not groups or groups[-1][0] != key or s.get("entry"):
             groups.append((key, i))
-    visits = {}
+    visits, nested, stash = {}, {}, {}
     for n, ((code, seed, kind), first) in enumerate(groups[:-1]):
         (_, _, home), last = groups[n + 1]
         if kind != "map" or not code or not seed or home not in HOME:
             continue
         bound = groups[n + 2][1] if n + 2 < len(groups) else len(states)
         opened = interrupted = False
+        if n and groups[n - 1][0][2] not in HOME and groups[n - 1][0][0]:
+            nested[first] = states[first]["a"]
+            if n >= 2 and groups[n - 2][0] == (code, seed, kind):
+                # Credit what's already visible before a side trip, once.
+                for i in range(groups[n - 2][1], groups[n - 1][1]):
+                    u = states[i]
+                    if u.get("panel") or u.get("login") or u.get("unreliable"):
+                        break
+                    visits[i] = first, last, False
         for i in range(first, bound):
             s = states[i]
-            if s.get("panel") or s.get("login") or s.get("unreliable"):
+            if s.get("login") or s.get("unreliable"):
+                break
+            if s.get("panel"):
+                if s["panel"] == "stash" and i >= last and not interrupted:
+                    # Only the first contiguous stash, before a vendor or
+                    # other interaction. Its cells need independent support.
+                    for k in range(i, bound):
+                        if states[k].get("panel") != "stash" or states[k]["focus"] != "foreground":
+                            break
+                        stash[k] = first, last, False
                 break
             if i >= last:
                 visible = s.get("wallet") in ("visible", "unreadable")
@@ -205,14 +251,19 @@ def _trips(states):
                     break
                 opened |= visible
             visits[i] = first, last, interrupted
-    return visits
+    return visits, nested, stash
 
 
-def _signals(states, starts):
-    visits = _trips(states)
+def _signals(states, starts, exposure=None):
+    visits, nested, stash = _trips(states)
     empty, groups, seen = {}, defaultdict(list), defaultdict(list)
     cleared = {}
     occupied = defaultdict(list)
+    first_tab = set()
+    digit_names = defaultdict(set)
+    other_hold = set()
+    tab_opened = {}
+    source_start = {}
     labels = {s["code"]: s["scene"] for s in states if s["scene"]}
     epoch = 0
     for at, j, mask, points, currency in _frames(states, starts):
@@ -226,22 +277,46 @@ def _signals(states, starts):
                 empty[slot] = at
                 if not currency and j in visits:
                     cleared[visits[j][0], slot] = at
+        if currency and (context := stash.get(j) or visits.get(j)):
+            tab_opened.setdefault(context[0], at)
         for slot, item, count in points:
             seen[item].append(at)
-            if not currency and j in visits:
-                first, last, interrupted = visits[j]
+            if exposure is not None:
+                # Duplicate feeds at one instant do not add inventory.
+                values = exposure[item].setdefault(at, {})
+                if values.setdefault(slot, count) != count:
+                    values[slot] = None
+            origin = (stash.get(j) or visits.get(j)) if currency else visits.get(j)
+            if origin:
+                first, last, interrupted = origin
+                key = item, first, last
+                if currency:
+                    if j < last or tab_opened[first] != at or groups.get(key):
+                        continue
+                    first_tab.add(key)
+                if j < first:
+                    source_start[key] = min(starts[j], source_start.get(key, starts[first]))
                 if count:
                     occupied[first, slot].append((at, item))
                 group = groups[item, first, last]
-                # A background arrival cannot establish a new source.
-                # An already observed field stack can survive it, but
-                # never increase its credited amount across the gap.
-                if interrupted and not any(v[3] and v[1] == slot and v[2] for v in group):
+                # A background segment cannot increase a known field
+                # amount. Retain an otherwise clean return for a later
+                # independent comparison of covered endpoints.
+                if (
+                    interrupted
+                    and any(v[3] for v in group)
+                    and not any(v[3] and v[1] == slot and v[2] for v in group)
+                ):
                     continue
+                if not count and mask and mask[slot] == "q" and not currency:
+                    digit_names[key].add(at)
+                elif not count:
+                    other_hold.add(key)
                 group.append((at, slot, count, j < last, empty.get(slot)))
     # A complete inventory may supply counter-evidence. Missing or partial
     # grids cannot. Keep observed currency-panel stacks solely as carry clues.
     full = defaultdict(list)
+    inventories = []
     for j, s in enumerate(states):
         if not s.get("bag"):
             continue
@@ -250,24 +325,55 @@ def _signals(states, starts):
             counts = bag["counts"]
             if not isinstance(counts, dict) or any(not _int(n) or n < 0 for n in counts.values()):
                 continue
+            if s["focus"] == "foreground" and not s.get("unreliable") and not s.get("login"):
+                inventories.append((s["a"], counts))
             for name, n in counts.items():
                 if n:
                     seen[name].append(s["a"])
+                    if exposure is not None:
+                        exposure[name].setdefault(s["a"], {None: n})
             if j in visits and bag.get("stash") is False:
                 full[visits[j][0]].append((s["a"], counts))
         except INVALID:
             continue
     for times in seen.values():
         times.sort()
+    # An unobserved map is still a possible source. Remember the end
+    # of the last *different* instance, including across portal returns.
+    predecessor, episodes = {}, {}
+    previous = competitor = episode = None
+    for i, s in enumerate(states):
+        if (
+            s.get("panel")
+            or s.get("login")
+            or s.get("unreliable")
+            or (s["kind"] != "map" and s.get("code"))
+        ):
+            episode = None
+        if s["kind"] != "map":
+            continue
+        key = (s["code"], s.get("seed"))
+        if previous and key != previous[0]:
+            competitor = previous[1]
+        if not episode or episode[0] != key:
+            episode = key, s["a"]
+        episodes[i] = episode[1]
+        predecessor[i] = competitor
+        previous = key, s["b"]
     stacks = defaultdict(list)
     for (name, first, last), hits in groups.items():
         # Different openings can confirm possession. They aren't separate
         # gains. A move, decrease, conflicting count or concurrent split
         # cannot supply this path's single-stack amount.
         valid = [(a, slot, n, field, vacancy) for a, slot, n, field, vacancy in hits if n]
+        digit_hold = not valid and len(digit_names[name, first, last]) >= 2
+        if digit_hold and (name, first, last) not in other_hold:
+            valid = hits
         if not valid or len({p[1] for p in valid}) != 1:
             continue
-        if any(x[2] > y[2] or x[0] == y[0] and x[2] != y[2] for x, y in zip(valid, valid[1:])):
+        if not digit_hold and any(
+            x[2] > y[2] or x[0] == y[0] and x[2] != y[2] for x, y in zip(valid, valid[1:])
+        ):
             continue
         peak = valid[-1][2]
         at, slot, _, _, vacancy = next(x for x in valid if x[2] == peak)
@@ -277,24 +383,45 @@ def _signals(states, starts):
             t >= at and other != name for t, other in occupied[first, slot]
         ):
             continue
-        if vacancy is None or vacancy >= valid[0][0]:
+        if vacancy is not None and vacancy >= valid[0][0]:
             continue
-        if any(not n and (a >= at or pos != slot) for a, pos, n, *_ in hits):
+        # An item first found on returning from a nested encounter
+        # could belong to either visit. A subsequent empty → stack or
+        # quantity that was already present before leaving is independent.
+        if digit_hold and (vacancy is None or first in nested):
+            continue
+        if first in nested and (vacancy is None or vacancy < nested[first]):
+            prior = [n for a, _, n, *_ in valid if a < nested[first]]
+            resumed = [n for a, _, n, *_ in valid if a >= nested[first]]
+            if not prior or not resumed or max(prior) != resumed[0]:
+                continue
+        # A temporary same-slot quantity hold is superseded by a fresh
+        # matching read. A different slot or a final hold is still open.
+        last_clear = valid[-1][0]
+        if not digit_hold and any(
+            not n and (a >= last_clear or pos != slot) for a, pos, n, *_ in hits
+        ):
             continue
         if any(t >= at and counts.get(name, 0) != peak for t, counts in full[first]):
             continue
         s = states[first]
-        field = max((n for _, _, n, inside, _ in valid if inside), default=0)
+        field = max((n for _, _, n, inside, _ in valid if inside and n), default=0)
         broken = any(
             states[k]["focus"] != "foreground" for k in range(last, bisect_right(starts, at))
         )
-        if broken:
-            if not field:
-                continue
+        if broken and field:
             at = next(x[0] for x in valid if x[2] == field and x[3])
+        competing = predecessor.get(first)
+        if competing is not None:
+            # A new field cell plus a matching deposit can distinguish the
+            # later visit. A stack first seen at home needs a real boundary.
+            if (
+                vacancy is not None and vacancy >= competing and (field or vacancy >= starts[first])
+            ) or any(competing <= t < at and not counts.get(name) for t, counts in inventories):
+                competing = None
         stacks[name].append(
             Stack(
-                s["a"],
+                source_start.get((name, first, last), s["a"]),
                 s["code"],
                 s["seed"],
                 labels.get(s["code"], s["code"]),
@@ -303,6 +430,20 @@ def _signals(states, starts):
                 field,
                 broken,
                 vacancy,
+                len({a for a, _, n, *_ in valid if n == peak}) > 1,
+                (name, first, last) in first_tab,
+                slot,
+                digit_hold,
+                competing,
+                next(
+                    (
+                        t
+                        for t, counts in reversed(inventories)
+                        if t < starts[first] and not counts.get(name)
+                    ),
+                    None,
+                ),
+                episodes[first],
             )
         )
     return stacks, seen
@@ -332,7 +473,8 @@ def _tab(samples, states, starts):
                 and s.get("panel") in (None, "stash")
                 and _int(n)
                 and n > 0
-                and x.get("reader")
+                and isinstance(x.get("reader"), str)
+                and x["reader"]
                 and not x.get("reason")
                 and type(x.get("icon_score")) in (float, int)
                 and 0 < x["icon_score"] <= 1.00001
@@ -398,16 +540,19 @@ def _paired(states, starts):
                     or row["panel"] != "currency"
                     or row["guard"] != "Reading"
                     or row["cursor"] is not False
-                    or not row["seed"]
-                    or not row["area"]
+                    or not states[j].get("seed")
+                    or not states[j].get("code")
+                    or row.get("area") not in (None, states[j]["code"])
+                    or row.get("seed") not in (None, states[j]["seed"])
+                    or row.get("panel_at_receipt") not in (None, "stash")
                     or any(
                         u["focus"] != "foreground"
                         or u.get("unreliable")
                         or u.get("login")
                         or u["kind"] not in HOME
                         or u.get("panel") not in (None, "stash")
-                        or u.get("seed") != row["seed"]
-                        or u["code"] != row["area"]
+                        or u.get("seed") != states[j]["seed"]
+                        or u["code"] != states[j]["code"]
                         or (k > j and (u.get("entry") or states[k - 1]["b"] != u["a"]))
                         for k, u in enumerate(states[j : i + 1], j)
                     )
@@ -419,6 +564,28 @@ def _paired(states, starts):
                     history.reset()
                     continue
                 held = {name for slot, name, *_ in row["items"] if row["mask"][slot] in "qh"}
+                # A missing recorder bracket precludes a continuous link,
+                # not an independent stock level on an identified tab.
+                # Require actual stash context for such detached samples.
+                if not row.get("area") or not row.get("seed"):
+                    if states[j].get("panel") == "stash":
+                        for cell in result["tab"]:
+                            if cell["kind"] == "stack" and cell["item"] not in held:
+                                yield (
+                                    at,
+                                    dict(
+                                        source="tab",
+                                        paired=True,
+                                        origin=cell["slot"],
+                                        item=cell["item"],
+                                        value=cell["count"],
+                                        icon_score=cell["score"],
+                                        reader="level/" + row["id"].split("/")[0],
+                                        previous=None,
+                                    ),
+                                )
+                    history.reset()
+                    continue
                 for t, meta in tab_samples(result):
                     if meta["item"] in held:
                         meta = dict(meta, reason="simultaneous uncertain bag stack")
@@ -476,13 +643,13 @@ def _series(ring, paired, lo, hi):
     return {}  # disjoint positive changes require a continuous observer
 
 
-def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing):
+def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing, exposure):
     """Reserve each excursion and tab step once within one item comparison."""
     previous = opening
     scope = None
     parts = []
     waiting = []
-    boundary = lo
+    boundary = settled = lo
     debt = 0
     for at, stamp in sorted(ticks.items()):
         if at <= lo:
@@ -491,30 +658,44 @@ def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing):
             continue
         if at > hi:
             break
-        if stamp is None or scope is not None and stamp[:2] != scope:
+        if stamp is None:
             return []
+        _, slot, value, prior = stamp
+        if scope is not None and (slot != scope[1] or scope[0] != stamp[0] and value != previous):
+            return []  # a move between slots is not a gain
         scope = stamp[:2]
-        _, _, value, prior = stamp
-        if closing is not None and value > closing:
-            return []  # a later net receipt cannot absorb the observed tab path
         if previous == value:
-            if prior is not None and prior != [name, previous, None]:
+            if prior is not None and (not isinstance(prior, list) or prior[:2] != [name, previous]):
                 return []  # a missing intervening step, possibly a reversal
             continue
         change = value - previous
         linked = prior == [name, previous, None]
         previous = value
-        if not linked:
+        # Guarded positive levels can support an endpoint difference.
+        # A missing predecessor does not assert a continuous poll link.
+        if not linked and (
+            prior is not None
+            or closing is None
+            and not stamp[0].startswith(("inventory_v1/", "level/"))
+        ):
             return []
         if change < 0:
             # The tab alone cannot tell spending from a withdrawal. Require
             # fresh evidence after any possible return of that principal.
             if closing is not None:
-                return []
+                # A later, independently observed outflow can offset loot.
+                # No matching rise after a withdrawal is accepted as income.
+                if not linked or not parts:
+                    return []
+                debt -= change
+                boundary, waiting = at, []
+                continue
             debt -= change
             boundary, waiting, parts = at, [], []
             continue
         if debt:
+            if closing is not None:
+                return []
             debt = max(0, debt - change)
             boundary, waiting = at, []
             continue
@@ -529,31 +710,89 @@ def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing):
             waiting = []
             available = [x for x in available if x.entry > boundary]
         if not available:
+            # A separate positive deposit can discharge a previously seen
+            # stack without explaining where that earlier stack came from.
+            pos = bisect_right(seen, at) - 1
+            if pos < 0 or seen[pos] <= settled:
+                settled = at
+            else:
+                held = exposure.get(seen[pos], {}).values()
+                if held and all(held) and sum(held) == change:
+                    settled = at
             boundary, waiting = at, []
+            continue
+        if available[0].competing_until is not None and available[0].competing_until > settled:
             continue
         waiting.append((at, change))
         # Require ALL still-possible stacks. A matching subset can conceal
         # a carry, a partial deposit or an equally plausible earlier map.
+        if any(x.digit_hold for x in available):
+            # A quantity hold is never a unit. Only a single, independently
+            # linked unit step, later reconciled by the wallet, can size it.
+            if (
+                len(available) != 1
+                or len(waiting) != 1
+                or not linked
+                or change != 1
+                or closing is None
+            ):
+                continue
+            available = [replace(available[0], units=change)]
         if sum(x.units for x in available) != sum(n for _, n in waiting):
             continue
+        if any(x.vacancy is None and not x.repeated for x in available):
+            continue
         # Never reuse a vacancy to turn the same carried stack into two trips.
-        if any(current.vacancy <= prior.at for prior, current in zip(available, available[1:])):
+        if any(
+            current.vacancy is None or current.vacancy <= prior.at
+            for prior, current in zip(available, available[1:])
+        ):
             continue
         if len(waiting) > 1 and len({(x.area, x.seed) for x in available}) != 1:
             continue
         # A known earlier holding, including one first seen in a hub, has
         # priority over a later apparent pickup. Don't choose the last map.
-        before = bisect_right(seen, boundary)
-        if before < len(seen) and seen[before] < available[0].entry:
+        first = available[0]
+        before = bisect_right(seen, max(settled, first.carry_reset or settled))
+        # A repeated field reading in the same uninterrupted instance can
+        # confirm possession after a telemetry gap. Never time a drop in it.
+        origin = first.episode_start if first.field and first.repeated else first.entry
+        if before < len(seen) and seen[before] < min(first.entry, origin or first.entry):
             boundary, waiting = at, []
             continue
+        # A return first seen after a focus change may still explain a
+        # deposit. Reserve its step even when origin is not yet defensible.
+        # This prevents the next independent map from inheriting its veto.
+        if any(x.interrupted and not x.field for x in available) and (
+            closing is None
+            or not linked
+            or len(available) != 1
+            or not first.repeated
+            or first.vacancy is None
+            or len(waiting) != 1
+        ):
+            settled = boundary = at
+            waiting = []
+            continue
         parts.extend(x.part(at) for x in available)
+        settled = at
         boundary, waiting = at, []
+    if closing is not None:
+        attributed = sum(p["units"] for p in parts)
+        if debt:
+            # Only a fully explained sequence, with independently linked
+            # debits and a real closing balance. Never backsolve spending.
+            if previous != closing or opening + attributed - debt != closing or closing == opening:
+                return []
+            for p in parts:
+                p["outflow"] = debt
+        elif previous > closing:
+            return []
     return parts
 
 
 def _windows(name, anchors, end):
-    start = balance = None
+    start = balance = carried = None
     last = None
     repeated = {at for at, count in Counter(a[0] for a in anchors).items() if count > 1}
     for at, wallet, bag, scope in anchors:
@@ -570,18 +809,98 @@ def _windows(name, anchors, end):
                 start = balance = None
             continue
         after = wallet.get(name, 0) if wallet is not None else balance
-        if (
-            start is not None
-            and at > start
-            and after is not None
-            and bag is not None
-            and not bag.get(name)
-        ):
-            yield start, at, balance, after
+        if start is not None and at > start and after is not None and bag is not None:
+            yield start, at, balance, after, carried, bag.get(name, 0)
         balance = after
-        start = at if after is not None and bag is not None and not bag.get(name) else None
+        start = at if after is not None and bag is not None else None
+        carried = bag.get(name, 0) if bag is not None else None
     if start is not None and start < end:
-        yield start, end, balance, None
+        yield start, end, balance, None, carried, None
+
+
+def _return_difference(
+    name,
+    options,
+    seen,
+    states,
+    starts,
+    lo,
+    hi,
+    old,
+    new,
+    carried,
+    remaining,
+    ring,
+    paired,
+):
+    """Compare independent covered balances around one possible source.
+
+    The first post-run inventory may be visible only beside the stash.
+    A positive check alone cannot distinguish loot from a withdrawal.
+    Require the change in held units as well, before any alternative source.
+    """
+    candidates = [x for x in options if lo < x.entry <= x.at < hi]
+    if len(candidates) != 1:
+        return []
+    x = candidates[0]
+    gain = new - old
+    if (
+        (x.interrupted and (x.field or not x.repeated))
+        or x.units is None
+        or x.units != carried + gain
+        or remaining > x.units
+        or not (x.repeated or x.on_tab or x.vacancy is not None)
+    ):
+        return []
+    if carried and not x.repeated:
+        return []
+    if not carried and bisect_right(seen, max(lo, x.carry_reset or lo)) != bisect_right(
+        seen, x.entry - 1e-6
+    ):
+        return []
+    origin = (x.area, x.seed)
+    entered = False
+    for i in range(max(0, bisect_right(starts, lo) - 1), bisect_right(starts, hi)):
+        s = states[i]
+        if i and lo < s["a"] and states[i - 1]["b"] != s["a"]:
+            return []
+        if s.get("login") or s.get("unreliable") or s["focus"] == "unobserved":
+            return []
+        if s.get("panel") in TRADE or s.get("panel") == "vendor" and s["a"] <= x.at:
+            return []
+        if s["kind"] not in HOME:
+            if (s["code"], s.get("seed")) != origin:
+                return []
+            entered = True
+        if entered and s.get("panel") == "stash" and s["a"] < x.at and not x.on_tab:
+            return []
+    if not entered:
+        return []
+    # Missing samples are allowed. A contrary same-item observation is
+    # not. Either source can veto a transfer, prior withdrawal or return.
+    for at in ring.keys() & paired.keys():
+        if lo < at <= hi and (not ring[at] or not paired[at] or ring[at][1:3] != paired[at][1:3]):
+            return []
+    for series in (ring, paired):
+        before = old - carried
+        position = reader = None
+        for at, tick in sorted(series.items()):
+            if not lo < at <= hi:
+                continue
+            if tick is None:
+                return []
+            current, slot, value, prior = tick
+            if position is not None and (slot != position or reader != current and before != value):
+                return []
+            position, reader = slot, current
+            if value < before or value > new - remaining or (at <= x.at and value != old - carried):
+                return []
+            if prior is not None and prior not in ([name, before, None], [name, value, None]):
+                return []
+            before = value
+    part = x.part(None)
+    part.update(units=gain, basis=("Growth above carried balance" if carried else part["basis"]))
+    return [part]
 
 
 def project(states, rows, anchors, samples, prices):
@@ -596,9 +915,8 @@ def project(states, rows, anchors, samples, prices):
     starts = [s["a"] for s in states]
     tabs = _tab(samples, states, starts)
     paired = _tab(_paired(states, starts), states, starts)
-    if not tabs and not paired:
-        return rows, pending
-    stacks, seen = _signals(states, starts)
+    exposure = defaultdict(dict)
+    stacks, seen = _signals(states, starts, exposure)
     end = states[-1]["b"]
     barriers = [
         s["a"]
@@ -616,15 +934,15 @@ def project(states, rows, anchors, samples, prices):
     output = list(rows)
     for i, m in enumerate(rows):
         groups[m["item"]].append((i, m))
-    for name in sorted((tabs.keys() | paired.keys()) & stacks.keys()):
-        for lo, hi, old, new in _windows(name, anchors, end):
+    for name in sorted(stacks):
+        for lo, hi, old, new, carried, remaining in _windows(name, anchors, end):
             if bisect_right(logins, lo) != bisect_right(logins, hi):
                 continue
             group = [(i, m) for i, m in groups[name] if lo < (m["confirmed"] or m["t"]) <= hi]
             if new is None:
                 if group:
                     continue  # including the wallet's own provisional estimate
-            elif new <= old or len(group) != 1:
+            elif new == old or len(group) != 1:
                 continue
             else:
                 i, m = group[0]
@@ -638,20 +956,44 @@ def project(states, rows, anchors, samples, prices):
                     or m["t"] != hi
                 ):
                     continue
-            parts = _match(
-                name,
-                stacks[name],
-                _series(tabs[name], paired[name], lo, hi),
-                seen[name],
-                lo,
-                hi,
-                old,
-                barriers,
-                closing=new,
-            )
+            ticks = _series(tabs[name], paired[name], lo, hi)
+            parts = []
+            if not carried and not remaining:
+                parts = _match(
+                    name,
+                    stacks[name],
+                    ticks,
+                    seen[name],
+                    lo,
+                    hi,
+                    old,
+                    barriers,
+                    closing=new,
+                    exposure=exposure[name],
+                )
+            if not parts and new is not None and new > old:
+                parts = _return_difference(
+                    name,
+                    stacks[name],
+                    seen[name],
+                    states,
+                    starts,
+                    lo,
+                    hi,
+                    old,
+                    new,
+                    carried,
+                    remaining,
+                    tabs[name],
+                    paired[name],
+                )
             if not parts:
                 continue
-            if new is None:
+            if new is None or parts[0].get("outflow"):
+                if new is not None:
+                    # The whole receipt is net of a verified later decrease.
+                    # Do not assign that net to an arbitrary subset of maps.
+                    output[i] = dict(m, area_offset=parts[0]["outflow"])
                 rate = prices.get(name)
                 if type(rate) not in (int, float) or not isfinite(rate) or rate <= 0:
                     rate = None
@@ -659,9 +1001,9 @@ def project(states, rows, anchors, samples, prices):
                     pending.append(
                         dict(
                             p,
-                            provisional=True,
+                            provisional=new is None,
                             inferred=True,
-                            confirmed=None,
+                            confirmed=None if new is None else hi,
                             t=p["observed_at"],
                             item=name,
                             delta=p["units"],
@@ -690,6 +1032,6 @@ def project(states, rows, anchors, samples, prices):
                 observed_at=parts[0]["observed_at"],
                 area=next(iter(places)) if not left and len(places) == 1 else None,
                 scene=" / ".join(places.values()),
-                basis="Item and tab reconciliation",
+                basis="Item and balance reconciliation",
             )
     return output, pending
