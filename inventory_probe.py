@@ -307,7 +307,17 @@ class Probe:
             finally:
                 self.pending.task_done()
 
-    def close(self):
+    def finish_points(self):
+        """Use the existing bounded worker shutdown, then drain once."""
+        if self.closed:
+            return []
+        self.close(draining=True)
+        rows = self._drain(None, None, None)
+        if self.worker and self.worker.is_alive():
+            rows.append(dict(gap="decoder unfinished at shutdown", receipt=time.time()))
+        return rows
+
+    def close(self, *, draining=False):
         if self.closed:
             return
         self.closed = True
@@ -319,7 +329,7 @@ class Probe:
             self.worker.join(timeout=.35)
         self.evidence.close()
         self.labels.writer.close()
-        if self.errors or self.lost or not self.done.empty() or not self.pending.empty():
+        if self.errors or self.lost or (not draining and (not self.done.empty() or not self.pending.empty())):
             print(f"Inventory probe errors {self.errors}, overflow {self.lost}, "
                   f"unpublished at stop {self.done.qsize()+self.pending.qsize()}", flush=True)
 
@@ -348,6 +358,10 @@ class Probe:
             elif not 0 <= age <= 1.5:
                 point["context_gap"] = "receipt age"
             if "context_gap" in point:
+                # Preserve the source hint for review only. The original
+                # verified location fields must still fail closed.
+                if point.get("area"):
+                    point["source_hint"] = [point["area"], point["seed"]]
                 point["area"] = point["seed"] = None
             elif seed is None:
                 point["context_gap"] = "missing instance"

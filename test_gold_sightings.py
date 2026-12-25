@@ -242,6 +242,24 @@ class GuardedRecorder(unittest.TestCase):
         self.assertEqual(rows[-1]["state"], "lost")
         self.assertEqual(rows[-2]["state"], "confirmed")
 
+    @unittest.skipUnless(os.getenv("PRIVATE_ENDPOINTS"), "private session endpoints")
+    def test_native_endpoints_single_print_and_simulated_repeats(self):
+        root = Path(os.environ["PRIVATE_ENDPOINTS"])
+        cases = json.loads((root / "footer.json").read_bytes())
+        frames, labels = [], []
+        for case in cases:
+            if case["expected"] is None or case["expected"] in labels:
+                continue
+            with Image.open(root / case["file"]) as image:
+                frames.append(image.convert("RGB").tobytes())
+            labels.append(case["expected"])
+        seen, events, _, _ = self.run_frames(frames)
+        self.assertFalse(events)
+        self.assertEqual([s["value"] for s in seen], labels)
+        _, events, _, _ = self.run_frames([f for f in frames for _ in range(4)], lock=True)
+        self.assertEqual([x[0] for x in events], labels)
+        self.assertEqual(sum(n or 0 for _, n, _ in events), labels[-1] - labels[0])
+
     @unittest.skipUnless(os.getenv("PRIVATE_GOLD_CASES"), "optional private incident")
     def test_native_sequence_no_merchant_or_panel_signal(self):
         root = Path(os.environ["PRIVATE_GOLD_CASES"])
