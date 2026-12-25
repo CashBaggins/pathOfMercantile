@@ -590,6 +590,12 @@ def main():
         with closing(win32event.CreateEvent(None, True, False, STOP_EVENT)) as stop, closing(sqlite3.connect(DB)) as db:
             initialize(db)
             session = Session(db, time.time(), args.resume_session)
+            characters = None
+            try:
+                from character_history import Collector
+                characters = Collector(DB.parent, get_settings().client_log, session.id, session.start).start()
+            except Exception as exc:
+                print(f"Character history unavailable. Gold continues. {type(exc).__name__}", flush=True)
             merchant = None
             try:
                 try:
@@ -606,6 +612,8 @@ def main():
                 print("Stopped.")
             finally:
                 session.finish()
+                if characters is not None:
+                    characters.close()
                 if merchant is not None:
                     try:
                         merchant.close()

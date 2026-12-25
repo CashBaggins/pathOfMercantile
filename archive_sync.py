@@ -285,6 +285,11 @@ def sync(profile=PROFILE, local=LOCAL, remote=None, shared=None, reconcile=False
                 return execution_archive.backup(profile, remote, local)
             status["execution"] = attempt("execution", execution_backup)
         attempt("review_audit", lambda: review_audit.refresh(db, local / "audit.md"))
+        if connected:
+            def character_backup():
+                import character_archive
+                return character_archive.backup(profile, remote, local, reconcile=reconcile)
+            status["character"] = attempt("character", character_backup)
         revisions["total"], revisions["pending"] = db.execute(
             """SELECT count(*), count(p.digest) FROM review_revisions r
                LEFT JOIN pending p ON p.digest=r.packet WHERE r.league=?""", (config["league"],)).fetchone()
