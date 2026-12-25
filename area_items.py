@@ -580,7 +580,7 @@ def _paired(states, starts):
                                         item=cell["item"],
                                         value=cell["count"],
                                         icon_score=cell["score"],
-                                        reader="level/" + row["id"].split("/")[0],
+                                        reader="inventory_v1/" + row["id"].split("/")[0],
                                         previous=None,
                                     ),
                                 )
@@ -674,9 +674,7 @@ def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing, ex
         # Guarded positive levels can support an endpoint difference.
         # A missing predecessor does not assert a continuous poll link.
         if not linked and (
-            prior is not None
-            or closing is None
-            and not stamp[0].startswith(("inventory_v1/", "level/"))
+            prior is not None or closing is None and not stamp[0].startswith("inventory_v1/")
         ):
             return []
         if change < 0:

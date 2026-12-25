@@ -175,6 +175,33 @@ class InventoryContinuity(unittest.TestCase):
         point(s[3], 60, 0)
         self.assertEqual(closed(s, [tile(95, 10, 14)], delta=4)[0][0]["area"], "East")
 
+    def test_missing_location_keeps_reader_identity_without_claiming_continuity(self):
+        import area_items
+
+        s = journey()
+        for i, units in enumerate([10, 12], 1):
+            cells = [[n + 10, 8, None, "unknown", None, None, "obscured", None] for n in range(50)]
+            cells.append([5, 8, NAME, "stack", NAME, units, None, 0.99])
+            point(
+                s[-1],
+                93 + i,
+                0,
+                tag="inventory_v1",
+                panel="currency",
+                guard="Reading",
+                held=True,
+                id=f"desktop/{i}",
+                tab_v1=dict(layout=1, cells=cells),
+            )
+        first, second = s[-1]["inventory_v1"]
+        first.update(area=None, seed=None)
+        stamps = [x for _, x in area_items._paired(s, [r["a"] for r in s]) if x["item"] == NAME]
+        self.assertEqual([x["reader"] for x in stamps], ["inventory_v1/desktop"] * 2)
+        self.assertEqual([x["previous"] for x in stamps], [None, None])
+        self.assertEqual(closed(s)[0][0]["area"], "East")
+        second.update(id="other/2")
+        self.assertFalse(closed(s)[0][0]["area"])
+
     def test_reopened_reader_does_not_supply_a_missing_step(self):
         samples = [tile(93, 10, 12), tile(97, 12, 12, reader="next", previous=None)]
         self.assertEqual(closed(journey(), samples)[0][0]["area"], "East")
