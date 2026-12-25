@@ -224,6 +224,12 @@ def status():
         print(label, "running" if running(mutex(name)) else reason)
         if missing.get(name, {}).get("ticket"):
             print(f"  To restore only this component: python session.py recover {name}")
+    if running(GOLD) or running(ASCAN):
+        from ascan_settings import PROFILE
+        from launcher import health
+        _, session_id = health.recorder(PROFILE)
+        trades = health.trade_tracking(PROFILE, session_id)
+        print("Trade tracking", trades.label, "-", trades.detail)
 
 
 def recover(name):

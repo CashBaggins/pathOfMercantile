@@ -32,6 +32,31 @@ class LauncherTests(unittest.TestCase):
         self.enterContext(patch.multiple(session, STOP=self.key, GOLD=self.key + "-g", ASCAN=self.key + "-a",
                                          DISPLAY=self.key + "-d"))
 
+    def test_trade_tracking_needs_a_live_journal_and_current_order_reader(self):
+        from execution_shadow import folder
+        path = folder(self.home) / "health.json"
+        path.parent.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+
+        def check(**changes):
+            report = dict(v=1, at=now.isoformat(), state="active",
+                          observer_reported=now.timestamp(),
+                          observer=dict(session="game", status="waiting_for_exchange"))
+            path.write_text(json.dumps(report | changes))
+            return health.trade_tracking(self.home, "game")
+
+        self.assertEqual(health.trade_tracking(self.home, "game").label, "Absent")
+        self.assertEqual(check().level, "ok")
+        self.assertEqual(check(stopped=True).label, "Stopped")
+        self.assertEqual(check(at=(now - timedelta(minutes=1)).isoformat()).label, "Stale")
+        self.assertEqual(check(observer_reported=now.timestamp()-60).label, "Stale")
+        self.assertEqual(check(observer=dict(session="prior", status="away")).label, "Unlinked")
+        self.assertEqual(check(observer=dict(session="game", status="failed")).level, "warn")
+        self.assertEqual(check(observer=dict(session="game", status="away", finished=True)).level, "warn")
+        self.assertEqual(check(state="retrying").level, "warn")
+        path.write_text("{")
+        self.assertEqual(health.trade_tracking(self.home, "game").label, "Unreadable")
+
     def test_cli_and_single_trackers_are_never_adopted(self):
         with session.desktop_session() as stop:
             life.save(self.home / "owner.json", {"token": "old"})

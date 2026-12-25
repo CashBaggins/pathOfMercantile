@@ -34,6 +34,12 @@ hook, recording dependency or package installation is required.
 
 ## Component recovery
 
+**Session status** and `python session.py status` show trade tracking separately
+from the wallet. Running means the journal and order capture are connected for
+this session. Individual fills and fees still need supporting evidence.
+If the journal remains stopped after a separate recorder start, use the combined
+launcher at the next normal startup. Do not start a second session during play.
+
 The supervisor keeps the recorder, ascan and gameplay display independent. An unexpected
 nonzero exit or launch failure updates the tray tooltip and requests a silent Windows
 notification. Windows may suppress the notification. The launcher stays in the background.

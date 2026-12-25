@@ -256,14 +256,19 @@ class App:
             desk = health.Signal("No signal", "No recent update from Arbitrage Alert", "warn")
         else:
             desk = health.Signal("Closed")
+        trades = (health.trade_tracking(PROFILE, key) if state.recorder or state.phase == "Playing"
+                  else health.Signal("Stopped"))
         self.signals = {
             "Game": health.Signal("Open", level="ok") if game else health.Signal("Closed"),
             "Desktop": health.desktop(state, gold, wallet, display, self.view),
             "Recorder": gold, "Wallet": wallet,
             "Gameplay display": health.Signal("Unknown" if display is None else "Running" if display else "Closed"),
             "Trading desk": desk,
+            "Trade tracking": trades,
             "Laptop OCR": laptop, "Archive": health.archive(),
         }
+        if trades.level in ("bad", "warn") and self.signals["Desktop"].level == "ok":
+            self.signals["Desktop"] = health.Signal("Check", level=trades.level)
         if analysis_down and state.phase != "Finishing":
             self.signals["Desktop"] = health.Signal("Degraded", level="bad")
         for key, signal in (("gold", "Recorder"), ("display", "Gameplay display"), ("ascan", "Trading desk")):
@@ -382,7 +387,8 @@ class App:
         top.protocol("WM_DELETE_WINDOW", self.dismiss)
         top.bind("<Escape>", lambda _: self.dismiss())
         dark(top)
-        top.geometry(f"715x380+{self.root.winfo_rootx()+20}+{self.root.winfo_rooty()+16}")
+        height = 406 if name == "Session status" else 380
+        top.geometry(f"715x{height}+{self.root.winfo_rootx()+20}+{self.root.winfo_rooty()+16}")
         body = tk.Frame(top, bg=BG, padx=15, pady=12)
         body.pack(fill="both", expand=True, padx=3, pady=3)
         top.deiconify()

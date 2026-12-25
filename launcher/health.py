@@ -97,6 +97,32 @@ def recorder(profile):
         return Signal("Unverified", "Session database unavailable", "warn"), ""
 
 
+def trade_tracking(profile, session_id):
+    """Show journal and order capture health separately from wallet freshness."""
+    try:
+        from execution_health import read_health
+        info = read_health(profile, session=session_id)
+    except (ImportError, OSError, ValueError, TypeError, sqlite3.Error):
+        return Signal("Unknown", "Cannot check the trade journal", "warn")
+    state = info["state"]
+    if state in ("stale", "stopped", "absent"):
+        return Signal(state.title(), "Trade journal offline. Check combined session.", "bad")
+    if state != "active":
+        return Signal(state.title(), "Trade journal updates unconfirmed", "warn")
+    if not session_id or not info["observer_matches"]:
+        return Signal("Unlinked", "Order capture session unverified", "warn")
+    report = info["report"]
+    stamp = report.get("observer_reported")
+    if type(stamp) not in (float, int) or not -5 <= time.time() - stamp <= 30:
+        return Signal("Stale", "Journal active. Order capture signal stale.", "warn")
+    source = report["observer"]
+    status = source.get("status")
+    if source.get("finished") or status not in ("observing", "away", "waiting_for_exchange"):
+        reason = "stopped" if source.get("finished") else str(status or "unknown").replace("_", " ")
+        return Signal("Check", f"Journal active. Order capture {reason}.", "warn")
+    return Signal("Running", "Journal and order capture connected", "ok")
+
+
 def wallet(league, session_id, desk):
     try:
         feed = CurrencyFeed(league)

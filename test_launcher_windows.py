@@ -128,6 +128,7 @@ def exercise(name, folder):
             app.status()
             root.update_idletasks()
             assert app.signals["Recorder"].label == "Failed"
+            assert app.signals["Trade tracking"].level in ("warn", "bad")
             assert app.signals["Desktop"].label == "Degraded"
             body = app.dialog.winfo_children()[0]
             assert body.winfo_reqheight() <= body.winfo_height()
