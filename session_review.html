@@ -1201,6 +1201,8 @@
         if (D.archived_locations?.length) el("p", "Includes " + D.archived_locations.length + " archived locations verified against the original review.", "note", areaBox);
         if (Object.values(D.area_reconstruction || {}).some(x => x.allocation.some(p => p.estimate)))
           el("p", "Includes estimates from returns or intervening activity. Currency timing shows the evidence and split quantities.", "note", areaBox);
+        if (D.area_estimates?.length)
+          el("p", "~ includes provisional amounts awaiting wallet confirmation. They affect area totals and rates only.", "note", areaBox);
         if (D.area_rates.some(r => r.partial))
           el("p", "Partial coverage. Unplaced or unpriced increases are excluded from area totals.", "note", areaBox);
         const amount = v => v == null ? "—" : v > 0 && v < .0005 ? "<0.001" : v.toFixed(3);
@@ -1208,8 +1210,12 @@
           ? row.scene + " · " + row.code : row.scene;
         grid(areaBox, ["Area", "Focus (min)", "Elapsed (min)", "Div", "DPH · focus", "DPH · elapsed"],
           D.area_rates.map(r => [areaName(r), (r.focus/60).toFixed(1), (r.elapsed/60).toFixed(1),
-            (r.inferred && r.div != null ? "≈ " : "") + amount(r.div),
+            (r.provisional && r.div != null ? "~ " : r.inferred && r.div != null ? "≈ " : "") + amount(r.div),
             amount(r.focused_rate), amount(r.elapsed_rate)]));
+        if (D.area_estimates?.length)
+          grid(areaBox, ["Provisional area", "Stack", "Evidence", "Seen", "Tab", "Div"],
+            D.area_estimates.map(p => [p.scene, p.units + " × " + p.item, p.basis, time(p.observed_at),
+              time(p.tab_at), amount(p.div)]));
       }
       function recovered(e) {
         const box = $("recovered"), p = e.pace, c = D.history.cash, old = e.original.cash;

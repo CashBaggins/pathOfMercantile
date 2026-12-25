@@ -676,7 +676,9 @@ def draw_table(p, columns, rows, elapsed, summary=None):
             ink = SUB if value is None else RED if negative else color
             label = number(value, precision, scale)
             if columns is AREA and key in ("div","dph") and value is not None:
-                if row.div_estimated:
+                if row.div_provisional:
+                    label = "~" + label
+                elif row.div_estimated:
                     label = "≈" + label
                 elif row.div_partial and value > 0 and "<" not in label:
                     label = "≥" + label
@@ -720,7 +722,8 @@ def draw_evidence(p, board, reading):
     line(0,"CURRENCY EVIDENCE","‹ Return to areas",DIV)
     p.line(13,23,p.w-13,23)
     line(1,"Movements", f"{detail.get('direct',0)} direct   ·   {detail.get('inferred',0)} inferred   ·   "
-         f"{detail.get('pending',0)} pending confirmation")
+         f"{detail.get('pending',0)} pending confirmation"
+         + (f"   ·   {detail['provisional']} provisional" if detail.get("provisional") else ""))
     line(2,"Unassigned",f"{detail.get('wallet',0)} wallet only   ·   {detail.get('bag',0)} crossed a boundary"
          f"   ·   {detail.get('unpriced',0)} unpriced gains",AMBER)
     largest=detail.get("largest")
@@ -734,7 +737,7 @@ def draw_evidence(p, board, reading):
     missing=reading.get("missing",[])
     line(7,"Missing prices" if missing else "Reader"," · ".join(missing) or reading.get("state","—"),
          AMBER if missing else SUB)
-    line(8,"Area amounts","≈ Estimated    ≥ Observed minimum    — Missing evidence    0 Measured zero",MINS)
+    line(8,"Area amounts","~ Awaiting wallet    ≈ Inferred    ≥ Minimum    — Unknown    0 Measured zero",MINS)
     line(9,"Coverage","XP needs paired reads ≤12s apart or a level bracket. Mixed gold stays out.",SUB)
 
 
@@ -745,16 +748,19 @@ def draw_detail(p, board, intervals, elapsed):
     else:
         label = f"Total · {len(rows)} area" + ("s" if len(rows) != 1 else "")
     detail = board.currency_evidence
-    show = not intervals and detail and (detail["increases"] or detail["decreases"])
+    provisional = detail.get("provisional") if detail else 0
+    show = not intervals and detail and (detail["increases"] or detail["decreases"] or provisional)
     if show and len(rows)>=7:
-        label = f"Total · {detail['increases']+detail['decreases']} unassigned ›"
+        label = ("Total · ~ provisional ›" if provisional else
+                 f"Total · {detail['increases']+detail['decreases']} unassigned ›")
     draw_table(p, INTERVAL if intervals else AREA, rows, elapsed, total(rows, label) if rows else None)
     if show and len(rows)<7:
         prefix = "≥" if detail["unpriced"] and detail["gross"] else ""
-        p.text(13,168,f"Unassigned gross   {prefix}{number(detail['gross'],3)} Div",16,AMBER,
+        gross = None if provisional and not detail["increases"] else detail["gross"]
+        p.text(13,168,f"Unassigned gross   {prefix}{number(gross,3)} Div",16,AMBER,
                font=STRONG,fit=230)
         p.text(256,168,f"{detail['increases']} increases   ·   {detail['decreases']} decreases"
-               "   ·   No confirmed area",15,SUB,font=LABEL,fit=375)
+               + ("   ·   ~ provisional" if provisional else "   ·   No confirmed area"),15,SUB,font=LABEL,fit=375)
         p.text(p.w-13,168,"Details ›",16,DIV,"e",STRONG)
 
 
