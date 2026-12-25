@@ -222,6 +222,25 @@ def inventory_points(session_id):
                 print(f"Inventory probe close failed ({type(exc).__name__}).", flush=True)
 
 
+@contextmanager
+def inventory_hint(expected_pid, extra):
+    pilot = None
+    if expected_pid > 0 and extra is not None and os.getenv("POM_INVENTORY_HINT_PILOT") == "1":
+        try:
+            from inventory_hint import windows
+            pilot = windows(expected_pid)
+        except Exception:
+            print("Inventory pilot unavailable. Ordinary observation continues.", flush=True)
+    try:
+        yield pilot
+    finally:
+        if pilot is not None:
+            try:
+                print(pilot.report(), flush=True)
+            except Exception:
+                pass  # an optional summary must not affect shutdown
+
+
 def observe(db, session, stop=None, merchant=None):
     import ctypes
     import mss
@@ -276,7 +295,8 @@ def observe(db, session, stop=None, merchant=None):
     x, y, w, h = BOX
     print("Waiting for PoE 2 at 2560 x 1440. Alt-tab freely. End with Ctrl+C.", flush=True)
     with (mss.mss() as grabber, Evidence(PROFILE, "gold", session.id) as evidence,
-          inventory_points(session.id) as extra):
+          inventory_points(session.id) as extra,
+          inventory_hint(expected_pid, extra) as pilot):
         if probe:
             probe.evidence = evidence
 
@@ -512,7 +532,16 @@ def observe(db, session, stop=None, merchant=None):
                 if (merchant is not None and focus == "foreground"
                         and (panel == "exchange" or getattr(probe, "candidate", None) == "exchange")):
                     delay = min(delay, .10)
-                time.sleep(delay)
+                if pilot is None:
+                    time.sleep(delay)
+                else:
+                    field_view = (panel == "map" or
+                                  (panel is None and getattr(probe, "candidate", None) is None))
+                    eligible = (field_view and visibility == "hidden" and key is not None
+                                and not interrupted and game_pid == expected_pid and hwnd
+                                and trace.get("log") and context.code)
+                    pilot.wait(delay, hwnd, extra, capture, trace.get("inventory_probe_v1", ()),
+                               eligible)
 
 
 def launch_overlay():

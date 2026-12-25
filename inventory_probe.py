@@ -292,6 +292,11 @@ class Probe:
             self.next = time.monotonic()+.5
         return results
 
+    def retain_next_poll(self):
+        """An optional early look must not consume the scheduled opening check."""
+        if self.opening:
+            self.started = None
+
     def _poll(self, results, key, area, seed, panel, visibility, points, capture, cursor, clear):
         now = time.monotonic()
         for event in points:
@@ -310,6 +315,9 @@ class Probe:
             self.opening = uuid4().hex
             self.key, self.started, self.next = key, now, now
             self.last_gap = None
+        elif self.started is None:
+            # Same opening, full guard and usual exact-repeat suppression.
+            self.started = self.next = now
         if now < self.next:
             return
 
