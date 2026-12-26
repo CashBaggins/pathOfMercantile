@@ -69,6 +69,77 @@ class CollectionBoundsTests(unittest.TestCase):
             self.step(2.4, 130),
         ]
 
+    def test_monotone_sides_can_still_contradict_the_same_transfer(self):
+        # Page and bag each move in the expected direction, but together
+        # show too much, or too little when both are complete.
+        for amount, partial, covered in (
+            (200, False, False),
+            (200, True, False),
+            (200, True, True),
+            (131, False, True),
+            (129, False, False),
+        ):
+            with self.subTest(total=amount, partial=partial, covered=covered):
+                middle = [
+                    self.step(t, 100, total=amount, partial=partial) for t in (1.4, 1.6)
+                ]
+                if covered:
+                    for f in middle:
+                        f["items"].append(
+                            dict(side="merchant", slot=60, reason="unclassified")
+                        )
+                        f["problems"].append("merchant 60: unclassified")
+                rows = self.path(*middle)
+                seen = rows[::-1] + rows
+                (receipt,) = derive(SCOPE, seen)
+                self.assertEqual(receipt["status"], "review")
+                self.assertEqual(
+                    receipt["evidence"]["reason"], "conflicting intermediate amount"
+                )
+                self.assertFalse(transfers(seen))
+                self.assertEqual([v.frame for v in next(evidence.history(seen))], rows)
+                if covered:
+                    (clue,) = evidence.comparisons(seen)
+                    self.assertEqual(clue[-1], "conflicting intermediate amount")
+
+    def test_known_bag_constrains_later_page_only_in_that_direction(self):
+        first = self.step(1.4, 100, partial=True, hidden=True)
+        for page in (30, 31, 100):
+            later = self.step(1.6, 30, total=30 + page, partial=True)
+            self.assertEqual(bool(transfers(self.path(first, later))), page == 30)
+            # 100 in Earnings earlier can coexist with 100 in the bag later.
+            earlier = dict(later, id="earlier", t=1.3)
+            self.assertTrue(transfers(self.path(earlier, first)))
+
+    def test_exact_page_and_partial_inventory_bound_later_full_bag(self):
+        # At most 30 left to collect implies at least 100 already in the
+        # bag, even if only 20 are readable in that frame.
+        partial = self.step(1.4, 20, total=50, partial=True)
+        for n in (99, 100, 114):
+            later = self.step(1.6, n, hidden=True)
+            self.assertEqual(bool(transfers(self.path(partial, later))), n >= 100)
+        covered = self.step(1.4, 20, total=50)
+        covered["items"].append(dict(side="merchant", slot=60, reason="unclassified"))
+        covered["problems"].append("merchant 60: unclassified")
+        self.assertTrue(transfers(self.path(covered)))
+
+    def test_joint_check_uses_opening_bag_and_allows_residual_and_new_baseline(self):
+        # 10 already in inventory, then 30 and 60 withdrawn, 30 still unpaid.
+        steps = [
+            self.step(1 + i * 0.2, n) for i, n in enumerate((10, 10, 40, 40, 100, 100))
+        ]
+        payments = transfers(steps * 2)
+        self.assertEqual([x["flows"] for x in payments], [{EX: 30}, {EX: 60}])
+        self.assertFalse(any(x["revenue"] for x in payments))
+        # An off-by-one within the first leg leaves the next clean pair usable.
+        steps.insert(2, self.step(1.3, 20, total=131, partial=True))
+        sale = [notice(0.2, 13), notice(0.5, 13)]
+        events = derive(SCOPE, (steps + sale)[::-1] * 2)
+        self.assertEqual([x["status"] for x in events], ["clear", "review", "clear"])
+        ledger = post(events * 2)["ledger"]
+        self.assertEqual([x["revenue"] for x in ledger], [{EX: 13}, {}])
+        self.assertEqual([x["flows"] for x in ledger], [{}, {EX: 60}])
+
     def test_partial_minimum_survives_missing_view_and_smaller_partial(self):
         for source in ("all", "positive_only", "bag_cells", "items"):
             with self.subTest(source=source):
@@ -96,6 +167,36 @@ class CollectionBoundsTests(unittest.TestCase):
                     evidence.last_observed(seen)["live/run", "bag"].bag, {EX: 130}
                 )
 
+    def test_unreadable_other_quantity_cannot_hide_missing_proceeds(self):
+        for asset, reason, possible in (
+            (DIV, "digits", False),
+            (EX, "digits", True),
+            (DIV, "icon", True),
+        ):
+            mid = self.step(1.4, 30, total=125)
+            mid["items"].append(
+                dict(side="merchant", slot=40, name=asset, reason=reason)
+            )
+            mid["problems"].append("merchant 40: " + reason)
+            self.assertEqual(bool(transfers(self.path(mid))), possible)
+
+    def test_two_partial_endpoints_do_not_certify_combined_total(self):
+        # A matching visible delta is still only a clue. Additional stacks
+        # can be outside both endpoint reads.
+        a = self.step(1, 0, partial=True)
+        middle = self.step(1.3, 100, total=140, partial=True)
+        middle["items"].append(dict(side="merchant", slot=60, reason="unclassified"))
+        middle["problems"].append("merchant 60: unclassified")
+        b = self.step(1.5, 130, partial=True)
+        for left, right, reason in (
+            (a, b, "matching endpoints across held cells"),
+            (self.step(1, 0), b, "conflicting intermediate amount"),
+            (a, self.step(1.5, 130), "conflicting intermediate amount"),
+        ):
+            rows = [left, middle, right]
+            self.assertEqual(next(evidence.comparisons(rows))[-1], reason)
+            self.assertFalse(transfers(rows))
+
     def test_partial_is_a_floor_only_not_an_addition_or_a_decrease(self):
         for amounts in ((30, 100, 100), (100, 30, 100), (100, 0, 130)):
             first, second, last = amounts
@@ -117,7 +218,13 @@ class CollectionBoundsTests(unittest.TestCase):
         p = self.step(1.4, 100, partial=True, hidden=True)
         p["bag_cells"] *= 2
         self.assertFalse(conflicting_amount([p], EX, 130, 0, 130))
-        self.assertFalse(conflicting_amount([p, self.step(1.8, 30)], DIV, 2, 0, 2))
+        # A complete page and bag must account for the unrelated Divines too.
+        later = self.step(1.8, 30)
+        self.assertTrue(conflicting_amount([p, later], DIV, 2, 0, 2))
+        later["items"].append(
+            dict(side="merchant", slot=10, name=DIV, n=2, reason=None)
+        )
+        self.assertFalse(conflicting_amount([p, later], DIV, 2, 0, 2))
         p.update(controls={"bag": 0.1}, positive_only={}, bag_cells=[])
         self.assertEqual(
             len(transfers(self.path(p, self.step(1.8, 30, hidden=True)))), 1

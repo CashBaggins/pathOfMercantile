@@ -241,13 +241,22 @@ def _bag_minimum(f, asset):
     return max(positive, sum(cells.values()), visible)
 
 
-def conflicting_amount(frames, asset, source, bag_start, bag_end):
-    """Test one withdrawal interval, never infer a balance from a partial.
+def other_held_stack(x, asset):
+    """Only a digits-only rejection retains a verified, different identity."""
+    return (
+        asset and x.get("name") and x["name"] != asset and x.get("reason") == "digits"
+    )
 
-    The page can only decrease and the bag can only increase under this
-    explanation. A smaller subtotal may just reflect hidden stacks. A
-    smaller complete total rules out the explanation, not the observations.
+
+def conflicting_amount(frames, asset, source, bag_start, bag_end, *, fixed_total=True):
+    """Reject a withdrawal path that contradicts the ordered, paired captures.
+
+    A transfer conserves page + bag for this asset. Carry only the minimum
+    possible bag forward. Its upper bound (total minus the visible page)
+    applies to this capture alone, since more can be collected afterwards.
+    Review clues with two incomplete endpoints lack a fixed combined total.
     """
+    total = source + bag_start
     floor = bag_start
     for f in frames:
         page = [x for x in f["items"] if x["side"] == "merchant"]
@@ -256,16 +265,21 @@ def conflicting_amount(frames, asset, source, bag_start, bag_end):
         )
         if subtotal > source:
             return True
-        if all(x.get("name") and not x.get("reason") for x in page):
+        if all(
+            (x.get("name") and not x.get("reason")) or other_held_stack(x, asset)
+            for x in page
+        ):
             source = subtotal
+            if fixed_total:
+                floor = max(floor, total - subtotal)
         floor = max(floor, _bag_minimum(f, asset))
-        if floor > bag_end:
-            return True
         if f.get("native_bag") is not None:
             amount = f["native_bag"].get(asset, 0)
-            if not floor <= amount <= bag_end:
+            if amount < floor:
                 return True
             floor = amount
+        if floor > bag_end or (fixed_total and floor + subtotal > total):
+            return True
     return False
 
 

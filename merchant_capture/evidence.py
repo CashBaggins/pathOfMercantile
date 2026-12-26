@@ -6,7 +6,7 @@ ID and capture time on each side. Nothing here is a receipt or a sale.
 from collections import Counter
 from dataclasses import dataclass
 
-from .events import conflicting_amount, ordered, summarize, visits
+from .events import conflicting_amount, ordered, other_held_stack, summarize, visits
 
 
 @dataclass(frozen=True)
@@ -27,14 +27,7 @@ def _readable(x):
 def _page(frame, asset=None):
     page = Counter()
     for x in _grid(frame, "merchant").values():
-        # Only a digits-only rejection leaves a verified identity. A weak
-        # icon, unknown or obscured slot could be another stack of the asset.
-        if (
-            asset
-            and x.get("name")
-            and x["name"] != asset
-            and x.get("reason") == "digits"
-        ):
+        if other_held_stack(x, asset):
             continue
         if not _readable(x):
             return None
@@ -143,6 +136,7 @@ def comparisons(samples):
                             prior,
                             start,
                             end,
+                            fixed_total=before.bag is not None or after.bag is not None,
                         )
                         else "matching endpoints across held cells"
                     )
