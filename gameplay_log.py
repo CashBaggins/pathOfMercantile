@@ -2,12 +2,14 @@
 from datetime import datetime, timezone
 import os
 import re
+from typing import NamedTuple
 
 
 PREFIX = rb"^(?:(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d) (\d+) \w+ )?"
 AREA = re.compile(
     PREFIX + rb'\[DEBUG Client (\d+)\] Generating level (\d+) area "([\w-]+)" with seed (\d+)\b'
 )
+INSTANCE = re.compile(PREFIX + rb"\[DEBUG Client (\d+)\] Client-Safe Instance ID = ([1-9]\d{0,9})\r?")
 LOGIN = re.compile(PREFIX + rb"\[INFO Client (\d+)\] Connected to [\w-]+\.login\.pathofexile2\.com\b")
 SCENE = re.compile(PREFIX + rb"\[INFO Client (\d+)\] \[SCENE\] Set Source \[([^\]]+)\]")
 MILESTONE = re.compile(
@@ -56,13 +58,37 @@ def parse(line, watch, pid=None):
     return event
 
 
+class InstanceHint(NamedTuple):
+    key: tuple[bytes, bytes, bytes]
+    value: str | None
+    line: bytes
+
+
+def parse_next(line, watch, pid=None, previous=None):
+    """Consume one complete line. A client ID only describes an adjacent generation."""
+    if b"Client-Safe Instance ID" in line and len(line) <= 256:
+        m = INSTANCE.fullmatch(line)
+        if m and m[1] and (not pid or m[3] == str(pid).encode()):
+            key = m.group(1, 2, 3)  # local second, process tick, PID
+            value = m[4].decode()
+            if previous and previous.key == key and previous.value != value:
+                value = None  # conflicting hints for this generation
+            return None, InstanceHint(key, value, line)
+    event = parse(line, watch, pid)
+    if previous and previous.value and event and event["kind"] == "entry":
+        if AREA.match(line).group(1, 2, 3) == previous.key:
+            event["client_instance_id"] = previous.value
+    return event, None
+
+
 def recover(path, start, stop, watch):
     """Recover only dated observations in a closed session. Return no raw lines."""
     with path.open("rb") as stream:
+        hint = None
         for line in stream:
             if not line.endswith(b"\n"):
                 continue
-            event = parse(line[:-1], watch)
+            event, hint = parse_next(line[:-1], watch, previous=hint)
             if (
                 event
                 and "utc" in event

@@ -39,9 +39,12 @@ class Context:
         self.crossings = deque(maxlen=64)
         self.revision = 0
         self.partial = b""
+        self.instance_hint = None
 
     def consume(self, line):
-        event = gameplay_log.parse(line, self.watch, self.pid)
+        event, self.instance_hint = gameplay_log.parse_next(
+            line, self.watch, self.pid, self.instance_hint
+        )
         if event and "utc" in event and datetime.fromisoformat(event["utc"]).timestamp() >= self.since:
             self.pending.append(event)
         if event and event["kind"] == "login":
@@ -74,27 +77,54 @@ class Context:
         return data
 
     def clear_zone(self):
+        self.instance_hint = None
         self.code = self.scene = ""
         self.level = self.seed = None
         self.crossings.clear()
         self.revision += 1
 
+    def _continues(self, src, stat):
+        if self.identity != stat.st_ino or self.offset is None or stat.st_size < self.offset:
+            return False
+        # A truncate and refill can pass the size check. Verify only bytes
+        # that would participate in a line or ID pair across this read.
+        carry = self.partial or b""
+        if self.instance_hint:
+            carry = self.instance_hint.line + b"\n" + carry
+        if not carry:
+            return True
+        if self.offset > len(carry):
+            carry = b"\n" + carry
+        src.seek(self.offset - len(carry))
+        return src.read(len(carry)) == carry
+
     def poll(self):
         try:
             with self.path.open("rb") as src:
                 stat = os.fstat(src.fileno())
-                if self.identity != stat.st_ino or self.offset is None or stat.st_size < self.offset:
+                if not self._continues(src, stat):
                     self.offset = max(0, stat.st_size - 65536)
                     self.identity = stat.st_ino
                     self.partial = b""
+                    if self.offset:
+                        src.seek(self.offset - 1)
+                        if src.read(1) != b"\n":
+                            self.partial = None  # discard a clipped first line
                     self.clear_zone()
                 src.seek(self.offset)
                 block = src.read(65536)
                 self.offset = src.tell()
+                if self.partial is None:
+                    _, newline, block = block.partition(b"\n")
+                    if not newline:
+                        return self.code, self.scene, self.revision
+                    self.partial = b""
                 lines = (self.partial + block).split(b"\n")
-                self.partial = lines.pop()[-2048:]
+                self.partial = lines.pop()
                 for line in lines:
                     self.consume(line)
+                if len(self.partial) > 2048:
+                    self.partial = self.instance_hint = None
         except OSError:
             if self.offset is not None:
                 self.identity = self.offset = None
