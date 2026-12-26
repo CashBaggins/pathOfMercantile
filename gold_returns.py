@@ -5,6 +5,7 @@ or timestamp is synthesized. A later replay can drop a link without undoing a sa
 """
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from itertools import groupby
 import json
 
 import grind
@@ -58,7 +59,7 @@ def carried(states, starts, points=None):
 
 
 def returns(states, starts, changes, points=None):
-    """Follow an immediate vendor visit until the first competing action.
+    """Candidate returns only. Apply _custody before linking an NPC receipt.
 
     Use the existing routine-stop clock. A continuously tracked background
     span preserves the location but contributes no evidence of play.
@@ -76,7 +77,7 @@ def returns(states, starts, changes, points=None):
         # Consume every split of this state, including any unclassified tail.
         routine = True
         for part in steps:
-            if part.activity not in ("route", "vendor", "away"):
+            if part.activity not in ("route", "vendor", "away", "stash"):
                 routine = False
             if part.end >= s["b"]:
                 break
@@ -94,7 +95,7 @@ def returns(states, starts, changes, points=None):
                 unsorted.add(key)
             competing |= bool(s["panel"])
             origin = None
-        elif s["kind"] == "hideout" and not broken(s) and routine and s["panel"] in (None, "vendor"):
+        elif s["kind"] == "hideout" and not broken(s) and routine and s["panel"] in (None, "vendor", "stash"):
             if current:
                 if played and not competing:
                     origin = current, s["a"], s["code"]
@@ -162,11 +163,100 @@ def resumed_sale(c, spans):
             and any(s["panel"] == "vendor" for s in spans[away[-1]+1:]))
 
 
+def _transfer_access(point):
+    # Paired panels other than Currency may have no tab_v1 payload.
+    return "tab_v1" in point or point.get("panel") not in (None, "bag", "vendor")
+
+
+def _shape(cells):
+    """Relative equipment interiors. A translation alone need not be a refill."""
+    y, x = divmod(min(cells), 12)
+    return {(j // 12 - y, j % 12 - x) for j in cells}
+
+
+def _custody(states, trips, points):
+    """Intervals with a competing source, on the capture clock of each return.
+
+    One possible refill prevents interpolation. A stash-supported or repeated
+    arrival also challenges a directly seen sale's map origin. Neither changes
+    the signed receipt. No evidence at all retains the immediate-return rule.
+    """
+    holds = defaultdict(list)
+    for trip, indices in groupby(trips, key=trips.get):
+        gear, vacant, incoming = set(), {}, {}
+        seen = set()
+        previous = ""
+        possible = changed = None
+        last_stash = after_stash = None
+        for i in indices:
+            s = states[i]
+            if s["panel"] == "stash":
+                # A real detour needs positive retention before we resume.
+                # Stay within the existing routine clock even when it survives.
+                last_stash, after_stash = s["a"], s["b"]
+                if changed is None:
+                    changed = s["a"]
+            for t, _, point, mask in sorted(points.get(i, ()), key=lambda r: r[0]):
+                if s["focus"] != "foreground":
+                    continue
+                key = point.get("id")
+                if isinstance(key, str) and key:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                if _transfer_access(point):
+                    last_stash = t
+                if not mask:
+                    continue
+                present = {j for j, v in enumerate(mask) if v == "g"}
+                clear = {j for j, v in enumerate(mask) if v in ".+"}
+                added = {j for j in present if j in vacant and vacant[j] < t}
+                gone = gear & clear
+                # A witnessed translation within the bag need not be a new
+                # batch. Never use shape to explain away a possible exchange.
+                if (added and gone and added == present - gear and previous
+                        and last_stash is None and not incoming
+                        and all(previous[j] == "g" for j in gone)
+                        and all(previous[j] in ".+" for j in added)
+                        and _shape(added) == _shape(gone)):
+                    added.clear()
+                if after_stash is not None:
+                    added |= present - gear
+                if added and possible is None:
+                    possible = t
+                if changed is None:
+                    if last_stash is not None and added:
+                        # If this very slot was clear on a stash frame, the
+                        # transfer window starts there, not at the next poll.
+                        changed = last_stash if any(vacant.get(j) == last_stash for j in added) else t
+                    elif any(incoming[j] < t for j in present & incoming.keys()):
+                        changed = t
+                for j in added:
+                    incoming[j] = t
+                for j in clear:
+                    incoming.pop(j, None)
+                    vacant[j] = t
+                for j in present:
+                    vacant.pop(j, None)
+                if ((possible is not None or changed is not None) and not incoming and present & gear
+                        and (after_stash is None or t >= after_stash)):
+                    # Mere disappearance does not restore origin. We need
+                    # independently retained gear from before the uncertainty.
+                    holds[trip].append((possible, changed, t))
+                    possible = changed = after_stash = last_stash = None
+                if possible is None and changed is None:
+                    gear.update(present)
+                gear.difference_update(clear)
+                previous = mask
+        if possible is not None or changed is not None:
+            holds[trip].append((possible, changed, float("inf")))
+    return holds
+
+
 def _continuous_visit(states, trips, points, left, right, end):
     """Positive panel evidence at each end. Optional bag evidence can veto a join."""
     trip = trips.get(left)
     openings = {}
-    vacant = set()
     for i in range(left, right):
         s = states[i]
         if (not trip or trips.get(i) != trip or s.get("entry") or s["focus"] != "foreground"
@@ -174,21 +264,14 @@ def _continuous_visit(states, trips, points, left, right, end):
                 or s["panel"] not in (None, "vendor")):
             return False
         # Inspect capture time, including results delivered in a later state.
-        for t, stream, p, mask in sorted(points.get(i, ()), key=lambda r: r[0]):
+        for t, stream, p, _ in points.get(i, ()):
             if t < trip[1] or t > end:
                 continue
-            if "tab_v1" in p or p.get("panel") not in (None, "bag", "vendor"):
+            if _transfer_access(p):
                 return False
             opening = p.get("opening")
             if opening and openings.setdefault(stream, opening) != opening:
                 return False
-            # A newly occupied equipment cell could be a refill or rearrangement.
-            # A covered/unknown slot says nothing about a departure.
-            for j, flag in enumerate(mask):
-                if flag in ".+":
-                    vacant.add(j)
-                elif flag == "g" and j in vacant:
-                    return False
     return True
 
 
@@ -263,6 +346,7 @@ def links(states, changes, *, rows=None, cash=None):
     reversals = history.buyback_matches(guarded, reviewed)
     points = defaultdict(list)
     trips = returns(states, starts, changes, points)
+    holds = _custody(states, trips, points)
     eligible = set()
     result = {}
     blocked = set()
@@ -294,8 +378,18 @@ def links(states, changes, *, rows=None, cash=None):
             if category == "Other gains" and (parts[0].get("reviewed")
                                                or parts[0]["basis"] != c["label"]):
                 continue
+        # Only challenge map origin for affected intervals. The panel can
+        # still establish an NPC sale from a different or unknown source.
+        interrupted = False
+        for possible, changed, end in holds.get(trip, ()):
+            if a >= end:
+                continue
+            if changed is not None and changed < b:
+                trip = None
+                break
+            interrupted |= possible is not None and possible <= b
         # Reuse the same wallet, trip and final statement gates as the visible sales.
-        if (wallet is not None and trip and trip not in blocked and a >= trip[1]
+        if (wallet is not None and trip and not interrupted and trip not in blocked and a >= trip[1]
                 and c["code"] == trip[2] and not c["mixed"] and not c["away"]
                 and spans[-1].get("wallet") == "visible" and category in ("Other gains", "Vendor receipts")
                 and not any(p.get("reviewed") or p.get("trade_match") for p in items.get(seq, ()))

@@ -315,3 +315,106 @@ class VendorContinuity(unittest.TestCase):
             rows = events((41, HOME, None), (42, HOME, 7), (43.5, HOME, 11),
                           (44.5, HOME, 13), (46, HOME, 17), (48, HOME, -debit))
             self.assertEqual(set(resolve(states, rows)), {1, 2, 3, 4} - held)
+
+
+class ReturnInventory(unittest.TestCase):
+    @staticmethod
+    def point(t, mask, **kw):
+        return dict(utc=iso(t), area=HOME, seed="B", mask=mask.ljust(60, "?"), **kw)
+
+    def setUp(self):
+        self.states = [span(0, 40), span(40, 41, HOME), span(41, 42, HOME, "vendor"),
+                       span(42, 45, HOME), span(45, 46, HOME, "vendor"), span(46, 50, HOME)]
+        self.rows = events((41, HOME, None), (42, HOME, 7), (42.5, HOME, 10),
+                           (43, HOME, 11), (44, HOME, 12), (44.5, HOME, 13), (46, HOME, 17))
+
+    def test_empty_before_first_sale_then_repeated_equipment_in_both_feeds(self):
+        # The first vacancy can precede the entire first wallet interval.
+        # The later equipment can be delivered after the final receipt.
+        for empty_at in (40.3, 41.1):
+            for panel in ("other_stash", "essence", "bag"):
+                with self.subTest(empty_at=empty_at, panel=panel):
+                    s = deepcopy(self.states)
+                    s[1]["wallet"] = "hidden"
+                    s[2]["inventory_v1"] = [self.point(empty_at, "......", panel=panel)]
+                    s[-1]["inventory_probe_v1"] = [
+                        self.point(41.8, "gggggg"), self.point(41.5, "gggggg")]
+                    changes = list(differences(self.rows, s))
+                    cash = historical_analysis.statement(changes, {}, s, [])
+                    self.assertFalse(resolve(s, self.rows))
+                    self.assertFalse(gold_returns.links(s, changes, rows=self.rows, cash=cash))
+                    self.assertEqual((cash["net"], cash["receipts"]), (70, 70))
+                    self.assertEqual(len(cash["lines"]), 6)
+                    row, = area_rows(s, changes, [], [], False, wallet_rows=self.rows)
+                    self.assertIsNone(row.vendor_gold)
+
+    def test_withdrawal_can_straddle_first_sale_but_needs_positive_support(self):
+        s = deepcopy(self.states)
+        s[1]["inventory_v1"] = [self.point(40.6, "..", panel="other_stash")]
+        s[3]["inventory_v1"] = [self.point(42.1, "gg"), self.point(42.7, "gg")]
+        self.assertFalse(resolve(s, self.rows))
+        # Without evidence of transfer access, keep the separately seen
+        # first sale preceding the change. Repeated gear stops later links.
+        s[1]["inventory_v1"][0]["panel"] = "bag"
+        self.assertEqual(set(resolve(s, self.rows)), {1})
+        s[3]["inventory_v1"] = [self.point(t, "gg", id="same-frame") for t in (42.1, 42.7)]
+        self.assertEqual(set(resolve(s, self.rows)), {1, 6})
+        # No earlier vacancy in this return. Opening a tab by itself
+        # does not establish a withdrawal.
+        s[1]["inventory_v1"] = [self.point(40.6, "gg", panel="other_stash")]
+        self.assertEqual(set(resolve(s, self.rows)), set(range(1, 7)))
+
+    def test_no_new_source_from_unreadable_cells_or_bag_reorganization(self):
+        for before, after in [("????", "gggg"), ("gg..", "gg??"), ("gg..", "..gg"),
+                              ("gg..", "gg.."), ("ou?~", "gggg")]:
+            with self.subTest(before=before, after=after):
+                s = deepcopy(self.states)
+                s[1]["inventory_v1"] = [self.point(40.5, before)]
+                s[3]["inventory_v1"] = [self.point(42.2, after), self.point(42.7, after)]
+                self.assertEqual(set(resolve(s, self.rows)), set(range(1, 7)))
+        # A slot change across a transfer opportunity cannot be explained
+        # away as a bag translation. A different seed cannot contaminate it.
+        s = deepcopy(self.states)
+        s[2]["inventory_v1"] = [self.point(41.4, "..gg")]
+        for panel in ("other_stash", "essence"):
+            s[1]["inventory_v1"] = [self.point(40.2, "gg..", panel=panel)]
+            self.assertFalse(resolve(s, self.rows))
+        s[2]["inventory_v1"][0]["seed"] = "unrelated"
+        self.assertEqual(set(resolve(s, self.rows)), set(range(1, 7)))
+
+    def test_routine_stash_requires_actual_retention_and_a_separate_sale(self):
+        rows = events((40, HOME, None), (42, HOME, 0), (43, HOME, 0), (44, HOME, 52))
+        for before, after, expected in [
+                ("gg..", "gg..", True), ("gg..", "g?..", True), ("gg..", "g...", True),
+                ("....", "gg..", False), ("??..", "gg..", False), ("gg..", "....", False),
+                ("gg..", "????", False), ("gg..", "gggg", False), ("gg..", "..gg", False)]:
+            s = [span(0, 40), span(40, 41, HOME, inventory_v1=[self.point(40.4, before)]),
+                 span(41, 42, HOME, "stash"), span(42, 43, HOME, inventory_v1=[self.point(42.5, after)]),
+                 span(43, 45, HOME, "vendor")]
+            with self.subTest(before=before, after=after):
+                self.assertEqual(set(resolve(s, rows)), {3} if expected else set())
+                self.assertFalse(resolve(s, rows[:-1]))
+        # A withdrawal replacing gear even in the same cells.
+        s[2]["inventory_v1"] = [self.point(41.4, "....", panel="other_stash")]
+        s[3]["inventory_v1"] = [self.point(42.3, "gg..")]
+        self.assertFalse(resolve(s, rows))
+
+    def test_mixed_source_only_holds_the_affected_intervals(self):
+        # Pre-existing map batch. One sale, then an observed refill, then
+        # only original gear remains. A partial read cannot clear the hold.
+        s = [span(0, 40), span(40, 41, HOME), span(41, 49, HOME, "vendor")]
+        rows = events((41, HOME, None), (42, HOME, 7), (44, HOME, 11),
+                      (46, HOME, 13), (47, HOME, 0), (48, HOME, 17))
+        s[2]["inventory_v1"] = [
+            self.point(40.3, "gg.."), self.point(42.2, "g...", panel="other_stash"),
+            self.point(43.3, "g.gg"), self.point(45, "g.??"), self.point(46.5, "g...")]
+        self.assertEqual(set(resolve(s, rows)), {1, 5})
+        # If the last read covers disposal and another sale, don't split it.
+        together = events((41, HOME, None), (42, HOME, 7), (44, HOME, 11),
+                          (46, HOME, 13), (48, HOME, 17))
+        self.assertEqual(set(resolve(s, together)), {1})
+        # No retained original remains. Merely becoming empty cannot restore it.
+        s[2]["inventory_v1"][-1] = self.point(46.5, "....")
+        self.assertEqual(set(resolve(s, rows)), {1})
+        rows = events((41, HOME, None), (42, HOME, 7), (45, HOME, -8), (48, HOME, 12))
+        self.assertEqual(set(resolve(s, rows)), {1})
