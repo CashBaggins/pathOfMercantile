@@ -1,0 +1,188 @@
+"""Synthetic session replays. No recorder, user profile or recording needed."""
+from copy import deepcopy
+import unittest
+
+import earnings_attribution
+from gold_activities import activity
+import gold_returns
+from gold_sessions import iso
+import historical_analysis
+from monitor_data import area_rows, total
+from session_review import differences
+
+
+MAP, HOME = "MapNorth", "HideoutBase"
+
+
+def span(a, b, zone=MAP, panel=None, **extra):
+    s = dict(a=a, b=b, code=zone, kind=activity(zone), focus="foreground", panel=panel,
+             scene=zone, seed="A" if zone == MAP else "B", level=70, number=None, wallet="visible")
+    return dict(s, **extra)
+
+
+def events(*points):
+    result = []
+    balance = 100
+    for i, (at, code, delta) in enumerate(points):
+        balance += delta or 0
+        result.append(dict(seq=i, session="run", balance=balance, net=delta, area=code, scene=code,
+                           previous_utc=iso(points[max(0, i-1)][0]), observed_utc=iso(at),
+                           visibility="gap", crossed_areas="[]", context=""))
+    return result
+
+
+def resolve(states, rows):
+    return gold_returns.links(states, list(differences(rows, states)), rows=rows)
+
+
+class MapReturns(unittest.TestCase):
+    def test_two_portals_field_hub_sales_and_flat_confirmations(self):
+        states = [span(0, 90), span(90, 92, HOME), span(92, 97, HOME, "vendor"),
+                  span(97, 100, HOME, "stash"), span(100, 111),
+                  span(111, 114, focus="background"), span(114, 190),
+                  span(190, 195, HOME), span(195, 200, HOME, "vendor")]
+        rows = events((60, MAP, None), (91, HOME, 0), (95, HOME, 17), (99, HOME, 0),
+                      (170, MAP, 30), (192, HOME, 50), (194, HOME, 0), (198, HOME, 9))
+        changes = list(differences(rows, states))
+        before = deepcopy((states, rows, changes))
+        result = resolve(states, rows)
+        self.assertEqual([(k, v["source"]) for k, v in result.items()],
+                         [(2, "vendor"), (4, "map"), (5, "map"), (7, "vendor")])
+        self.assertEqual({v["seed"] for v in result.values()}, {"A"})
+        self.assertEqual(sum(v["amount"] for v in result.values()), 106)
+        row, = area_rows(states, changes, [], [], False, wallet_rows=rows)
+        # The final sales have no turnaround time in this clock.
+        self.assertEqual((row.gold, row.vendor_gold, row.home, row.focus), (97, 26, 10, 187))
+        self.assertAlmostEqual(row.rates()[0], 97 * 3600 / 187)
+        self.assertTrue(row.gold_estimated and total([row], "All").gold_estimated)
+        self.assertEqual(before, (states, rows, changes))
+        cash = historical_analysis.statement(changes, {}, states, [])
+        self.assertEqual(cash["net"], 106)
+        self.assertEqual(gold_returns.links(states, changes, cash=cash, rows=rows), result)
+        # Re-entry into a new seed cannot add the first visit's NPC money to the clock.
+        later = [dict(s, seed="C") if s["code"] == MAP and s["a"] >= 100 else s for s in states]
+        self.assertEqual(area_rows(later, changes, [], [], False)[0].gold, 80)
+
+    def test_return_wallet_visible_then_unreadable_during_possible_first_sale(self):
+        rows = events((70, MAP, None), (93, HOME, 12), (96, HOME, 23))
+        states = [span(0, 90), span(90, 91, HOME), span(91, 92, HOME, wallet="unreadable"),
+                  span(92, 94, HOME), span(94, 100, HOME, "vendor")]
+        self.assertEqual(set(resolve(states, rows)), {2})
+        states[1:3] = [span(90, 92, HOME, wallet="hidden")]
+        self.assertEqual(set(resolve(states, rows)), {1, 2})
+
+    def test_only_one_played_seed_without_a_competing_explanation(self):
+        rows = events((1, MAP, None), (49, HOME, 20))
+        for step in (span(20, 30, "MapSouth"), span(20, 30, seed="new"), span(20, 30, seed=None),
+                     span(20, 30, "Abyss_Depths1"), span(20, 30, login=True), span(20, 30, unreliable=True),
+                     span(20, 30, focus="unobserved"), span(20, 30, HOME, "purchase"),
+                     span(20, 30, HOME, "exchange"), span(20, 30, HOME, "vendor"),
+                     span(20, 30, HOME, "buyback"), span(20, 30, HOME, wallet="obscured")):
+            with self.subTest(step=step):
+                self.assertFalse(resolve([span(0, 20), step, span(30, 50, HOME)], rows))
+        self.assertFalse(resolve([span(0, 20), span(30, 50, HOME)], rows))
+        self.assertFalse(resolve([span(0, 30, focus="background"), span(30, 50, HOME)], rows))
+        states = [span(0, 30), span(30, 50, HOME)]
+        rows[1]["crossed_areas"] = '[["MapSouth",70]]'
+        self.assertFalse(resolve(states, rows))
+        rows[1]["crossed_areas"] = "[]"
+        rows[0]["session"] = "previous"
+        self.assertFalse(resolve(states, rows))
+        self.assertFalse(resolve(states, rows[1:]))
+        rows[0].update(session="run", balance=2)
+        self.assertFalse(resolve(states, rows))
+
+    def test_old_bag_and_actual_retrieval_veto_only_vendor_association(self):
+        def bag(at, flag):
+            return dict(utc=iso(at), area=HOME, seed="B", mask=flag + "."*59)
+
+        rows = events((20, MAP, None), (31, HOME, 34), (36, HOME, 56))
+        states = [span(0, 10, HOME), span(10, 30), span(30, 32, HOME),
+                  span(32, 34, HOME), span(34, 37, HOME, "vendor")]
+        self.assertEqual(set(resolve(states, rows)), {1, 2})
+        # Old gear delivered asynchronously. Unknown cells don't clear it.
+        states[2]["inventory_probe_v1"] = [bag(2, "g"), bag(4, "?")]
+        self.assertEqual(set(resolve(states, rows)), {1})
+        states[0]["inventory_v1"] = [bag(6, ".")]
+        self.assertEqual(set(resolve(states, rows)), {1, 2})
+        states[3].update(panel="stash", inventory_v1=[bag(33, "g")])
+        self.assertEqual(set(resolve(states, rows)), {1})
+        states[3] = span(32, 34, HOME, "exchange")
+        self.assertEqual(set(resolve(states, rows)), {1})
+        # An unrelated later visit cannot undo the already supported map link.
+        self.assertEqual(set(resolve(states + [span(37, 40, "MapWest")], rows)), {1})
+
+    def test_vendor_needs_a_direct_return_not_an_arbitrary_last_map(self):
+        rows = events((170, HOME, None), (175, HOME, 23))
+        states = [span(0, 90), span(90, 173, HOME), span(173, 176, HOME, "vendor")]
+        self.assertFalse(resolve(states, rows))
+        states = [span(0, 130), span(130, 169, "MapEast"), span(169, 173, HOME),
+                  span(173, 176, HOME, "vendor")]
+        self.assertFalse(resolve(states, events((30, MAP, None), (170, HOME, 17), (175, HOME, 23))))
+        self.assertFalse(resolve(states[2:], rows))
+        # Even a clean reading inside the second instance cannot identify
+        # which run provided equipment subsequently sold at the NPC.
+        self.assertFalse(resolve(states, events((30, MAP, None), (140, "MapEast", 17),
+                                                (170, HOME, 0), (175, HOME, 23))))
+
+    def test_focus_transition_needs_vendor_evidence_on_both_sides(self):
+        states = [span(0, 90), span(90, 91, HOME), span(91, 94, HOME, "vendor"),
+                  span(94, 95, HOME, focus="background"), span(95, 99, HOME, "vendor"),
+                  span(99, 102, HOME, "buyback")]
+        rows = events((92, HOME, None), (98, HOME, 35))
+        changes = list(differences(rows, states))
+        self.assertTrue(changes[0]["away"])
+        self.assertEqual(resolve(states, rows)[1]["source"], "vendor")
+        cash = historical_analysis.statement(changes, {}, states, [])
+        self.assertEqual(gold_returns.links(states, changes, cash=cash), resolve(states, rows))
+        self.assertEqual(cash["lines"][0]["category"], "Other gains")
+        self.assertFalse(resolve(states, events((92, HOME, None), (98, HOME, 35), (101, HOME, -35))))
+        states[4]["panel"] = None
+        self.assertFalse(resolve(states, rows))
+        states[4]["panel"] = "purchase"
+        self.assertFalse(resolve(states, rows))
+
+    def test_reversal_and_separate_sale(self):
+        states = [span(0, 30), span(30, 32, HOME), span(32, 38, HOME, "vendor"),
+                  span(38, 44, HOME, "buyback")]
+        rows = events((31, HOME, None), (33, HOME, 20), (36, HOME, 18), (39, HOME, -20))
+        changes = list(differences(rows, states))
+        cash = historical_analysis.statement(changes, {}, states, [])
+        self.assertEqual((cash["net"], cash["receipts"]), (18, 18))
+        self.assertEqual(set(resolve(states, rows)), {2})
+        self.assertEqual(set(gold_returns.links(states, changes, cash=cash)), {2})
+
+    def test_disjoint_direct_receipt_and_transition(self):
+        states = [span(0, 71), span(71, 75, HOME)]
+        rows = events((1, MAP, None), (50, MAP, 11), (74, HOME, 20))
+        changes = list(differences(rows, states))
+        self.assertEqual(set(resolve(states, rows)), {2})
+        self.assertEqual(area_rows(states, changes, [], [], False)[0].gold, 31)
+        self.assertFalse(gold_returns.links(states, changes + [changes[1]]))
+        changes[1]["trade"] = "verified return"
+        self.assertFalse(gold_returns.links(states, changes))
+
+    def test_prior_components_and_later_corroboration_cannot_multiply_credit(self):
+        states = [span(0, 70), span(70, 75, HOME)]
+        rows = events((30, MAP, None), (73, HOME, 20))
+        changes = list(differences(rows, states))
+        for override in [dict(parts={"Vendor receipts": 27, "Loop fees": -7}),
+                         dict(parts={"Other gains": 20}), dict(parts={"Exchange returns": 20})]:
+            cash = historical_analysis.statement(changes, {1: dict(basis="Reviewed", **override)}, states, [])
+            self.assertFalse(gold_returns.links(states, changes, cash=cash))
+        wallet = [dict(seq=1, wallet_id="a", delta=20, t=73, balance=120, links=[], residual=20)]
+        for manual in (False, True):
+            annotation = {1: dict(basis="map evidence", parts={"Field residual": 20}, inferred=not manual)}
+            cash = historical_analysis.statement(changes, annotation, states, [])
+            link = gold_returns.links(states, changes, cash=cash)[1]
+            self.assertEqual(link["confidence"], "inferred")
+            cash["gold_returns"] = {"1": link}
+            out = earnings_attribution.statement(cash, wallet, {})
+            self.assertEqual(out["lines"][0]["map_link"], link)
+            self.assertEqual((out["net"], out["receipts"]), (20, 20))
+        cash = historical_analysis.statement(changes, {}, states, [])
+        cash["gold_returns"] = {"1": link}
+        wallet[0]["vendor"] = dict(amount=20, items=["equipment"], status="confirmed")
+        out = earnings_attribution.statement(cash, wallet, {})
+        self.assertEqual((out["lines"][0]["category"], out["net"]), ("Vendor receipts", 20))
+        self.assertNotIn("map_link", out["lines"][0])

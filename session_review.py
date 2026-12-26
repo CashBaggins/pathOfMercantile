@@ -17,6 +17,7 @@ import wealth
 import inventory_value
 import historical_analysis
 import gold_coverage
+import gold_returns
 import session_eligibility
 import session_performance
 
@@ -825,9 +826,16 @@ def review(db, folder, session_id=None, *, enriched=True):
             try:
                 envelope = json.loads(path.read_text("utf-8"))
                 restored = _recover_locations(data, root / (s["id"] + ".html"), envelope, projected)
-                return apply(envelope, restored, project)
+                data = apply(envelope, restored, project)
             except BAD_DATA:
                 warnings.append("Historical evidence is stale or invalid. Showing the original review.")
+    # Keep v1 enrichment identities and the original signed statement intact.
+    # The association must see the final splits, reversals and reviewed items.
+    cash = (data["history"] or {}).get("cash")
+    if cash:
+        links = gold_returns.links(states, changes, rows=rows, cash=cash)
+        if links:
+            data["gold_returns"] = {str(k): v for k, v in links.items()}
     return data
 
 

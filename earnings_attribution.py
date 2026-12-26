@@ -365,6 +365,14 @@ def statement(cash, wallet, ledger):
         else:
             bucket = "receipt" if amount > 0 else "expense"
         row["bucket"] = bucket
+        link = cash.get("gold_returns", {}).get(str(seq))
+        if link and bucket == "receipt" and len(parts[seq]) == 1 and link["amount"] == amount:
+            # An item match may corroborate a vendor sale or replace a map
+            # hypothesis. Never credit the transaction and its link twice.
+            compatible = ("Vendor receipts",) if link["source"] == "vendor" else ("Field residual", "Pickup sample")
+            if label in compatible or (label == "Other gains" and not e):
+                row["map_link"] = link
+                row["basis"] = f'{row["basis"]} · ≈ {link["code"]} · {link["basis"]}'
         lines.append(row)
         totals[label] += amount
 
