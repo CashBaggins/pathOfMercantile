@@ -185,18 +185,24 @@ def _custody(states, trips, points):
     for trip, indices in groupby(trips, key=trips.get):
         gear, vacant, incoming = set(), {}, {}
         seen = set()
-        previous = ""
+        # Keep the provenance of each vacancy separate from the most
+        # recent opportunity to move gear into or out of the bag.
+        stash_vacancies, bag_view = set(), set()
         possible = changed = None
-        last_stash = after_stash = None
+        last_access = after_stash = None
         for i in indices:
             s = states[i]
             if s["panel"] == "stash":
                 # A real detour needs positive retention before we resume.
                 # Stay within the existing routine clock even when it survives.
-                last_stash, after_stash = s["a"], s["b"]
+                last_access, after_stash = s["a"], s["b"]
+                bag_view.clear()
                 if changed is None:
                     changed = s["a"]
-            for t, _, point, mask in sorted(points.get(i, ()), key=lambda r: r[0]):
+            # At equal capture times the deferred feed can establish
+            # concurrent access. Apply it before evaluating a bag move.
+            ordered = sorted(points.get(i, ()), key=lambda r: (r[0], not _transfer_access(r[2])))
+            for t, _, point, mask in ordered:
                 if s["focus"] != "foreground":
                     continue
                 key = point.get("id")
@@ -204,8 +210,10 @@ def _custody(states, trips, points):
                     if key in seen:
                         continue
                     seen.add(key)
-                if _transfer_access(point):
-                    last_stash = t
+                access = s["panel"] == "stash" or _transfer_access(point)
+                if access:
+                    last_access = t
+                    bag_view.clear()
                 if not mask:
                     continue
                 present = {j for j, v in enumerate(mask) if v == "g"}
@@ -214,21 +222,23 @@ def _custody(states, trips, points):
                 gone = gear & clear
                 # A witnessed translation within the bag need not be a new
                 # batch. Never use shape to explain away a possible exchange.
-                if (added and gone and added == present - gear and previous
-                        and last_stash is None and not incoming
-                        and all(previous[j] == "g" for j in gone)
-                        and all(previous[j] in ".+" for j in added)
+                if (added and gone and added == present - gear and not incoming
+                        and (added | gone) <= bag_view
                         and _shape(added) == _shape(gone)):
                     added.clear()
                 if after_stash is not None:
                     added |= present - gear
                 if added and possible is None:
                     possible = t
+                # Only a vacancy witnessed at the stash can put an earlier
+                # receipt in doubt. Advance its bound on clear cells alone.
+                # Access with no view of the slot supports no backdating.
+                for j in added & stash_vacancies:
+                    if changed is None or vacant[j] < changed:
+                        changed = vacant[j]
                 if changed is None:
-                    if last_stash is not None and added:
-                        # If this very slot was clear on a stash frame, the
-                        # transfer window starts there, not at the next poll.
-                        changed = last_stash if any(vacant.get(j) == last_stash for j in added) else t
+                    if last_access is not None and any(vacant[j] <= last_access for j in added):
+                        changed = t
                     elif any(incoming[j] < t for j in present & incoming.keys()):
                         changed = t
                 for j in added:
@@ -236,18 +246,24 @@ def _custody(states, trips, points):
                 for j in clear:
                     incoming.pop(j, None)
                     vacant[j] = t
+                if access:
+                    stash_vacancies.update(clear)
                 for j in present:
                     vacant.pop(j, None)
+                stash_vacancies.difference_update(present)
                 if ((possible is not None or changed is not None) and not incoming and present & gear
                         and (after_stash is None or t >= after_stash)):
                     # Mere disappearance does not restore origin. We need
                     # independently retained gear from before the uncertainty.
                     holds[trip].append((possible, changed, t))
-                    possible = changed = after_stash = last_stash = None
+                    possible = changed = after_stash = None
                 if possible is None and changed is None:
                     gear.update(present)
                 gear.difference_update(clear)
-                previous = mask
+                # Require both ends of a translation in one usable view
+                # outside transfer access. Never stitch partial views.
+                if (present or clear) and (last_access is None or t > last_access):
+                    bag_view = present | clear
         if possible is not None or changed is not None:
             holds[trip].append((possible, changed, float("inf")))
     return holds

@@ -382,6 +382,81 @@ class ReturnInventory(unittest.TestCase):
         s[2]["inventory_v1"][0]["seed"] = "unrelated"
         self.assertEqual(set(resolve(s, self.rows)), set(range(1, 7)))
 
+    def test_obscured_stash_does_not_move_the_refill_boundary(self):
+        # The positive reveal arrives after the first sale. Inserting a
+        # delayed view with no information about these slots changes nothing.
+        for flag in "o?ui~":
+            for when in (40.8, 42.05):
+                with self.subTest(flag=flag, when=when):
+                    s = deepcopy(self.states)
+                    s[1]["inventory_v1"] = [self.point(40.4, "..gg", panel="other_stash")]
+                    s[3]["inventory_v1"] = [self.point(42.1, "gggg"), self.point(42.7, "gggg")]
+                    s[-1]["inventory_probe_v1"] = [
+                        self.point(when, flag * 2 + "gg", panel="other_stash")]
+                    changes = list(differences(self.rows, s))
+                    cash = historical_analysis.statement(changes, {}, s, [])
+                    original = deepcopy(cash)
+                    self.assertFalse(resolve(s, self.rows))
+                    self.assertFalse(gold_returns.links(s, changes, rows=self.rows, cash=cash))
+                    row, = area_rows(s, changes, [], [], False, wallet_rows=self.rows)
+                    self.assertIsNone(row.vendor_gold)
+                    self.assertEqual(cash, original)
+                    self.assertEqual((cash["net"], len(cash["lines"])), (70, 6))
+                    # Retained equipment supports the later independent sale.
+                    s[3]["inventory_v1"].append(self.point(44.2, "..gg"))
+                    self.assertEqual(set(resolve(s, self.rows)), {6})
+
+    def test_slot_specific_clearance_and_new_access_bound_the_hold(self):
+        for initial, later, mask, expected in [
+                ("currency", "bag", "..gg", {1, 6}), ("currency", "bag", "++gg", {1, 6}),
+                ("currency", "bag", ".?gg", {6}), ("currency", "bag", "o.gg", {6}),
+                # New access only after the first sale. No backdating.
+                ("bag", "other_stash", "??gg", {1, 6})]:
+            with self.subTest(initial=initial, later=later, mask=mask):
+                s = deepcopy(self.states)
+                s[1]["inventory_v1"] = [self.point(40.4, "..gg", panel=initial)]
+                s[-1]["inventory_probe_v1"] = [
+                    self.point(44.2, "..gg"), self.point(42.7, "gggg"),
+                    self.point(42.1, "gggg"), self.point(42.05, mask, panel=later)]
+                self.assertEqual(set(resolve(s, self.rows)), expected)
+
+    def test_rearrangement_needs_fresh_bag_support_on_both_sides(self):
+        for before, expected in [("gg..", set(range(1, 7))), ("gg??", set()), ("??..", set())]:
+            with self.subTest(before=before):
+                s = deepcopy(self.states)
+                s[1]["inventory_v1"] = [self.point(40.1, "gg..", panel="other_stash")]
+                s[3]["inventory_v1"] = [self.point(42.1, "..gg"), self.point(42.7, "..gg")]
+                s[-1]["inventory_probe_v1"] = [
+                    self.point(40.4, before, panel="bag"), self.point(40.6, before, panel="bag"),
+                    self.point(40.7, "oooo", panel="bag")]
+                self.assertEqual(set(resolve(s, self.rows)), expected)
+
+    def test_new_access_before_or_at_the_move_including_delayed_probe(self):
+        s = deepcopy(self.states)
+        s[1]["inventory_v1"] = [self.point(40.1, "gg..", panel="bag")]
+        s[2]["inventory_v1"] = [self.point(41.2, "..gg"), self.point(41.4, "..gg")]
+        for t in (40.7, 41.2):
+            with self.subTest(t=t):
+                s[-1]["inventory_probe_v1"] = [self.point(t, "oooo", tab_v1={})]
+                self.assertFalse(resolve(s, self.rows))
+                s[-1]["inventory_probe_v1"][0]["seed"] = "unrelated"
+                self.assertEqual(set(resolve(s, self.rows)), set(range(1, 7)))
+
+    def test_partial_views_cannot_be_stitched_into_a_witnessed_move(self):
+        s = deepcopy(self.states)
+        s[1]["inventory_v1"] = [self.point(40.4, "gg??"), self.point(40.6, "??..")]
+        s[3]["inventory_v1"] = [self.point(42.2, "..gg"), self.point(42.7, "..gg")]
+        self.assertEqual(set(resolve(s, self.rows)), {1})
+
+    def test_occupancy_ends_the_old_vacancy_even_for_the_same_slot(self):
+        s = deepcopy(self.states)
+        # Refill and return before the first sale. A fresh single sighting
+        # later can block interpolation but has no transfer evidence of its own.
+        s[1]["inventory_v1"] = [self.point(40.1, "gg..", panel="other_stash"),
+                                 self.point(40.3, "ggg."), self.point(40.6, "gg..")]
+        s[3]["inventory_v1"] = [self.point(42.7, "ggg.")]
+        self.assertEqual(set(resolve(s, self.rows)), {1, 6})
+
     def test_routine_stash_requires_actual_retention_and_a_separate_sale(self):
         rows = events((40, HOME, None), (42, HOME, 0), (43, HOME, 0), (44, HOME, 52))
         for before, after, expected in [
