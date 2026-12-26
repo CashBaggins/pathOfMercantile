@@ -63,6 +63,8 @@ class Probe:
     def __init__(self, refs, submit):
         self.refs, self.submit = refs, submit
         self.next = self.active = 0.0
+        self.next_page = 0.0
+        self.opening = None
         self.last = self.quiet = self.away = None
         self.recent = {}
         self.dropped = None
@@ -178,6 +180,8 @@ class Probe:
                 self.last_success = t
 
     def _poll(self, t, eligible, panel, capture):
+        if not eligible or panel not in ("merchant", "inventory"):
+            self._leave_page()
         if not eligible:
             self.inactive_ticks += 1
             if self.away is None:
@@ -185,14 +189,16 @@ class Probe:
                 self.away = t
                 self.recent.clear()
             return
-        if t < self.next:
-            return
         if self.away is not None:
             self.flush(t)
             self.last = None
+        if t < self.next:
+            self._check_page(t, panel, capture)
+            return
         if self.last is not None and t - self.last > 1.6:
             self.flush(t)
             self.emit(self.last, "gap", through=t, reason="polling paused")
+            self._leave_page()
         groups = []
         for side, width in ((1220, 39), (1881, 31)):
             try:
@@ -237,33 +243,56 @@ class Probe:
                 self.flush_intervals(t)
                 self.quiet = t
         self.last = t
-        if panel in ("merchant", "inventory"):
-            try:
-                self._balance(t, capture)
-            except Exception as exc:
-                self.failed(t, "balance", exc)
-                self.recent.pop("balance", None)
-        else:
-            self.recent.pop("balance", None)
+        self._check_page(t, panel, capture)
         self.next = t + (
             0.16 if panel == "merchant" else 0.33 if t < self.active else 0.5
         )
 
+    def _leave_page(self):
+        self.opening = None
+        self.recent.pop("balance", None)
+
+    def _check_page(self, t, panel, capture):
+        # An inventory hint can arrive just after a quiet notification tick.
+        # Check only the small page landmark on existing guarded callbacks.
+        if panel not in ("merchant", "inventory") or t < self.next_page:
+            return
+        self.next_page = t + 0.16
+        try:
+            self._balance(t, capture)
+        except Exception as exc:
+            self._leave_page()
+            self.failed(t, "balance", exc)
+            if panel != "merchant":
+                self.next_page = t + 0.5
+        if self.opening is not None and panel != "merchant" and t - self.opening >= 1.5:
+            self.next_page = t + 0.33
+
     def _balance(self, t, capture):
         header = patch(capture, 280, 140, 105, 67)
-        if similarity(header, self.refs["page"]) >= 0.88:
-            self.active = t + 1.0
-            grids = pair(capture)
-            header = cv.resize(
-                gray(grids[:180]), (660, 135), interpolation=cv.INTER_AREA
+        if similarity(header, self.refs["page"]) < 0.88:
+            self._leave_page()
+            return
+        self.active = t + 1.0
+        grids = pair(capture)
+        header = cv.resize(gray(grids[:276]), (660, 207), interpolation=cv.INTER_AREA)
+        if not (
+            similarity(header[49:88, 260:400], self.refs["merchant"]) >= 0.89
+            and similarity(header[85:130, 254:489], self.refs["earnings"]) >= 0.72
+            and similarity(header[140:207, 280:385], self.refs["page"]) >= 0.91
+        ):
+            raise Unavailable("unverified paired controls")
+        if self.opening is None:
+            self.opening = t
+        if self.changed("balance", t, grids):
+            self.emit(
+                t,
+                "balance",
+                grids,
+                native=True,
+                right_padding=2560 - RIGHT,
+                opening=self.opening,
             )
-            if not (
-                similarity(header[49:88, 260:400], self.refs["merchant"]) >= 0.89
-                and similarity(header[85:130, 254:489], self.refs["earnings"]) >= 0.72
-            ):
-                raise Unavailable("unverified paired controls")
-            if self.changed("balance", t, grids):
-                self.emit(t, "balance", grids, native=True, right_padding=2560 - RIGHT)
 
 
 class Session:

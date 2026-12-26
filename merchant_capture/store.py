@@ -148,6 +148,9 @@ class Archive:
                             if row.get("native")
                             else reader.read(pixels)
                         )
+                        if row.get("bag_error"):
+                            # Retain the independent page without hiding a worker fault.
+                            self.recognition_errors += 1
                     else:
                         row["rows"] = read_notice(pixels, row["side"], row["ys"], tess)
                 elif row["kind"] == "notice":

@@ -164,19 +164,31 @@ def summarize(f):
     return counts, issues
 
 
-def collections(scope, frames):
-    """A stable opening and stable closing are required for a clean observation.
-    Preserve intermediate frames even when collecting several stacks quickly.
-    """
+def visits(frames):
+    """Only compare visible frames from one uninterrupted Earnings opening."""
     group = []
-    for f in frames + [dict(kind="gap")]:
+    for f in frames:
         if f["kind"] not in ("balance", "gap"):
             continue
-        if group and (f["kind"] == "gap" or f["t"] - group[-1]["t"] > 2.5):
-            yield from _visit(scope, group)
+        visible = f["kind"] == "balance" and f.get("visible")
+        if group and (
+            not visible
+            or f.get("stream") != group[-1].get("stream")
+            or f.get("opening") != group[-1].get("opening")
+            or f["t"] - group[-1]["t"] > 2.5
+        ):
+            yield group
             group = []
-        if f.get("visible"):
+        if visible:
             group.append(f)
+    if group:
+        yield group
+
+
+def collections(scope, frames):
+    """The original paired confirmation rules remain the only path to a collection."""
+    for group in visits(frames):
+        yield from _visit(scope, group)
 
 
 def _obscured(pair):
@@ -308,12 +320,16 @@ def _visit(scope, group):
         )
 
 
-def derive(scope, samples, *, cadence=0.5):
+def ordered(samples):
     unique = {}
     for f in samples:
         if unique.setdefault(f["id"], f) != f:
             raise ValueError("conflicting raw observation")
-    frames = sorted(unique.values(), key=lambda r: (r["t"], r["id"]))
+    return sorted(unique.values(), key=lambda r: (r["t"], r["id"]))
+
+
+def derive(scope, samples, *, cadence=0.5):
+    frames = ordered(samples)
     result = list(sales(scope, frames, cadence)) + list(collections(scope, frames))
     result.extend(
         event(
