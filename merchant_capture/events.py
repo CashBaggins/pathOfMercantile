@@ -222,12 +222,33 @@ def _obscured(pair):
     )
 
 
-def conflicting_amount(frames, asset, source, bag_start, bag_end):
-    """A pickup can move stacks in stages. Reject a reversal or overshoot.
+def _bag_minimum(f, asset):
+    # These readers can see the same stack. Never add their totals, or
+    # count the same native position twice. Older frames lack bag_cells.
+    positive = (f.get("positive_only") or {}).get(asset, 0)
+    cells = {
+        (x["row"], x["column"]): x["quantity"]
+        for x in f.get("bag_cells", ())
+        if x["item"] == asset
+    }
+    visible = 0
+    if f["controls"]["bag"] >= 0.70:
+        visible = sum(
+            x["n"]
+            for x in f["items"]
+            if x["side"] == "bag" and x.get("name") == asset and not x.get("reason")
+        )
+    return max(positive, sum(cells.values()), visible)
 
-    Only complete totals can tighten a bound. Located positive stacks
-    remain lower bounds, never zeroes inferred from an obscured cell.
+
+def conflicting_amount(frames, asset, source, bag_start, bag_end):
+    """Test one withdrawal interval, never infer a balance from a partial.
+
+    The page can only decrease and the bag can only increase under this
+    explanation. A smaller subtotal may just reflect hidden stacks. A
+    smaller complete total rules out the explanation, not the observations.
     """
+    floor = bag_start
     for f in frames:
         page = [x for x in f["items"] if x["side"] == "merchant"]
         subtotal = sum(
@@ -237,23 +258,14 @@ def conflicting_amount(frames, asset, source, bag_start, bag_end):
             return True
         if all(x.get("name") and not x.get("reason") for x in page):
             source = subtotal
-        if (f.get("positive_only") or {}).get(asset, 0) > bag_end:
-            return True
-        if (
-            f["controls"]["bag"] >= 0.70
-            and sum(
-                x["n"]
-                for x in f["items"]
-                if x["side"] == "bag" and x.get("name") == asset and not x.get("reason")
-            )
-            > bag_end
-        ):
+        floor = max(floor, _bag_minimum(f, asset))
+        if floor > bag_end:
             return True
         if f.get("native_bag") is not None:
             amount = f["native_bag"].get(asset, 0)
-            if not bag_start <= amount <= bag_end:
+            if not floor <= amount <= bag_end:
                 return True
-            bag_start = amount
+            floor = amount
     return False
 
 
@@ -323,6 +335,8 @@ def _visit(scope, group):
                 reason = "other inventory changed"
         if c["t"] - b["t"] > 5:
             reason = "long observation gap"
+        if reason and finish is not anchors[-1]:
+            continue
         if not reason and any(
             conflicting_amount(
                 (f for f in group if b["t"] < f["t"] <= c["t"]),
@@ -334,8 +348,13 @@ def _visit(scope, group):
             for k in currencies
         ):
             reason = "conflicting intermediate amount"
-        if reason and finish is not anchors[-1]:
-            continue
+            # Preserve a failed interval as review. Only an independently
+            # verified native closing pair can restart from it mid-visit.
+            if finish is not anchors[-1] and any(
+                not f.get("native") or f.get("native_bag") is None or f["problems"]
+                for f in (c, d)
+            ):
+                continue
         keys = ("merchant_before", "bag_before", "merchant_after", "bag_after")
         fields = {
             key: {k: values[k] for k in currencies}

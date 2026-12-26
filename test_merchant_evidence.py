@@ -11,7 +11,7 @@ import numpy as np
 from earnings import post
 from merchant_capture import evidence, live
 from merchant_capture.balances import Reader
-from merchant_capture.events import derive
+from merchant_capture.events import conflicting_amount, derive
 from merchant_capture.store import Archive
 from test_merchant_capture import EX, DIV, SCOPE, balance, notice
 
@@ -30,6 +30,185 @@ def paid():
 
 def transfers(rows):
     return [e for e in post(derive(SCOPE, rows))["ledger"] if e["kind"] == "collection"]
+
+
+class CollectionBoundsTests(unittest.TestCase):
+    @staticmethod
+    def step(t, n, *, total=130, partial=False, hidden=False):
+        """Paired frames with stack-sized counts and overlapping bag readers."""
+        row = frame(t, 0, n)
+        row["items"] = []
+        row["positive_only"] = {EX: n} if partial and n else {}
+        row["bag_cells"] = []
+        for side, count in (("merchant", total - n), ("bag", n)):
+            if side == "merchant" and hidden:
+                row["items"].append(dict(side=side, slot=60, reason="unclassified"))
+                row["problems"].append("merchant 60: unclassified")
+                continue
+            for slot, i in enumerate(range(0, count, 20)):
+                q = min(20, count - i)
+                row["items"].append(
+                    dict(side=side, slot=slot, name=EX, n=q, reason=None)
+                )
+                if side == "bag":
+                    row["bag_cells"].append(
+                        dict(row=1, column=slot + 1, item=EX, quantity=q)
+                    )
+        if partial:
+            row["native_bag"] = None
+            row["items"].append(dict(side="bag", slot=56, reason="unclassified"))
+            row["problems"].append("incomplete native inventory")
+        return row
+
+    def path(self, *middle):
+        return [
+            self.step(1, 0),
+            self.step(1.2, 0),
+            *middle,
+            self.step(2.2, 130),
+            self.step(2.4, 130),
+        ]
+
+    def test_partial_minimum_survives_missing_view_and_smaller_partial(self):
+        for source in ("all", "positive_only", "bag_cells", "items"):
+            with self.subTest(source=source):
+                high = self.step(1.4, 100, partial=True, hidden=True)
+                for k in ("positive_only", "bag_cells"):
+                    if source not in ("all", k):
+                        high.pop(k)
+                if source not in ("all", "items"):
+                    high["items"] = [x for x in high["items"] if not x.get("name")]
+                rows = self.path(
+                    high,
+                    self.step(1.6, 0, partial=True, hidden=True),
+                    self.step(1.8, 20, partial=True, hidden=True),
+                    self.step(2, 30, hidden=True),
+                )
+                seen = list(reversed(rows)) + rows
+                (event,) = derive(SCOPE, seen)
+                self.assertEqual(event["status"], "review")
+                (clue,) = evidence.comparisons(seen)
+                for reason in (event["evidence"]["reason"], clue[-1]):
+                    self.assertEqual(reason, "conflicting intermediate amount")
+                self.assertFalse(transfers(seen))
+                self.assertEqual(next(evidence.history(seen))[2].frame, high)
+                self.assertEqual(
+                    evidence.last_observed(seen)["live/run", "bag"].bag, {EX: 130}
+                )
+
+    def test_partial_is_a_floor_only_not_an_addition_or_a_decrease(self):
+        for amounts in ((30, 100, 100), (100, 30, 100), (100, 0, 130)):
+            first, second, last = amounts
+            rows = self.path(
+                self.step(1.4, first, partial=True, hidden=True),
+                self.step(1.6, second, partial=True, hidden=True),
+                self.step(1.8, last, hidden=True),
+            )
+            (payment,) = transfers(rows + rows)
+            self.assertEqual(payment["flows"], {EX: 130})
+            self.assertFalse(payment["revenue"])
+        rows = self.path(
+            self.step(1.4, 30, hidden=True),
+            self.step(1.8, 100, partial=True, hidden=True),
+        )
+        self.assertEqual(len(transfers(rows)), 1)
+
+    def test_lower_bounds_are_local_to_asset_frame_and_verified_source(self):
+        p = self.step(1.4, 100, partial=True, hidden=True)
+        p["bag_cells"] *= 2
+        self.assertFalse(conflicting_amount([p], EX, 130, 0, 130))
+        self.assertFalse(conflicting_amount([p, self.step(1.8, 30)], DIV, 2, 0, 2))
+        p.update(controls={"bag": 0.1}, positive_only={}, bag_cells=[])
+        self.assertEqual(
+            len(transfers(self.path(p, self.step(1.8, 30, hidden=True)))), 1
+        )
+        p["controls"]["bag"] = 1
+        for x in p["items"]:
+            if x.get("name"):
+                x["reason"] = "digits"
+        self.assertEqual(
+            len(transfers(self.path(p, self.step(1.8, 30, hidden=True)))), 1
+        )
+
+    def test_a_verified_zero_differs_from_an_unavailable_total(self):
+        rows = self.path(
+            self.step(1.4, 100, partial=True, hidden=True),
+            self.step(1.8, 0, hidden=True),
+        )
+        self.assertFalse(transfers(rows))
+        rows[3]["native_bag"] = None
+        self.assertEqual(len(transfers(rows)), 1)
+
+    def test_other_currency_and_prior_transfer_remain_independent(self):
+        # A separate, earlier withdrawal is complete before the Ex contradiction.
+        rows = self.path(
+            self.step(1.4, 100, partial=True, hidden=True),
+            self.step(1.8, 30, hidden=True),
+        )
+        for f in rows:
+            if f["native_bag"] is not None:
+                f["native_bag"][DIV] = 2
+            f["items"].append(dict(side="bag", slot=10, name=DIV, n=2, reason=None))
+        earlier = [self.step(t, 0) for t in (0.4, 0.6)]
+        for f in earlier:
+            f["items"].append(
+                dict(side="merchant", slot=10, name=DIV, n=2, reason=None)
+            )
+        (payment,) = transfers(earlier + rows)
+        self.assertEqual(payment["flows"], {DIV: 2})
+        self.assertFalse(payment["revenue"])
+        # A different asset's intermediate subtotal cannot veto this one.
+        rows[2]["positive_only"] = {DIV: 4}
+        rows[2]["items"] = [x for x in rows[2]["items"] if x.get("name") != EX]
+        rows[2]["bag_cells"] = []
+        (payment,) = transfers(rows)
+        self.assertEqual(payment["flows"], {EX: 130})
+
+    def test_mixed_receipt_stays_atomic_but_other_matching_clue_survives(self):
+        rows = self.path(
+            self.step(1.4, 100, partial=True, hidden=True),
+            self.step(1.8, 30, hidden=True),
+        )
+        for f in rows[:2]:
+            f["items"].append(
+                dict(side="merchant", slot=10, name=DIV, n=2, reason=None)
+            )
+        for f in rows[-2:]:
+            f["items"].append(dict(side="bag", slot=10, name=DIV, n=2, reason=None))
+            f["native_bag"][DIV] = 2
+        clues = {k: why for _, _, k, _, why in evidence.comparisons(rows)}
+        self.assertEqual(clues[EX], "conflicting intermediate amount")
+        self.assertEqual(clues[DIV], "matching endpoints across held cells")
+        self.assertFalse(transfers(rows))
+
+    def test_contradiction_does_not_poison_a_new_supported_pair_or_sale(self):
+        rows = self.path(
+            self.step(1.4, 100, partial=True, hidden=True),
+            self.step(1.8, 30),
+            self.step(2, 30),
+        )
+        rows += [notice(0.2, 13), notice(0.5, 13)]
+        events = derive(SCOPE, rows[::-1] * 2)
+        self.assertEqual(
+            [(e["kind"], e["status"]) for e in events],
+            [("sale", "clear"), ("collection", "review"), ("collection", "clear")],
+        )
+        self.assertEqual(events[-1]["bag_before"], {EX: 30})
+        self.assertTrue(set(events[-2]["proof"]).isdisjoint(events[-1]["proof"]))
+        ledger = post(events * 2)["ledger"]
+        self.assertEqual([x["flows"] for x in ledger], [{}, {EX: 100}])
+        self.assertEqual([x["revenue"] for x in ledger], [{EX: 13}, {}])
+
+    def test_shop_does_not_connect_endpoints_or_carry_the_floor(self):
+        p = self.step(1.4, 100, partial=True, hidden=True)
+        rows = self.path(p)
+        for f in rows[3:]:
+            f["opening"] = 2
+        self.assertFalse(transfers(rows))
+        self.assertFalse(list(evidence.comparisons(rows)))
+        rows[3:3] = [dict(self.step(t, 30), opening=2) for t in (1.8, 2)]
+        (payment,) = transfers(rows)
+        self.assertEqual(payment["flows"], {EX: 100})
 
 
 class ReviewTests(unittest.TestCase):
