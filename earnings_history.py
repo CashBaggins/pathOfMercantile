@@ -272,8 +272,8 @@ def collect(folder, account, league, events, *, selected=None, measurement=None,
                     gold_open=review["opening"],
                     gold_close=review["closing"],
                     gold_statement={
-                        k: cash.get(k)
-                        for k in ("receipts", "costs", "net", "totals", "lines")
+                        **{k: cash.get(k) for k in ("receipts", "costs", "net", "totals", "lines")},
+                        "gold_returns": review.get("gold_returns", {}),
                     },
                 )
             )

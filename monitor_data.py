@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import grind
+import gold_returns
 import session_eligibility
 import area_evidence
 import inventory_value
@@ -58,6 +59,8 @@ class Row:
     current: bool = False
     gold_seconds: tuple | None = None
     area_code: str | None = None
+    gold_estimated: bool = False
+    vendor_gold: int | None = None  # Includes timed NPC sales already in gold. Never add the two.
 
     @property
     def span(self):
@@ -125,6 +128,7 @@ def total(rows, label):
         setattr(result, key, math.fsum(getattr(row, key) for row in rows))
     for key in ("gold", "timed", "div", "xp"):
         setattr(result, key, known(getattr(row, key) for row in rows))
+    result.gold_estimated = any(row.gold_estimated for row in rows)
     result.xp_estimated = any(row.xp_estimated for row in rows)
     result.div_estimated = any(row.div_estimated for row in rows)
     result.div_provisional = any(row.div_provisional for row in rows)
@@ -156,8 +160,9 @@ def gross(values):
     return known(max(0, n) if n is not None else None for n in values)
 
 
-def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=True, limit=LIMIT):
+def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=True, limit=LIMIT, wallet_rows=None):
     """Group revisits by log ID. Charge only short, round-trip hideout visits."""
+    links = gold_returns.links(states, changes, rows=wallet_rows)
     visits = []
     for s in states:
         code = s["code"] if s["focus"] != "unobserved" else ""
@@ -165,6 +170,7 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
             visits.append((code, []))
         visits[-1][1].append(s)
     rows = {}
+    stops = {}
     for i, (code, spans) in enumerate(visits):
         kind = spans[0]["kind"]
         if not code or kind in UNRESOLVED:
@@ -179,6 +185,9 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
             ):
                 continue
             row = rows[visits[i - 1][0]]
+            left = gold_returns.instance(visits[i - 1][1][-1])
+            if left and left == gold_returns.instance(visits[i + 1][1][0]):
+                stops.setdefault(left, []).append((spans[0]["a"], spans[-1]["b"]))
         else:
             row = rows.pop(code, Row(code, area_code=code))
             rows[code] = row
@@ -199,7 +208,22 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
             if e["code"] == code
             and not (e["mixed"] or e["away"] or e["panels"] or e["label"] == "Interrupted")
         ]
-        row.gold = row.timed = gross(gold)
+        # Only include NPC money if this row also includes the return time.
+        # Other associated sales are available separately in the review.
+        estimates, vendor = [], []
+        for e in changes:
+            link = links.get(e.get("seq"))
+            if not link or link["code"] != code:
+                continue
+            if link["source"] == "vendor":
+                vendor.append(link["amount"])
+                key = code, link["level"], link["seed"]
+                if not any(a <= e["a"] and e["b"] < b for a, b in stops.get(key, ())):
+                    continue
+            estimates.append(link["amount"])
+        row.vendor_gold = sum(vendor) if vendor else None
+        row.gold_estimated = bool(estimates)
+        row.gold = row.timed = gross(gold + estimates)
         assigned = [m for m in moves if m["area"] == code]
         row.div = gross(m["div"] for m in assigned if m["div"] is not None)
         row.div_estimated = any(m.get("inferred") or ("confirmed" in m and m["confirmed"] is None)
@@ -615,6 +639,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
         [b for b in blocks if b[0] >= start],
         live["ended"] is None and end - seen <= 4,
         sampled,
+        wallet_rows=gold,
         settled=bool(board.wallet and not board.warning and board.wallet.get("session_div") is not None),
     )
     board.intervals = interval_rows(states, gold, moves, start, end, step, checks)

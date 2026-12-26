@@ -678,6 +678,8 @@ def draw_table(p, columns, rows, elapsed, summary=None):
             negative = value is not None and value < -1e-10
             ink = SUB if value is None else RED if negative else color
             label = number(value, precision, scale)
+            if columns is AREA and key in ("gold", "gph") and row.gold_estimated and value is not None:
+                label = "≈" + label
             if columns is AREA and key in ("div","dph") and value is not None:
                 if row.div_provisional:
                     label = "~" + label

@@ -1182,6 +1182,7 @@
       };
       if (D.enrichment && location.search === "?original") D.history = D.enrichment.original;
       const H = D.history;
+      const inferredGold = location.search === "?original" ? {} : (D.gold_returns || {});
       const fmt = (n) => n == null ? "—" : n < 0 ? "(" + num(-n) + ")" : num(n);
       const minutes = (n) => (n / 60).toFixed(1);
       const categoryName = (k) => ({
@@ -1439,7 +1440,8 @@
           " · observed levels " + milestones.map(e => e.level).join(", ") : "No named level milestones";
         $("contextText").textContent = identity + " · Campaign pass " + (H.passes.join(", ") || "unknown") +
           " · Shared balances";
-        const detail = l => [l.item, l.basis, "Read in " + l.place, l.note, l.recording, l.seek, l.links.length ? "Linked to " + l.links.join(", ") : "",
+        const linkNote = x => x ? "≈ " + x.code + " · seed " + x.seed + " · " + x.basis : "";
+        const detail = l => [l.item, l.basis, "Read in " + l.place, linkNote(inferredGold[l.seq]), l.note, l.recording, l.seek, l.links.length ? "Linked to " + l.links.join(", ") : "",
           l.measured ? (l.comparable ? "" : "Outside adjusted time") : "Outside rate"].filter(Boolean).join(" · ");
         addView("Statement", "Statement",
           "Each line is a component of one balance change. Linked sales and buybacks cancel. The campaign column applies only to spending and associated credits.",
@@ -1456,13 +1458,22 @@
       if (H) {
         $("historyModes").hidden = false;
         if (H.cash && measured) financials(H.cash);
-        const withSamples = H.instances.filter(g => g.samples.length).length;
         addView("Instances", "Instances",
-          withSamples + " of " + H.instances.length + " candidate instances have eligible changes. Only focused intervals within one area, level and seed count. Blank means insufficient evidence. Rates use at least one minute and can miss loot sold later. Filters use first entry.",
-          ["First", "Area", "Level", "Seed", "Entries", "Focus min", "Receipts", "Net", "In / hr", "Wallet events"],
-          H.instances.map(g => ({t:g.t, group:g.area, columns:[
-            g.name, g.level, g.seed, g.entries.length, minutes(g.focus), fmt(g.receipts), fmt(g.net), fmt(g.rate),
-            g.samples.map(n => "#" + n).join(" ") || "—"]})), [2,4,5,6,7,8]);
+          "≈ includes inferred map play. Rates require one focused minute in the zone. NPC sales on return are separate and do not prove gear origin. The live area board also includes sales inside timed short returns. Direct net excludes both estimates. Filters use first entry.",
+          ["First", "Area", "Level", "Seed", "Entries", "Focus min", "Receipts", "Direct net", "In / hr", "NPC ≈", "Wallet events"],
+          H.instances.map(g => {
+            const extra = Object.entries(inferredGold).filter(([seq,x]) =>
+              x.code === g.area && x.seed === g.seed && x.level === g.level && !g.samples.includes(+seq));
+            const play = extra.filter(([,x]) => x.source === "map");
+            const sales = extra.filter(([,x]) => x.source === "vendor");
+            const receipts = play.length ? (g.receipts || 0) + sum(play, ([,x]) => x.amount) : g.receipts;
+            const rate = play.length && g.focus >= 60 ? Math.round(receipts*3600/g.focus) : g.rate;
+            const showGold = n => (play.length && n != null ? "≈ " : "") + fmt(n);
+            return {t:g.t, group:g.area, columns:[
+              g.name, g.level, g.seed, g.entries.length, minutes(g.focus), showGold(receipts), fmt(g.net), showGold(rate),
+              sales.length ? fmt(sum(sales, ([,x]) => x.amount)) : "—",
+              [...g.samples.map(n => "#" + n), ...extra.map(([n,x]) => (x.source === "vendor" ? "NPC #" : "≈ #") + n)].join(" ") || "—"]};
+          }), [2,4,5,6,7,8,9]);
         addView("Progress", "Progress",
           "A login can mark a change of character. Level and death messages identify the named character at that moment. Area levels describe content. Multiple entries may share a seed.",
           ["Time", "Event", "Name or area", "Level", "Seed", "Observed context"],
