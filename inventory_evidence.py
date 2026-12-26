@@ -181,20 +181,46 @@ class Publisher:
         from inventory_feed import Writer
         self.writer = Writer(league, buffer=buffer)
         self.gap = self.opening = None
+        self.gear_filter = None
 
     def poll(self, source, reading, interruption, pending):
+        gear = getattr(source, "gear_frame", None)
+        if gear is not None:
+            source.gear_frame = None
         try:
             row = sample(source, reading, interruption, pending)
         except Exception:
             row = {"gap": "observer error"}
         gap = row.get("gap")
+        if gear and (not interruption or interruption == "feed unavailable"):
+            try:
+                from gear_capture import Filter
+                at, started, point = gear
+                if not gap and row["utc"] != at:
+                    raise ValueError("different capture")
+                if self.gear_filter is None:
+                    self.gear_filter = Filter()
+                row["gear_v1"] = self.gear_filter.retain(point, row)
+                if gap:
+                    row.update(mono=started, utc=at)
+                # Keep the independent, pointer-masked vacancy test diagnostic
+                # outside gear_v1. Only the filtered mask can support a pair.
+                if "bag" in point and "tab" in point and point["tab"][0] == "personal":
+                    row["gear_bag_vacancy_v1"] = "".join(
+                        "." if c == "." else "?" for c in point["bag"][0]
+                    )
+            except Exception:
+                self.gear_filter = None
+        else:
+            self.gear_filter = None
         if gap:
             self.opening = None
-            if gap == self.gap:
+            if gap == self.gap and "gear_v1" not in row:
                 return
-            row.update(mono=time.monotonic(), utc=datetime.now(timezone.utc).isoformat())
+            if "gear_v1" not in row:
+                row.update(mono=time.monotonic(), utc=datetime.now(timezone.utc).isoformat())
         else:
             self.opening = self.opening or uuid4().hex
             row["opening"] = self.opening
         self.writer.append(row)
-        self.gap = gap
+        self.gap = None if "gear_v1" in row else gap
