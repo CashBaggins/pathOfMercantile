@@ -10,6 +10,9 @@ import json
 import grind
 import historical_analysis as history
 
+# Same proximity as session_review.vendor_runs, applied to the entire gap.
+BATCH_SECONDS = 6
+
 
 def instance(s):
     if (s.get("kind") in ("map", "unique map") and s.get("code") and s.get("level")
@@ -22,7 +25,7 @@ def broken(s):
             or (s["focus"] == "foreground" and s.get("wallet") in ("size", "obscured", "unknown", "waiting")))
 
 
-def carried(states, starts):
+def carried(states, starts, points=None):
     """Only known equipment interiors are a veto. Unknown cells never prove an empty bag."""
     masks = defaultdict(list)
     for s in states:
@@ -31,7 +34,8 @@ def carried(states, starts):
                 if not isinstance(p, dict) or p.get("gap") or p.get("context_gap"):
                     continue
                 mask = p.get("mask")
-                if not isinstance(mask, str) or len(mask) != 60:
+                valid = isinstance(mask, str) and len(mask) == 60
+                if not valid and (points is None or not (p.get("panel") or "tab_v1" in p)):
                     continue
                 try:
                     t = history.timestamp(p["utc"])
@@ -40,7 +44,10 @@ def carried(states, starts):
                 i = bisect_right(starts, t) - 1
                 if (i >= 0 and t < states[i]["b"] and p.get("area") == states[i]["code"]
                         and (not p.get("seed") or p["seed"] == states[i].get("seed"))):
-                    masks[i].append((t, mask))
+                    if valid:
+                        masks[i].append((t, mask))
+                    if points is not None:
+                        points[i].append((t, stream, p, mask if valid else ""))
     gear = set()
     for i in range(len(states)):
         # Silence or an unreadable cell does not dispose of older equipment.
@@ -50,7 +57,7 @@ def carried(states, starts):
             gear.update(j for j, flag in enumerate(mask) if flag == "g")
 
 
-def returns(states, starts, changes):
+def returns(states, starts, changes, points=None):
     """Follow an immediate vendor visit until the first competing action.
 
     Use the existing routine-stop clock. A continuously tracked background
@@ -62,7 +69,7 @@ def returns(states, starts, changes):
     unsorted = set()
     steps = iter(grind.classify(states, changes))
     previous = None
-    for i, (s, older) in enumerate(zip(states, carried(states, starts))):
+    for i, (s, older) in enumerate(zip(states, carried(states, starts, points))):
         if broken(s) or previous != s["a"]:
             current = origin = None
         previous = s["b"]
@@ -155,6 +162,59 @@ def resumed_sale(c, spans):
             and any(s["panel"] == "vendor" for s in spans[away[-1]+1:]))
 
 
+def _continuous_visit(states, trips, points, left, right, end):
+    """Positive panel evidence at each end. Optional bag evidence can veto a join."""
+    trip = trips.get(left)
+    openings = {}
+    vacant = set()
+    for i in range(left, right):
+        s = states[i]
+        if (not trip or trips.get(i) != trip or s.get("entry") or s["focus"] != "foreground"
+                or s.get("wallet") not in ("visible", "unreadable")
+                or s["panel"] not in (None, "vendor")):
+            return False
+        # Inspect capture time, including results delivered in a later state.
+        for t, stream, p, mask in sorted(points.get(i, ()), key=lambda r: r[0]):
+            if t < trip[1] or t > end:
+                continue
+            if "tab_v1" in p or p.get("panel") not in (None, "bag", "vendor"):
+                return False
+            opening = p.get("opening")
+            if opening and openings.setdefault(stream, opening) != opening:
+                return False
+            # A newly occupied equipment cell could be a refill or rearrangement.
+            # A covered/unknown slot says nothing about a departure.
+            for j, flag in enumerate(mask):
+                if flag in ".+":
+                    vacant.add(j)
+                elif flag == "g" and j in vacant:
+                    return False
+    return True
+
+
+def _bracketed(states, starts, stops, changes, trips, points, eligible, prior, result):
+    """Only join between independently linked sales. Never chain off a new estimate."""
+    anchors = [i for i, c in enumerate(changes) if result.get(c["seq"], {}).get("source") == "vendor"]
+    for lo, hi in zip(anchors, anchors[1:]):
+        if hi == lo + 1:
+            continue
+        batch = changes[lo:hi + 1]
+        first, last = batch[0], batch[-1]
+        if (last["b"] - first["b"] > BATCH_SECONDS or any(c["seq"] not in eligible for c in batch)
+                or any(c["panels"] for c in batch[1:-1])
+                or any(c["a"] < p["b"] or prior.get(c["seq"]) != p["seq"]
+                       or c["balance"] - c["net"] != p["balance"]
+                       for p, c in zip(batch, batch[1:]))):
+            continue
+        left = bisect_right(stops, first["a"])
+        right = bisect_left(starts, last["b"])
+        if not _continuous_visit(states, trips, points, left, right, last["b"]):
+            continue
+        basis = f'NPC batch between #{first["seq"]} and #{last["seq"]} · gear origin unverified'
+        for c in batch[1:-1]:
+            yield c["seq"], dict(result[first["seq"]], amount=c["net"], basis=basis)
+
+
 def links(states, changes, *, rows=None, cash=None):
     """One link at most per wallet seq. No replacement of a split, override or reversal."""
     if not changes or not states or not any(instance(s) for s in states):
@@ -162,10 +222,23 @@ def links(states, changes, *, rows=None, cash=None):
     starts = [s["a"] for s in states]
     stops = [s["b"] for s in states]
     wallet = None
+    prior = {}
     if rows is not None:
         wallet = {}
-        previous = None
+        previous = last = None
         for row in rows:
+            # differences() omits flat rows. Only cross a flat confirmation
+            # in the same session and location, never a restart or missing row.
+            if (previous is None or row["session"] != previous["session"]
+                    or row["seq"] != previous["seq"] + 1 or row["area"] != previous["area"]):
+                last = None
+            if row["net"]:
+                prior[row["seq"]] = last
+                last = row["seq"]
+            elif (row["net"] is None or row["context"] == "mixed" or row["visibility"] == "interrupted"
+                  or row["crossed_areas"] not in (None, "", "[]")
+                  or (previous is not None and row["balance"] != previous["balance"])):
+                last = None
             # A missing predecessor invalidates this delta, not the entire session.
             if (previous is not None and row["net"] and row["seq"] not in wallet
                     and previous["balance"] + row["net"] == row["balance"]
@@ -188,7 +261,9 @@ def links(states, changes, *, rows=None, cash=None):
     guarded = [dict(c, away=False) if c["seq"] in resumed else c for c in changes]
     reviewed = {seq for seq, parts in items.items() if any(p.get("reviewed") for p in parts)}
     reversals = history.buyback_matches(guarded, reviewed)
-    trips = returns(states, starts, changes)
+    points = defaultdict(list)
+    trips = returns(states, starts, changes, points)
+    eligible = set()
     result = {}
     blocked = set()
     for c in changes:
@@ -219,6 +294,14 @@ def links(states, changes, *, rows=None, cash=None):
             if category == "Other gains" and (parts[0].get("reviewed")
                                                or parts[0]["basis"] != c["label"]):
                 continue
+        # Reuse the same wallet, trip and final statement gates as the visible sales.
+        if (wallet is not None and trip and trip not in blocked and a >= trip[1]
+                and c["code"] == trip[2] and not c["mixed"] and not c["away"]
+                and spans[-1].get("wallet") == "visible" and category in ("Other gains", "Vendor receipts")
+                and not any(p.get("reviewed") or p.get("trade_match") for p in items.get(seq, ()))
+                and (not c["panels"] or any(s["panel"] == "vendor" and s.get("wallet") == "visible"
+                                           and b - s["b"] < BATCH_SECONDS for s in spans))):
+            eligible.add(seq)
         vendor = category == "Vendor receipts" or (seq in resumed and category == "Other gains")
         if vendor and trip and trip not in blocked and a >= trip[1]:
             if c["code"] != trip[2] or c["panels"] != ["vendor"] or c["mixed"]:
@@ -239,4 +322,16 @@ def links(states, changes, *, rows=None, cash=None):
         code, level, seed = key
         result[seq] = dict(code=code, level=level, seed=seed, source=source,
                            amount=c["net"], confidence="inferred", basis=basis)
+    if eligible:
+        extra = dict(_bracketed(states, starts, stops, changes, trips, points, eligible, prior, result))
+        if extra:
+            # The signed buyback check only considers visible vendor receipts.
+            # Also veto possible reversals revealed by filling in missing panels.
+            trial = [dict(c, panels=["vendor"]) if c["seq"] in extra else c for c in guarded]
+            veto = history.buyback_matches(trial, reviewed)
+            result.update(extra)
+            # A returned lot can include an original endpoint as well as
+            # one of the intervening items. Drop only implicated links.
+            for k in veto:
+                result.pop(k, None)
     return result

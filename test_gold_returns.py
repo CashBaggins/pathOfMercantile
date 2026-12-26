@@ -186,3 +186,132 @@ class MapReturns(unittest.TestCase):
         out = earnings_attribution.statement(cash, wallet, {})
         self.assertEqual((out["lines"][0]["category"], out["net"]), ("Vendor receipts", 20))
         self.assertNotIn("map_link", out["lines"][0])
+
+
+class VendorContinuity(unittest.TestCase):
+    def setUp(self):
+        # One reading on each side has a vendor panel. Two intervening sales
+        # lack that panel while the wallet is repeatedly readable.
+        self.states = [
+            span(0, 40), span(40, 41, HOME), span(41, 42, HOME, "vendor"),
+            span(42, 43, HOME, wallet="unreadable"), span(43, 45, HOME),
+            span(45, 46, HOME, "vendor"), span(46, 50, HOME), span(50, 75),
+        ]
+        self.rows = events((41, HOME, None), (42, HOME, 7), (43.5, HOME, 11),
+                           (44.5, HOME, 13), (46, HOME, 17))
+
+    def test_delayed_right_sale_and_one_credit_in_board_and_review(self):
+        states, rows = self.states, self.rows
+        self.assertEqual(set(resolve(states, rows[:-1])), {1})
+        self.assertEqual(set(resolve(states, rows[1:])), {4})
+        changes = list(differences(rows, states))
+        cash = historical_analysis.statement(changes, {}, states, [])
+        original = deepcopy((states, changes, cash, rows))
+        links = resolve(states, rows)
+        self.assertEqual(set(links), {1, 2, 3, 4})
+        self.assertEqual(links, gold_returns.links(states, changes, rows=rows, cash=cash))
+        self.assertEqual(links[2]["confidence"], "inferred")
+        self.assertIn("#1 and #4", links[2]["basis"])
+        self.assertEqual((links[2]["source"], links[3]["amount"]), ("vendor", 13))
+        row, = area_rows(states, changes, [], [], False, wallet_rows=rows)
+        self.assertEqual((row.gold, row.vendor_gold, row.home), (48, 48, 10))
+        # Without a timed return these are still associated, outside the rate.
+        row, = area_rows(states[:-1], changes, [], [], False, wallet_rows=rows)
+        self.assertIsNone(row.gold)
+        self.assertEqual(row.vendor_gold, 48)
+        wallet = [dict(seq=c["seq"], wallet_id=str(c["seq"]), t=c["b"], balance=c["balance"],
+                       delta=c["net"], links=[], residual=c["net"]) for c in changes]
+        signed = dict(cash, gold_returns={str(k): v for k, v in links.items()})
+        projected = earnings_attribution.statement(signed, wallet, {})
+        self.assertEqual(projected["net"], 48)
+        self.assertEqual(projected["totals"], cash["totals"])
+        self.assertEqual(sum(x["map_link"]["amount"] for x in projected["lines"]), 48)
+        self.assertEqual(original, (states, changes, cash, rows))
+
+    def test_panel_or_wallet_ambiguity_is_local(self):
+        for index, patch in [
+            (2, dict(wallet="unreadable")), (5, dict(panel=None)), (2, dict(panel=None)),
+            (3, dict(wallet="hidden")), (4, dict(wallet="obscured")),
+            (4, dict(focus="background")), (3, dict(login=True)), (4, dict(entry=True)),
+            (3, dict(panel="stash")), (3, dict(panel="purchase")), (4, dict(panel="exchange")),
+            (3, dict(panel="buyback")), (4, dict(a=43.1)),
+            (3, dict(code=MAP, kind="map", seed="new")),
+        ]:
+            with self.subTest(patch=patch):
+                states = deepcopy(self.states)
+                states[index].update(patch)
+                r = resolve(states, self.rows)
+                self.assertFalse(any(r.get(k, {}).get("source") == "vendor" for k in (2, 3)))
+                if index >= 3:
+                    self.assertIn(1, r)
+        for index, patch in [(1, dict(visibility="interrupted")), (2, dict(context="mixed")),
+                             (3, dict(balance=999)), (4, dict(crossed_areas='[["MapB",70]]'))]:
+            rows = deepcopy(self.rows)
+            rows[index].update(patch)
+            self.assertTrue({2, 3}.isdisjoint(resolve(self.states, rows)))
+        # A series of adjacent changes cannot extend a bracket indefinitely.
+        rows = events((41, HOME, None), (42, HOME, 7), (43, HOME, 11),
+                      (47, HOME, 13), (49, HOME, 17))
+        states = self.states[:4] + [span(43, 48, HOME), span(48, 50, HOME, "vendor")]
+        self.assertEqual(set(resolve(states, rows)), {1, 4})
+
+    def test_old_panel_at_start_of_a_long_interval_is_not_a_fresh_anchor(self):
+        states = self.states[:3] + [span(42, 52, HOME), span(52, 53, HOME, "vendor")]
+        rows = events((41, HOME, None), (50, HOME, 7), (51, HOME, 11), (53, HOME, 17))
+        self.assertEqual(set(resolve(states, rows)), {1, 3})
+
+    def test_unchanged_confirmation_does_not_hide_a_restart_or_change_of_scene(self):
+        rows = events((41, HOME, None), (42, HOME, 7), (43.1, HOME, 0),
+                      (43.5, HOME, 11), (44.5, HOME, 13), (46, HOME, 17))
+        self.assertEqual(set(resolve(self.states, rows)), {1, 3, 4, 5})
+        for patch in [dict(context="mixed"), dict(visibility="interrupted"), dict(net=None),
+                      dict(area=MAP), dict(crossed_areas='[["MapB",70]]')]:
+            other = deepcopy(rows)
+            other[2].update(patch)
+            self.assertEqual(set(resolve(self.states, other)), {1, 5})
+        self.assertEqual(set(resolve(self.states, rows[:2] + rows[3:])), {1, 5})
+        for row in rows[2:]:
+            row["session"] = "restart"
+        self.assertEqual(set(resolve(self.states, rows)), {1, 5})
+
+    def test_late_capture_can_retract_only_the_unsupported_bridge(self):
+        def point(t, flag, **extra):
+            return dict(dict(utc=iso(t), area=HOME, seed="B", mask=flag + "?" * 59, opening="one"), **extra)
+        # A repeated observation or cursor gap does not refill an empty slot.
+        states = deepcopy(self.states)
+        states[-1]["inventory_probe_v1"] = [
+            point(44, "?"), point(41.3, "g"), point(42.2, "."), point(42.2, "."),
+            dict(gap="Move cursor"), point(47, "g"),
+        ]
+        self.assertEqual(set(resolve(states, self.rows)), {1, 2, 3, 4})
+        for evidence in [point(44.3, "g"), point(44.3, ".", opening="two"),
+                         dict(utc=iso(44.3), area=HOME, panel="stash"),
+                         point(44.3, "?", panel="stash"), point(44.3, "?", tab_v1={})]:
+            other = deepcopy(states)
+            other[-1]["inventory_probe_v1"].insert(0, evidence)
+            self.assertEqual(set(resolve(other, self.rows)), {1, 4})
+        other = deepcopy(states)
+        other[-1]["inventory_v1"] = [point(43.5, "g")]
+        self.assertEqual(set(resolve(other, self.rows)), {1, 4})
+
+    def test_preserve_reviewed_splits_reversals_and_trades(self):
+        changes = list(differences(self.rows, self.states))
+        def review(k, parts, **extra):
+            claims = {k: dict(parts=parts, basis="separate evidence", **extra)}
+            cash = historical_analysis.statement(changes, claims, self.states, [])
+            return gold_returns.links(self.states, changes, rows=self.rows, cash=cash)
+        self.assertEqual(set(review(2, {"Vendor receipts": 14, "Loop fees": -3})), {1, 4})
+        self.assertEqual(set(review(2, {"Other gains": 11})), {1, 4})
+        self.assertEqual(set(review(2, {"Vendor receipts": 11}, link_seq=[7])), {1, 4})
+        self.assertEqual(set(review(1, {"Vendor receipts": 7})), {1, 4})
+        self.assertEqual(set(review(2, {"Vendor receipts": 11}, inferred=True)), {1, 2, 3, 4})
+        combined = changes + [changes[2]]
+        self.assertEqual(set(gold_returns.links(self.states, combined, rows=self.rows)), {1, 4})
+        changes[1]["trade"] = "known fee refund"
+        self.assertEqual(set(gold_returns.links(self.states, changes, rows=self.rows)), {1})
+        for debit, held in [(11, {2}), (24, {2, 3}), (17, {2, 3, 4}), (18, {1, 2}), (30, {3, 4})]:
+            states = deepcopy(self.states)
+            states[6]["panel"] = "buyback"
+            rows = events((41, HOME, None), (42, HOME, 7), (43.5, HOME, 11),
+                          (44.5, HOME, 13), (46, HOME, 17), (48, HOME, -debit))
+            self.assertEqual(set(resolve(states, rows)), {1, 2, 3, 4} - held)
