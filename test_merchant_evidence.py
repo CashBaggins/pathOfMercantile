@@ -33,6 +33,48 @@ def transfers(rows):
 
 
 class ReviewTests(unittest.TestCase):
+    def test_held_middle_preserves_endpoints_only_and_never_inherits_zero(self):
+        a, _, _, d = paid()
+        mid = frame(1.3, 0, 3)
+        mid["items"].append(dict(side="merchant", slot=0, reason="unclassified"))
+        rows = [a, mid, d]
+        (clue,) = evidence.comparisons(rows * 2)
+        self.assertEqual((clue[0].frame, clue[1].frame), (a, d))
+        self.assertEqual(clue[2:], (EX, 7, "matching endpoints across held cells"))
+        self.assertIsNone(next(evidence.history(rows))[1].earnings)
+        self.assertFalse(transfers(rows))
+        self.assertFalse(list(evidence.comparisons(rows[1:])))
+        self.assertFalse(list(evidence.comparisons(rows[:-1])))
+        mid["native_bag"] = {EX: 12}
+        self.assertEqual(
+            next(evidence.comparisons(rows))[-1], "conflicting intermediate amount"
+        )
+        d["page_gap"] = True
+        self.assertFalse(list(evidence.comparisons(rows)))
+
+    def test_conflicting_amount_is_not_obstruction_or_a_confirmed_pickup(self):
+        excess = frame(1.3, 4, 12)
+        excess["native_bag"] = None
+        for mid in (frame(1.3, 9, 3), frame(1.3, 0, 12), frame(1.3, 7, 1), excess):
+            rows = paid()
+            rows.insert(2, mid)
+            (event,) = (e for e in derive(SCOPE, rows) if e["kind"] == "collection")
+            self.assertEqual(event["status"], "review")
+            self.assertEqual(
+                event["evidence"]["reason"], "conflicting intermediate amount"
+            )
+            self.assertFalse(transfers(rows))
+        rows = paid()
+        rows.insert(2, frame(1.3, 4, 6))
+        self.assertEqual([x[3] for x in evidence.comparisons(rows)], [3, 4])
+        self.assertEqual(len(transfers(rows)), 1)
+
+    def test_identical_visible_totals_on_both_sides_of_holds(self):
+        rows = [frame(t, 7, 3) for t in (1, 1.2, 1.4, 1.6, 1.8)]
+        rows[2]["items"][0]["reason"] = "digits"
+        self.assertFalse(list(evidence.comparisons(rows)))
+        self.assertFalse(transfers(rows))
+
     def test_clear_prior_proceeds_and_duplicates_never_create_income(self):
         rows = paid()
         seen = rows + list(reversed(rows))
@@ -187,6 +229,41 @@ class ReviewTests(unittest.TestCase):
                 next(evidence.history(db.observations("live/run")))[0].earnings, {EX: 7}
             )
 
+    def test_unknown_interval_survives_pending_recognition_and_duplicate_delivery(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.db"
+            rows = paid()
+            keys = []
+            with closing(Archive(path)) as db, db.db:
+                for i, row in enumerate(rows):
+                    keys.append(
+                        db.add(
+                            "live/run",
+                            row["t"],
+                            "balance",
+                            np.full((6, 6, 3), i, np.uint8),
+                            native=True,
+                            opening=1,
+                            **({"page_gap": True} if i == 2 else {}),
+                        )
+                    )
+            reader = Mock()
+            reader.native.side_effect = [
+                {
+                    k: row[k]
+                    for k in ("visible", "controls", "items", "problems", "native_bag")
+                }
+                for row in rows
+            ]
+            with closing(Archive(path)) as db:
+                self.assertEqual(db.recognize(reader, None, limit=4), 4)
+                seen = list(db.observations("live/run"))
+            self.assertEqual([r["id"] for r in seen], keys)
+            self.assertTrue(seen[2]["page_gap"])
+            self.assertEqual([len(g) for g in evidence.history(seen * 2)], [2, 2])
+            self.assertFalse(transfers(seen))
+            self.assertFalse(list(evidence.comparisons(seen)))
+
     def test_restart_keeps_page_and_positive_cells_by_original_id(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "demo.db"
@@ -255,7 +332,77 @@ class OpeningTests(unittest.TestCase):
                 roi[187:276, 373:513] = 0
             else:
                 roi.fill(0)
+                if not self.page and w == 140:
+                    roi[:29] = (4, 110, 78)  # green Shop tabs
         return roi
+
+    def test_dimmed_rim_and_pointer_keep_visit_without_admitting_covered_frames(self):
+        # The label vanishes behind a tooltip, the bevel is still visible.
+        p = self.probe
+        for t in (1, 1.2, 2.6):
+            p.poll(t, True, "inventory", self.grab)
+        original = self.image.copy()
+        self.image[187:276, 373:513] = 2
+        self.image[187:223, 373:513] = 35
+        self.image[223:224, 373:513] = 19
+        self.image[187:240, 373:411] = (230, 20, 170)
+        p.poll(3, True, "inventory", self.grab)
+        self.assertEqual(self.calls.count(live.RIGHT), 3)
+        self.image[:] = original
+        p.poll(3.2, True, "inventory", self.grab)
+        p.poll(3.4, True, "inventory", self.grab)
+        reads = [(t, data) for t, kind, data in self.emitted if kind == "balance"]
+        self.assertEqual([t for t, _ in reads], [1, 1.2, 2.6, 3.2, 3.4])
+        self.assertTrue(
+            all(d["opening"] == 1 and not d.get("page_gap") for _, d in reads)
+        )
+        rows = [
+            dict(frame(t, 7 if t < 3 else 0, 3 if t < 3 else 10), **d) for t, d in reads
+        ]
+        self.assertEqual(len(transfers(rows)), 1)
+
+    def test_hidden_control_fences_unseen_interval_without_claiming_departure(self):
+        p = self.probe
+        p.poll(1, True, "inventory", self.grab)
+        p.poll(1.2, True, "inventory", self.grab)
+        self.swap = True
+        p.poll(1.4, True, "inventory", self.grab)
+        self.swap = False
+        p.poll(1.6, True, "inventory", self.grab)
+        p.poll(1.8, True, "inventory", self.grab)
+        seen = [data for _, kind, data in self.emitted if kind == "balance"]
+        self.assertEqual([d["opening"] for d in seen], [1] * 4)
+        self.assertEqual(
+            [bool(d.get("page_gap")) for d in seen], [False, False, True, False]
+        )
+        rows = [dict(r, **data) for r, data in zip(paid(), seen)]
+        self.assertFalse(transfers(rows))
+        self.assertFalse(list(evidence.comparisons(rows)))
+
+    def test_changed_panel_focus_and_intervening_short_visit(self):
+        for t, panel, eligible in (
+            (1, "inventory", True),
+            (1.2, "exchange", True),
+            (1.4, "merchant", True),
+            (1.6, None, False),
+            (1.8, "inventory", True),
+            (2, "stash", True),
+            (2.2, "inventory", True),
+        ):
+            self.probe.poll(t, eligible, panel, self.grab)
+        reads = [d for _, kind, d in self.emitted if kind == "balance"]
+        self.assertEqual([d["opening"] for d in reads], [1, 1.4, 1.4, 2.2])
+        self.assertTrue(reads[2]["page_gap"])
+
+    def test_other_grids_and_tabs_are_not_earnings_rims(self):
+        chip = np.zeros((67, 105, 3), np.uint8)
+        chip[35:39] = 90
+        self.assertEqual(live.page_interruption(live.gray(chip), chip), "unknown")
+        chip[26] = 65
+        chip[27] = 35
+        self.assertEqual(live.page_interruption(live.gray(chip), chip), "covered")
+        chip[:22] = (3, 96, 73)
+        self.assertEqual(live.page_interruption(live.gray(chip), chip), "shop")
 
     def test_inventory_hint_between_notice_polls_and_tab_reopen(self):
         p = self.probe

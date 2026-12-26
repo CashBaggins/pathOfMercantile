@@ -6,7 +6,7 @@ ID and capture time on each side. Nothing here is a receipt or a sale.
 from collections import Counter
 from dataclasses import dataclass
 
-from .events import ordered, visits
+from .events import conflicting_amount, ordered, summarize, visits
 
 
 @dataclass(frozen=True)
@@ -106,29 +106,44 @@ def _bag_change(before, after, asset, decrease):
 
 
 def comparisons(samples):
-    """Review only. Adjacent visible decreases, never linked across a break.
+    """Review only. Successive readable amounts, never linked across a break.
 
-    Only compare amounts when all potential stacks of that asset are
-    readable. Individual cells remain in history regardless.
+    An intervening obstruction is not an observed zero. Keep both original
+    endpoints and explicitly label such clues. Never feed them to events.
     """
     for group in history(samples):
-        for before, after in zip(group, group[1:]):
+        previous = {}
+        for i, after in enumerate(group):
             assets = {
                 x["name"]
-                for x in _grid(before.frame, "merchant").values()
+                for x in _grid(after.frame, "merchant").values()
                 if _readable(x)
             }
-            for asset in sorted(assets):
-                left = _page(before.frame, asset)
+            for asset in sorted(assets | previous.keys()):
                 right = _page(after.frame, asset)
-                if left is None or right is None:
+                if right is None:
                     continue
-                decrease = left[asset] - right.get(asset, 0)
-                if decrease > 0:
-                    yield (
-                        before,
-                        after,
-                        asset,
-                        decrease,
-                        _bag_change(before, after, asset, decrease),
+                amount = right.get(asset, 0)
+                j, prior = previous.pop(asset, (i, 0))
+                if amount:
+                    previous[asset] = i, amount
+                if prior <= amount:
+                    continue
+                before = group[j]
+                decrease = prior - amount
+                reason = _bag_change(before, after, asset, decrease)
+                if j + 1 < i and reason == "matching visible change":
+                    start = summarize(before.frame)[0][1][asset]
+                    end = summarize(after.frame)[0][1][asset]
+                    reason = (
+                        "conflicting intermediate amount"
+                        if conflicting_amount(
+                            (v.frame for v in group[j + 1 : i]),
+                            asset,
+                            prior,
+                            start,
+                            end,
+                        )
+                        else "matching endpoints across held cells"
                     )
+                yield before, after, asset, decrease, reason

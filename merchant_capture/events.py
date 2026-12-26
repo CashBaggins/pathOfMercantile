@@ -173,6 +173,7 @@ def visits(frames):
         visible = f["kind"] == "balance" and f.get("visible")
         if group and (
             not visible
+            or f.get("page_gap")
             or f.get("stream") != group[-1].get("stream")
             or f.get("opening") != group[-1].get("opening")
             or f["t"] - group[-1]["t"] > 2.5
@@ -219,6 +220,41 @@ def _obscured(pair):
         or blocked[1] & occupied[0]
         or max(map(len, blocked)) > 3
     )
+
+
+def conflicting_amount(frames, asset, source, bag_start, bag_end):
+    """A pickup can move stacks in stages. Reject a reversal or overshoot.
+
+    Only complete totals can tighten a bound. Located positive stacks
+    remain lower bounds, never zeroes inferred from an obscured cell.
+    """
+    for f in frames:
+        page = [x for x in f["items"] if x["side"] == "merchant"]
+        subtotal = sum(
+            x["n"] for x in page if x.get("name") == asset and not x.get("reason")
+        )
+        if subtotal > source:
+            return True
+        if all(x.get("name") and not x.get("reason") for x in page):
+            source = subtotal
+        if (f.get("positive_only") or {}).get(asset, 0) > bag_end:
+            return True
+        if (
+            f["controls"]["bag"] >= 0.70
+            and sum(
+                x["n"]
+                for x in f["items"]
+                if x["side"] == "bag" and x.get("name") == asset and not x.get("reason")
+            )
+            > bag_end
+        ):
+            return True
+        if f.get("native_bag") is not None:
+            amount = f["native_bag"].get(asset, 0)
+            if not bag_start <= amount <= bag_end:
+                return True
+            bag_start = amount
+    return False
 
 
 def _visit(scope, group):
@@ -287,6 +323,17 @@ def _visit(scope, group):
                 reason = "other inventory changed"
         if c["t"] - b["t"] > 5:
             reason = "long observation gap"
+        if not reason and any(
+            conflicting_amount(
+                (f for f in group if b["t"] < f["t"] <= c["t"]),
+                k,
+                before[0][k],
+                before[1][k],
+                after[1][k],
+            )
+            for k in currencies
+        ):
+            reason = "conflicting intermediate amount"
         if reason and finish is not anchors[-1]:
             continue
         keys = ("merchant_before", "bag_before", "merchant_after", "bag_after")
