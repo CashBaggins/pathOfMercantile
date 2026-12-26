@@ -49,6 +49,46 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(self.append(entry()), [base])
         self.assertEqual(list(gameplay_log.recover(self.path, 0, 2e9, "Hero")), events + [base])
 
+    def test_adjacent_clock_step_and_printed_second_rollover(self):
+        # Reproduce both observed clock-step shapes with synthetic records.
+        before, after = "2025/01/02 23:59:59", "2025/01/03 00:00:00"
+        expected = []
+        for tick, delta, stamp in ((125, 15, before), (140, 16, before),
+                                   (171, 0, after), (187, 16, after)):
+            line = entry(tick=tick + delta, stamp=stamp)
+            base = gameplay_log.parse(line.rstrip(), "Hero")
+            self.assertEqual(self.append(hint(tick=tick, stamp=before) + line[:19]), [])
+            expected.append(dict(base, client_instance_id="100"))
+            self.assertEqual(self.append(line[19:]), expected[-1:])
+        self.assertEqual(list(gameplay_log.recover(self.path, 0, 2e9, "Hero")), expected)
+
+    def test_clock_discontinuities_and_conflicts_keep_the_generation(self):
+        line = entry(tick=156)
+        base = gameplay_log.parse(line.rstrip(), "Hero")
+        for prefix in (
+            hint(tick=171), hint(tick=125), hint(tick=155), hint(tick=0),
+            hint(tick=140, stamp="2025/01/02 10:11:13"),
+            hint(tick=140, stamp="2025/01/02 10:11:10"),
+            hint(tick=140, stamp="2025/13/02 10:11:11"),
+            hint(tick=140, pid=7), hint(tick=140) + record("interruption"),
+            hint(tick=140) + hint(200, tick=156),
+            hint(tick=156, stamp="2025/01/02 10:11:11") + hint(200, tick=156),
+            hint(tick="9" * 5000), hint(tick=140)[:-7] + b"\n",
+        ):
+            with self.subTest(prefix=prefix[:80]):
+                self.assertEqual(self.append(prefix + line), [base])
+
+    def test_restart_and_rewritten_partial_do_not_reuse_a_hint(self):
+        line = entry(tick=156)
+        base = gameplay_log.parse(line.rstrip(), "Hero")
+        self.assertEqual(self.append(hint(tick=140)), [])
+        self.assertEqual(self.append(record("Connected to a.login.pathofexile2.com",
+                                            tick=140, level="INFO") + line)[-1], base)
+        self.assertEqual(self.append(hint(tick=140) + line[:16]), [])
+        # Same file and size at the old offset, but the ID bytes have disappeared.
+        self.path.write_bytes(b"x" * (self.ctx.offset - 17) + b"\n" + line)
+        self.assertEqual(self.append(b""), [base])
+
     def test_no_identity_guess_or_entry_loss(self):
         base = gameplay_log.parse(entry().rstrip(), "Hero")
         for prefix in (

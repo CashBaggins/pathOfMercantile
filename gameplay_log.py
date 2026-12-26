@@ -1,5 +1,5 @@
 """Small allowlist for live and historical Client.txt observations. No chat text."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 import re
 from typing import NamedTuple
@@ -64,6 +64,26 @@ class InstanceHint(NamedTuple):
     line: bytes
 
 
+def _same_generation(hint, entry):
+    """Check clocks only after physical adjacency has been established."""
+    stamp, tick, pid = hint.key
+    when, now, process = entry.group(1, 2, 3)
+    if pid != process or not when or max(len(tick), len(now)) > 20:
+        return False
+    # The client's coarse millisecond counter advances in 15/16 ms steps.
+    # Two consecutive writes can straddle one step or a printed second.
+    if int(now) - int(tick) not in (0, 15, 16):
+        return False
+    if stamp == when:
+        return True
+    try:
+        fmt = "%Y/%m/%d %H:%M:%S"
+        return (datetime.strptime(when.decode(), fmt) -
+                datetime.strptime(stamp.decode(), fmt)) == timedelta(seconds=1)
+    except ValueError:
+        return False
+
+
 def parse_next(line, watch, pid=None, previous=None):
     """Consume one complete line. A client ID only describes an adjacent generation."""
     if b"Client-Safe Instance ID" in line and len(line) <= 256:
@@ -71,12 +91,12 @@ def parse_next(line, watch, pid=None, previous=None):
         if m and m[1] and (not pid or m[3] == str(pid).encode()):
             key = m.group(1, 2, 3)  # local second, process tick, PID
             value = m[4].decode()
-            if previous and previous.key == key and previous.value != value:
+            if previous and previous.key[2] == m[3] and previous.value != value:
                 value = None  # conflicting hints for this generation
             return None, InstanceHint(key, value, line)
     event = parse(line, watch, pid)
     if previous and previous.value and event and event["kind"] == "entry":
-        if AREA.match(line).group(1, 2, 3) == previous.key:
+        if _same_generation(previous, AREA.match(line)):
             event["client_instance_id"] = previous.value
     return event, None
 
