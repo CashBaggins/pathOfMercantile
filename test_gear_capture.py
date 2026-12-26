@@ -77,6 +77,86 @@ class GridTests(unittest.TestCase):
             config.enabled = False
             self.assertIsNone(gc.safe_load(config))
 
+    def test_personal_enrollment_limits_capture_to_same_frame_personal_title(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = SimpleNamespace(
+                enabled=True, folder=root / "capture-evidence" / "currency"
+            )
+            reader, tab, bag, _, _ = grid()
+            other = np.flip(tab[6:40, 356:493], axis=1).copy()
+            reader.refs["guild"] = gc.descriptor(other, (30, 8))
+            path = root / "gear-controls-v1.npz"
+            np.savez(path, **reader.refs)
+            loaded = gc.safe_load(config)
+            self.assertEqual(loaded.inspect(tab, bag, [])["tab"][0], "personal")
+            self.assertFalse(loaded.inspect(None, bag, []))
+            self.assertIsNone(loaded.title(other))
+            tab[6:40, 356:493] = other
+            self.assertFalse(loaded.inspect(tab, bag, []))
+            reader.refs[f"tab_guild_{ALIAS}_12_100"] = reader.tabs[0][-1]
+            np.savez(path, **reader.refs)
+            full = gc.safe_load(config)
+            self.assertEqual(full.title(other), "guild")
+            self.assertEqual(full.inspect(tab, bag, [])["tab"][0], "guild")
+            self.assertIn("bag", full.inspect(None, bag, []))
+
+    def test_independent_vacancy_survives_a_veto_without_changing_final_mask(self):
+        buf = bytearray(feed.SIZE)
+        recorder = feed.Recorder("test", buffer=buf)
+        pub = ie.Publisher("test", buffer=buf)
+        retained = []
+        for raw in (".", "?"):
+            now = datetime.now(timezone.utc).isoformat()
+            mono = time.monotonic()
+            point = dict(
+                bag=[raw + "o" + "." * 58, []],
+                tab=["personal", ALIAS, 12, "." * 144, []],
+            )
+            source = SimpleNamespace(gear_frame=(now, mono, point))
+            sample = dict(
+                utc=now, mono=mono, mask="u?" + "." * 58, items=[], cursor=False
+            )
+            with patch.object(ie, "sample", return_value=sample):
+                pub.poll(source, None, "", False)
+            (row,) = recorder.take(None, None, None, None, "unknown")
+            self.assertEqual(row["mask"][:2], "u?")
+            self.assertEqual(row["gear_v1"]["bag"][0][:2], "?o")
+            self.assertEqual(row["gear_bag_vacancy_v1"], raw + "?" + "." * 58)
+            gc.check(row["gear_v1"])
+            retained.append(row["gear_v1"])
+        self.assertEqual(*retained)
+
+    def test_vacancy_requires_a_personal_grid_and_gear_bag(self):
+        publisher = ie.Publisher("test", buffer=bytearray(feed.SIZE))
+        tab = ["personal", ALIAS, 12, "." * 144, []]
+        bag = ["." * 60, []]
+        for point in (
+            dict(tab=tab),
+            dict(bag=bag),
+            dict(bag=bag, hold="geometry"),
+            dict(bag=bag, tab=["guild", *tab[1:]]),
+        ):
+            src = SimpleNamespace(gear_frame=("utc", 123, point))
+            with patch.object(ie, "sample", return_value=dict(gap="Move cursor")):
+                publisher.poll(src, None, "", False)
+            row = json.loads(publisher.writer.rows[-1])
+            self.assertIn("gear_v1", row)
+            self.assertNotIn("gear_bag_vacancy_v1", row)
+
+    def test_transport_sheds_vacancy_before_paired_evidence(self):
+        writer = feed.Writer("test", buffer=bytearray(feed.SIZE))
+        base = dict(gap="Move cursor", gear_v1={"hold": "selection"})
+        extra = dict(gear_bag_vacancy_v1="." * 60)
+        limit = (feed.SIZE - feed.HEADER.size - 2) // feed.WINDOW - 1
+        size = len(json.dumps(dict(base, seq=1, pad=""), separators=(",", ":")))
+        for spill in (0, 1):
+            writer.append(dict(base, **extra, pad="a" * (limit - size + spill)))
+            saved = json.loads(writer.rows[-1])
+            self.assertEqual(saved["gap"], base["gap"])
+            self.assertEqual("gear_v1" in saved, not spill)
+            self.assertNotIn("gear_bag_vacancy_v1", saved)
+
     def test_identical_pixels_reuse_decode_but_not_cursor_or_new_glint(self):
         reader, tab, a, b, bag = grid()
         with patch.object(reader, "_decode", wraps=reader._decode) as decode:

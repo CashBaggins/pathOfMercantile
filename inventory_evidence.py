@@ -203,6 +203,12 @@ class Publisher:
                 row["gear_v1"] = self.gear_filter.retain(point, row)
                 if gap:
                     row.update(mono=started, utc=at)
+                # Keep the independent, pointer-masked vacancy test diagnostic
+                # outside gear_v1. Only the filtered mask can support a pair.
+                if "bag" in point and "tab" in point and point["tab"][0] == "personal":
+                    row["gear_bag_vacancy_v1"] = "".join(
+                        "." if c == "." else "?" for c in point["bag"][0]
+                    )
             except Exception:
                 self.gear_filter = None
         else:

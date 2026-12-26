@@ -81,10 +81,16 @@ def safe_load(evidence):
     if not path.is_file():
         return None
     with np.load(path, allow_pickle=False) as z:
-        return Sampler(dict(z))
+        reader = Sampler(dict(z))
+    # A personal-only enrollment can use the guild title as a negative
+    # control without requesting a wide grab or collecting standalone bags.
+    reader.personal_only = {t[0] for t in reader.tabs} == {"personal"}
+    return reader
 
 
 class Sampler:
+    personal_only = False
+
     def __init__(self, refs):
         # Only bounded, reviewed presets. Unsupported or duplicate aliases
         # must stay out of the pack. No enrollment during play.
@@ -122,7 +128,10 @@ class Sampler:
         v = descriptor(crop, (30, 8))
         a, b = (float(v @ self.refs[key]) for key in ("personal", "guild"))
         if max(a, b) >= 0.82 and abs(a - b) >= 0.15:
-            return "personal" if a > b else "guild"
+            if a > b:
+                return "personal"
+            if not self.personal_only:
+                return "guild"
 
     def selected(self, tab):
         scope = self.title(tab[6:40, 356:493])
@@ -248,6 +257,10 @@ class Sampler:
 
     def inspect(self, tab, pack, pointers):
         out = {}
+        if self.personal_only and (
+            tab is None or self.title(tab[6:40, 356:493]) != "personal"
+        ):
+            return out
         if pack is not None:
             try:
                 out["bag"] = self.surface(pack, 12, pointers, bag=True)
