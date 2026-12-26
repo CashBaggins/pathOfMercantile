@@ -1055,6 +1055,7 @@ class ScreenSource:
         self.bag = None
         self.sightings = {}
         self.cells = None
+        self.gear_frame = None
         hwnd = win.GetForegroundWindow()
         if not hwnd or win.GetWindowText(hwnd) != "Path of Exile 2":
             self.status = "Away"
@@ -1098,24 +1099,82 @@ class ScreenSource:
             if self.reader.matches(grab(ANCHORS[0]), 0):
                 self.status = "Open inventory"
             return None
-        stash = self.reader.matches(grab(ANCHORS[0]), 0)
+        title = grab(ANCHORS[0])
+        stash = self.reader.matches(title, 0)
+        # The optional inventory tap can widen a bag grab for a recognized title.
+        # This preliminary hint must never change which wallet reader runs.
+        gear = None
+        wide_hint = False
+        try:
+            if not hasattr(self, "_gear"):
+                self._gear = None
+                if getattr(self.evidence, "enabled", False):
+                    from gear_capture import safe_load
+                    self._gear = safe_load(self.evidence)
+            gear = self._gear
+            wide_hint = not stash and gear is not None and gear.title(title) is not None
+        except Exception:
+            gear = None
+
+        def observe(tab, pack, pointers, started, at):
+            if gear is None:
+                return
+            try:
+                if not self.reader.matches(crop(pack, ANCHORS[4], PACK), 4):
+                    pack = None
+                point = gear.inspect(tab, pack, pointers)
+                if point:
+                    self.gear_frame = at, started, point
+            except Exception:
+                pass  # This optional observation cannot veto the original poll.
         # A missing title must never authorize a stash read. A narrow rim
         # probe can route the frame to masked diagnostics instead of treating
         # it as a standalone inventory when both panels are actually open.
         suspect = (not stash and getattr(self.evidence, "enabled", False)
                    and currency_layout.rail_hint(grab(currency_layout.RAIL)))
         boxes = (TAB, PACK) if stash or suspect else (PACK,)
-        # Only a standalone bag can supply evidence away from a hovered cell.
-        # Paired reads retain the strict whole-panel pointer guard.
-        pointers = None if stash or suspect else []
+        pointers = None if (stash or suspect) and gear is None else []
         if not clear(boxes, pointers):
             return None
+        def panel(pixels, box):
+            return cv2.cvtColor(crop(pixels, box, WALLET_FRAME), cv2.COLOR_BGRA2RGB)
+
+        def both():
+            x, t, r, b = WALLET_FRAME
+            frame = np.asarray(self.screen.grab((x+left, t+top, r+left, b+top)))
+            return frame, datetime.now(timezone.utc).isoformat()
+
+        def tab_clear():
+            # An optional left-hand check cannot change standalone bag status.
+            status = self.status
+            try:
+                return clear((TAB,), gear_pointers)
+            except Exception:
+                return False
+            finally:
+                self.status = status
+
         if not stash and not suspect:
             started = time.monotonic()
-            pack = grab(PACK)
-            at = datetime.now(timezone.utc).isoformat()
+            tab = None
+            gear_pointers = []
+            pack = None
+            if wide_hint and tab_clear():
+                try:
+                    pixels, at = both()
+                    pack = panel(pixels, PACK)
+                    if tab_clear() and self.reader.matches(panel(pixels, ANCHORS[3]), 3):
+                        tab = panel(pixels, TAB)
+                except Exception:
+                    tab = None
+                finally:
+                    pixels = None
+            if pack is None:
+                pack = grab(PACK)
+                at = datetime.now(timezone.utc).isoformat()
             if (clear(boxes, pointers) and self.reader.matches(grab(ANCHORS[3]), 3)
                     and self.reader.matches(grab(ANCHORS[0]), 0) == stash):
+                observe(tab, pack, pointers + gear_pointers, started, at)
                 hovered = any(PACK[0] <= x <= PACK[2] and PACK[1] <= y <= PACK[3]
                               for x, y in pointers)
                 counts = self.reader.read_bag(pack, evidence=None if hovered else self.evidence, at=at)
@@ -1131,20 +1190,20 @@ class ScreenSource:
         # A deposit between two separate grabs could omit or duplicate a stack.
         # One desktop copy, only while both panels are open. Convert just the two
         # grids to RGB and discard the intervening pixels before recognition.
-        x, t, r, b = WALLET_FRAME
-        frame = np.asarray(self.screen.grab((x+left, t+top, r+left, b+top)))
-        at = datetime.now(timezone.utc).isoformat()
-        if not clear(boxes):
+        started = time.monotonic()
+        frame, at = both()
+        if not clear(boxes, pointers):
             return None
-
-        def panel(pixels, box):
-            return cv2.cvtColor(crop(pixels, box, WALLET_FRAME), cv2.COLOR_BGRA2RGB)
 
         if not self.reader.matches(panel(frame, ANCHORS[3]), 3):
             self.status = "Check panels"
             return None
         tab, pack = panel(frame, TAB), panel(frame, PACK)
         del frame
+        observe(tab, pack, pointers, started, at)
+        if self.status == "Move cursor":
+            # Independent masked evidence only. The entire wallet pair is vetoed.
+            return None
         if suspect or not self.reader.matches(crop(tab, ANCHORS[0], TAB), 0):
             if suspect and self.reader.matches(crop(pack, ANCHORS[4], PACK), 4):
                 grid = currency_layout.inspect(tab, TAB)

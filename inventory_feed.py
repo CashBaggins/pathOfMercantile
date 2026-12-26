@@ -30,6 +30,10 @@ class Writer:
     def append(self, row):
         self.seq += 1
         raw = json.dumps(dict(row, seq=self.seq), separators=(",", ":"), allow_nan=False).encode()
+        if "gear_v1" in row and len(raw) > (SIZE - HEADER.size - 2) // WINDOW - 1:
+            # Never lose an ordinary slot report to the optional extension.
+            base = {k: v for k, v in row.items() if k != "gear_v1"}
+            raw = json.dumps(dict(base, seq=self.seq), separators=(",", ":"), allow_nan=False).encode()
         if len(raw) + HEADER.size + 2 > SIZE:
             raise ValueError("oversize inventory sample")
         self.rows.append(raw)
