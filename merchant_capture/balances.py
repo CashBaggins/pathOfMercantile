@@ -92,10 +92,6 @@ class Reader:
         """One synchronized desktop image. Partial inventory can never certify a payout."""
         if bgr.shape != (1462, 880, 3):
             raise ValueError("unsupported native grids")
-        if self.native_reader is None:
-            from currency_tab import Reader as BagReader
-
-            self.native_reader = BagReader()
         view = np.vstack(
             [
                 cv.resize(gray(bgr[:1080]), (660, 810), interpolation=cv.INTER_AREA),
@@ -105,11 +101,29 @@ class Reader:
             ]
         )
         result = self.read(view)
-        pack = cv.cvtColor(bgr[1080:1454, 10:870], cv.COLOR_BGR2RGB)
-        counts = self.native_reader.read_bag(pack)
-        result["native_bag"] = counts
-        result["positive_only"] = self.native_reader.sightings
-        if counts is None and result["visible"]:
+        result.update(native_bag=None, positive_only={}, bag_cells=[])
+        if not result["visible"]:
+            return result
+        try:
+            if self.native_reader is None:
+                from currency_tab import Reader as BagReader
+
+                self.native_reader = BagReader()
+            pack = cv.cvtColor(bgr[1080:1454, 10:870], cv.COLOR_BGR2RGB)
+            counts = self.native_reader.read_bag(pack)
+            # Preserve the original positive cells, even when the complete
+            # inventory is held. No inferred zeros or cursor clearance.
+            result.update(
+                native_bag=counts,
+                positive_only=self.native_reader.sightings,
+                bag_cells=list(self.native_reader.cells),
+            )
+        except Exception as exc:
+            # The immutable paired pixels and the Earnings read still exist.
+            self.native_reader = None
+            result["bag_error"] = type(exc).__name__
+            result["problems"].append("native inventory failed: " + result["bag_error"])
+        if result["native_bag"] is None:
             result["problems"].append("incomplete native inventory")
         return result
 

@@ -164,19 +164,32 @@ def summarize(f):
     return counts, issues
 
 
-def collections(scope, frames):
-    """A stable opening and stable closing are required for a clean observation.
-    Preserve intermediate frames even when collecting several stacks quickly.
-    """
+def visits(frames):
+    """Only compare visible frames from one uninterrupted Earnings opening."""
     group = []
-    for f in frames + [dict(kind="gap")]:
+    for f in frames:
         if f["kind"] not in ("balance", "gap"):
             continue
-        if group and (f["kind"] == "gap" or f["t"] - group[-1]["t"] > 2.5):
-            yield from _visit(scope, group)
+        visible = f["kind"] == "balance" and f.get("visible")
+        if group and (
+            not visible
+            or f.get("page_gap")
+            or f.get("stream") != group[-1].get("stream")
+            or f.get("opening") != group[-1].get("opening")
+            or f["t"] - group[-1]["t"] > 2.5
+        ):
+            yield group
             group = []
-        if f.get("visible"):
+        if visible:
             group.append(f)
+    if group:
+        yield group
+
+
+def collections(scope, frames):
+    """The original paired confirmation rules remain the only path to a collection."""
+    for group in visits(frames):
+        yield from _visit(scope, group)
 
 
 def _obscured(pair):
@@ -207,6 +220,67 @@ def _obscured(pair):
         or blocked[1] & occupied[0]
         or max(map(len, blocked)) > 3
     )
+
+
+def _bag_minimum(f, asset):
+    # These readers can see the same stack. Never add their totals, or
+    # count the same native position twice. Older frames lack bag_cells.
+    positive = (f.get("positive_only") or {}).get(asset, 0)
+    cells = {
+        (x["row"], x["column"]): x["quantity"]
+        for x in f.get("bag_cells", ())
+        if x["item"] == asset
+    }
+    visible = 0
+    if f["controls"]["bag"] >= 0.70:
+        visible = sum(
+            x["n"]
+            for x in f["items"]
+            if x["side"] == "bag" and x.get("name") == asset and not x.get("reason")
+        )
+    return max(positive, sum(cells.values()), visible)
+
+
+def other_held_stack(x, asset):
+    """Only a digits-only rejection retains a verified, different identity."""
+    return (
+        asset and x.get("name") and x["name"] != asset and x.get("reason") == "digits"
+    )
+
+
+def conflicting_amount(frames, asset, source, bag_start, bag_end, *, fixed_total=True):
+    """Reject a withdrawal path that contradicts the ordered, paired captures.
+
+    A transfer conserves page + bag for this asset. Carry only the minimum
+    possible bag forward. Its upper bound (total minus the visible page)
+    applies to this capture alone, since more can be collected afterwards.
+    Review clues with two incomplete endpoints lack a fixed combined total.
+    """
+    total = source + bag_start
+    floor = bag_start
+    for f in frames:
+        page = [x for x in f["items"] if x["side"] == "merchant"]
+        subtotal = sum(
+            x["n"] for x in page if x.get("name") == asset and not x.get("reason")
+        )
+        if subtotal > source:
+            return True
+        if all(
+            (x.get("name") and not x.get("reason")) or other_held_stack(x, asset)
+            for x in page
+        ):
+            source = subtotal
+            if fixed_total:
+                floor = max(floor, total - subtotal)
+        floor = max(floor, _bag_minimum(f, asset))
+        if f.get("native_bag") is not None:
+            amount = f["native_bag"].get(asset, 0)
+            if amount < floor:
+                return True
+            floor = amount
+        if floor > bag_end or (fixed_total and floor + subtotal > total):
+            return True
+    return False
 
 
 def _visit(scope, group):
@@ -277,6 +351,24 @@ def _visit(scope, group):
             reason = "long observation gap"
         if reason and finish is not anchors[-1]:
             continue
+        if not reason and any(
+            conflicting_amount(
+                (f for f in group if b["t"] < f["t"] <= c["t"]),
+                k,
+                before[0][k],
+                before[1][k],
+                after[1][k],
+            )
+            for k in currencies
+        ):
+            reason = "conflicting intermediate amount"
+            # Preserve a failed interval as review. Only an independently
+            # verified native closing pair can restart from it mid-visit.
+            if finish is not anchors[-1] and any(
+                not f.get("native") or f.get("native_bag") is None or f["problems"]
+                for f in (c, d)
+            ):
+                continue
         keys = ("merchant_before", "bag_before", "merchant_after", "bag_after")
         fields = {
             key: {k: values[k] for k in currencies}
@@ -308,12 +400,16 @@ def _visit(scope, group):
         )
 
 
-def derive(scope, samples, *, cadence=0.5):
+def ordered(samples):
     unique = {}
     for f in samples:
         if unique.setdefault(f["id"], f) != f:
             raise ValueError("conflicting raw observation")
-    frames = sorted(unique.values(), key=lambda r: (r["t"], r["id"]))
+    return sorted(unique.values(), key=lambda r: (r["t"], r["id"]))
+
+
+def derive(scope, samples, *, cadence=0.5):
+    frames = ordered(samples)
     result = list(sales(scope, frames, cadence)) + list(collections(scope, frames))
     result.extend(
         event(

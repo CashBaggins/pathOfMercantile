@@ -41,11 +41,35 @@ def grab(capture, x, y, w, h):
     return view
 
 
-def patch(capture, x, y, w, h):
+def patch(capture, x, y, w, h, *, keep_pixels=False):
     box = [round(v * 4 / 3) for v in (x, y, x + w, y + h)]
     left, top, right, bottom = box
     im = grab(capture, left, top, right - left, bottom - top)
-    return cv.resize(gray(im), (w, h), interpolation=cv.INTER_AREA)
+    view = cv.resize(gray(im), (w, h), interpolation=cv.INTER_AREA)
+    return (view, im) if keep_pixels else view
+
+
+def page_interruption(view, pixels):
+    """Classify a missed page control only after a verified opening.
+
+    A green Shop tab spans most of the top band, above a dark grid.
+    The Earnings bevel can remain visible under a cursor or dim tooltip.
+    Neither hint can admit a frame or read a balance.
+    """
+    if pixels.ndim != 3:
+        return "unknown"
+    band = cv.resize(pixels, (105, 67), interpolation=cv.INTER_AREA)
+    b, g, r = cv.split(band[:, :, :3].astype(np.int16))
+    green = (g > r + 8) & (g > b + 8)
+    if green[:22].mean() > 0.5 and green[25:45].mean() < 0.25:
+        return "shop"
+    # In this existing 105 x 67 landmark the lower rim falls twice in
+    # the same columns. Require both steps over most of its span. Generic
+    # horizontal edges also occur on stash grids and unrelated tooltips.
+    top, middle, bottom = view[26:29].astype(np.int16)
+    if ((top - middle >= 8) & (middle - bottom >= 8)).mean() > 0.5:
+        return "covered"
+    return "unknown"
 
 
 def pair(capture):
@@ -63,6 +87,10 @@ class Probe:
     def __init__(self, refs, submit):
         self.refs, self.submit = refs, submit
         self.next = self.active = 0.0
+        self.next_page = 0.0
+        self.opening = None
+        self.page_gap = False
+        self.page_since = None
         self.last = self.quiet = self.away = None
         self.recent = {}
         self.dropped = None
@@ -178,6 +206,11 @@ class Probe:
                 self.last_success = t
 
     def _poll(self, t, eligible, panel, capture):
+        if eligible and panel and panel not in ("merchant", "inventory"):
+            self._leave_page()
+        elif self.opening is not None and (not eligible or not panel):
+            self.page_gap = True
+            self.page_since = None
         if not eligible:
             self.inactive_ticks += 1
             if self.away is None:
@@ -185,14 +218,17 @@ class Probe:
                 self.away = t
                 self.recent.clear()
             return
-        if t < self.next:
-            return
         if self.away is not None:
             self.flush(t)
             self.last = None
+        if t < self.next:
+            self._check_page(t, panel, capture)
+            return
         if self.last is not None and t - self.last > 1.6:
             self.flush(t)
             self.emit(self.last, "gap", through=t, reason="polling paused")
+            self.page_gap = True
+            self.page_since = None
         groups = []
         for side, width in ((1220, 39), (1881, 31)):
             try:
@@ -237,33 +273,91 @@ class Probe:
                 self.flush_intervals(t)
                 self.quiet = t
         self.last = t
-        if panel in ("merchant", "inventory"):
-            try:
-                self._balance(t, capture)
-            except Exception as exc:
-                self.failed(t, "balance", exc)
-                self.recent.pop("balance", None)
-        else:
-            self.recent.pop("balance", None)
+        self._check_page(t, panel, capture)
         self.next = t + (
             0.16 if panel == "merchant" else 0.33 if t < self.active else 0.5
         )
 
+    def _leave_page(self):
+        self.opening = None
+        self.page_gap = False
+        self.page_since = None
+        self.recent.pop("balance", None)
+
+    def _miss(self, view, pixels):
+        # Resume the normal fast opening cadence on reacquisition. Sampling
+        # age is independent of the identity of the last verified visit.
+        self.page_since = None
+        self.recent.pop("balance", None)
+        if self.opening is None:
+            return
+        state = page_interruption(view, pixels)
+        if state == "shop":
+            self._leave_page()
+        elif state == "unknown":
+            # Do not infer a departure. Fence off an unobservable interval
+            # for this page without splitting the independent notice stream.
+            self.page_gap = True
+
+    def _check_page(self, t, panel, capture):
+        # An inventory hint can arrive just after a quiet notification tick.
+        # Check only the small page landmark on existing guarded callbacks.
+        if panel not in ("merchant", "inventory") or t < self.next_page:
+            return
+        self.next_page = t + 0.16
+        try:
+            self._balance(t, capture)
+        except Exception as exc:
+            self.page_gap = True
+            self.page_since = None
+            self.recent.pop("balance", None)
+            self.failed(t, "balance", exc)
+            if panel != "merchant":
+                self.next_page = t + 0.5
+        if (
+            self.page_since is not None
+            and panel != "merchant"
+            and t - self.page_since >= 1.5
+        ):
+            self.next_page = t + 0.33
+
     def _balance(self, t, capture):
-        header = patch(capture, 280, 140, 105, 67)
-        if similarity(header, self.refs["page"]) >= 0.88:
-            self.active = t + 1.0
-            grids = pair(capture)
-            header = cv.resize(
-                gray(grids[:180]), (660, 135), interpolation=cv.INTER_AREA
+        header, pixels = patch(capture, 280, 140, 105, 67, keep_pixels=True)
+        if similarity(header, self.refs["page"]) < 0.88:
+            self._miss(header, pixels)
+            return
+        self.active = t + 1.0
+        grids = pair(capture)
+        header = cv.resize(gray(grids[:276]), (660, 207), interpolation=cv.INTER_AREA)
+        control = header[140:207, 280:385]
+        page_ok = similarity(control, self.refs["page"]) >= 0.91
+        if self.opening is not None and not page_ok:
+            self._miss(control, grids[187:276, 373:513])
+            return
+        if not (
+            page_ok
+            and similarity(header[49:88, 260:400], self.refs["merchant"]) >= 0.89
+            and similarity(header[85:130, 254:489], self.refs["earnings"]) >= 0.72
+        ):
+            raise Unavailable("unverified paired controls")
+        if self.opening is None:
+            self.opening = t
+            self.page_gap = False
+        if self.page_since is None:
+            self.page_since = t
+        if self.page_gap:
+            self.recent.pop("balance", None)
+        if self.changed("balance", t, grids):
+            self.emit(
+                t,
+                "balance",
+                grids,
+                native=True,
+                right_padding=2560 - RIGHT,
+                opening=self.opening,
+                **({"page_gap": True} if self.page_gap else {}),
             )
-            if not (
-                similarity(header[49:88, 260:400], self.refs["merchant"]) >= 0.89
-                and similarity(header[85:130, 254:489], self.refs["earnings"]) >= 0.72
-            ):
-                raise Unavailable("unverified paired controls")
-            if self.changed("balance", t, grids):
-                self.emit(t, "balance", grids, native=True, right_padding=2560 - RIGHT)
+            self.page_gap = False
 
 
 class Session:
