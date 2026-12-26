@@ -457,6 +457,86 @@ class ReturnInventory(unittest.TestCase):
         s[3]["inventory_v1"] = [self.point(42.7, "ggg.")]
         self.assertEqual(set(resolve(s, self.rows)), {1, 6})
 
+    def test_joint_view_survives_cursor_and_tooltip_on_either_footprint(self):
+        def mask(full, hidden, flag="o"):
+            return "".join(flag if j in hidden else ch for j, ch in enumerate(full))
+
+        for start, step in [(0, 3), (9, -4), (26, 4)]:
+            source = {start + x for x in (0, 1, 12, 13, 24, 25)}
+            target = {j + step for j in source}
+            before = "".join("g" if j in source else "." for j in range(60))
+            after = "".join("g" if j in target else "." for j in range(60))
+            cursor = [mask(before, {j}, "c!~o?-"[k % 6]) for k, j in enumerate(sorted(source | target))]
+            tooltip = [mask(before, {j for j in range(60) if x <= j % 12 < x + 8})
+                       for x in (1, 2, 3, 2, 0)]
+            unrelated = mask(before, set(range(60)) - {59})
+            for access in ("bag", "other_stash"):
+                s = deepcopy(self.states)
+                s[1]["inventory_v1"] = [self.point(40.1, before, panel=access),
+                                       self.point(40.2, before)]
+                s[2]["inventory_v1"] = [self.point(41.1, after), self.point(41.2, after)]
+                expected = resolve(s, self.rows)
+                self.assertEqual(set(expected), set(range(1, 7)))
+                variants = [[v] for v in cursor] + [[unrelated], cursor, tooltip, tooltip[::-1] * 2]
+                for index, middle in enumerate(variants):
+                    with self.subTest(start=start, access=access, variant=index):
+                        points = [self.point(40.3 + k * .04, v, id=str(k)) for k, v in enumerate(middle)]
+                        s[-1]["inventory_probe_v1"] = points[::-1] + points
+                        self.assertEqual(resolve(s, self.rows), expected)
+
+    def test_joint_support_is_local_to_cells_and_one_capture(self):
+        # Both views are useful. Neither must crowd out the other or
+        # become evidence for a move between cells never seen together.
+        for initial, earlier, later, end, supported in [
+                ("g.g.", "g.??", "??g.", ".gg.", True), ("g.g.", "g.??", "??g.", "g..g", True),
+                ("g.g.", "g.??", "??g.", "..gg", False), ("gg..", "g?..", "?g..", "..gg", False),
+                ("gg..", "gg..", "?g?.", "g.g.", True), ("gg..", "gg..", ".g?.", "..gg", False),
+                ("gg..", "gg..", ".g??", "..g.", True), ("gg..", "gg..", "ggg?", "..gg", False)]:
+            with self.subTest(earlier=earlier, later=later, end=end):
+                s = deepcopy(self.states)
+                s[1]["inventory_v1"] = [self.point(40.1, initial, panel="other_stash"),
+                                       self.point(40.3, earlier)]
+                s[-1]["inventory_probe_v1"] = [self.point(40.6, later)]
+                s[2]["inventory_v1"] = [self.point(41.2, end), self.point(41.4, end)]
+                self.assertEqual(set(resolve(s, self.rows)), set(range(1, 7)) if supported else set())
+
+    def test_witness_cannot_cross_reopening_or_reappear_from_a_duplicate(self):
+        s = deepcopy(self.states)
+        first = self.point(40.2, "gg..", opening="first", id="original")
+        moved = [self.point(t, "..gg", opening="next") for t in (41.3, 41.4)]
+        s[1]["inventory_v1"] = [first]
+        s[2]["inventory_v1"] = moved
+        self.assertFalse(resolve(s, self.rows))
+        s[1]["inventory_v1"].extend([self.point(40.4, "???.", opening="next"),
+                                    dict(first, utc=iso(40.5), opening="next")])
+        self.assertFalse(resolve(s, self.rows))
+        s[1]["inventory_v1"].append(self.point(40.7, "gg..", opening="next"))
+        self.assertEqual(set(resolve(s, self.rows)), set(range(1, 7)))
+
+    def test_partial_disposal_and_later_retention_bound_a_mixed_batch(self):
+        s = deepcopy(self.states)
+        s[1]["inventory_v1"] = [self.point(40.1, "gg..g", panel="other_stash"),
+                               self.point(40.3, "gg..g")]
+        s[3]["inventory_v1"] = [self.point(42.1, "gg..g"), self.point(42.6, "..ggg"),
+                               self.point(43, "..ggg"), self.point(44, "??oog")]
+        # A covered departure still permits the independently witnessed move.
+        s[-1]["inventory_probe_v1"] = [self.point(42.3, "o???g")]
+        self.assertEqual(set(resolve(s, self.rows)), set(range(1, 7)))
+        # One observed departure before the move contradicts that explanation.
+        # Seeing the original region alone cannot discharge the mixed gear.
+        s[-1]["inventory_probe_v1"] = [self.point(42.3, ".???g")]
+        self.assertEqual(set(resolve(s, self.rows)), {1})
+        s[-1]["inventory_probe_v1"].append(self.point(44.2, "??..g"))
+        self.assertEqual(set(resolve(s, self.rows)), {1, 6})
+
+    def test_replayed_clearance_does_not_dispose_of_new_carried_gear(self):
+        # Replay of the old event must be ignored even before the trip.
+        old = self.point(1, ".", id="already-seen")
+        states = [span(0, 10, HOME, inventory_v1=[old, self.point(2, "g")]),
+                  span(10, 40), *deepcopy(self.states[1:])]
+        states[-1]["inventory_probe_v1"] = [dict(old, utc=iso(3))]
+        self.assertFalse(resolve(states, self.rows))
+
     def test_routine_stash_requires_actual_retention_and_a_separate_sale(self):
         rows = events((40, HOME, None), (42, HOME, 0), (43, HOME, 0), (44, HOME, 52))
         for before, after, expected in [

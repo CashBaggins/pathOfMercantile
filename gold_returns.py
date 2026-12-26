@@ -28,7 +28,7 @@ def broken(s):
 
 def carried(states, starts, points=None):
     """Only known equipment interiors are a veto. Unknown cells never prove an empty bag."""
-    masks = defaultdict(list)
+    observations = defaultdict(list)
     for s in states:
         for stream in ("inventory_v1", "inventory_probe_v1"):
             for p in s.get(stream, ()):
@@ -45,17 +45,26 @@ def carried(states, starts, points=None):
                 i = bisect_right(starts, t) - 1
                 if (i >= 0 and t < states[i]["b"] and p.get("area") == states[i]["code"]
                         and (not p.get("seed") or p["seed"] == states[i].get("seed"))):
-                    if valid:
-                        masks[i].append((t, mask))
-                    if points is not None:
-                        points[i].append((t, stream, p, mask if valid else ""))
-    gear = set()
+                    observations[i].append((t, stream, p, mask if valid else ""))
+    gear, seen = set(), set()
     for i in range(len(states)):
         # Silence or an unreadable cell does not dispose of older equipment.
-        yield bool(gear)
-        for _, mask in sorted(masks.get(i, ())):
-            gear = {j for j in gear if mask[j] not in ".+"}
-            gear.update(j for j, flag in enumerate(mask) if flag == "g")
+        older = bool(gear)
+        # One capture timeline for carried gear, custody and visit boundaries.
+        # At equal times apply transfer access before considering a bag move.
+        for row in sorted(observations.get(i, ()), key=lambda r: (r[0], not _transfer_access(r[2]))):
+            _, _, point, mask = row
+            key = point.get("id")
+            if isinstance(key, str) and key:
+                if key in seen:
+                    continue
+                seen.add(key)
+            if points is not None:
+                points[i].append(row)
+            if mask:
+                gear = {j for j in gear if mask[j] not in ".+"}
+                gear.update(j for j, flag in enumerate(mask) if flag == "g")
+        yield older
 
 
 def returns(states, starts, changes, points=None):
@@ -174,6 +183,26 @@ def _shape(cells):
     return {(j // 12 - y, j % 12 - x) for j in cells}
 
 
+def _bag_views(views, stream, present, clear):
+    """Keep compatible portions of actual frames. Never union sightings.
+
+    A moving tooltip can expose a new set of positions without invalidating
+    the old one. Only positive contrary evidence retires an individual cell.
+    Within a stream a wider compatible view subsumes a narrower one.
+    """
+    if any(src == stream and present <= occupied and clear <= vacant
+           for src, occupied, vacant in views):
+        return views
+    kept = set()
+    for src, occupied, vacant in views:
+        occupied, vacant = occupied - clear, vacant - present
+        if occupied and vacant and not (src == stream and occupied <= present and vacant <= clear):
+            kept.add((src, occupied, vacant))
+    if present and clear:
+        kept.add((stream, frozenset(present), frozenset(clear)))
+    return kept
+
+
 def _custody(states, trips, points):
     """Intervals with a competing source, on the capture clock of each return.
 
@@ -184,10 +213,10 @@ def _custody(states, trips, points):
     holds = defaultdict(list)
     for trip, indices in groupby(trips, key=trips.get):
         gear, vacant, incoming = set(), {}, {}
-        seen = set()
+        openings = {}
         # Keep the provenance of each vacancy separate from the most
         # recent opportunity to move gear into or out of the bag.
-        stash_vacancies, bag_view = set(), set()
+        stash_vacancies, views = set(), set()
         possible = changed = None
         last_access = after_stash = None
         for i in indices:
@@ -196,24 +225,21 @@ def _custody(states, trips, points):
                 # A real detour needs positive retention before we resume.
                 # Stay within the existing routine clock even when it survives.
                 last_access, after_stash = s["a"], s["b"]
-                bag_view.clear()
+                views.clear()
                 if changed is None:
                     changed = s["a"]
-            # At equal capture times the deferred feed can establish
-            # concurrent access. Apply it before evaluating a bag move.
-            ordered = sorted(points.get(i, ()), key=lambda r: (r[0], not _transfer_access(r[2])))
-            for t, _, point, mask in ordered:
+            for t, stream, point, mask in points.get(i, ()):
                 if s["focus"] != "foreground":
                     continue
-                key = point.get("id")
-                if isinstance(key, str) and key:
-                    if key in seen:
-                        continue
-                    seen.add(key)
+                opening = point.get("opening")
+                if opening:
+                    if stream in openings and openings[stream] != opening:
+                        views = {view for view in views if view[0] != stream}
+                    openings[stream] = opening
                 access = s["panel"] == "stash" or _transfer_access(point)
                 if access:
                     last_access = t
-                    bag_view.clear()
+                    views.clear()
                 if not mask:
                     continue
                 present = {j for j, v in enumerate(mask) if v == "g"}
@@ -223,8 +249,8 @@ def _custody(states, trips, points):
                 # A witnessed translation within the bag need not be a new
                 # batch. Never use shape to explain away a possible exchange.
                 if (added and gone and added == present - gear and not incoming
-                        and (added | gone) <= bag_view
-                        and _shape(added) == _shape(gone)):
+                        and _shape(added) == _shape(gone)
+                        and any(gone <= old and added <= empty for _, old, empty in views)):
                     added.clear()
                 if after_stash is not None:
                     added |= present - gear
@@ -260,10 +286,8 @@ def _custody(states, trips, points):
                 if possible is None and changed is None:
                     gear.update(present)
                 gear.difference_update(clear)
-                # Require both ends of a translation in one usable view
-                # outside transfer access. Never stitch partial views.
                 if (present or clear) and (last_access is None or t > last_access):
-                    bag_view = present | clear
+                    views = _bag_views(views, stream, present, clear)
         if possible is not None or changed is not None:
             holds[trip].append((possible, changed, float("inf")))
     return holds
