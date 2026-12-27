@@ -153,6 +153,18 @@ def verify(tile, panel, name, groups, prior_value, covered, outlined):
         return prior_value
     ref = bank["profiles"][key]
     lines = [y for y in range(4, 11) if _body(tile, y) == ref["body"]]
+    ring = key == "ring"
+    # Different rune motifs can change the lower silhouette. Register
+    # instead on both outer edges of the rim, beyond the entire possible
+    # print. This must also guard a prior prefix if an overlay ate the arc.
+    rim_only = ring and not lines
+    if rim_only:
+        right = ref["start"] + len(ref["suffix"]) - 1
+        for y in range(4, 11):
+            rim = _features(tile, y, ring=True)
+            if (_seal(rim[:, 4:ref["left"]]) == ref["prefix"]
+                    and _seal(rim[:, right:]) == ref["suffix"][-1]):
+                lines.append(y)
     if not lines:
         return prior_value
     marks = _print(tile)
@@ -175,7 +187,8 @@ def verify(tile, panel, name, groups, prior_value, covered, outlined):
             return None
     if covered(tile, end) or outlined(tile, end):
         return None
-    ring = key == "ring"
+    if rim_only and prior_value is None and end+1 > first+7:
+        return None  # A new recovery still needs the complete isolated arc.
     if ring and not _ring(tile, groups, first, line, end, marks):
         return None
     features = _features(tile, line, ring)

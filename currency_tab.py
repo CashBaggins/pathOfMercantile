@@ -664,9 +664,7 @@ class Reader:
         if not exact and raw is None:
             # A registered body requires intact artwork beyond the last
             # digit even if segmentation alone accepted a shorter prefix.
-            if (value is None and panel in ("tab", "bag") and name
-                    and not (panel == "bag" and base in stack_marks.FAMILIES
-                             and stack_marks.TIERS.get(name, (name, 1))[1] < 3)):
+            if value is None and panel in ("tab", "bag") and name:
                 value = stack_proof.recover(tile, panel, name, groups, covered_suffix, trailing_outline)
             value = stack_guard.verify(tile, panel, name, groups, value, covered_suffix, trailing_outline)
         if value is None:
@@ -727,8 +725,25 @@ class Reader:
         if (art and art.fringe is not None and end + 2 < 65 - art.tail.shape[1]
                 and int(text) * 10 <= stack_marks.LIMITS[name]):
             return None
-        if any(not self.artwork(tile, name, x, y, glyph, strokes, art) for x,y,glyph in uncertain):
-            return None
+        aligned = None
+        tail = self.backgrounds.get(name)
+        if panel == "bag" and not art and tail is not None and name not in stack_marks.FAMILIES:
+            aligned = stack_proof.registered_strip(original, end, tail)
+            if aligned is False:
+                return None
+        for x, y, glyph in uncertain:
+            if self.artwork(tile, name, x, y, glyph, strokes, art):
+                continue
+            # A detached highlight can reach back underneath the printed
+            # stack. Never use this to find a number, repair one, or dismiss
+            # a second unknown component. All suffix vetoes above still apply.
+            if (panel != "bag" or raw is not None or len(uncertain) != 1
+                    or not x <= end < x + glyph.shape[1]
+                    or outline(tile, x, y, glyph) >= .22
+                    or not stack_proof.detached_glint(
+                        tile, item or name, text, end, groups, (x, y, glyph),
+                        art, tail, aligned)):
+                return None
         return int(text)
 
     def _candidates(self, region, expected, tier, bag):

@@ -26,11 +26,17 @@ def propose(samples):
             continue
         controls = sorted(examples.values(), key=lambda item: item[0][3])
         (_, _, line, first_end), _, first = controls[0]
-        # Two different verified quantities must actually expose the suffix.
-        start = controls[1][0][3]+2
+        # A second, different quantity must actually expose the suffix.
+        # Beyond the outline its shadow can occupy one extra column. Count
+        # that column only if it also agrees byte for byte with the shorter
+        # control, starting no earlier than the latter's full safety margin.
+        second, _, other = controls[1]
+        start = second[3]+2
         # Even one earlier exposed strip can veto a false short prefix.
         # It is insufficient to authorize a new count on its own.
         veto = first_end+2
+        if start > veto and proof.seal(first, start-1) == proof.seal(other, start-1):
+            start -= 1
         glints = 0
         origins = set()
         for (_, x, y, right), marks, tile in controls:
@@ -46,7 +52,15 @@ def propose(samples):
             origins.add(x)
             glints |= proof.glints(tile, marks, proof.LAST)
         else:
-            result.setdefault(panel, {}).setdefault(name, {})[body] = dict(
+            group = dict(
                 rails=proof.rails(first), origins=sorted(origins), line=line, start=start, glints=format(glints, "x"),
                 veto=veto, suffix=[proof.seal(first, x) for x in range(veto, proof.LAST+1)])
+            # The body key ends one row before the full inventory badge.
+            # Only a separately reviewed complete badge may enable a retry
+            # on a family where concealing a stem changes the denomination.
+            if panel == "bag" and proof.needs_badge(name):
+                badge = proof.badge_seal(first, name)
+                if badge and all(proof.badge_seal(t, name) == badge for _, _, t in controls):
+                    group["badge"] = badge
+            result.setdefault(panel, {}).setdefault(name, {})[body] = group
     return result

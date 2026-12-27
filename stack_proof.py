@@ -13,7 +13,7 @@ from stack_stencils import STENCILS
 
 
 PATH = Path(__file__).with_name("stack_proofs.json")
-PIN = "d458ebd811e795e940da5a1984ba7228d0f4d5699ba8f353476cf2c1fb0a5a3e"
+PIN = "476cc4c79dd7dace80fb45b2bb5fd5aa2dec895cec9e06087dfedd775fdfbfae"
 # Keep a full additional glyph plus its outline visible after the print.
 LAST = 50
 
@@ -43,6 +43,17 @@ def rails(tile):
 
 def seal(tile, start):
     return blake2b(tile[:28, start:65].tobytes(), digest_size=16).hexdigest()
+
+
+def needs_badge(name):
+    base, tier = stack_marks.TIERS.get(name, (name, 1))
+    return base in stack_marks.FAMILIES and tier < 3
+
+
+def badge_seal(tile, name):
+    if stack_marks.badge(tile) != stack_marks.TIERS.get(name, (name, 1))[1]:
+        return None
+    return blake2b(tile[40:67, 39:67].tobytes(), digest_size=16).hexdigest()
 
 
 def glints(tile, marks, stop):
@@ -142,6 +153,106 @@ def conflicting_suffix(tile, panel, name, end):
     return _incoherent_patch(tile, end)
 
 
+def registered_strip(tile, end, tail):
+    """Register exposed opaque art below bag print before looking for glints.
+
+    A partly covered count can lose the entire glint along with the last
+    digit. A registered contradiction must therefore veto normal reads too.
+    Return None for no anchor, False for conflict, or the unique alignment.
+    """
+    lo, hi = end+2, end+18
+    if tail is None or hi > 64 or lo+1 < 65-tail.shape[1]:
+        return None
+    anchor = tile[23:27, lo:hi]
+    # An overlay spanning the entire count band can erase the lower
+    # anchor too. Intact texture beyond the widest possible next glyph
+    # can expose an erased reflection. A difference in translucent socket
+    # shading alone neither vetoes an ordinary read nor permits recovery.
+    right = tile[23:27, hi:hi+12]
+    guard = (hi+12 <= 64 and np.any(np.diff(right, axis=0))
+             and np.any(np.diff(right, axis=1)))
+    textured = np.any(np.diff(anchor, axis=0)) and np.any(np.diff(anchor, axis=1))
+    match = None
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            shift = dx+tail.shape[1]-65
+            if shift+lo < 0:
+                continue
+            strip = tail[23+dy:27+dy]
+            if not np.array_equal(anchor, strip[:, lo+shift:hi+shift]):
+                if guard and np.array_equal(right, strip[:, hi+shift:hi+shift+12]):
+                    reference = strip[:, lo+shift:hi+shift]
+                    if not np.array_equal((reference >= 240).all(axis=2),
+                                          (anchor >= 240).all(axis=2)):
+                        return False
+                continue
+            if not textured:
+                continue
+            if match is not None:
+                return False
+            match = dy, shift
+    if match is None:
+        return None
+    # The shared lower strokes of every possible next digit must expose
+    # exactly the same artwork. Above that strip, transparency can change
+    # with the socket but no added, missing or altered bright ink is safe.
+    dy, shift = match
+    observed = tile[3:26, lo:hi]
+    expected = tail[3+dy:26+dy, lo+shift:hi+shift]
+    bright = (observed.min(axis=2) >= 240) | (expected.min(axis=2) >= 240)
+    if (not np.array_equal(observed[10:20], expected[10:20])
+            or not np.array_equal(observed[bright], expected[bright])):
+        return False
+    return match
+
+
+def detached_glint(tile, name, text, end, groups, reflection, art, tail, aligned):
+    """Verify one separate bag reflection after a complete native print.
+
+    The caller already checked the exposed artwork, outline, suffix and
+    format. Require independent agreement on every printed glyph, including
+    its position. Neither brightness nor the inventory cap proves a count.
+    """
+    if not name or end > LAST or tile.shape != (68, 68, 3):
+        return False
+    marks = stack_guard._print(tile)
+    parsed = stack_guard.text(tile, marks)
+    if (not parsed or parsed[0] != text or parsed[3] != end
+            or [(x, y, d) for x, y, _, d in groups if d] != marks):
+        return False
+    x, y, ink = reflection
+    if stack_marks.k_shape(ink):
+        return False
+    rows, cols = np.nonzero(ink)
+    rows, cols = rows+y, cols+x
+    if art is not None:
+        # A short panel reference cannot rule out another legal digit.
+        # Only handle a full-length stack with a registered body and a
+        # highlight crossing the last digit into the exact bare strip.
+        if (art.fringe is None or int(text)*10 <= stack_marks.LIMITS.get(name, 0)
+                or x >= end or y >= 4 or not art.aligned(tile, end)):
+            return False
+        ref = profiles().get("bag", {}).get(name, {}).get(body(tile))
+        start = 65-art.tail.shape[1]
+        if (not ref or rails(tile) != ref["rails"] or ref["veto"] != start
+                or not end+2 < start <= end+5 or not art.clear_after(tile, end)
+                or not np.any(ink[:, end-x:start-x+1].all(axis=1))):
+            return False
+        # The reviewed outer edge of the fringe must still be present
+        # in full, including every known white pixel of its inner edge.
+        fringe = tile[:28, start-art.fringe.shape[1]:start]
+        white = (fringe == 255).all(axis=2)
+        return (np.array_equal(white[:, -1], art.fringe[:, -1])
+                and bool(white[art.fringe].all()) and bool(art.fringe[:, -1].any()))
+
+    if not aligned or y+ink.shape[0] <= 25:
+        return False
+    dy, shift = aligned
+    return (x+shift >= 0 and cols.max()+shift < tail.shape[1]
+            and y+dy >= 0 and y+dy+ink.shape[0] <= 28
+            and np.array_equal(tile[rows, cols], tail[rows+dy, cols+shift]))
+
+
 def recover(tile, panel, name, groups, covered, outlined):
     """Retry a segmentation hold only. Never override an existing guard veto."""
     choices = profiles().get(panel, {}).get(name)
@@ -150,6 +261,9 @@ def recover(tile, panel, name, groups, covered, outlined):
     proof = choices.get(body(tile))
     if not proof or rails(tile) != proof["rails"]:
         return None
+    if panel == "bag" and needs_badge(name):
+        if not proof.get("badge") or badge_seal(tile, name) != proof["badge"]:
+            return None
     marks = stack_guard._print(tile)
     parsed = stack_guard.text(tile, marks)
     if not parsed:

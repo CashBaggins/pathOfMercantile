@@ -15,6 +15,7 @@ from PIL import Image
 from capture_evidence import Evidence, LAYOUT_LIMIT
 import currency_layout as layout
 import currency_tab as ct
+import stash_coverage
 
 
 def borders(frame, shade=195):
@@ -119,14 +120,16 @@ class LayoutTests(unittest.TestCase):
         self.assertIsNone(self.reader.read(self.tab, self.pack[:, :-1]))
 
     def test_unknown_vacancy_incorrect_tier_or_damaged_digits_never_commit(self):
-        (self.root / "league.json").write_text(
-            '{"league":"Test","start_utc":"2025-01-01T00:00:00Z"}'
-        )
-        wallet = self.root / "my_currency.json"
         before = '{"Divine Orb":15,"Exalted Orb":5}'
-        wallet.write_text(before)
         original = self.frame.copy()
         for issue in ("vacancy", "tier", "digits", "icon"):
+            root = self.root / issue
+            root.mkdir()
+            (root / "league.json").write_text(
+                '{"league":"Test","start_utc":"2025-01-01T00:00:00Z"}'
+            )
+            wallet = root / "my_currency.json"
+            wallet.write_text(before)
             self.frame[:] = original
             if issue == "vacancy":
                 x, y = ct.FLEX[6]
@@ -141,12 +144,28 @@ class LayoutTests(unittest.TestCase):
                 self.frame[y + 35 : y + 45, x + 21 : x + 37] = 210
             reading = self.reader.from_image(self.frame)
             self.assertTrue(reading.warnings, issue)
-            sync = ct.BalanceSync(self.root)
-            for _ in range(4):
-                self.assertFalse(sync.observe(reading))
+            sync = ct.BalanceSync(root)
+            saved = [sync.observe(reading) for _ in range(4)]
             self.assertTrue(sync.pending)
-            self.assertEqual(wallet.read_text(), before)
             self.assertIsNone(sync.last_read)
+            self.assertIsNone(sync.checked)
+            coverage = stash_coverage.latest(root)
+            counts = json.loads(wallet.read_bytes())
+            funds = stash_coverage.funding_counts(counts, coverage)
+            if issue in ("vacancy", "icon"):
+                # An unidentified flexible slot could hold either currency.
+                self.assertFalse(any(saved))
+                self.assertEqual(wallet.read_text(), before)
+                self.assertFalse(funds)
+            else:
+                # The held fixed currency must stay out of funding. A
+                # partial save may still publish unrelated proven cells.
+                held = "Divine Orb" if issue == "digits" else "Perfect Exalted Orb"
+                self.assertEqual(saved, [False, False, True, False])
+                self.assertEqual(set(coverage["unresolved"]), {held})
+                self.assertNotIn(held, funds)
+                self.assertEqual(counts, {"Divine Orb": 15 if issue == "digits" else 13,
+                                          "Exalted Orb": 0})
 
     def test_opaque_cover_cannot_erase_an_entire_trailing_digit(self):
         name = "Orb of Augmentation"
