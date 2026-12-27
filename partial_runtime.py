@@ -48,7 +48,13 @@ def _wallet(profile):
 
 
 def _holds(sync):
-    held = ownership(OWNERS, sync.coverage)
+    coverage = sync.coverage
+    if coverage.get("panel") == "currency_partial":
+        # The failure being evaluated cannot retroactively invalidate the
+        # study's three samples. Prior plan holds remain in self.holds.
+        transient = set(coverage["unresolved"]) - set(coverage["corrections"])
+        coverage = dict(coverage, deferred=set(coverage["deferred"]) - transient)
+    held = ownership(OWNERS, coverage)
     held.update(dict.fromkeys(sync.prior_manual.intersection(OWNERS), "manual"))
     return {n: why for n, why in held.items() if n in OWNERS}
 
@@ -291,7 +297,9 @@ class Source(pc.PairedSource):
         holds = _holds(sync)
         before = self.saved
         # A manual correction may have landed just before a real auto-save.
-        if saved and sync.checked and sync.audit:
+        if saved and getattr(sync, "partial_saved", None):
+            baseline, expected = sync.partial_saved
+        elif saved and sync.checked and sync.audit:
             baseline = sync.audit["before"]
             expected = sync.checked[1]
         else:

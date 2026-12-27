@@ -162,6 +162,18 @@ class _Changes:
 
 
 
+def _scope_receipt(row):
+    raw = row.get("BalanceRead")
+    if row.get("Event") == "Inventory" and raw and "currency_partial" in raw:
+        try:
+            audit = json.loads(raw)
+            if isinstance(audit, dict) and audit.get("source") == "currency_partial":
+                return audit
+        except ValueError:
+            pass
+    return {}
+
+
 def recent(folder, *, changes=None):
     """Only a recorded complete scan can select a price batch for display."""
     rows = deque(maxlen=23)
@@ -169,7 +181,8 @@ def recent(folder, *, changes=None):
     if ledger(folder).exists():
         with ledger(folder).open(encoding="utf-8-sig", newline="") as stream:
             for row in csv.DictReader(stream):
-                rows.append(row)
+                if not _scope_receipt(row).get("unchanged"):
+                    rows.append(row)
                 if changes is not None:
                     changes.observe(row)
                 if row.get("Event") in ("Scan", "Replay"):
@@ -238,7 +251,8 @@ def record(folder, wallet, event, *, market=None, when=None, audit=None):
             with path.open(encoding="utf-8-sig", newline="") as stream:
                 reader = csv.DictReader(stream)
                 header = reader.fieldnames or []
-                previous = list(reader)
+                if event != "Inventory" or not set(entry) <= set(header):
+                    previous = list(reader)
         if event in ("Scan", "Replay") and any(
                 row.get("Event") in ("Replay", "Scan") and row.get("ScanID") == str(market.scan_id)
                 for row in previous):
@@ -262,15 +276,23 @@ def record(folder, wallet, event, *, market=None, when=None, audit=None):
     return True
 
 
-def last_read(folder):
+def last_read(folder, *, edits=None):
     """Audit data is attached to the balance change in the existing history."""
     if not ledger(folder).exists():
         return None
     with ledger(folder).open(encoding="utf-8-sig", newline="") as stream:
-        last = None
+        last = prior = None
         for row in csv.DictReader(stream):
             if row.get("BalanceRead"):
                 last = row["BalanceRead"]
+                if edits is not None:
+                    edits.clear()  # scoped corrections travel with the audit
+            if edits is not None and row.get("Event") in ("Reference", "Inventory", "Edit"):
+                if row["Event"] == "Edit":
+                    before, after = _counts(prior or {}), _counts(row)
+                    edits.update({k: row["Timestamp"] for k in before.keys() | after.keys()
+                                  if before.get(k) != after.get(k)})
+                prior = row
         return json.loads(last) if last else None
 
 
@@ -285,6 +307,10 @@ def save_balances(folder, previous, updated, *, audit=None):
         if json.loads(original) != previous:
             raise ValueError("Wallet changed. Reopen the audit or rescan before saving.")
         if updated == previous:
+            if audit and (audit.get("source") == "currency_partial" or audit.get("scope_recovery")):
+                # Preserve scoped freshness and funding holds across reloads.
+                # Standalone ascan may have no database for a clear recovery.
+                record(folder, updated, "Inventory", audit=audit)
             return False
         tmp = path.with_suffix(".json.tmp")
         try:
@@ -394,6 +420,8 @@ def report(folder, *, db=None, now=None):
         event = row.get("Event") or "Edit"
         label = {"Reference": "Starting prices", "Refresh": "Price refresh", "Edit": "Wallet edit",
                  "Inventory": "Balance scan"}.get(event, event)
+        if _scope_receipt(row):
+            label = "Partial check"
         if event in ("Scan", "Replay"):
             label += " " + row["ScanID"]
         amounts = _counts(row) or {DIV: 0}

@@ -92,6 +92,14 @@ class Trades(unittest.TestCase):
         with self.assertRaises(ValueError):
             t.verify(self.root, row, orders)
 
+    def test_partial_wallet_with_matching_route_is_not_settlement(self):
+        self.events()
+        after = {A: 9, E: 18, C: 5}
+        audit = dict(at=at(120), before=BEFORE, beforeAt=at(-30), source="currency_partial",
+                     stash=after, bag=dict.fromkeys(after, 0), warnings=["Tab (Vaal Orb · count)"])
+        wealth.record(self.root, after, "Inventory", audit=audit, when=datetime.fromisoformat(at(120)))
+        self.assertIsNone(t.automatic_candidate(self.root, ALERT))
+
     def test_no_click_exact_match_only_verifies_aggregate(self):
         self.events()
         self.inventory()

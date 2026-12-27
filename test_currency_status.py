@@ -13,6 +13,12 @@ STAMP = "2026-12-19T05:01:49+00:00"
 
 
 class DisplayTest(unittest.TestCase):
+    def test_scope_receipt_does_not_appear_as_a_panel_clock(self):
+        feed = CurrencyFeed("test", buffer=bytearray(CurrencyFeed.SIZE))
+        tabs = {"currency": STAMP, "currency_partial": STAMP}
+        feed.publish(REPORT, "Partial · Alchemy held", STAMP, tabs=tabs)
+        self.assertEqual(feed.read()["tabs"], {"currency": STAMP})
+
     def test_bag_is_scoped_to_current_opening_and_does_not_advance_wallet_time(self):
         buf = bytearray(CurrencyFeed.SIZE)
         writer, reader = CurrencyFeed("x", buffer=buf), CurrencyFeed("x", buffer=buf)

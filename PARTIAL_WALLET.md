@@ -1,4 +1,56 @@
-# Per-currency checks · shadow
+# Per-currency checks
+
+## Production Currency checks
+
+Desktop ascan automatically checks Currency and inventory together. The
+guarded reader supplies its original slot decisions to `wallet_scope`. A
+stable pair needs the normal three matching samples. No OBS, extra OCR,
+private calibration pack, evaluation worker or manual approval is required.
+Automatic saving must be enabled. A cursor veto, interrupted read, obscured
+cell, invalid scope or unrecognized panel cannot authorize a partial update.
+
+The unit of authority is one currency across the current bag and Currency
+tab, with the same normal equipment classification as a clear check. It
+does not establish ownership across all characters or unobserved locations.
+Only publish exact sums. A failed locked socket blocks its own name. A
+recognized stack with unreadable digits blocks that identity across all
+locations. A proven family with an uncertain badge blocks all its tiers.
+An unrestricted free slot still prevents complete totals. Existing quest
+aliases stay held. Manual holdings, corrections, known portable items,
+hidden owner pages and conflicting storage do not receive partial updates.
+Ordinary clear checks and dedicated page reconciliation remain authoritative
+for resolving those cases. A partial visit never replaces the last full
+page view or adds a saved split to a newer one.
+
+### Integration contract
+
+* `BalanceSync.observe` returns true only for a changed official wallet.
+  `pending` can coexist with a save. It prevents publishing a complete bag
+  or refreshing the last-clear clock. Use `display_status` and the warning
+  list. Keep the partial caption ahead of any general alias badge.
+* The existing guarded writer saves the wallet and a normal Inventory
+  receipt with `BalanceRead.source = currency_partial`. Unchanged visits
+  also persist one receipt per stable visit for per-item clocks and holds.
+  They produce no movement, no full checkpoint and no price-history row
+  in the display. Retain them when exporting or replaying the history.
+* The receipt's `stash` and `bag` are restricted to `coverage.confirmed`.
+  `coverage.partial_at` applies only to those names. `coverage.unresolved`
+  stores earlier confirmation times where known, or null. `last_clear`
+  preserves the prior full clock. `visible` contains positive subtotals
+  only. Never interpret an absent key as a zero, use a partial bag as a
+  later comparison baseline, or add visible subtotals to the saved wallet.
+* Funding must use `stash_coverage.latest` and `funding_counts` before order
+  reservations. Recheck coverage even if the wallet file has not changed.
+  Partial receipts retain warnings and cannot prove exchange settlement.
+* Earnings replay uses the confirmed set for opening capital and matching
+  earlier sightings. Other sightings can still settle on a later check.
+  A partial check cannot establish a whole-bag transition or narrow the
+  location window for a later recovery. No source of income is inferred.
+
+Run `python -B -m unittest test_wallet_scope test_wallet_review test_partial_runtime`
+for offline regression checks. Use only disposable profiles for experiments.
+
+## Separate observational study
 
 Receipts cannot be booked or spent. Keep all inputs and output private. Run the checks from this checkout with `python -B -m unittest test_partial_wallet`. The offline CLI reads one UTF-8 JSON object per line on stdin and emits one shadow receipt per poll on stdout.
 

@@ -151,6 +151,22 @@ class Integrated(unittest.TestCase):
         self.assertEqual(report["account_confirmed"], 0)
         self.assertEqual(sum(c.args[0] == ct.WALLET_FRAME for c in self.screen.grab.call_args_list), 9)
 
+    def test_guarded_partial_save_updates_wallet_without_a_whole_check(self):
+        self.start()
+        self.fake.draw(ct.FIXED[E], E, "")
+        self.fake.draw(ct.FIXED[D], D, "3")
+        self.tick(3)
+        self.assertEqual(json.loads(self.wallet.read_bytes()), {D: 3, E: 18})
+        self.ui.update_wealth_display.assert_called()
+        self.assertTrue(self.sync.pending)
+        self.assertIn("Partial", self.ui.reader_status)
+        self.assertIsNone(self.sync.last_read)
+        self.assertIsNone(self.ui.currency_feed.read()["bag"])
+        events, report = self.results()
+        self.assertEqual(events[-1][1].status, "failed")
+        self.assertEqual(report["account_confirmed"], 0)
+        self.assertEqual(sum(c.args[0] == ct.WALLET_FRAME for c in self.screen.grab.call_args_list), 3)
+
     def test_failure_clean_departure_revisit_and_wait(self):
         self.start()
         self.fake.draw(ct.FIXED[E], E, "")

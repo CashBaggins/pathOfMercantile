@@ -74,6 +74,10 @@ class CurrencyFeed:
         positive = {k:n for k,n in (sightings or {}).items() if len(self.samples)==3
                     and type(n) is int and n>0 and all(s.get(k)==n for _,s in self.samples)}
         read_at = datetime.fromisoformat(last_read).timestamp() if last_read else None
+        if tabs and "currency_partial" in tabs:
+            # Scope identifiers are not physical tabs. Retain only clocks
+            # from actual panel visits, including the prior clear Currency.
+            tabs = {k: v for k, v in tabs.items() if k != "currency_partial"}
         # Don't report a flat session while we're still waiting for its first confirmation.
         through = max(read_at or 0, mark.get("ChangedAt") or 0)
         confirmed = through >= (mark.get("SessionStart") or 0)

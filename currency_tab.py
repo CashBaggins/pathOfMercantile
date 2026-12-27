@@ -29,6 +29,7 @@ import bag_units
 import dedicated_tabs
 import stash_coverage
 import wallet_review
+import wallet_scope
 from ascan_settings import PROFILE, read_json
 
 
@@ -225,6 +226,7 @@ class Reading:
     # A physically recognized object may have a quest alias. No tradable zero
     # or positive amount for this name can be inferred from the bag.
     bag_aliases: tuple = ()
+    scope: wallet_scope.Evidence | None = None
 
     def scope_issue(self):
         """A zero requires two inspected locations. Bag-only scans use zero-filled
@@ -873,7 +875,8 @@ class Reader:
             return None
         if not original:
             self._layout_evidence(tab, grid, evidence, "structural", at)
-        result = self._scan(pack, tab, evidence=evidence, at=at, tab_layout=1 if original else 2)
+        result = self._scan(pack, tab, evidence=evidence, at=at, tab_layout=1 if original else 2,
+                            screened=True)
         if original and result and any(s.startswith(("Tab", "Extra")) for s in result.warnings):
             self._layout_evidence(tab, grid, evidence, "slot-hold", at)
         return result
@@ -966,7 +969,8 @@ class Reader:
             return name or fixed, count, reason if name else "icon", score
         return None, None, None, score  # Unnumbered equipment in the inventory.
 
-    def _scan(self, pack, tab=None, *, evidence=None, at=None, paired=False, hints=None, tab_layout=1):
+    def _scan(self, pack, tab=None, *, evidence=None, at=None, paired=False, hints=None, tab_layout=1,
+              screened=False):
         if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
             return None
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
@@ -1026,6 +1030,8 @@ class Reader:
         return Reading({k: stash[k] for k in scope}, {k: bag[k] for k in scope},
                        tuple(warnings), tuple(diagnostics), paired=tab is not None,
                        bag_aliases=tuple(sorted(aliases)),
+                       scope=wallet_scope.evidence(review_rows, warnings, aliases, tab_layout, self._matches)
+                       if screened and warnings else None,
                        review=wallet_review.evidence(review_rows, warnings, tab_layout)
                        if tab is not None and warnings else None)
 
@@ -1287,14 +1293,15 @@ class BalanceSync:
     def __init__(self, folder):
         self.folder = folder
         self.automatic = True
-        self.audit = wealth.last_read(folder)
+        self._edits = {}
+        self.audit = wealth.last_read(folder, edits=self._edits)
         self.coverage = (self.audit or {}).get("coverage", {})
         self.pending = False
         self.status = "Auto-save on"
         self.previous = self.handled = None
         self.checked = None
         self.last_read = self.audit["at"] if self.audit and not self.audit["warnings"] else None
-        if self.audit and self.audit.get("partial_edit"):
+        if self.audit and (self.audit.get("partial_edit") or self.audit.get("source") == wallet_scope.PANEL):
             self.last_read = self.audit.get("last_clear")
         saved = read_json(folder / "my_currency.json") if (folder / "my_currency.json").is_file() else {}
         # An older paired audit lists zeroes too. A saved holding absent from
@@ -1303,6 +1310,8 @@ class BalanceSync:
                              if v and self.audit and k not in self.audit["stash"]
                              and not self.coverage}
         self.prior_manual.update(self.coverage.get("manual", ()))
+        self._expected = saved
+        self.partial_saved = None
         self.visit = None
         self.db_path = folder / "observations.sqlite3"
         if self.db_path.exists():
@@ -1311,13 +1320,22 @@ class BalanceSync:
                 if row and (not self.last_read or datetime.fromisoformat(row[0]) >
                             datetime.fromisoformat(self.last_read)):
                     self.last_read = row[0]
-                    if row[2] and not (self.audit and self.audit.get("partial_edit")
-                                       and datetime.fromisoformat(row[0]) <= datetime.fromisoformat(self.audit["at"])):
+                    scoped = self.audit and (self.audit.get("partial_edit")
+                                             or self.audit.get("source") == wallet_scope.PANEL)
+                    if row[2] and (not scoped or datetime.fromisoformat(row[0]) >
+                                   datetime.fromisoformat(self.audit["at"])):
                         self.coverage = json.loads(row[2])
+                        if scoped:
+                            self.audit = None  # the clear checkpoint superseded this held receipt
                         self.prior_manual = set(self.coverage.get("manual", ()))
+                        if self.coverage.get("panel") == "currency":
+                            self._edits = {k: t for k, t in self._edits.items()
+                                           if datetime.fromisoformat(t) > datetime.fromisoformat(row[0])}
             except (sqlite3.Error, ValueError) as error:
                 print(f"Could not load last currency check: {error}", flush=True)
         self.matches = 0
+        if self.coverage.get("panel") == wallet_scope.PANEL:
+            self.pending = True
 
     def _checkpoint(self):
         """Preserve the paired bag baseline even when only the stash split changed."""
@@ -1360,6 +1378,12 @@ class BalanceSync:
                 return "Review changes"
             if source_status in ("Move cursor", "Covered", "Open inventory", "Check panels", "Check tab"):
                 return source_status
+            if self.audit.get("source") == wallet_scope.PANEL and self.audit["stash"]:
+                blocked = sorted(set(self.audit["blocked"]) - set(self.coverage.get("bag_aliases", ())))
+                if len(blocked) == 1:
+                    short = blocked[0].removesuffix(" Orb").removeprefix("Orb of ")
+                    return f"Partial · {short} held"
+                return f"Partial · {len(blocked)} held"
             if len(warnings) == 2:
                 locations = [w.partition(" (")[0] for w in warnings]
                 if all(loc.startswith(("Extra ", "Bag R")) for loc in locations):
@@ -1393,7 +1417,7 @@ class BalanceSync:
         return source_status
 
     def _log_hold(self, at, warnings, diagnostics):
-        """Bounded local troubleshooting log. Failed reads never enter wallet history."""
+        """Bounded troubleshooting log. Per-item evidence belongs in the scoped receipt."""
         path = self.folder / "live" / "currency_holds.log"
         try:
             path.parent.mkdir(exist_ok=True)
@@ -1405,6 +1429,7 @@ class BalanceSync:
             print(f"Could not log currency warning: {error}", flush=True)
 
     def observe(self, reading):
+        self.partial_saved = None
         if reading is None or reading != self.previous:
             if (reading is not None and self.pending and self.audit and self.audit.get("review")
                     and reading != self.handled and not self.audit.get("partial_edit")):
@@ -1422,7 +1447,9 @@ class BalanceSync:
         if self.matches < 3:
             return False
         now = datetime.now(timezone.utc)
-        if reading == self.handled:
+        partial_visit = (self.matches == 3 and self.pending and self.audit
+                         and self.audit.get("source") == wallet_scope.PANEL)
+        if reading == self.handled and not partial_visit:
             # Recheck the timestamp without reapplying a view the user already corrected.
             if not self.pending and self.checked:
                 if read_json(self.folder / "my_currency.json") != self.checked[1]:
@@ -1473,11 +1500,37 @@ class BalanceSync:
         self.pending = bool(warnings) or manual_change or (not self.automatic and updated != saved)
         changed = False
         if self.pending:
+            if warnings and not issue and self.automatic and reading.scope:
+                corrections = set(self.coverage.get("corrections", ())) | self._edits.keys()
+                corrections.update(k for k in saved.keys() | self._expected.keys()
+                                   if self._expected.get(k, 0) != saved.get(k, 0))
+                result = wallet_scope.project(reading, saved, self.coverage, self.prior_manual,
+                                              corrections, self.audit["at"], self.last_read)
+                if result:
+                    new, receipt = result
+                    changed = wealth.save_balances(self.folder, saved, new, audit=receipt)
+                    self.coverage = receipt["coverage"]
+                    self.checked = None
+                    self._expected = new
+                    self.partial_saved = (saved, new)
+                    # Optional manual entry is based on the newly committed
+                    # wallet, never on the pre-save proposal.
+                    review = self.audit.get("review")
+                    self.audit = dict(receipt, before=new)
+                    if review and not corrections and set(review["visible"]) <= receipt["stash"].keys():
+                        self.audit["review"] = review
             self.status = self.display_status("Reading")
             if warnings:
                 self._log_hold(self.audit["at"], warnings, reading.diagnostics)
         else:
+            if self.coverage.get("panel") == wallet_scope.PANEL and not self.db_path.is_file():
+                # An ascan-only profile has no currency_checks table. Retire
+                # the persisted hold even on a quantity-neutral recovery.
+                self.audit["scope_recovery"] = True
             changed = wealth.save_balances(self.folder, saved, updated, audit=self.audit)
+            if reading.panel == "currency":
+                self._edits.clear()
+            self._expected = updated
             self.coverage = coverage
             if reading.unknown:
                 self._log_hold(self.audit["at"], reading.unknown, reading.diagnostics)

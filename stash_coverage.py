@@ -175,6 +175,13 @@ def reconcile(reading, saved, prior, at):
         coverage["confirmed"] = sorted(stash)
     if panel == "currency" or deferred:
         coverage["deferred"] = sorted(deferred)
+    # A different page cannot resolve outstanding Currency questions.
+    unresolved = {k: t for k, t in prior.get("unresolved", {}).items() if k not in stash}
+    corrections = set(prior.get("corrections", ())) - stash.keys()
+    if unresolved:
+        coverage["unresolved"] = unresolved
+    if corrections:
+        coverage["corrections"] = sorted(corrections)
     return updated, stash, bag, coverage, opening
 
 

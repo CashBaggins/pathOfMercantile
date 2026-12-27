@@ -205,7 +205,9 @@ class CurrencyTabTests(unittest.TestCase):
                 self.assertFalse(sync.observe(dim))
             self.assertTrue(sync.pending)
             self.assertEqual(read_json(self.wallet), saved)
-        self.assertFalse(wealth.ledger(self.root).exists())
+        audit = wealth.last_read(self.root)
+        self.assertNotIn(name, audit["stash"])
+        self.assertIn(name, audit["coverage"]["deferred"])
         tile[:] = original
         for _ in range(3):
             sync.observe(self.reader.from_image(self.frame))
@@ -270,8 +272,9 @@ class CurrencyTabTests(unittest.TestCase):
                 self.assertIn("Bag R5 C12 (Scroll of Wisdom)", reading.warnings)
                 sync = BalanceSync(self.root)
                 for _ in range(4):
-                    self.assertFalse(sync.observe(reading))
-                self.assertEqual(read_json(self.wallet), self.before)
+                    sync.observe(reading)
+                self.assertEqual(read_json(self.wallet), {**self.before, A: 16})
+                self.assertNotIn(item, sync.audit["bag"])
                 self.assertIsNone(sync.checked)
 
     def test_real_transfer_and_spending_can_look_like_a_prefix_after_restart(self):
@@ -367,9 +370,9 @@ class CurrencyTabTests(unittest.TestCase):
         self.assertIn("over limit 11/10", reading.warnings[0])
         self.assertIsNone(self.reader.read_bag(crop(self.frame, PACK)))
         sync = BalanceSync(self.root)
-        for _ in range(4):
-            self.assertFalse(sync.observe(reading))
-        self.assertEqual(read_json(self.wallet), self.before)
+        self.assertEqual([sync.observe(reading) for _ in range(4)], [False, False, True, False])
+        self.assertNotIn(D, sync.audit["stash"])
+        self.assertEqual(read_json(self.wallet), {**self.before, A: 16})
 
     def test_tier_badges_and_transfers(self):
         self.assertEqual(set(TIER_SLOTS), set(self.reader.empty_tiers))
@@ -497,9 +500,9 @@ class CurrencyTabTests(unittest.TestCase):
             self.assertIn(f"abbreviated {label}", reading.warnings[0])
             self.assertIsNone(self.reader.count(tile, "Verisium", panel="bag"))
         sync = BalanceSync(self.root)
-        for _ in range(4):
-            self.assertFalse(sync.observe(reading))
-        self.assertEqual(read_json(self.wallet), self.before)
+        self.assertEqual([sync.observe(reading) for _ in range(4)], [False, False, True, False])
+        self.assertNotIn("Verisium", sync.audit["stash"])
+        self.assertEqual(read_json(self.wallet), {**self.before, A: 16})
 
     def test_bag_alone_requires_clear_stacks_and_a_stable_visit(self):
         tracker = BagTracker()
@@ -569,10 +572,9 @@ class CurrencyTabTests(unittest.TestCase):
         uncertain = self.reader.from_image(self.frame)
         self.assertIn("Tab (Exalted Orb · count)", uncertain.warnings)
         sync = BalanceSync(self.root)
-        for _ in range(3):
-            self.assertFalse(sync.observe(uncertain))
-        self.assertEqual(sync.display_status("Reading"), "Check Exalted Orb · count")
-        self.assertEqual(read_json(self.wallet), self.before)
+        self.assertEqual([sync.observe(uncertain) for _ in range(3)], [False, False, True])
+        self.assertEqual(sync.display_status("Reading"), "Partial · Exalted held")
+        self.assertEqual(read_json(self.wallet), {**self.before, A: 16})
         for _ in range(3):
             saved = sync.observe(reading)
         self.assertTrue(saved)
@@ -1101,8 +1103,9 @@ class CurrencyTabTests(unittest.TestCase):
         tile[:26] = 28
         tile[26:61,8:61] = self.reader.icons[E]
         for _ in range(3):
-            self.assertFalse(sync.observe(self.reader.from_image(self.frame)))
-        self.assertEqual(sync.display_status("Reading"), "Check R1 C9 count")
+            sync.observe(self.reader.from_image(self.frame))
+        self.assertEqual(sync.display_status("Reading"), "Partial · Exalted held")
+        self.assertEqual(sync.audit["warnings"], ["Bag R1 C9 (Exalted Orb)"])
         tile[:] = 28
         tile[13, 12, 0] += 1
         for _ in range(3):
@@ -1110,8 +1113,8 @@ class CurrencyTabTests(unittest.TestCase):
         self.assertEqual(sync.display_status("Reading"), "Check R1 C9 vacancy")
         self.assertEqual(sync.display_status("Watching"), "Held R1 C9 vacancy")
         self.assertIsNone(sync.last_read)
-        self.assertEqual(read_json(self.wallet), self.before)
-        self.assertFalse(wealth.ledger(self.root).exists())
+        self.assertEqual(read_json(self.wallet), {**self.before, A: 16})
+        self.assertEqual(wealth.last_read(self.root)["stash"], {})
         self.stack(BAG[8], E, 2)
         for _ in range(3):
             saved = sync.observe(self.reader.from_image(self.frame))
@@ -1349,7 +1352,8 @@ class CurrencyTabTests(unittest.TestCase):
                 self.assertFalse(sync.observe(reading))
             self.assertTrue(sync.pending)
             self.assertEqual(read_json(self.wallet), self.before)
-            self.assertFalse(wealth.ledger(self.root).exists())
+            self.assertNotIn(A, wealth.last_read(self.root)["stash"])
+            self.assertIn(A, wealth.last_read(self.root)["coverage"]["deferred"])
 
     def test_verified_empty_pair_is_a_real_wallet_even_after_restart(self):
         import stash_coverage

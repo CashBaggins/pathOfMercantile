@@ -65,7 +65,18 @@ def anchors(db, receipts, start, end, states):
         if t < start:
             initial = wallet
         elif t <= end:
-            events.append((t, wallet, paired(audit, wallet), (audit or {}).get("coverage")))
+            scope = (audit or {}).get("coverage")
+            if scope and scope.get("panel") == "currency_partial":
+                # Only replay these explicitly checked splits. An incomplete
+                # bag is never the baseline for a future bag subtraction.
+                keys = set(scope.get("confirmed", ()))
+                stash, split = audit.get("stash", {}), audit.get("bag", {})
+                if (audit.get("source") == "currency_partial" and keys == stash.keys() == split.keys()
+                        and all(wallet.get(k, 0) == stash[k] + split[k] for k in keys)):
+                    scope = dict(scope, scoped_bag=counts(split))
+                else:
+                    scope = dict(scope, confirmed=[])
+            events.append((t, wallet, paired(audit, wallet), scope))
             if audit:
                 audited.add(audit.get("at"))
     if db.execute(
@@ -211,12 +222,13 @@ def replay(states, initial, events, *, live, first=None):
             if updated is None:  # unchanged paired check
                 updated = wallet
             keep = []
-            if wallet is not None and updated is not None and bag is not None:
+            settlement = scope.get("scoped_bag") if scope and scope.get("panel") == "currency_partial" else bag
+            if wallet is not None and updated is not None and settlement is not None:
                 if scope and moves:
                     confirmed = covered({m["item"] for m in moves}, scope)
                     keep = [m for m in moves if m["item"] not in confirmed]
                     moves = [m for m in moves if m["item"] in confirmed]
-                yield from settled(moves, wallet, updated, stamp, (first or {}).get(stamp, ()), bag)
+                yield from settled(moves, wallet, updated, stamp, (first or {}).get(stamp, ()), settlement)
             moves = keep
             pending.clear()
             for m in moves:

@@ -463,7 +463,8 @@ def currency(folder, start, end, warnings, states, evidence, *, receipts=None, p
             if entry is not None and entry[0] <= end:
                 receipts.append(entry)
     rows = sorted(
-        (r for r in history if start <= epoch(r["Timestamp"]) <= end),
+        (r for r in history if start <= epoch(r["Timestamp"]) <= end
+         and not wealth._scope_receipt(r).get("unchanged")),
         key=lambda r: epoch(r["Timestamp"]),
     )
     if not rows:
@@ -514,7 +515,9 @@ def currency(folder, start, end, warnings, states, evidence, *, receipts=None, p
                 locate(
                     markers[-1], audit, markers[previous_read]["t"], states, evidence
                 )
-            previous_read = i
+            # A partial confirmation cannot set the lower time bound of a
+            # later recovery for an entirely different, deferred holding.
+            previous_read = None if audit.get("source") == "currency_partial" else i
         elif r["Event"] == "Edit" or items:
             previous_read = None
     return markers

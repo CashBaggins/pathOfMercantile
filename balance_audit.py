@@ -84,6 +84,9 @@ class AuditWindow(tk.Toplevel):
                 line(", ".join(review["verify"]), AMBER)
         elif audit and audit.get("partial_edit"):
             line("Partial review saved. Waiting for a clear Currency and bag check.", AMBER)
+        elif audit and audit.get("source") == "currency_partial":
+            line(f"Partial check · {len(audit['stash'])} balances confirmed. Other amounts retained. "
+                 + ", ".join(warnings[:3]), AMBER)
         elif warnings:
             line("Incomplete reading. Saved balances kept. Check " + ", ".join(warnings[:3]) +
                  (" and other slots." if len(warnings) > 3 else "."), AMBER)
