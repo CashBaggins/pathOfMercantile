@@ -479,7 +479,15 @@ def interpret(report, now):
         try:
             result["review_window"] = execution_window.review(report, result, _direct_change)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
-            pass  # Missing corroboration cannot invalidate independently linked orders.
+            # A balance check while collecting can legitimately differ from
+            # the close. Keep the account snapshots outside all receipts.
+            if result["orders"] and not duplicates and any(r["kind"] == "inventory" for r in rows):
+                try:
+                    result["review_fragments"] = execution_window.review(
+                        report, result, _direct_change, fragments=True
+                    )
+                except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
+                    pass  # No alternative attribution. Retain the strict prefix.
     try:
         execution_collection.attach(result, report, rows)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
@@ -492,7 +500,7 @@ def dispute(item, issue):
     """Remove economic attribution without discarding independent observations."""
     item.update(status="review", confidence="conflict", totals=None)
     item.pop("exchange_only", None)
-    if window := item.get("review_window"):
+    if window := item.get("review_window") or item.get("review_fragments"):
         window["disputed"] = True
     if evidence := item.get("competition"):
         evidence.update(disputed=True, posts=[])
@@ -562,8 +570,20 @@ def conflicts(summaries):
     # Proposed review links must yield to stronger evidence, never revoke it.
     proposals = defaultdict(set)
     for aid, item in summaries.items():
-        if window := item.get("review_window"):
+        if window := item.get("review_window") or item.get("review_fragments"):
             proposals[("inventory", window["wallet"]["end"])].add(aid)
+            for checkpoint in window["wallet"].get("partial_checks", ()):
+                proposals[("inventory", checkpoint["at"])].add(aid)
+            for proof in window.get("stack_proofs", {}).values():
+                for rid in proof:
+                    proposals[rid].add(aid)
+            for leg in window.get("progress", {}).get("orders", ()):
+                for point in leg.get("residual_comparison", {}).get("observations", ()):
+                    proposals[point["id"]].add(aid)
+                for rid in leg["card_ids"]:
+                    proposals[rid].add(aid)
+                for movement in leg["movements"]:
+                    proposals[("withdrawal", movement["claim"])].add(aid)
             for event in window["gold"]:
                 proposals[event["id"]].add(aid)
             for card in window["cards"]:
@@ -572,6 +592,7 @@ def conflicts(summaries):
         for aid in group:
             others = (group | owners.get(ref, set())) - {aid}
             if others:
-                summaries[aid]["review_window"]["disputed"] = True
+                entry = summaries[aid]
+                (entry.get("review_window") or entry["review_fragments"])["disputed"] = True
                 collisions[aid].update(others)
     return collisions

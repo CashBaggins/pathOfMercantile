@@ -287,8 +287,6 @@ def _crystal_print(tile):
     check the exposed next-character space independently. Never remove ink
     to create a match or use this to override an existing art mismatch.
     """
-    from currency_tab import covered_suffix, trailing_outline
-
     hold = None, "digits"
     # A compact label begins near the upper left. A second numeral cannot
     # qualify as the first. Match all ten, including zero as a veto.
@@ -302,6 +300,14 @@ def _crystal_print(tile):
     if len(hits) != 1 or hits[0][0] == "0":
         return hold
     digit, end = hits[0]
+    return _exposed_crystal(tile, digit, end)
+
+
+def _exposed_crystal(tile, digit, end):
+    """Common exposed artwork check after the panel-specific print proof."""
+    from currency_tab import covered_suffix, trailing_outline
+
+    hold = None, "digits"
     if covered_suffix(tile, end) or trailing_outline(tile, end):
         return hold
     # Cover a full possible suffix including the gap. Saturated crystal

@@ -1,6 +1,7 @@
 """Side channel for guarded inventory samples. Never produces a Reading or a balance."""
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from hashlib import blake2b
 import json
 import math
 from pathlib import Path
@@ -15,6 +16,38 @@ from currency_status import _valid_cells
 def _shared():
     return json.loads(Path(__file__).with_name("currency_catalog_exceptions.json")
                       .read_text(encoding="utf8"))["shared_art"]
+
+
+def observed_stack(reader, tile, position, result):
+    """Recover only an independent bag observation. No effect on wallet totals.
+
+    White glints can join the numeral and defeat connected components. The
+    original full-catalogue winner and runner must already be distinct, with
+    the complete native bag font visible over an unobstructed crystal.
+    """
+    name, count, issue, score = result
+    if (issue != "digits" or count is not None or score is None or not .89 <= score <= 1.00001
+            or position not in ct.BAG or name not in ct.dedicated_tabs.GROUPS["essence"]):
+        return result
+    match = reader._matches.get(position)
+    if (not match or match[0] != blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).digest()
+            or len(match[2]) != 3 or match[2][0] != name
+            or match[2][1] != score or score - match[2][2] < .018):
+        return result
+    # Never route around a more specific registered artwork veto.
+    if (name in reader.backgrounds or name in reader.base_art or ("bag", name) in reader.panel_art
+            or name in ct.stack_guard.references().get("bindings", {}).get("bag", {})):
+        return result
+    printed = ct.stack_guard.text(tile)
+    if printed:
+        digits, first, line, end = printed
+        if (len(digits) == 1 and 6 <= first <= 9 and line in (5, 6)
+                and int(digits) <= ct.stack_marks.LIMITS.get(name, 0)
+                and not ct.stack_proof.conflicting_suffix(tile, "bag", name, end)):
+            value, error = ct.dedicated_tabs._exposed_crystal(tile, digits, end)
+            if not error:
+                return name, value, None, score
+    return result
 
 
 class Reader(ct.Reader):
@@ -43,7 +76,7 @@ class Reader(ct.Reader):
     def read_slot(self, tile, position, fixed, *, bag):
         result = super().read_slot(tile, position, fixed, bag=bag)
         if bag and self._collect is not None:
-            self._collect.append((position, result))
+            self._collect.append((position, observed_stack(self, tile, position, result)))
         elif not bag and self._tab is not None:
             self._tab.append((position, fixed, result))
         return result

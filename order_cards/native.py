@@ -124,10 +124,55 @@ def editor_text(pixels, key):
     return text or None
 
 
+# Grouped terms on bright parchment use the same type as the badges.
+# For every numeral require both the complete opaque core and the exact
+# expanded silhouette (the 243-coverage shade on the outlined face).
+# Only the intervening antialias pixels may saturate into the core.
+_SHADED = {
+    (12, 15, "72450293d34256"): ("0", "0f81fc31e70e607e07e07e03e03e03e07f0670e79c3f80"),
+    (6, 15, "a6923bebd74c5d"): ("1", "09ffc71c71c71c71c71c71c0"),
+    (9, 15, "e3603b1d1cc43b"): ("2", "3c7fb1d870381c1c0e0e0606060607fffe"),
+    (9, 17, "348bfab7559d5e"): ("3", "3c7fb1d8607038383c0f03c0e07038381c7cf800"),
+    (11, 17, "c939952bb518ae"): ("4", "0380701c0781b0360cc198630c638efffffc0600c01c0380"),
+    (9, 17, "814b0da29b9569"): ("5", "7f3fd808040301f03e0703c0e07038381c3cf800"),
+    (10, 17, "894baa28d4b4fe"): ("6", "0f87f385c0e0380e03fee3f07c1f83e0f83e1dc63f00"),
+    (9, 17, "b94d7cacf46761"): ("7", "c07fdfe060703018180c0e060703018180c0c000"),
+    (10, 17, "cbddddd6cc65cc"): ("8", "1e1fce3b06e1b8c7b1f03e1fcc7b0fc1f07c1b8e7f00"),
+    (11, 17, "8a29bab9960ffd"): ("9", "0f07f1c730e60fc1f83f0770effcfb80700c0380633c7f00"),
+}
+
+
+def _shaded_digit(patch, ink):
+    h, w = ink.shape
+    outer = patch.min(axis=2) >= 250
+    signature = w, h, sha256(outer).hexdigest()[:14]
+    candidate = _SHADED.get(signature)
+    # A fully lit rim can expand the component. Allow this only if its
+    # *entire* silhouette is already calibrated for the same term digit,
+    # and exactly one placement contains its complete two-layer glyph.
+    expanded = _TERMS.get(signature)
+    if not candidate and expanded is None:
+        return None
+    matches = []
+    for (width, height, digest), (digit, packed) in _SHADED.items():
+        if candidate and digit != candidate[0] or expanded and expanded != digit:
+            continue
+        if not (0 <= w-width <= 2 and 0 <= h-height <= 2):
+            continue
+        core = np.unpackbits(np.frombuffer(bytes.fromhex(packed), np.uint8))[:height*width]
+        for y in range(h-height+1):
+            for x in range(w-width+1):
+                area = np.s_[y:y+height, x:x+width]
+                if (sha256(outer[area].tobytes()).hexdigest()[:14] == digest
+                        and np.all(ink[area].reshape(-1)[core.astype(bool)])):
+                    matches.append(digit)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _print(strip, alphabet=_CLEAN):
     mask = cv.inRange(strip, (255,) * 3, (255,) * 3)
     _, labels, stats, _ = cv.connectedComponentsWithStats(mask)
-    found = []
+    found, shaded = [], []
     for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
         if not (6 <= w <= 12 and 15 <= h <= 18 or 3 <= w <= 4 and 5 <= h <= 7):
             continue
@@ -136,6 +181,20 @@ def _print(strip, alphabet=_CLEAN):
         if digit:
             found.append((int(x), int(y), int(w), int(h), digit))
             mask[labels == i] = 0
+        elif alphabet is _TERMS and h >= 15:
+            digit = _shaded_digit(strip[y:y+h, x:x+w], ink)
+            if digit:
+                shaded.append((i, (int(x), int(y), int(w), int(h), digit)))
+    # Only a fully accounted-for grouped term can use this extra proof.
+    # The ordinary parser still checks grouping, baseline, gaps, centring
+    # and agreement. Never change the badge or editor alphabet.
+    if shaded and any(mark[-1] == "," for mark in found):
+        tail = mask.copy()
+        for i, _ in shaded:
+            tail[labels == i] = 0
+        if not tail.any():
+            found.extend(mark for _, mark in shaded)
+            mask = tail
     return sorted(found), mask
 
 
@@ -175,14 +234,19 @@ def resolve_term(tile, center, prior=(None, 0.0)):
     if not word or word == "0":
         return prior
     x0, x1 = marks[0][0], marks[-1][0] + marks[-1][2]
-    # Native centres are biased slightly right (0..4 in doubled pixels).
-    # Keep the range narrower than even a 6px "1". Losing a whole edge
-    # digit then cannot leave another centred amount. A reduced reading of
-    # that same off-centre fragment is not independent confirmation.
+    # Pixel rounding differs between the two printed columns. Keep each
+    # span narrower than the loss of even one 6px numeral with zero gap.
+    # At the new extreme require a clean native word AND agreement from
+    # the reduced reader. A surviving fragment cannot validate itself.
     value = int(word.replace(",", ""))
-    if not -1 <= x0 + x1 - 66 <= 4 or x0 < 2 or x1 > 64:
+    offset = x0 + x1 - 66
+    low, high = {155: (-2, 2), 280: (0, 5)}.get(center, (-1, 4))
+    if not low <= offset <= high or x0 < 2 or x1 > 64:
         return unknown if prior[0] == value else prior
-    if residue.any() or any(not 2 <= y <= 7 for _, y, _, _, _ in marks):
+    dirty = residue.any() or any(not 2 <= y <= 7 for _, y, _, _, _ in marks)
+    if offset in (-2, 5):
+        return prior if not dirty and prior[0] == value else unknown
+    if dirty:
         return prior
     return (value, 1.0) if prior[0] in (None, value) else unknown
 
@@ -227,17 +291,96 @@ def badge(tile, left, strip, tails, prior=(None, 0.0)):
     ):
         return None
     available = 50 - round(0.75 * (end - 1))
+    return _tail_match(strip, tails, available, 2, word)
+
+
+def _tail_match(strip, tails, available, overlap, word):
     gray = cv.cvtColor(strip, cv.COLOR_BGR2GRAY)
     fit = 0.0
     for t in tails:
         width = min(available, t.shape[1])
-        if width < max(11, available - 2):
+        if width < max(11, available - overlap):
             continue
         ref = cv.cvtColor(t[:, -width:], cv.COLOR_BGR2GRAY)
         part = gray[:, -width:]
         if _corr(part[:, :10], ref[:, :10]) >= 0.75:
             fit = max(fit, _corr(part, ref))
     return (int(word), fit) if fit >= 0.87 else None
+
+
+# Native badge font, independent of currency. Each pair describes a
+# single numeral with a one-pixel rim. The packed mask marks the invariant
+# print pixels across different backgrounds. The signature covers *all*
+# three channels of those pixels, including black outline and antialiasing.
+# A template for a stack digit or a centre term is not interchangeable.
+_BADGE_FONT = {
+    "0": ("07c07f83ff1ffe7cffe1ff87fe1ff87fe1ff87fe1ffc7dffe7ff0ff81fc0", "1be801b867926ecd"),
+    "1": ("0e3f7f7f7f1f1f1f1f1f1f1f1f1f1f1f0e", "001b9c0a4e8d7aca"),
+    "2": ("3f0ff3ff7fff7ec7c0f83e07c1f03c0f83e0ffffffffffc0", "08d2c566f299abea"),
+    "3": ("3f0ff3ff7fef7ccf81f07c0f81f81f81f03e07c1f8feff9fe3f000", "a4d610f871a28b18"),
+    "4": ("01c01f01f80fc0fe0ff07f87fc7fe3df3ffdfffffffffdffc07c03e01f00f0", "91717640af770444"),
+    "5": ("3fcffdffbfe7f9f03fc7fc7fc3fc1f81f03e0fc1f0fe7f8fe1f800", "dcf96001b8195df3"),
+    "6": ("07c1fe3ff7ff7c6f80fb0ffcffeffff9ff9ff9ff9ff9ffdf7fe3fc1f80", "1caadd9273fea2f0"),
+    "7": ("7fdffffffff7fc0f81f07c0f81e07c0f03e07c1f03e0f81f01c000", "76fab25b105c0c82"),
+    "8": ("1f03f87fcffef9ef9effeffc7fc7fc7feffef3ff1ff1ffbfffe7fc3f80", "f962ec8ff9be95bc"),
+    "9": ("0f80fe0ff8ffe7dffc7fe3ff1ffcffffdffe7ff1ff80fc07cffe7fe3fe0fe0", "8987cccecdb7c1b5"),
+}
+_OUTLINES = {
+    k: (np.unpackbits(np.frombuffer(bytes.fromhex(mask), np.uint8)).astype(bool), digest)
+    for k, (mask, digest) in _BADGE_FONT.items()
+}
+
+
+def outlined_badge(tile, left, strip, tails):
+    """Native-only counter for icons without a compatible calibrated tail.
+
+    The face, its tier and the card's visibility are separate reader checks.
+    Require complete, aligned print, a continuous frame and exposed artwork
+    in the entire next-character space. Never infer a zero from grey art.
+    """
+    band = tile[33:58, left - 2 : left + 66]
+    if band.shape != (25, 68, 3):
+        return None
+    marks, _ = _print(band)
+    word = _string(marks)
+    if not word or len(word) > 5 or not 1 <= marks[0][0] <= 4:
+        return None
+    line = marks[0][1] + (2 if word[0] in "68" else 0)
+    if line not in (5, 6):
+        return None
+    rim = tile[27 + line, left + 2 : left + 60]
+    if rim[:, 1:].min() < 240 or np.ptp(rim, axis=0).max() > 12:
+        return None
+    for x, y, w, height, digit in marks:
+        mask, expected = _OUTLINES[digit]
+        area = band[y-1:y+height+1, x-1:x+w+1]
+        ink = mask[:(height+2)*(w+2)].reshape(height+2, w+2)
+        if sha256(area[ink]).hexdigest()[:16] != expected:
+            return None
+    end = marks[-1][0] + marks[-1][2]
+    # A following digit occupies at most 12 columns plus a four-pixel
+    # gap. A fragment of its outline or any opaque strip vetoes the prefix.
+    tail = band[2:24, end+1:end+17]
+    if tail.shape[1] != 16 or np.any(np.ptp(tail, axis=0).max(axis=1) < 6):
+        return None
+    # Two neighbouring columns uniformly covered at the height of the
+    # shortest digit can still have a textured top or bottom margin.
+    flat = np.ptp(tail[line-2:line+13], axis=0).max(axis=1) < 6
+    if (flat[:-1] & flat[1:]).any():
+        return None
+    levels = tail[np.ptp(tail, axis=2) == 0, 0]
+    if not np.any(levels == 255) or np.isin(levels, (0, 183, 216, 243)).any():
+        return None
+    saturation = np.ptp(tile[58:91, left+7:left+61], axis=2).mean()
+    if (word == "0") != (saturation <= 16):
+        return None
+    if tails:
+        # The independent 16px suffix proof covers 12 reduced columns.
+        # Require the saved art to cover the rest with six columns of
+        # overlap. Keep both existing correlation tests.
+        available = 50 - round(.75 * (end - 1))
+        return _tail_match(strip, tails, available, 6, word)
+    return int(word), 1.0
 
 
 def currency(name, score, tile, left, sprite):

@@ -3,13 +3,14 @@
 A terminal display, a bag sighting and a wallet difference are distinct facts.
 This projection never creates orders, reduces holds, or supplies realized totals.
 """
+import execution_progress
 from execution_evidence import elapsed, units, utc
-from execution_replay import _audit, _boundaries, _safe_exchange, require
+from execution_replay import _audit, _boundaries, _read_accounts, _safe_exchange, require
 from execution_routes import CLOSE, FIELDS, IMPLICIT_LINK_SECONDS, decisions
 from trade_log import neutral_intermediates
 
 
-def _runs(rows, session):
+def _runs(rows, session, *, fragments=False):
     """Separate appearances by witnessed empty panels. Never count samples as orders."""
     cards = {r["at"]: r for r in rows if r["kind"] == "card"}
     require(len(cards) == sum(r["kind"] == "card" for r in rows), "concurrent cards")
@@ -39,7 +40,8 @@ def _runs(rows, session):
         )
         if group is None:
             require(
-                count == 1 and empty and 0 < elapsed(empty["at"], r["at"]) <= 3, "no witnessed appearance"
+                count == 1 and empty and empty["at"] < r["at"]
+                and (fragments or elapsed(empty["at"], r["at"]) <= 3), "no witnessed appearance"
             )
             group = []
             groups.append((empty, group))
@@ -161,7 +163,7 @@ def _display(empty, group):
     )
 
 
-def _wallet(report, legs):
+def _wallet(report, legs, fragments):
     # Narrow only this review, never the settlement boundary. An absent transit
     # currency has no measured delta even if the forecast would net it to zero.
     assets = {o[k] for o in legs for k in ("give", "take")}
@@ -177,16 +179,20 @@ def _wallet(report, legs):
             for field in ("before", "stash", "bag", "carried"):
                 unseen.difference_update(audit.get(field) or ())
             break
-    wallet = _boundaries(report, assets - unseen)
+    if fragments:
+        wallet = _read_accounts(report, assets - unseen, snapshots_only=True)
+        require(wallet.get("partial_checks"), "no intermediate snapshot")
+    else:
+        wallet = _boundaries(report, assets - unseen)
     require(any(wallet["delta"].values()), "no measured movement")
     return wallet, sorted(unseen)
 
 
-def review(report, view, direct_change):
+def review(report, view, direct_change, *, fragments=False):
     alert = report["forecast"]
     legs = alert["best_loop"]["orders"]
     session = alert["gold_read"]["session"]
-    wallet, unseen = _wallet(report, legs)
+    wallet, unseen = _wallet(report, legs, fragments)
     start, end = wallet["start"], wallet["end"]
     rows = [r for r in report["evidence"] if start <= r["at"] <= end]
     require(
@@ -239,7 +245,10 @@ def review(report, view, direct_change):
     debits = [e for e in changes if e["net"] < 0]
     credits = [e for e in changes if e["net"] > 0]
     require(all(e["direct"] for e in credits), "uncertain credit")
-    runs = _runs(rows, session)
+    runs = _runs(rows, session, fragments=fragments)
+    if fragments:
+        require(not issues and all(x["direct"] for x in debits), "unrelated activity or uncertain gold")
+        return _fragments(view, wallet, unseen, rows, legs, session, runs, changes)
     require(len(runs) == len(debits) >= len(legs), "extra or missing post")
     anchor = max([start] + [r["at"] for r in decisions(alert, rows) if r["at"] < debits[0]["previous"]])
     require(elapsed(anchor, debits[0]["at"]) <= IMPLICIT_LINK_SECONDS, "stale alert")
@@ -318,7 +327,7 @@ def review(report, view, direct_change):
         {e["id"] for e in credits} == {c["preceding_credit_id"] for c in cards if "preceding_credit_id" in c},
         "other credit",
     )
-    bag = {}
+    bag, stack_proofs = {}, {}
     for asset in unseen:
         buy = next(c for c in cards if legs[c["leg"] - 1]["take"] == asset)
         sale = next(c for c in cards if legs[c["leg"] - 1]["give"] == asset)
@@ -336,10 +345,14 @@ def review(report, view, direct_change):
             ),
             None,
         )
-        require(seen, "no named intermediate")
+        if seen is None:
+            pair = execution_progress.transit(rows, session, asset, buy, sale)
+            require(pair, "no named intermediate")
+            seen = pair[-1]
+            stack_proofs[asset] = [r["id"] for r in pair]
         bag[asset] = seen["id"]
         issues.append("unmeasured intermediate balance")
-    return dict(
+    window = dict(
         wallet=wallet,
         unobserved=unseen,
         bag=bag,
@@ -348,3 +361,111 @@ def review(report, view, direct_change):
         issues=sorted(set(issues)),
         disputed=False,
     )
+    if stack_proofs:
+        window["stack_proofs"] = stack_proofs
+    try:
+        window["progress"] = execution_progress.trace(window, rows, legs, session, runs)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
+        window["issues"].append("incomplete inventory evidence")
+    return window
+
+
+def _fragments(view, wallet, unseen, rows, legs, session, runs, changes):
+    """Personal displays around a mid-execution wallet. Never extend a posting chain."""
+    require(view["orders"] and runs, "no posting anchor")
+    debits = [e for e in changes if e["net"] < 0]
+    checkpoint = wallet["partial_checks"][0]["at"]
+    require(debits and debits[0]["at"] < checkpoint < debits[-1]["previous"], "no continued activity")
+    require(len({(o["give"], o["take"]) for o in legs}) == len(legs), "repeated direction")
+    cards, paired, credits = [], set(), set()
+    for empty, group in runs:
+        c = _display(empty, group)
+        # Context only. Require a unique debit bracketed by a witnessed
+        # empty panel and the first card, including recorder jitter.
+        lo, hi = c["appearance"]
+        candidates = [
+            d for d in debits if lo <= d["at"] and elapsed(d["at"], hi) >= -1 and d["previous"] <= hi
+        ]
+        require(len(candidates) == 1 and candidates[0]["id"] not in paired, "ambiguous debit")
+        d = candidates[0]
+        paired.add(d["id"])
+        directions = [
+            (i, leg)
+            for i, leg in enumerate(legs, 1)
+            if all(c[k] == leg[k] or (c[k] is None and leg[k] in unseen) for k in ("give", "take"))
+        ]
+        require(len(directions) == 1, "unrelated or ambiguous card")
+        i, leg = directions[0]
+        unit, rem = divmod(units(leg["fee"], 1), units(leg["requested"], 1))
+        require(unit and not rem and -d["net"] % unit == 0, "unknown fee basis")
+        c.update(leg=i, gold_id=d["id"], fee_units=-d["net"] // unit)
+        require(c["requested"] in (None, c["fee_units"]), "different request")
+        if not cards:
+            require(
+                i == 1
+                and d == debits[0]
+                and view["orders"][0]["posting_proofs"][:2] == [d["id"], c["first_id"]],
+                "different first post",
+            )
+        else:
+            prev = cards[-1]
+            require(prev["leg"] <= i and prev["terminal"][1] < d["at"], "overlap or reordered")
+            if prev["leg"] == i:
+                residual = prev["counters"].get("sell_badge")
+                require(
+                    residual
+                    and residual["value"] == c["offered"]
+                    and c["offered"]
+                    and prev["offered"]
+                    and prev["offered"] > c["offered"],
+                    "indistinct retry",
+                )
+                seen = [e for e in changes if e["net"] > 0 and prev["terminal"][1] <= e["at"] < d["at"]]
+                require(len(seen) <= 1, "ambiguous credits")
+                if seen:
+                    c["preceding_credit_id"] = seen[0]["id"]
+                    credits.add(seen[0]["id"])
+        cards.append(c)
+    require(credits == {e["id"] for e in changes if e["net"] > 0}, "unexplained credit")
+    # A missed panel can still have an independent named bag observation.
+    # Keep its debit unassigned, even when the predicted fee fits exactly.
+    unpaired = [d for d in debits if d["id"] not in paired]
+    missing = [i for i in range(1, len(legs) + 1) if not any(c["leg"] == i for c in cards)]
+    require(len(unpaired) == len(missing), "other debit")
+    sightings, transit = {}, {}
+    for i, debit in zip(missing, unpaired):
+        leg = legs[i - 1]
+        before = next((c for c in reversed(cards) if c["leg"] < i), None)
+        after = next((c for c in cards if c["leg"] > i), None)
+        require(
+            before
+            and after
+            and leg["take"] in unseen
+            and before["terminal"][1] < debit["previous"]
+            and debit["at"] < after["appearance"][0],
+            "unbounded missing display",
+        )
+        proof = execution_progress.stack_pair(
+            rows, session, leg["take"], after["offered"], debit["at"], after["appearance"][0]
+        )
+        require(proof, "no independent stack")
+        sightings[leg["take"]] = [r["id"] for r in proof]
+        transit[leg["take"]] = dict(
+            quantity=after["offered"],
+            at=[r["at"] for r in proof],
+            proof=sightings[leg["take"]],
+            source=proof[0]["source"],
+        )
+    window = dict(
+        wallet=wallet,
+        cards=cards,
+        gold=changes,
+        unobserved=unseen,
+        disputed=False,
+        unpaired=[d["id"] for d in unpaired],
+        stack_proofs=sightings,
+        transit=transit,
+        issues=["trading across an intermediate balance check", "individual orders unverified"],
+    )
+    window["progress"] = execution_progress.trace(window, rows, legs, session, runs)
+    return window

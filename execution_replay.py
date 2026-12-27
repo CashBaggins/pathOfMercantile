@@ -124,7 +124,16 @@ def _partial_checkpoint(audit, previous, row, currencies):
 
 
 def _boundaries(report, currencies, *, isolated=None, interim=None):
-    """Stop at the first independent paired inventory, even if a later one fits better."""
+    """Settlement always requires continuity through partial readings."""
+    return _read_accounts(report, currencies, isolated=isolated, interim=interim, snapshots_only=False)
+
+
+def _read_accounts(report, currencies, *, snapshots_only, isolated=None, interim=None):
+    """Stop at the first independent paired inventory, even if a later one fits better.
+
+    Review can retain the measured endpoints of an interrupted series. Such
+    snapshots never enter the settlement, support or collection reducers.
+    """
     forecast = report["forecast"]
     start = utc(forecast["timestamp"])
     scan = utc(forecast.get("scan_timestamp", start))
@@ -180,7 +189,8 @@ def _boundaries(report, currencies, *, isolated=None, interim=None):
             )
             values = _partial_checkpoint(after, previous, row, currencies)
             require(
-                all(confirmed.get(k, v) == v for k, v in values.items()), "conflicting partial balances"
+                snapshots_only or all(confirmed.get(k, v) == v for k, v in values.items()),
+                "conflicting partial balances",
             )
             confirmed.update(values)
             partials.append(dict(id=r["id"], at=end, confirmed=values))
@@ -218,12 +228,16 @@ def _boundaries(report, currencies, *, isolated=None, interim=None):
                 partials[-1]["at"] < end <= r["at"]
                 and not after.get("partial_edit")
                 and not (after.get("coverage") or {}).get("corrections")
-                and all(int(row.get(k) or 0) == v for k, v in confirmed.items())
-                and not any(
-                    e["kind"] == "gold"
-                    and e["facts"].get("net")
-                    and partials[0]["at"] <= e["at"] <= end
-                    for e in report["evidence"]
+                and (
+                    snapshots_only or (
+                        all(int(row.get(k) or 0) == v for k, v in confirmed.items())
+                        and not any(
+                            e["kind"] == "gold"
+                            and e["facts"].get("net")
+                            and partials[0]["at"] <= e["at"] <= end
+                            for e in report["evidence"]
+                        )
+                    )
                 ),
                 "conflicting partial balances",
             )
@@ -291,6 +305,7 @@ def _boundaries(report, currencies, *, isolated=None, interim=None):
             previous = row
             continue
         return dict(
+            **({"snapshots_only": True} if snapshots_only else {}),
             **({"interim_ids": checkpoints} if checkpoints else {}),
             **({"partial_checks": partials} if partials else {}),
             start=start,
