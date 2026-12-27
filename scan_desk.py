@@ -14,6 +14,7 @@ import desk_review
 import desk_choice_panel
 import desk_choices
 import desk_journal
+import desk_holdings
 import desk_observer
 import desk_orders
 import desk_routes
@@ -73,7 +74,12 @@ def read_journal(reader, profile, identity, wallet):
     paired, free = 0, {}
     try:
         journal, health = desk_journal.read(profile)
-        if journal and details:
+        if details == "holdings":
+            if reader:
+                reader.stage("balances")
+            desk_holdings.warm_icons(wallet)
+            free = desk_journal.free_balances(profile, wallet)
+        elif journal and details:
             if reader:
                 reader.stage("balances")
             paired = desk_journal.latest_pair(profile)
@@ -110,6 +116,10 @@ class Desk:
         self.baseline = {}
         self.previous = -1
         self.wallet = {}
+        self.wallet_report = lambda: None
+        self.funds_for = None
+        self.holdings_revision = 0
+        self.goal = None
         self.source = self.target = self.picker = None
         self.page = 0
         self.refresh_coverage()
@@ -185,8 +195,9 @@ class Desk:
 
     def journal_identity(self):
         # Reject a read begun before a local choice, even at the same result revision.
-        return (self.attempt_key, self.plans.key, self.view in ("journal", "exits"),
-                self.result, dict(self.plans.queued))
+        details = "holdings" if self.picker is not None else self.view in ("journal", "exits")
+        return (self.attempt_key, self.plans.key, details, self.result, dict(self.plans.queued),
+                self.holdings_revision)
 
     def receive_journal(self):
         reply = self.journal_reader.take()
@@ -200,7 +211,8 @@ class Desk:
             # A late reply (including a delayed Tk dispatch) is not order evidence.
             # Keep the last rows for review, without authorizing a saved-plan action.
             problem = "Journal delayed. Last reading only."
-            changed = self.plans.problem != problem
+            changed = self.plans.problem != problem or self.funds_for is not None
+            self.funds_for = None
             self.plans.problem = problem
             self.paired, self.free, self.health = 0, {}, {"errors": ["Last reading only"]}
         if changed and self.view == "prices":
@@ -217,7 +229,7 @@ class Desk:
             return False
         def displayed():
             return (self.plans.key, self.plans.rows, self.plans.queued, self.plans.problem,
-                    self.journal, self.health, self.paired, self.free)
+                    self.journal, self.health, self.paired, self.free, self.funds_for)
 
         previous = displayed()
         self.plans.apply(self, profile, plans)
@@ -225,6 +237,7 @@ class Desk:
             self.journal = journal
         self.health = health
         self.paired, self.free = (paired, free) if wallet == self.wallet else (0, {})
+        self.funds_for = wallet if identity[2] == "holdings" and journal is not None and wallet == self.wallet else None
         return displayed() != previous
 
     def journal_index(self):
@@ -287,7 +300,21 @@ class Desk:
         self.pause = None
         self.request = None
         try:
-            self.wallet = read_json(profile / "my_currency.json")
+            try:
+                current = read_json(profile / "my_currency.json")
+                if not isinstance(current, dict):
+                    raise ValueError("Invalid saved wallet")
+            except (OSError, ValueError):
+                if self.picker is not None:
+                    self.funds_for = None
+                    self.holdings_revision += 1
+                    self.journal_at = 0
+                raise
+            if self.picker is not None and current != self.wallet:
+                self.funds_for = None
+                self.holdings_revision += 1
+                self.journal_at = 0
+            self.wallet = current
             if failure:
                 self.block = failure
                 self.progress = "Capture active" if capturing else ""
@@ -470,8 +497,10 @@ class Desk:
         self.detail = False
         self.prepare()
 
-    def holdings(self):
-        return sorted(k for k in self.supported if self.wallet.get(k, 0))
+    def available(self, name):
+        if self.funds_for != self.wallet:
+            return None
+        return self.free.get(name, 0)
 
     def offer_refresh(self):
         return self.ideas and self.choice is None and not self.target
@@ -595,6 +624,9 @@ class Desk:
             self.edit = self.crosses.copy()
         elif target == "portfolio":
             self.refresh_coverage()
+            self.funds_for = None
+            self.holdings_revision += 1
+            self.journal_at = 0
             self.edit = self.crosses.copy()
             self.page = 0
             self.gaps = False
@@ -602,11 +634,17 @@ class Desk:
         elif target == "gaps":
             self.page = 0
             self.gaps = not self.gaps
+            self.picker = ""
         elif target in ("back", "more"):
+            self.picker = ""
             self.page += 1 if target == "more" else -1
         elif isinstance(target, tuple) and target[0] == "asset":
             self.picker = target[1]
         elif isinstance(target, tuple) and target[0] == "convert":
+            if self.edit is not None and (self.picker not in self.supported or
+                    (target[1] and (target[1] not in planner.ANCHORS or target[1] == self.picker
+                                    or not self.wallet.get(self.picker) or self.available(self.picker) == 0))):
+                return
             if not target[1] and not (self.draft or self.crosses):
                 self.warn("Choose a discovery search first")
                 return
@@ -687,9 +725,8 @@ class Desk:
         return self.active
 
 
-def render(desk, now=None):
-    """Return the panel and its actual hit regions in unscaled design coordinates."""
-    desk.rendered_preview = None
+def panel():
+    """Shared native-size canvas, fonts and hit regions for desk views."""
     image = Image.new("RGB", (WIDTH, HEIGHT), BG)
     draw = ImageDraw.Draw(image)
     hits = []
@@ -718,52 +755,21 @@ def render(desk, now=None):
     def rule(y):
         draw.line((26, y, 774, y), fill=RULE)
 
+    return image, desk_pages.Paint(text, button, rule, draw, hits)
+
+
+def render(desk, now=None):
+    """Return the panel and its actual hit regions in unscaled design coordinates."""
+    desk.rendered_preview = None
+    image, paint = panel()
+    text, button, rule, draw, hits = paint
+
     def market_label(groups):
         n = len(protocol.pairs(dict(trade_sessions=groups)))
         return f"{n} markets   ·   ~{desk_pages.duration(planner.estimate(groups))}"
 
     if desk.picker is not None:
-        items = desk.holdings()
-        missing = sorted(k for k,n in desk.wallet.items() if n and k not in desk.supported)
-        text(26, 26, "Portfolio", 23, GOLD, SERIF)
-        text(609, 26, f"{len(items)} selectable   ·   {len(missing)} unavailable", 15, MUTED, right=True)
-        if missing or desk.gaps:
-            button(638, 10, 136, "Show holdings" if desk.gaps else "Show gaps", "gaps")
-        if desk.gaps:
-            items = missing
-            text(26,60,"MISSING EXCHANGE DATA     /     EXCLUDED FROM FUNDING",13,AMBER,BOLD)
-        else:
-            text(26, 60, "CHOOSE A HOLDING     /     QUOTE A SALE OR INCLUDE IT IN DISCOVERY", 13, MUTED, BOLD)
-        start = desk.page * 9
-        for i, k in enumerate(items[start:start+9]):
-            if desk.gaps:
-                reason = " + ".join(key for key, table in (("Selector",desk.selectors),("Fee",desk.fees))
-                                    if k not in table)
-                x, y = 26+251*(i%3), 84+40*(i//3)
-                text(x,y,k,15,TEXT,BOLD,limit=238)
-                text(x,y+17,reason,13,MUTED)
-                continue
-            caption = f"{desk.wallet[k]:,}   {planner.label(k)}"
-            button(26+251*(i%3), 78+40*(i//3), 240, caption, ("asset", k), k==desk.picker)
-        if start:
-            button(26, 200, 80, "Previous", "back")
-        if start+9 < len(items):
-            button(688, 200, 80, "Next", "more")
-        rule(244)
-        if desk.gaps:
-            text(26,271,"A wallet price alone cannot verify a currency in the exchange or its posting cost.",15,MUTED)
-            button(667, 287, 104, "Cancel", "cancel")
-            return image, hits
-        ready = desk.picker in items
-        text(26, 266, "CONSOLIDATE INTO", 13, MUTED, BOLD)
-        for i, target in enumerate(planner.ANCHORS):
-            button(26+100*i, 287, 90, planner.label(target),
-                   ("convert", target) if ready and desk.picker != target else None)
-        discovery = bool(desk.draft or desk.crosses)
-        button(342, 287, 210, "Include in discovery" if discovery else "Choose a search first",
-               ("convert", None) if ready and discovery else None)
-        button(667, 287, 104, "Cancel", "cancel")
-        text(26, 344, "Stages the next manual scan. Check the quoted orders and place them yourself.", 15, MUTED)
+        desk_holdings.render(paint, desk, image, time.time() if now is None else now)
         return image, hits
     if desk.edit is not None:
         text(26, 27, "Discovery markets", 23, GOLD, SERIF)
@@ -802,7 +808,6 @@ def render(desk, now=None):
             seconds = -1
         expired = not 0 <= seconds < protocol.QUOTE_TTL
         age = f"Oldest quote {desk_pages.duration(seconds)} ago" if seconds >= 0 else "Check quote clock"
-    paint = desk_pages.Paint(text,button,rule,draw,hits)
     if desk.view == "options" and not desk.progress and not desk.saved:
         desk_choice_panel.draw(paint, desk, current)
         return image, hits
