@@ -196,6 +196,7 @@ class Settled(unittest.TestCase):
             planner._verify_shortlist(self.root, self.session, request, result)
 
     def test_poll_preserves_staged_terms_across_alert_gap_but_blocks_input(self):
+        (self.root / "pending").mkdir()
         d = scan_desk.Desk()
         d.shortlist = desk_shortlist.Feed(self.session)
         for path, value in (

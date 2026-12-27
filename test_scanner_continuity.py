@@ -172,7 +172,7 @@ class Continuity(TestCase):
         desk = scan_desk.Desk()
         desk.poll(self.root, self.root, {}, None, False, False)
         desk.action(("prices", self.key))
-        window = Mock(scan_process=None, desk=desk, editor=None)
+        window = Mock(scan_process=None, desk=desk, editor=None, log_request=None, link="", received=None)
         with (patch.object(gui, "SETTINGS", SimpleNamespace(profile=self.root)),
               patch.object(gui.subprocess, "Popen") as launch):
             gui.ArbitrageOverlay.trigger_scan(window)

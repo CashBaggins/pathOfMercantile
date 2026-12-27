@@ -257,11 +257,14 @@ class ShortcutTests(unittest.TestCase):
         alert = {"session":"active", "scan_id":1, "timestamp":"2026-12-18T19:00:00Z",
                  "best_loop":{"profit_benchmark":1}, "profitable":True}
         settings = SimpleNamespace(profile=True, session="active")
-        with patch.object(gui, "SETTINGS", settings), patch.object(
-                gui, "read_json", side_effect=[alert, state, alert, dict(state, last_scan_id=2)]):
-            gui.ArbitrageOverlay.read_alert_file_and_update(window)
+        with patch.object(gui, "SETTINGS", settings):
+            cursor = gui.desk_poll.Cursor()
+            def deliver(run):
+                packet = gui.desk_poll.Snapshot(run, alert, None, (0, 0))
+                gui.ArbitrageOverlay.apply_alert(window, cursor.accept(packet, settings.session), packet)
+            deliver(state)
             self.assertTrue(window.current_alert_data)
-            gui.ArbitrageOverlay.read_alert_file_and_update(window)
+            deliver(dict(state, last_scan_id=2))
             self.assertIsNone(window.current_alert_data)
             window.log_trade_button.config.assert_called_with(state=gui.tk.DISABLED)
 
@@ -281,7 +284,7 @@ class ShortcutTests(unittest.TestCase):
         import gui
         desk = gui.scan_desk.Desk()
         desk.start = Mock(return_value={"mode": "discovery", "pairs": [["Divine Orb", "Chaos Orb"]]})
-        window = Mock(scan_process=None, desk=desk, editor=None)
+        window = Mock(scan_process=None, desk=desk, editor=None, log_request=None, link="", received=None)
         window.poll_capture.side_effect = lambda: gui.ArbitrageOverlay.poll_capture(window)
         with (patch.object(gui, "SETTINGS", SimpleNamespace(profile=Path("test"))),
               patch.object(gui.messagebox, "askyesno") as prompt,
@@ -301,7 +304,7 @@ class ShortcutTests(unittest.TestCase):
 
     def test_profile_without_desk_cannot_start_shared_checklist(self):
         import gui
-        window = Mock(scan_process=None, desk=None)
+        window = Mock(scan_process=None, desk=None, log_request=None, link="", received=None)
         with (patch.object(gui, "SETTINGS", SimpleNamespace(profile=Path("test"))),
               patch.object(gui.subprocess, "Popen") as launch):
             gui.ArbitrageOverlay.trigger_scan(window)
@@ -312,7 +315,7 @@ class ShortcutTests(unittest.TestCase):
         with (patch.object(gui, "SETTINGS", SimpleNamespace(profile=None)),
               patch.object(gui.messagebox, "askyesno", return_value=False) as prompt,
               patch.object(gui.subprocess, "Popen") as launch):
-            gui.ArbitrageOverlay.trigger_scan(Mock(scan_process=None))
+            gui.ArbitrageOverlay.trigger_scan(Mock(scan_process=None, log_request=None, link="", received=None))
             prompt.assert_called_once()
             launch.assert_not_called()
 

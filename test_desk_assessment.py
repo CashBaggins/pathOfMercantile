@@ -24,6 +24,7 @@ class SupportedDesk(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "live").mkdir()
+        (self.root / "pending").mkdir()
         self.write("my_currency.json", {})
         self.write("trade_config.json", BASE)
         self.write("league.json", {"league": "demo"})
