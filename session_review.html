@@ -1099,10 +1099,15 @@
             const match = reviewed && D.enrichment.groups.find(g => g.rows.includes(i));
             const offset = D.area_offsets?.[i];
             const rise = econ?.exchange?.[i], payout = econ?.merchant?.find(p => p.index === i);
-            const area = match ? (match.confidence === "estimated" ? "≈ " : "") + match.source :
+            const origin = econ?.origins?.find(p => p.index === i);
+            const assigned = parts?.filter(p => p.area).map(p => p.scene + " × " + p.units) || [];
+            const area = origin ? "≈ " + [...assigned, (origin.scene || "Unknown origin") + " × " + origin.units].join(" / ") :
+              match ? (match.confidence === "estimated" ? "≈ " : "") + match.source :
               offset ? "Map deposits and outflow" : payout ? "Merchant collection" + (payout.review ? " · review" : "") :
               (rise || loc?.non_field) ? "Exchange interval" : loc?.basis ? "≈ " + (route || loc.scene) : m.scene;
-            const source = rise ? rise.basis + " · " + time(rise.seen) :
+            const source = origin ? (origin.source ? "Likely conversion of " + origin.spent + " × " + origin.source :
+              "Estimated " + origin.outflow + " out, " + origin.units + " in") + " · see Exchange" :
+              rise ? rise.basis + " · " + time(rise.seen) :
               payout ? "Observed " + time(payout.observed) + " · origin unknown" : offset ? "Net after " + offset + " out · gross in Areas" : parts ? grade + parts.map(p => p.basis + " · " + time(p.observed_at) + (p.tab_at ? " → tab " + time(p.tab_at) : "")).join(" / ") : loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
             return {
               t: m.t,
@@ -1212,10 +1217,32 @@
           values.forEach((v,j)=>el(i ? "td":"th",v,j ? "num" : null,tr));
         }
       }
-      if (econ?.windows?.length || econ?.merchant?.length) {
+      if (econ?.windows?.length || econ?.merchant?.length || D.economy?.cash || D.economy?.origins?.length) {
         const box = $("economic");
         box.hidden = false;
-        if (econ.windows?.length) {
+        if (!D.enrichment && (D.economy.cash || D.economy.origins)) {
+          const link = el("a", econ ? "Inspect original statement and areas" : "Show estimates", null, box);
+          link.href = econ ? "?original" : location.pathname.split("/").pop();
+        }
+        if (econ?.cash) {
+          const returned = econ.cash.totals["Exchange returns"] || 0;
+          el("p", "Charges and credits inferred from exchange activity are estimates. " +
+            (returned ? num(returned) + " gold returned reduces costs and is excluded from earnings. " : "") +
+            "Recorded net is unchanged.", "note", box);
+        }
+        if (econ?.origins?.length) {
+          grid(box, ["Wallet check", "Signed quantity", "Estimated explanation", "Gold movement", "Likely origin", "Div at close"],
+            econ.origins.map(p => {
+              const m = D.earnings[p.index];
+              return [time(m.t), fmt(m.delta) + " " + m.item,
+                p.source ? p.spent + " × " + p.source + " → " + p.units + " at " + time(p.after) :
+                  p.outflow + " spent · balance ≈ " + p.low + " at " + time(p.before) + " · " + p.units + " gained",
+                "#" + p.fee, p.scene ? p.scene + " · " + time(p.observed_at) : "Unknown", div(p.div)];
+            }));
+          el("p", "Bag and stash changes around an exchange charge suggest these splits. A conversion counts proceeds once. " +
+            "The source area is inferred separately. No order settlement or additional wallet credit.", "note", box);
+        }
+        if (econ?.windows?.length) {
           el("p", "Changes seen at the first paired wallet check after a scan, valued at closing prices. Unseen assets are excluded. " +
             "A window can include other activity. Only the trade log can confirm an outcome.", "note", box);
           grid(box, ["Scan", "Scan → check", "Wallet change", "Div", "Gold down", "Gold up", "Net spent", "Trade log"],
@@ -1226,7 +1253,7 @@
           el("p", "Parentheses show decreases. Gold columns sum observed movements. Gaps can hide charges and refunds." +
             (econ.cash ? " The statement estimates exchange costs and returns on previously unexplained lines." : ""), "note", box);
         }
-        for (const p of econ.merchant || []) {
+        for (const p of econ?.merchant || []) {
           const m = D.earnings[p.index];
           el("p", (p.review ? "Possible merchant collection" : "Merchant collection") +
             " · " + num(m.delta) + " " + m.item + " · " + time(p.observed) + " → wallet " + time(m.t), null, box);
@@ -1275,7 +1302,8 @@
           grid(box, ["Included movement","Time","Gold","Balance","Read","Evidence"], parts);
         }
       }
-      if (D.area_rates?.length) {
+      const areaRates = econ?.area_rates || D.area_rates;
+      if (areaRates?.length) {
         const areaBox = $("areaRates");
         areaBox.hidden = false;
         if (reviewed) el("p", "Wallet and inventory evidence only. Reviewed activity assignments appear separately below.", "note", areaBox);
@@ -1286,13 +1314,15 @@
           el("p", "Area totals include gross pickups before later outflows. Currency timing shows the single net wallet entry. A tab decrease alone does not identify a purchase.", "note", areaBox);
         if (D.area_estimates?.some(p => p.provisional))
           el("p", "~ includes provisional amounts awaiting wallet confirmation. They affect area totals and rates only.", "note", areaBox);
-        if (D.area_rates.some(r => r.partial))
+        if (econ?.origins?.some(p => p.area))
+          el("p", "Includes estimated gross value traced through spending or conversion. Rates use area time with short returns. Later trading time is separate. See Exchange and merchant activity.", "note", areaBox);
+        if (areaRates.some(r => r.partial))
           el("p", "Partial coverage. Unplaced or unpriced increases are excluded from area totals.", "note", areaBox);
         const amount = v => v == null ? "—" : v > 0 && v < .0005 ? "<0.001" : v.toFixed(3);
-        const areaName = row => D.area_rates.some(r => r !== row && r.scene === row.scene)
+        const areaName = row => areaRates.some(r => r !== row && r.scene === row.scene)
           ? row.scene + " · " + row.code : row.scene;
         grid(areaBox, ["Area", "Focus (min)", "Elapsed (min)", "Div", "DPH · focus", "DPH · elapsed"],
-          D.area_rates.map(r => [areaName(r), (r.focus/60).toFixed(1), (r.elapsed/60).toFixed(1),
+          areaRates.map(r => [areaName(r), (r.focus/60).toFixed(1), (r.elapsed/60).toFixed(1),
             (r.provisional && r.div != null ? "~ " : r.inferred && r.div != null ? "≈ " : "") + amount(r.div),
             amount(r.focused_rate), amount(r.elapsed_rate)]));
         if (D.area_estimates?.length)

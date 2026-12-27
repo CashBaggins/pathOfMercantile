@@ -1045,7 +1045,8 @@ def project(folder, session, start, states, moves, anchors):
     return classify(states, moves, anchors, recovery=area_recovery.lookup(folder, session, start, anchors))
 
 
-def display(folder, session, start, states, moves, anchors, prices, *, retained_tabs=(), review_rows=None):
+def display(folder, session, start, states, moves, anchors, prices, *, retained_tabs=(), review_rows=None,
+            report_evidence=None):
     """Return location annotations and reversible estimates, never a combined ledger."""
     import area_items
     import area_recovery
@@ -1065,7 +1066,7 @@ def display(folder, session, start, states, moves, anchors, prices, *, retained_
             # capture time. The wallet receives neither source.
             durable = area_recovery.retained_tabs(retained_tabs, session, start, states[-1]["b"])
             samples = (*samples, *durable)
-        return area_items.project(states, rows, anchors, samples, prices)
+        return area_items.project(states, rows, anchors, samples, prices, report_evidence=report_evidence)
     except (ValueError, KeyError, TypeError, OSError, OverflowError, IndexError) as exc:
         # An optional display hint must never invalidate the priced wallet.
         logging.warning("Item-level area estimates unavailable: %s", exc)

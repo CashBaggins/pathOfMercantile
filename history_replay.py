@@ -135,7 +135,7 @@ def replay_pace(db, review, source, levels, points=(), signals=None, *, original
         raise ValueError("Conflicting progress")
     partial = md.outside_levels(list(md.bar_blocks(states, levels, chosen)), complete)
     receipts = Counter()
-    cash = review["history"]["cash"]
+    cash = review.get("economy", {}).get("cash") or review["history"]["cash"]
     if cash:
         for row in cash["lines"]:
             if row["category"] in RECEIPTS:

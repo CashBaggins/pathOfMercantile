@@ -12,7 +12,6 @@ import grind
 import historical_analysis
 import history_enrichment as history
 import history_replay as replay
-import monitor_data
 import review_archive
 import session_performance
 import session_review
@@ -118,6 +117,19 @@ class CompletedSession(unittest.TestCase):
 
     def review(self):
         return session_review.review(self.db, self.folder, self.sid)
+
+    def test_replay_keeps_the_gold_clock_but_excludes_estimated_returns(self):
+        report = self.base
+        lines = report["history"]["cash"]["lines"]
+        cash = dict(lines=[dict(l, category="Exchange returns") if l["amount"] == 20 else l
+                           for l in lines])
+        corrected = dict(report, economy=dict(cash=cash))
+        args = (self.db, corrected, [], [])
+        normal = replay.replay_pace(*args)["session"]
+        original = replay.replay_pace(*args, original=True)["session"]
+        self.assertEqual(normal["gold"], 75)
+        self.assertEqual(original["gold"], 95)
+        self.assertEqual(normal["seconds"], original["seconds"])
 
     def test_progress_replaces_samples_across_capture_outage(self):
         levels = [(110, 5), (140, 6)]

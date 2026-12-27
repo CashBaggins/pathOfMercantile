@@ -1105,7 +1105,7 @@ def _held_parts(parts, stacks, holds, closing, group, hi):
     return rest, receipt, annotations
 
 
-def project(states, rows, anchors, samples, prices):
+def project(states, rows, anchors, samples, prices, *, report_evidence=None):
     """Return detached financial annotations and *separate* unbooked parts.
 
     Never mutate movements. A covered check ends a candidate even if the
@@ -1259,4 +1259,8 @@ def project(states, rows, anchors, samples, prices):
                 scene=" / ".join(places.values()),
                 basis="Item and balance reconciliation",
             )
+    if report_evidence is not None:
+        # Only a successful projection can rule out an existing claim.
+        report_evidence.update(anchors=anchors, paired=paired, tabs=tabs, stacks=stacks,
+                               exposure=exposure)
     return output, pending
