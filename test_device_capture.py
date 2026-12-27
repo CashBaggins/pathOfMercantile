@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sqlite3
 import time
+from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
@@ -284,3 +285,212 @@ class Read(unittest.TestCase):
         self.assertEqual(sel["status"], "uncertain")
         self.assertEqual(run["status"], "unknown")
         self.assertIsNone(run["selection_id"])
+
+
+class CopyTiming(unittest.TestCase):
+    """Exercise the native adapter with a scripted API and no real clipboard."""
+
+    def setUp(self):
+        import win32clipboard
+        self.scope = ctx()
+        self.clip = Mock(error=win32clipboard.error)
+        self.clip.GetClipboardSequenceNumber.return_value = 10
+        self.clip.GetClipboardOwner.return_value = 8
+        self.clip.GetClipboardDataHandle.return_value = 55
+        self.clip.GetClipboardData.return_value = STONE
+        self.io = object.__new__(dc.Windows)
+        self.io.clip = self.clip
+        self.io.eligible = Mock(return_value=True)
+        self.focus = self.enterContext(patch("win32gui.GetForegroundWindow", return_value=10))
+        self.enterContext(patch("win32process.GetWindowThreadProcessId",
+                                side_effect=lambda h: (1, 42 if h in (8, 10) else 55)))
+        kernel = self.enterContext(patch("ctypes.WinDLL"))
+        kernel.return_value.GlobalSize.return_value = 1024
+        self.wait = self.enterContext(patch.object(dc, "sleep"))
+        self.probe = dc.Copies("demo", 42, self.io)
+        self.probe.sample(self.scope, 10, 1)
+
+    def begin(self):
+        self.clip.GetClipboardSequenceNumber.return_value += 1
+        self.probe.sample(self.scope, 10, 2)
+
+    def finish(self):
+        if self.probe.pending:
+            self.probe.ready.put_nowait(self.probe.ready.get(timeout=2))
+        return self.probe.drain()
+
+    def test_late_owner_must_resolve_before_open(self):
+        self.clip.GetClipboardOwner.side_effect = [
+            self.clip.error(0, "GetClipboardOwner", "sensitive"), 0, *([8]*8)]
+        self.begin()
+        event, = self.finish()
+        self.assertEqual((event["kind"], event["source_tick"]), ("device_copy", 2))
+        self.assertEqual(self.probe.counts["retries"], 1)
+        self.clip.OpenClipboard.assert_called_once()
+        self.probe.sample(self.scope, 10, 3)
+        self.assertEqual(self.finish(), [])
+        self.clip.GetClipboardData.assert_called_once()
+        self.assertNotIn("sensitive", json.dumps(self.probe.counts))
+
+    def test_no_owner_never_opens_or_displaces_an_existing_intent(self):
+        self.begin()
+        old = self.finish()
+        self.clip.GetClipboardOwner.side_effect = self.clip.error(0, "GetClipboardOwner", "x")
+        self.begin()
+        self.assertEqual(self.finish(), [])
+        self.assertEqual(self.probe.counts["owner_unverified"], 1)
+        self.assertEqual(self.wait.call_count, 3)
+        self.clip.GetClipboardOwner.side_effect = None
+        self.clip.GetClipboardOwner.return_value = 77
+        self.begin()
+        self.assertFalse(self.finish())
+        self.assertEqual(self.probe.counts["other_owner_or_focus"], 1)
+        self.clip.GetClipboardOwner.return_value = 8
+        self.probe.sample(self.scope, 10, 3)
+        self.assertEqual(self.finish(), [])
+        self.clip.OpenClipboard.assert_called_once()
+        self.assertEqual(dc.project(old)[0]["status"], "pending")
+
+    def test_busy_then_delayed_unicode_and_renderer(self):
+        self.clip.OpenClipboard.side_effect = [
+            self.clip.error(5, "OpenClipboard", "sensitive"), None, None, None]
+        self.clip.IsClipboardFormatAvailable.side_effect = [False, True, True]
+        self.clip.GetClipboardDataHandle.side_effect = [
+            self.clip.error(0, "GetClipboardDataHandle", "sensitive"), 55]
+        self.clip.GetClipboardData.return_value = TABLET
+        self.begin()
+        row, = self.finish()
+        self.assertEqual((row["item"]["kind"], row["remaining"], row["slot"]), ("tablet", 4, None))
+        self.assertEqual(self.clip.CloseClipboard.call_count, 3)
+        self.clip.GetClipboardData.assert_called_once()
+        self.assertEqual(self.probe.counts, {"armed": 1, "parsed": 1, "retries": 3})
+
+    def test_busy_stays_a_gap_and_never_leaks_exception(self):
+        self.clip.OpenClipboard.side_effect = self.clip.error(5, "OpenClipboard", "private words")
+        self.begin()
+        row, = self.finish()
+        self.assertEqual(row["kind"], "gap")
+        self.assertEqual(self.clip.OpenClipboard.call_count, 4)
+        self.clip.CloseClipboard.assert_not_called()
+        self.assertNotIn("private words", json.dumps([row, self.probe.counts]))
+        self.assertEqual(self.probe.counts["busy"], 1)
+
+    def test_recheck_process_before_each_retry(self):
+        self.io.eligible.side_effect = [True, False]
+        self.clip.IsClipboardFormatAvailable.return_value = False
+        self.begin()
+        self.assertEqual(self.finish(), [])
+        self.clip.OpenClipboard.assert_called_once()
+        self.clip.CloseClipboard.assert_called_once()
+        self.clip.GetClipboardData.assert_not_called()
+        self.assertEqual(self.probe.counts["excluded_source"], 1)
+
+    def test_owner_switched_while_waiting(self):
+        self.clip.GetClipboardOwner.return_value = None
+        self.wait.side_effect = lambda _: setattr(self.clip.GetClipboardOwner, "return_value", 77)
+        self.begin()
+        self.assertEqual(self.finish(), [])
+        self.clip.OpenClipboard.assert_not_called()
+
+    def test_drop_first_change_when_log_revision_moves_before_poll(self):
+        self.scope.partial = b"incomplete"
+        self.begin()
+        self.scope.partial = b""
+        self.scope.revision += 1
+        self.probe.sample(self.scope, 10, 3)
+        self.assertFalse(self.finish())
+        self.clip.OpenClipboard.assert_not_called()
+        self.assertEqual(self.probe.counts, {"armed": 2, "deferred_log": 1})
+
+    def test_stale_worker_cannot_cross_focus_break_even_if_same_sequence_returns(self):
+        entered, release = Event(), Event()
+
+        def slow(*_):
+            entered.set()
+            release.wait(2)
+            return STONE
+
+        self.clip.GetClipboardData.side_effect = slow
+        self.begin()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.probe.sample(self.scope, None, 3)
+            self.probe.sample(self.scope, 10, 4)
+        finally:
+            release.set()
+        row, = self.finish()
+        self.assertEqual(row["kind"], "gap")
+        self.assertNotIn("item", row)
+
+    def test_replacement_during_delay_uses_only_new_verified_item(self):
+        entered, release = Event(), Event()
+
+        def wait(_):
+            entered.set()
+            release.wait(2)
+
+        self.wait.side_effect = wait
+        self.clip.OpenClipboard.side_effect = [self.clip.error(5, "OpenClipboard", ""), None]
+        self.begin()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(self.probe.drain(), [])
+            self.clip.GetClipboardSequenceNumber.return_value += 1
+            self.clip.GetClipboardData.return_value = TABLET
+            self.probe.sample(self.scope, 10, 3)
+        finally:
+            release.set()
+        gap, = self.finish()
+        self.assertEqual(gap["kind"], "gap")
+        self.assertEqual(self.probe.counts["deferred_worker"], 1)
+        self.probe.sample(self.scope, 10, 4)
+        tablet, = self.finish()
+        self.assertEqual(tablet["item"]["kind"], "tablet")
+        self.assertNotEqual(gap["id"], tablet["id"])
+        self.clip.GetClipboardData.assert_called_once()
+        self.probe.retry = [tablet]  # recorder's primary queue was full
+        self.assertEqual(self.probe.drain(), [tablet])
+        self.probe.sample(self.scope, 10, 5)
+        self.assertEqual(self.finish(), [])
+        self.assertEqual(self.probe.counts["parsed"], 1)
+
+    def test_only_committed_receipt_is_visible_after_a_blocked_write(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "test.sqlite3"
+        db = self.enterContext(closing(sqlite3.connect(path, timeout=.01)))
+        gold.initialize(db)
+        other = self.enterContext(closing(sqlite3.connect(path, timeout=.01)))
+        self.enterContext(patch.object(gold, "DB", path))
+        now = time.time()
+        session = gold.Session(db, now)
+        self.probe.session = session.id
+        trace = dict(log=True, watch=self.scope.watch)
+        session.update(now, "foreground", "hidden", self.scope, trace=trace)
+        self.clip.GetClipboardSequenceNumber.return_value += 1
+        self.probe.sample(self.scope, 10, now)
+        events = self.finish()
+        self.assertEqual(len(events), 1)
+        other.execute("BEGIN IMMEDIATE")
+        try:
+            # Acknowledgement from the recorder queue is not a receipt.
+            self.assertTrue(session.update(now+.1, "foreground", "visible", self.scope,
+                            trace=dict(trace, device_v1=events, device_probe_v1=dict(self.probe.counts))))
+            self.assertFalse(dc.project_session(other, session.id, self.scope.watch))
+        finally:
+            other.rollback()
+        self.assertTrue(session.finish())
+        selection, = dc.project_session(other, session.id, self.scope.watch)
+        self.assertEqual((selection["id"], selection["status"]), (events[0]["id"], "unlaunched"))
+        self.assertEqual(other.execute("SELECT count(*) FROM wallet").fetchone()[0], 0)
+
+    def test_shutdown_during_null_owner_check_cannot_manufacture_a_gap(self):
+        entered, release = Event(), Event()
+        self.clip.GetClipboardOwner.return_value = None
+        self.wait.side_effect = lambda _: (entered.set(), release.wait(2))
+        self.begin()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(self.probe.drain(final=True), [])
+        finally:
+            release.set()
+        self.probe.ready.get(timeout=2)
+        self.clip.OpenClipboard.assert_not_called()

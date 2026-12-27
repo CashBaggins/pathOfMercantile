@@ -316,6 +316,9 @@ class Integration(unittest.TestCase):
                 release.set()
         if device:
             from device_capture import project_session
+            stats = [json.loads(raw)["device_probe_v1"] for raw, in db.execute(
+                "select trace from gold_states where trace like '%device_probe_v1%' order by start")]
+            self.assertEqual(stats, [{"armed": 1}, {"armed": 1, "parsed": 1}])
             intent, = project_session(db, session.id, zone.watch)
             self.assertEqual((intent["kind"], intent["status"]), ("selection", "unlaunched"))
         rows = [r for raw, in db.execute("select trace from gold_states where trace is not null")
