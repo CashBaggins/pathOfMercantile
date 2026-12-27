@@ -483,9 +483,14 @@ class Reader:
         status = label = values["label"]
         remaining = None
         if label == "listed" and offered and held is not None:
-            if 0 < held < offered and received:
-                status = "partial"
-            elif held != offered or received:
+            if 0 < held < offered:
+                # A missing buy badge already has its own reason. Keep the
+                # literal listing and remainder without inferring a fill.
+                if received == 0:
+                    missing.append("inconsistent_listing")
+                elif received is not None and received > 0:
+                    status = "partial"
+            elif held != offered or (received is not None and received > 0):
                 missing.append("inconsistent_listing")
             remaining = held
         if label == "completed":

@@ -156,6 +156,11 @@ and gaps. Preserve it intact, including packets without readable cards.
 * `label` is the visible listed, completed or cancelled caption. `status`
   additionally distinguishes a partial listing with a positive buying badge
   and a selling badge strictly between zero and the original offer.
+  With that reduced remainder and an unreadable buying badge, the status
+  stays `listed`, `remaining` retains the visible amount and `collectible`
+  stays null. The `buy_badge` reason marks incomplete evidence. A visible
+  zero in that position keeps the `inconsistent_listing` review flag.
+  A `listed` status alone cannot establish that an order is untouched.
   `buy_badge` (`collectible`) and `sell_badge` are amounts currently shown.
   They can change after withdrawals. No cumulative fill, return, collection,
   fee or net proceeds are inferred.
