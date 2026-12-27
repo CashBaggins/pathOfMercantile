@@ -3,7 +3,7 @@ from collections import Counter
 from fractions import Fraction
 import math
 
-from execution_evidence import context_seconds, elapsed, utc
+from execution_evidence import context_seconds, elapsed, posting_cards, utc
 from execution_sources import oriented_book
 
 
@@ -198,6 +198,7 @@ def _uncertain_posts(rows, prediction, start):
     """Flag a matching pair and observed posting charge for investigation only."""
     leg = prediction["terms"][0]
     clues = []
+    near = posting_cards([r for r in rows if r["kind"] == "card"])
     for r in rows:
         f = r["facts"]
         if (
@@ -208,9 +209,7 @@ def _uncertain_posts(rows, prediction, start):
             or f.get("context") != "hideout"
         ):
             continue
-        for c in rows:
-            if c["kind"] != "card" or not -1 <= elapsed(r["at"], c["at"]) <= 3:
-                continue
+        for c in near(r["at"]):
             card = c["facts"]
             if (
                 card.get("session") == f.get("segment")
