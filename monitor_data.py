@@ -21,6 +21,7 @@ import wealth
 from gold_activities import map_scene
 from observation_snapshot import read_snapshot
 from gold_sessions import iso, period_starts, periods
+from monitor_receipts import saved_copies
 from monitor_xp import XP
 from session_review import differences, epoch, observed_states, partition_receipts, timeline
 
@@ -123,6 +124,7 @@ class Board:
     sampled_at: float | None = None
     currency_evidence: dict = field(default_factory=dict)
     pace: grind.Pace | None = None
+    receipts: tuple = field(default=(None, ()), repr=False)
 
 
 def total(rows, label):
@@ -704,6 +706,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
         ).fetchone()
         if not session:
             return board
+        newest = session["id"]
         cohort = session_eligibility.assess(db, until=end)
         if cohort[session["id"]]["status"] in ("empty", "unknown"):
             session = db.execute("SELECT * FROM gold_sessions WHERE id=?",
@@ -722,6 +725,8 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
                 "SELECT * FROM gold_states WHERE session=? AND start<=? ORDER BY start", (sid, seen)
             )
         ]
+        if sid == newest:
+            board.receipts = saved_copies(source, live, end)
         live.update(focus=None, wallet_state=None)
         if source:
             live.update({k: source[-1][k] for k in ("focus", "wallet_state", "area", "scene")})
