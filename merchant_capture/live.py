@@ -15,6 +15,7 @@ import cv2 as cv
 import numpy as np
 
 from .balances import Reader
+from .contention import Deferred, Writes
 from .ocr import LocalOCR
 from .producer import begin, closed_sessions, complete, drained, ownership
 from .store import Archive
@@ -365,7 +366,11 @@ class Session:
         self.folder, self.gold, self.tess = Path(folder), str(session), tess
         self.path = self.folder / "observations.sqlite3"
         self.queue = queue.Queue(12)
-        self.finish = threading.Event()
+        self.writes = Writes()
+        self.finish = self.writes.stopping
+        self.stop_at = None
+        self.recognized = 0
+        self.saving = False
         self.wake = threading.Event()
         self.written = threading.Event()
         self.abort = threading.Event()
@@ -392,17 +397,43 @@ class Session:
             self.drops += 1
             return False
 
+    def persistence(self):
+        return dict(
+            input_queue=self.queue.qsize(),
+            saving=self.saving,
+            recognized_this_run=self.recognized,
+            blocked_since=self.writes.blocked.copy(),
+            retries=self.writes.retries.copy(),
+            last_sqlite_code=self.writes.last.copy(),
+            writer_drained=self.written.is_set(),
+            workers=[thread.name for thread in self.threads if thread.is_alive()],
+        )
+
     def guard(self, fn):
         try:
             fn()
+        except Deferred as exc:
+            self.failure = self.failure or f"deferred: {exc}"
+            LOG.warning("Merchant shutdown deferred (%s)", exc)
+            self.abort.set()
+            self.wake.set()
         except Exception as exc:
-            self.failure = fn.__name__ + ": " + type(exc).__name__
+            self.failure = fn.__name__ + ": " + getattr(exc, "sqlite_errorname", type(exc).__name__)
             LOG.exception("Merchant worker stopped")
             self.abort.set()
             self.wake.set()
 
+    def _worker(self, stage):
+        def commit(insert):
+            self.writes.run(stage, insert, commit=True)
+
+        store = self.writes.run(
+            stage, lambda: Archive(self.path, timeout=0.05, worker=commit)
+        )
+        return closing(store)
+
     def writer(self):
-        with closing(Archive(self.path)) as store:
+        with self._worker("input") as store:
             while not self.finish.is_set() or not self.queue.empty():
                 try:
                     args, kw = self.queue.get(timeout=0.1)
@@ -410,8 +441,12 @@ class Session:
                     continue
                 tick = time.perf_counter()
                 before = store.db.total_changes
-                with store.db:
-                    store.add(self.stream, *args, pack_id=self.calibration, **kw)
+                self.saving = True
+                self.writes.run(
+                    "input read",
+                    lambda: store.add(self.stream, *args, pack_id=self.calibration, **kw),
+                )
+                self.saving = False
                 if store.db.total_changes > before:
                     kind = "quiet" if kw.get("role") == "quiet" else args[1]
                     self.stored["gap" if store.omitted > self.omitted else kind] += 1
@@ -420,37 +455,49 @@ class Session:
                 self.metrics.record("store", tick)
                 self.wake.set()
             if self.probe.dropped is not None:
-                with store.db:
-                    store.add(
-                        self.stream,
-                        self.probe.dropped,
-                        "gap",
-                        through=time.time(),
-                        reason="queue full",
-                        role="final",
-                    )
+                self.writes.run(
+                    "input read",
+                    lambda: store.add(
+                        self.stream, self.probe.dropped, "gap", through=self.stop_at,
+                        reason="queue full", role="final",
+                    ),
+                )
                 self.stored["gap"] += 1
+            # No more input inserts. Include an empty stream's gap and
+            # its producer boundary in the same transaction on this thread.
+            store.worker = None
+            self.writes.run(
+                "drain", lambda: drained(store, self.sid, self.stop_at, final=self.final),
+                commit=True,
+            )
         self.written.set()
         self.wake.set()
 
     def recognize(self):
-        with closing(Archive(self.path)) as store, closing(LocalOCR(self.tess)) as ocr:
+        with self._worker("fact") as store, closing(LocalOCR(self.tess)) as ocr:
             reader = Reader(self.refs)
+            recovering = True
             while not self.abort.is_set():
                 # Recheck after seeing the writer's fence to avoid a last-insert race.
                 finished = self.written.is_set()
                 self.wake.clear()
                 tick = time.perf_counter()
-                if store.recognize(reader, ocr):
+                if self.writes.run("fact read", lambda: store.recognize(reader, ocr)):
+                    self.recognized += 1
                     self.recognition_errors = store.recognition_errors
                     if ocr.disabled or ocr.handle:
                         self.ocr_mode = "command" if ocr.disabled else "library"
                     self.metrics.record("recognize", tick)
                     continue
-                complete(store.db)
+                # Only previously drained producers and the final writer
+                # fence need a completion check. Never write on idle polls.
+                if recovering or finished:
+                    self.writes.run("seal", lambda: complete(store.db), commit=True)
+                    recovering = False
                 if finished:
                     break
-                self.wake.wait(2)
+                if not self.abort.is_set():
+                    self.wake.wait(2)
 
     def start(self):
         config = self.folder / "refs.npz"
@@ -469,8 +516,15 @@ class Session:
             v = self.refs[k]
             if v.shape != shape or v.dtype != np.uint8 or not np.ptp(v):
                 raise ValueError("invalid private control: " + k)
-        with closing(Archive(self.path)) as store:
-            self.sid = begin(store, self.gold, time.time())
+        started = time.time()
+
+        def open_stream():
+            with closing(Archive(self.path, timeout=0.05)) as store:
+                return begin(store, self.gold, started)
+
+        # Only the isolated companion starts a producer. Bound startup,
+        # even if another process has a long-lived transaction.
+        self.sid = self.writes.run("startup", open_stream, deadline=time.monotonic() + 5)
         self.stream = "live/" + self.sid
         self.probe = Probe(self.refs, self.enqueue)
         for fn in [self.writer, self.recognize]:
@@ -509,18 +563,22 @@ class Session:
     def close(self, final=True, timeout=3.5):
         if not self.probe or self.finish.is_set():
             return False
-        now = time.time()
-        self.probe.flush(now)
-        self.finish.set()
-        self.wake.set()
+        self.stop_at = time.time()
+        self.final = final
+        self.probe.flush(self.stop_at)
         deadline = time.monotonic() + timeout
+        self.writes.stop_by(deadline)
+        self.wake.set()
         for worker in self.threads:
             worker.join(max(0, deadline - time.monotonic()))
-        if not self.written.is_set():
+        if not self.written.is_set() or not final:
             return False
-        with closing(Archive(self.path)) as store:
-            drained(store, self.sid, now, final=final)
-            return self.sid in closed_sessions(self.path)
+        try:
+            return self.writes.run(
+                "closure check", lambda: self.sid in closed_sessions(self.path, timeout=0.02)
+            )
+        except Deferred:
+            return False
 
 
 class Timings:
