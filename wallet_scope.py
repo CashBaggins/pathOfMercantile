@@ -159,3 +159,55 @@ def project(reading, saved, prior, manual, corrections, at, last_clear):
                  blocked=sorted(blocked), ownership_conflicts=sorted(conflicts),
                  unidentified=facts.unrestricted)
     return updated, audit
+
+
+@dataclass(frozen=True)
+class VisibleMinimum:
+    """Positive units read on one paired visit. Never a balance or a free amount."""
+    at: str
+    stash: int | None
+    bag: int | None
+
+    @property
+    def minimum(self):
+        return sum(n for n in (self.stash, self.bag) if n is not None)
+
+
+def visible_minimums(audit, *, written, after):
+    """Read unconfirmed subtotals from one saved partial Inventory receipt.
+
+    Use the enclosing write and the later of the session boundary and previous
+    visit as clock bounds. Pass after=None for a single historical inspection.
+    Replace the entire result on each visit. No carry, delta or inferred zeros.
+    Exact splits remain exclusively with inventory_value.ReceiptTimeline.
+    """
+    from inventory_value import _capture_time
+
+    if not isinstance(audit, dict) or audit.get("source") != PANEL or audit.get("partial_edit"):
+        return {}
+    scope, visible = audit.get("coverage"), audit.get("visible")
+    at = audit.get("at")
+    if (not isinstance(scope, dict) or scope.get("panel") != PANEL or scope.get("partial_at") != at
+            or not isinstance(at, str) or not isinstance(visible, dict)):
+        return {}
+    capture, end, start = map(_capture_time, (at, written, after))
+    if (capture is None or end is None or capture > end
+            or after is not None and (start is None or capture <= start)):
+        return {}
+
+    stash, bag = visible.get("stash"), visible.get("bag")
+    if not isinstance(stash, dict) or not isinstance(bag, dict):
+        return {}
+    # A known identity with an unreadable count may have other intact stacks.
+    # An alias or manual correction calls the attribution itself into question.
+    excluded = (scope.get("confirmed"), scope.get("bag_aliases", ()),
+                scope.get("manual", ()), scope.get("corrections", ()))
+    if any(not isinstance(group, (tuple, list)) or
+           any(not isinstance(k, str) for k in group) for group in excluded):
+        return {}
+    result = {}
+    for k in (stash.keys() | bag.keys()).difference(*excluded):
+        if (isinstance(k, str) and k.strip()
+                and all(type(v[k]) is int and v[k] > 0 for v in (stash, bag) if k in v)):
+            result[k] = VisibleMinimum(at, stash.get(k), bag.get(k))
+    return result
