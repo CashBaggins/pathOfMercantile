@@ -39,7 +39,7 @@ def unit_at(x, y):
 
 def reader_caption(status, source, sync, reading, saved):
     """Describe only confirmed writes. A previous hold can outlive an open panel."""
-    if status in ("Reader retrying", "Audit open") or status.startswith("Reading "):
+    if status in ("Reader retrying", "Audit open") or status.startswith(("Reading ", "Partial · ")):
         return status
     if saved or (reading is not None and sync.matches >= 3 and not sync.pending):
         held = set(getattr(reading, "bag_aliases", ())) | set(getattr(reading, "unknown", ()))

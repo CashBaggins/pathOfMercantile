@@ -339,6 +339,11 @@ class Desktop(unittest.TestCase):
         sync = SimpleNamespace(matches=3, pending=True, status="Held")
         reading = SimpleNamespace(bag_aliases=("ambiguous",), unknown=())
         caption = wallet_panel.reader_caption
+        # A partial save and a quest alias can coexist. Keep the specific warning.
+        partial = "Partial · Alchemy held"
+        for saved in (True, False):
+            self.assertEqual(caption(partial, "Reading", sync, reading, saved), partial)
+        self.assertEqual(wallet_signal(dict(state=partial), None, {}).label, "Held")
         self.assertEqual(caption("Reading 1/3", "Reading", sync, reading, False), "Reading 1/3")
         self.assertEqual(caption("Check R5 C11 icon", "Reading", sync, reading, False), "Held · R5 C11 icon")
         self.assertEqual(caption("Check R5 C11 icon", "Watching", sync, None, False), "Watching · hold")
