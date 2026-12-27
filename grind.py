@@ -82,7 +82,42 @@ def _base(s):
     return "mapping" if s["code"].startswith("Map") else "field"
 
 
-def classify(states, changes=()):
+def _scan_transitions(states, scans):
+    """Locate selector transitions between verified consecutive book reads.
+
+    Reads alone are point evidence. Require the watcher to see exchange
+    at both ends and continuous matching hub activity in between. Reject
+    the entire pair on a break. Never extend a scan to its setup or tail.
+    """
+    starts = [s["a"] for s in states]
+    supported = set()
+    for a, b, _ in scans:
+        left, right = bisect_right(starts, a) - 1, bisect_right(starts, b) - 1
+        if left < 0 or right <= left or states[right]["b"] <= b:
+            continue
+        first = states[left]
+        if (first["panel"] != "exchange" or states[right]["panel"] != "exchange"
+                or first["kind"] not in HUBS or not first["code"]):
+            continue
+        for i in range(left, right + 1):
+            s = states[i]
+            if (s["focus"] != "foreground" or s.get("play") != "normal"
+                    or s.get("wallet") not in ("visible", "hidden")
+                    or s["kind"] != first["kind"] or s["code"] != first["code"]
+                    or s.get("seed") != first.get("seed") or s.get("scene") != first.get("scene")
+                    or s.get("entry") or s.get("login")
+                    or (i > left and s["a"] != states[i - 1]["b"])):
+                break
+            if s["panel"] != "exchange" and (
+                s["panel"] or s["wallet"] != "hidden" or s.get("bag") or s.get("inventory_v1")
+            ):
+                break
+        else:
+            supported.update(range(left + 1, right))
+    return supported
+
+
+def classify(states, changes=(), *, scans=()):
     """Partition half-open states, splitting clock boundaries even without new reads.
 
     Group uninterrupted ordinary hub visits. A short direct field return is
@@ -90,6 +125,7 @@ def classify(states, changes=()):
     bridge a break in focus, explicit menu, capture gap or trading screen.
     """
     base = [_base(s) for s in states]
+    transitions = _scan_transitions(states, scans) if scans else set()
     receipts = sorted(c["b"] for c in changes if c["net"] > 0)
     for hub, indices in groupby(range(len(states)), lambda i: base[i] in ("hub", "vendor")):
         if not hub:
@@ -144,6 +180,8 @@ def classify(states, changes=()):
                     name = "vendor"
                 elif active:
                     name = "stash" if s["panel"] == "stash" else "route"
+                elif i in transitions:
+                    name = "market"
                 else:
                     name = "uncertain"
                 yield Span(pos, stop, name)
@@ -152,9 +190,9 @@ def classify(states, changes=()):
                 pos = stop
 
 
-def measure(states, changes, xp_blocks, partial, last_gold, *, first_gold=None, status=None):
+def measure(states, changes, xp_blocks, partial, last_gold, *, first_gold=None, status=None, scans=()):
     """Use confirmed increases once. An XP block is indivisible across a pause."""
-    spans = list(classify(states, changes))
+    spans = list(classify(states, changes, scans=scans))
     times = Counter()
     starts, cumulative = [], [0.]
     for s in spans:
