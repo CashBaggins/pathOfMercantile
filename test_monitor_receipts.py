@@ -125,13 +125,69 @@ class Projection(unittest.TestCase):
         _, rows = ui.saved_copies(sources, LIVE, 110)
         self.assertEqual(rows, [ui.Copy(("s", "P", "b"), 109, "tablet", "", None)])
 
+    def test_numeric_header_only_preserves_actual_zero_and_independent_fields(self):
+        profile = (
+            "Item Class: Waystones\nRarity: Rare\nTest\nWaystone (Tier 15)\n--------\n"
+            "Monster Level: 79\nRevives Available: 0 (augmented)\n"
+            "Pack Size: +12% (augmented)\nItem Rarity: 8%\nMonster Rarity: +30%\n"
+            "Monster Effectiveness: -4%\nWaystone Drop Chance: +60% (augmented)\n"
+            "--------\nItem Level: 81\n--------\nItem Rarity: +90%\nprivate"
+        )
+        item = dict(kind="waystone", name="Test", tier=15, rarity="Rare", text=profile)
+        _, rows = ui.saved_copies([state(event(item=item, remaining=1))], LIVE, 104)
+        (row,) = rows
+        self.assertEqual(
+            dict(row.stats),
+            {
+                "Monster Level": 79,
+                "Revives Available": 0,
+                "Pack Size": 12,
+                "Item Rarity": 8,
+                "Monster Rarity": 30,
+                "Monster Effectiveness": -4,
+                "Waystone Drop Chance": 60,
+            },
+        )
+        self.assertIsNone(row.remaining)
+        self.assertNotIn("private", repr(row))
+        self.assertEqual(ui.render(rows).size, (824, 221))
+        self.assertIn("0 revives", ui._details(row, dict(row.stats)))
+
+    def test_unavailable_malformed_and_conflicting_rolls(self):
+        profile = (
+            "Item Class: Waystone\nRarity: Magic\nSample\n--------\n"
+            "Item Rarity: +5%\nItem Rarity: +9%\nMonster Level: unknown\n"
+            "Pack Size: +6% extra\nRevives Available: 1\n--------\nPack Size: +14%"
+        )
+        item = dict(kind="waystone", text=profile, rarity="untrusted")
+        _, rows = ui.saved_copies([state(event(item=item))], LIVE, 104)
+        (row,) = rows
+        self.assertEqual(row.stats, (("Revives Available", 1),))
+        self.assertEqual(ui._details(row, dict(row.stats)), "1 revive")
+        self.assertEqual(ui.render(rows).size, (824, 133))
+        self.assertFalse(ui.waystone_stats(dict(item, text=None)))
+
+    def test_tablet_uses_are_independent_of_waystone_bonuses(self):
+        tablet = dict(
+            kind="tablet",
+            name="Sample Tablet",
+            rarity="Magic",
+            text="Item Class: Waystone\n--------\nPack Size: +10%",
+        )
+        for value, expected in [(1, 1), (0, 0), (10, 10), (-1, None), (True, None), (None, None)]:
+            _, rows = ui.saved_copies([state(event(item=tablet, remaining=value))], LIVE, 104)
+            self.assertEqual(rows[0].remaining, expected)
+            self.assertFalse(rows[0].stats)
+            self.assertEqual(ui.render(rows).size, (824, 133))
+
     def test_negative_origin_physical_pixels_and_fallback(self):
-        image = ui.render([ui.Copy((), 0, "waystone", "W" * 200, 15)] * ui.PAGE)
-        self.assertEqual(image.size, (544, 316))
-        self.assertEqual(ui.position(SCREEN, WORK, image.size), (-784, -78))
+        row = ui.Copy((), 0, "waystone", "W" * 200, 15, "Rare", (("Pack Size", 22),))
+        image = ui.render([row] * ui.PAGE)
+        self.assertEqual(image.size, (824, 530))
+        self.assertEqual(ui.position(SCREEN, WORK, image.size), (-924, -185))
         for invalid in [dict(Flags=1), dict(Work=(1, 0, 1024, 560)), dict(Monitor=(0, 0, 2560, 1440))]:
             self.assertIsNone(ui.position(dict(SCREEN, **invalid), WORK, image.size))
-        self.assertIsNone(ui.position(SCREEN, WORK, (544, 570)))
+        self.assertIsNone(ui.position(SCREEN, WORK, (824, 570)))
 
 
 class Burst(unittest.TestCase):
@@ -170,6 +226,16 @@ class Burst(unittest.TestCase):
         self.now = 112
         self.feed(event("late", 102))
         self.assertFalse(self.popup.seen)
+
+    def test_stats_dwell_longer_then_fade(self):
+        item = dict(kind="waystone", text="Item Class: Waystones\n--------\nPack Size: +15%")
+        self.feed(event(item=item))
+        self.frame(107.8)
+        self.assertEqual(self.layer.return_value.show.call_args.args[-1], 255)
+        self.frame(108.3)
+        self.assertAlmostEqual(self.layer.return_value.show.call_args.args[-1], 128, delta=1)
+        self.frame(108.7)
+        self.assertIsNone(self.popup.layer)
 
     def test_rapid_pages_and_root_exit(self):
         self.feed(*(event(str(i), 103.9) for i in range(ui.PAGE + 1)))

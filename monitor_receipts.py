@@ -9,6 +9,8 @@ from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
+from map_device import waystone_stats
+
 
 # Allow two normal board refreshes for delayed commits. Never replay a backlog.
 FRESH = 6
@@ -23,6 +25,9 @@ class Copy:
     kind: str
     name: str
     tier: int | None
+    rarity: str = ""
+    stats: tuple = ()
+    remaining: int | None = None
 
 
 def _copy(event, scope, start, now):
@@ -50,7 +55,27 @@ def _copy(event, scope, start, now):
         name = ""
     if kind != "waystone" or not isinstance(tier, int) or isinstance(tier, bool) or not 1 <= tier <= 99:
         tier = None
-    return Copy((*scope, uid), when, kind, name.strip(), tier)
+    rarity = item.get("rarity")
+    if rarity not in ("Normal", "Magic", "Rare", "Unique"):
+        rarity = ""
+    remaining = event.get("remaining")
+    if (
+        kind != "tablet"
+        or not isinstance(remaining, int)
+        or isinstance(remaining, bool)
+        or not 0 <= remaining <= 99999
+    ):
+        remaining = None
+    return Copy(
+        (*scope, uid),
+        when,
+        kind,
+        name.strip(),
+        tier,
+        rarity,
+        tuple(waystone_stats(item).items()),
+        remaining,
+    )
 
 
 def saved_copies(source, live, now):
@@ -82,41 +107,121 @@ def saved_copies(source, live, now):
     return scope, sorted(found, key=lambda row: row.when)
 
 
-@lru_cache(maxsize=6)
-def _font(size):
+@lru_cache(maxsize=24)
+def _font(size, bold=False):
     try:
-        return ImageFont.truetype("seguisb.ttf", size)
+        return ImageFont.truetype("segoeuib.ttf" if bold else "seguisb.ttf", size)
     except OSError:
         return ImageFont.load_default()
 
 
+def _fit(label, size, width):
+    while size > 17 and _font(size, True).getlength(label) > width:
+        size -= 1
+    font = _font(size, True)
+    if font.getlength(label) > width:
+        label = label[:85]
+        while font.getlength(label + "…") > width:
+            label = label[:-1]
+        label = label.rstrip() + "…"
+    return label, font
+
+
+def _details(row, stats):
+    facts = [row.rarity] if row.rarity else []
+    if "Monster Level" in stats:
+        facts.append(f"Monster level {stats['Monster Level']}")
+    if "Revives Available" in stats:
+        n = stats["Revives Available"]
+        facts.append(f"{n} revive" if n == 1 else f"{n} revives")
+    return "   ·   ".join(facts)
+
+
 def render(rows):
-    """Opaque RGB, physical pixels on the 1024 x 600 prompter."""
-    width, step = 544, 78
-    image = Image.new("RGB", (width, step * len(rows) + 4), "#0b1519")
+    """Physical pixels. Keep up to four complete receipts inside one work area."""
+    width = 824
+    compact = len(rows) >= 3
+    header, body, band = (35, 41, 52) if compact else (57, 76, 88)
+    ink, paper, muted = "#132127", "#fff8e7", "#485450"
+    cards = []
+    for row in rows:
+        stats = dict(row.stats)
+        bonuses = [
+            (label, stats[key])
+            for key, label in (
+                ("Waystone Drop Chance", "Drop chance"),
+                ("Pack Size", "Pack size"),
+                ("Item Rarity", "Item rarity"),
+                ("Monster Rarity", "Monster rarity"),
+                ("Monster Effectiveness", "Monster effectiveness"),
+            )
+            if key in stats
+        ]
+        cards.append((row, stats, bonuses))
+    height = sum(header + body + (band if bonuses else 0) for _, _, bonuses in cards)
+    image = Image.new("RGB", (width, height + 6 * (len(rows) - 1)), ink)
     draw = ImageDraw.Draw(image)
-    mint, paper, gold = "#93d7b4", "#e9eef1", "#e0c38a"
-    draw.rectangle((0, 0, width - 1, image.height - 1), outline="#638b80", width=2)
-    for i, row in enumerate(rows):
-        y = 2 + step * i
-        if i:
-            draw.line((17, y, width - 18, y), fill="#34484d")
-        draw.ellipse((19, y + 22, 53, y + 56), outline=mint, width=2)
-        draw.line([(27, y + 39), (34, y + 46), (46, y + 32)], fill=mint, width=3)
-        label = row.kind.capitalize() + " recorded"
-        draw.text((69, y + 24 if row.name else y + 38), label, mint, _font(19), anchor="lm")
-        has_tier = row.tier and f"(Tier {row.tier})" not in row.name
-        if has_tier:
-            draw.text((width - 21, y + 38), f"Tier {row.tier}", gold, _font(25), anchor="rm")
-        limit = width - (192 if has_tier else 92)
-        name = row.name
-        font = _font(25) if _font(25).getlength(name) <= limit else _font(20)
-        if font.getlength(name) > limit:
-            name = name[:45]
-            while font.getlength(name + "…") > limit:
-                name = name[:-1]
-            name = name.rstrip() + "…"
-        draw.text((69, y + 51), name, paper, font, anchor="lm")
+    y = 0
+    for row, stats, bonuses in cards:
+        accent = "#ffce59" if row.kind == "waystone" else "#95e4ca"
+        draw.rectangle((0, y, width - 1, y + header - 1), fill=accent)
+        mid = y + header // 2
+        x, radius = (28, 12) if compact else (38, 18)
+        draw.ellipse((x - radius, mid - radius, x + radius, mid + radius), fill=ink)
+        dx = radius // 2
+        draw.line(
+            [(x - dx, mid), (x - dx // 3, mid + dx // 2), (x + dx, mid - dx // 2 - 1)],
+            fill=accent,
+            width=3 if compact else 4,
+            joint="curve",
+        )
+        draw.text(
+            (x + radius + 12, mid - 1),
+            row.kind.capitalize() + " recorded",
+            ink,
+            _font(21 if compact else 29, True),
+            anchor="lm",
+        )
+        draw.text((width - 24, mid), _details(row, stats), ink, _font(17 if compact else 21), anchor="rm")
+        y += header
+        draw.rectangle((0, y, width - 1, y + body - 1), fill=paper)
+        mid = y + body // 2 - 2
+        side = ""
+        if row.tier:
+            side = f"Tier {row.tier}"
+        elif row.remaining is not None:
+            side = f"{row.remaining} use left" if row.remaining == 1 else f"{row.remaining} uses left"
+        name = row.name or row.kind.capitalize()
+        if row.tier:
+            name = name.replace(f"(Tier {row.tier})", "").strip()
+        f = _font(24 if compact else 35, True)
+        label, font = _fit(name, 26 if compact else 40, width - 76 - f.getlength(side))
+        draw.text((23, mid), label, ink, font, anchor="lm")
+        draw.text((width - 23, mid), side, ink, f, anchor="rm")
+        y += body
+        if bonuses:
+            draw.rectangle((0, y, width - 1, y + band - 1), fill=paper)
+            draw.line((22, y, width - 23, y), "#c3b998", width=1)
+            heading = _font(15 if compact else 17)
+            widths = [max(120, heading.getlength(label) + 20) for label, _ in bonuses]
+            extra = (width - 24 - sum(widths)) / len(widths)
+            x = 12
+            for i, (label, value) in enumerate(bonuses):
+                left = round(x)
+                x += widths[i] + extra
+                center = round((left + x) / 2)
+                if i:
+                    draw.line((left, y + 9, left, y + band - 10), "#d5cdb5")
+                draw.text((center, y + (13 if compact else 23)), label, muted, heading, anchor="mm")
+                draw.text(
+                    (center, y + (35 if compact else 55)),
+                    f"{value:+d}%" if value else "0%",
+                    ink,
+                    _font(23 if compact else 34, True),
+                    anchor="mm",
+                )
+            y += band
+        y += 6
     return image
 
 
@@ -256,7 +361,7 @@ class Receipts:
     def _frame(self, rebuild=False):
         self.timer = None
         try:
-            if self.layer and (rebuild or time.monotonic() - self.start >= HOLD + FADE):
+            if self.layer and (rebuild or time.monotonic() - self.start >= self.hold + FADE):
                 self.layer.close()
                 self.layer = None
                 if not rebuild:
@@ -270,13 +375,14 @@ class Receipts:
                 if not self.rows:
                     return
                 self.layer = Layer(render(self.rows))
+                self.hold = 4.0 if any(r.stats for r in self.rows) else HOLD
                 self.start = time.monotonic()
             elapsed = time.monotonic() - self.start
-            alpha = round(255 * min(1, max(0, (HOLD + FADE - elapsed) / FADE)))
+            alpha = round(255 * min(1, max(0, (self.hold + FADE - elapsed) / FADE)))
             if not self.layer.show(self.work, alpha):
                 self.close()
                 return
-            self.timer = self.root.after(150 if elapsed < HOLD else 40, self._frame)
+            self.timer = self.root.after(150 if elapsed < self.hold else 40, self._frame)
         except Exception as exc:
             logging.warning("Copy display unavailable (%s)", type(exc).__name__)
             self.close()

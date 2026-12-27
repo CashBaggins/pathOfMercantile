@@ -58,6 +58,34 @@ def _row(e, kind, status, **data):
                 session=e["session"], at=e["at"], **data)
 
 
+def waystone_stats(item):
+    """Only numeric summary properties from the saved item, never modifier lines."""
+    profile = item.get("text")
+    if item.get("kind") != "waystone" or not isinstance(profile, str):
+        return {}
+    sections = profile.split("--------", 2)
+    if len(sections) < 2 or not sections[0].startswith(("Item Class: Waystone\n", "Item Class: Waystones\n")):
+        return {}
+    counts = {"Monster Level", "Revives Available"}
+    bonuses = {"Item Rarity", "Monster Rarity", "Pack Size", "Monster Effectiveness",
+               "Waystone Drop Chance"}
+    stats, seen = {}, set()
+    supported = counts | bonuses
+    for line in sections[1].strip().splitlines():
+        label, _, value = line.partition(": ")
+        if label not in supported:
+            continue
+        if label in seen:
+            stats.pop(label, None)
+            continue
+        seen.add(label)
+        pattern = r"\d{1,3}" if label in counts else r"[+-]?\d{1,4}%"
+        value = value.removesuffix(" (augmented)")
+        if re.fullmatch(pattern, value, re.ASCII):
+            stats[label] = int(value.rstrip("%"))
+    return stats
+
+
 def _capacity(item):
     # Advanced copies give a lower bound. Ordinary copy text may omit affix labels.
     mods = len(re.findall(r"(?m)^\{ (?:Prefix|Suffix) Modifier\b", item["text"]))
