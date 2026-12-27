@@ -809,31 +809,59 @@ def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing, ex
     return parts
 
 
+def _visible(name, scope, since, at):
+    """Wallet supplies positive sightings, never an implied bag zero or a split."""
+    try:
+        t = scope["visible_at"]
+        surfaces = scope["visible"]
+        stash, bag = surfaces["stash"][name], surfaces["bag"].get(name)
+        if (not scope.get("invalid") and type(t) in (float, int) and since < t <= at
+                and _int(stash) and stash > 0
+                and (bag is None or _int(bag) and bag > 0)):
+            return t, stash, bag
+    except INVALID:
+        return None
+
+
 def _windows(name, anchors, end):
+    """Only a split can start a comparison. Held visits require the tab path."""
+    holds = []
     start = balance = carried = None
     last = None
     repeated = {at for at, count in Counter(a[0] for a in anchors).items() if count > 1}
     for anchor in anchors:
         at, wallet, _, scope = anchor
         if at in repeated or last is not None and at < last:
-            start = balance = None
+            start = balance = carried = None
+            holds = []
             continue
         last = at
         if at > end:
             break
         if comparison_blocked(scope, name):
+            if (start is not None and not carried and wallet is not None
+                    and wallet.get(name) == balance):
+                visit = _visible(name, scope, holds[-1][0] if holds else start, at)
+                if visit:
+                    holds.append(visit)
+                    continue
+            holds = []
             start = balance = carried = None
             continue
         remaining = bag_units(anchor, name)
         if remaining is None and not covered({name}, scope):
             continue
+        # An unchanged bag cannot lend a total across a withheld comparison.
         after = wallet.get(name, 0) if wallet is not None else balance
+        if wallet is None and holds:
+            after = None
         if start is not None and at > start and after is not None and remaining is not None:
-            yield start, at, balance, after, carried, remaining
+            yield start, at, balance, after, carried, remaining, holds
+        holds = []
         balance, carried = after, remaining
         start = at if after is not None and carried is not None else None
     if start is not None and start < end:
-        yield start, end, balance, None, carried, None
+        yield start, end, balance, None, carried, None, holds
 
 
 def _return_difference(
@@ -921,6 +949,134 @@ def _return_difference(
     return [part]
 
 
+def _reobserved(name, ring, paired, holds, stacks, lo, hi, opening):
+    """An unavailable early poll need not erase a later fresh starting state.
+
+    Require the original level on the paired tab after that gap, a matching
+    held sighting, then an independently clear bag before the first trip.
+    Keep every contrary number, location change and post-entry gap binding.
+    """
+    first = next((x for x in stacks if lo < x.entry < hi), None)
+    if not first or not first.carry_reset or first.carry_reset <= lo:
+        return lo
+    gap = max((t for t, tick in ring.items() if lo < t < first.carry_reset and not tick), default=None)
+    if gap is None:
+        return lo
+    for at, value, bag in holds:
+        if value != opening or bag or at >= first.carry_reset:
+            return lo
+        if at <= gap:
+            continue
+        if not any(gap < t <= at and tick for t, tick in paired.items()):
+            return lo
+        slots = set()
+        for source in (paired, ring):
+            for t, tick in source.items():
+                if not lo < t <= hi:
+                    continue
+                if not tick:
+                    if source is paired or t in paired:
+                        return lo
+                    continue
+                slots.add(tick[1])
+                if t <= at and (tick[2] != opening or tick[3] not in (None, [name, opening, None])):
+                    return lo
+        return at if len(slots) == 1 else lo
+    return lo
+
+
+def _corroborated(ticks, holds, lo, hi, opening, closing):
+    """The same stash stack must independently explain each visible subtotal.
+
+    Keep the recorded tab chronology, including intervening changes. Never
+    subtract two lower bounds or assume an unseen withdrawal was a sale.
+    """
+    previous = opening
+    steps = []
+    for at, tick in sorted(ticks.items()):
+        if not lo < at <= hi:
+            continue
+        if not tick or tick[2] < previous:
+            return False
+        previous = tick[2]
+        steps.append((at, previous))
+    if closing is not None and previous > closing:
+        return False
+    i = 0
+    for at, value, _ in holds:
+        while i < len(steps) and steps[i][0] <= at:
+            i += 1
+        # The diagnostic stream can contain only changes. Its unchanged
+        # prefix must agree with the opening, never an inferred zero.
+        if (steps[i - 1][1] if i else opening) != value:
+            return False
+    return True
+
+
+def _held_parts(parts, stacks, holds, closing, group, hi):
+    """Reserve any timed wallet portions before projecting a residual.
+
+    A field/first-return observation plus a matching tab rise supplies the
+    origin. A hold alone cannot corroborate a pickup. Require a fresh item
+    baseline after a known carry, even when another slot was vacant.
+    """
+    evidence = {x.at: x for x in stacks}
+    supported = []
+    for part in parts:
+        x = evidence[part["observed_at"]]
+        if (x.digit_hold or x.on_tab or not x.repeated or x.vacancy is None
+                or x.interrupted and not x.field or closing is None and part["tab_at"] > holds[-1][0]):
+            continue
+        # A visible carry before entry, or a stack still in the bag at
+        # deposit, can explain an apparent rise. A later run owns its
+        # own evidence. Absence from a partial view says nothing.
+        next_entry = min((y.entry for y in stacks if y.entry > part["tab_at"]), default=float("inf"))
+        if any(bag and ((x.carry_reset or 0) < at < x.entry or part["tab_at"] <= at < next_entry)
+               for at, _, bag in holds):
+            continue
+        supported.append(part)
+    if not supported:
+        return
+
+    # One confirmation can settle several maps, including units already
+    # timed by the bag ledger. Never assign those again at the wallet.
+    used = defaultdict(list)
+    receipt = None
+    for i, m in group:
+        if (m["delta"] <= 0 or m.get("non_field") or m.get("allocation")
+                or m["confirmed"] != (hi if closing is not None else None)):
+            return
+        if m["seen"] == "Wallet check":
+            if receipt or closing is None or m.get("area") or m["t"] != hi:
+                return
+            receipt = i, m
+            continue
+        if m["t"] > supported[-1]["tab_at"]:
+            # A later bag increment cannot be part of an earlier deposit.
+            continue
+        matches = [
+            j for j, p in enumerate(supported)
+            if evidence[p["observed_at"]].entry <= m["t"] < p["tab_at"]
+            and m["seen"] == p["scene"] and m.get("area") in (None, p["area"])
+        ]
+        if len(matches) != 1:
+            return
+        used[matches[0]].append((i, m))
+    annotations = {}
+    for j, timed in used.items():
+        p = supported[j]
+        if sum(m["delta"] for _, m in timed) != p["units"]:
+            return
+        for i, m in timed:
+            if not m.get("area"):
+                annotations[i] = dict(m, area=p["area"], scene=p["scene"], inferred=True,
+                                      provisional=closing is None, basis=p["basis"], observed_at=p["observed_at"])
+    rest = [p for j, p in enumerate(supported) if j not in used]
+    if closing is not None and sum(p["units"] for p in rest) > (receipt[1]["delta"] if receipt else 0):
+        return
+    return rest, receipt, annotations
+
+
 def project(states, rows, anchors, samples, prices):
     """Return detached financial annotations and *separate* unbooked parts.
 
@@ -953,11 +1109,16 @@ def project(states, rows, anchors, samples, prices):
     for i, m in enumerate(rows):
         groups[m["item"]].append((i, m))
     for name in sorted(stacks):
-        for lo, hi, old, new, carried, remaining in _windows(name, anchors, end):
+        for lo, hi, old, new, carried, remaining, holds in _windows(name, anchors, end):
             if bisect_right(logins, lo) != bisect_right(logins, hi):
                 continue
             group = [(i, m) for i, m in groups[name] if lo < (m["confirmed"] or m["t"]) <= hi]
-            if new is None:
+            if holds:
+                if remaining:
+                    continue
+                if new is not None and (new <= old or sum(m["delta"] for _, m in group) != new - old):
+                    continue
+            elif new is None:
                 if group:
                     continue  # including the wallet's own provisional estimate
             elif new == old or len(group) != 1:
@@ -974,7 +1135,11 @@ def project(states, rows, anchors, samples, prices):
                     or m["t"] != hi
                 ):
                     continue
+            if holds:
+                lo = _reobserved(name, tabs[name], paired[name], holds, stacks[name], lo, hi, old)
             ticks = _series(tabs[name], paired[name], lo, hi, old - carried)
+            if holds and not _corroborated(ticks, holds, lo, hi, old, new):
+                continue
             parts = []
             if not carried and not remaining:
                 parts = _match(
@@ -989,7 +1154,16 @@ def project(states, rows, anchors, samples, prices):
                     closing=new,
                     exposure=exposure[name],
                 )
-            if not parts and new is not None and new > old:
+            if holds:
+                reserved = _held_parts(parts, stacks[name], holds, new, group, hi)
+                if not reserved:
+                    continue
+                parts, receipt, annotations = reserved
+                for idx, row in annotations.items():
+                    output[idx] = row
+                if receipt:
+                    i, m = receipt
+            elif not parts and new is not None and new > old:
                 parts = _return_difference(
                     name,
                     stacks[name],
@@ -1032,7 +1206,7 @@ def project(states, rows, anchors, samples, prices):
                         )
                     )
                 continue
-            left = new - old - sum(p["units"] for p in parts)
+            left = m["delta"] - sum(p["units"] for p in parts)
             if left < 0:
                 continue
             places = {p["area"]: p["scene"] for p in parts}

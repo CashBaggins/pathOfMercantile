@@ -1014,8 +1014,11 @@ def area_parts(moves):
             raise ValueError("Unbalanced area allocation")
         for part in parts:
             value = None if m["div"] is None else m["div"] * part["units"] / m["delta"]
+            # The financial clock stays on the receipt. A later trip (or
+            # unresolved remainder) cannot inherit the first trip's sighting.
+            evidence = {k: part[k] for k in ("basis", "observed_at", "tab_at") if k in part}
             yield dict(m, area=part["area"], scene=part["scene"], div=value, delta=part["units"],
-                       inferred=bool(part["area"]))
+                       inferred=bool(part["area"]), **evidence)
 
 
 def summary(moves, estimates=()):
