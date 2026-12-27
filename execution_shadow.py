@@ -41,6 +41,26 @@ def write(path, data):
     os.replace(temp, path)
 
 
+def _startup(root, start):
+    """Lease holder only. Report actual progress, never inherited coverage."""
+    last = None
+
+    def progress(phase):
+        nonlocal last
+        now = time.monotonic()
+        if last is not None and now - last < 5:
+            return
+        last = now
+        report = execution_health.heartbeat(clock(), start, "starting")
+        try:
+            write(root / "health.json", json.dumps(dict(report, phase=phase)))
+        except OSError:
+            pass  # A busy status file must not prevent recovery.
+
+    progress("opening")
+    return progress
+
+
 def duration(seconds):
     if seconds is None:
         return "open"
@@ -119,6 +139,7 @@ class Shadow:
         self.root = folder(profile)
         self.root.mkdir(parents=True, exist_ok=True)
         self.start = now or clock()
+        self.startup = None
         self.stream = stream
         self.j = Journal(self.root / "journal.sqlite3")
         db = self.j.db
@@ -126,6 +147,10 @@ class Shadow:
         db.execute("PRAGMA synchronous=FULL")
         db.executescript(
             """
+          -- The unique (attempt, reading) key is in hash order. Index the
+          -- replay cursor (attempt, implicit rowid) to stream just its suffix
+          -- without sorting entire reading bodies on cold start.
+          CREATE INDEX IF NOT EXISTS links_by_attempt ON links(attempt);
           CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, value TEXT);
           CREATE TABLE IF NOT EXISTS runs(
             started TEXT PRIMARY KEY, stopped TEXT, last_sequence INTEGER);
@@ -342,6 +367,8 @@ class Shadow:
             (aid, position),
         ):
             position = rowid
+            if self.startup:
+                self.startup("replaying")
             r = json.loads(body)
             if r["kind"] == "context":
                 c = r["facts"]
@@ -429,6 +456,8 @@ class Shadow:
         # read next time. The recorder checkpoint remains the sole resume clock.
         tip = wallet_tip(self.profile / "observations.sqlite3") if consumers else None
         for aid, cursor, through, dirty, committed in consumers:
+            if self.startup:
+                self.startup("projecting")
             alert = self.j._attempt(aid)[1]
             previous = old.get(aid, {})
             try:
@@ -585,7 +614,12 @@ class Shadow:
             review=sum(s["status"] == "review" for s in combined.values()),
         )
         self.render(combined)
-        write(self.root / "health.json", json.dumps(self.health, indent=2))
+        # Do not replace newer startup progress with a long-ago poll timestamp.
+        # The supervisor immediately polls once more after a slow first pass.
+        if self.startup and not final and elapsed(now, clock()) >= 5:
+            self.startup("refreshing")
+        else:
+            write(self.root / "health.json", json.dumps(self.health, indent=2))
         return combined
 
     def render(self, views):
@@ -809,13 +843,19 @@ class Supervisor:
         while True:
             start = clock()
             try:
+                progress = _startup(root, start)
                 with Shadow(self.profile, now=start) as shadow:
+                    shadow.startup = progress
                     while True:
                         final = self.stop.is_set()
                         shadow.tick(final=final)
+                        first = shadow.startup is not None
+                        shadow.startup = None
                         if final and not shadow.health["backlog"]:
                             return
-                        if final:
+                        # The first report is dated at poll start. Refresh stale
+                        # producer snapshots once, without a permanent busy loop.
+                        if final or (first and elapsed(shadow.health["at"], clock()) >= 5):
                             continue
                         deadline = time.monotonic() + (0.25 if shadow.health["backlog"] else 5)
                         while not self.stop.is_set():

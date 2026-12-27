@@ -60,6 +60,7 @@ def read_health(profile, *, now=None, session=None):
         if info.get("stopped"):
             state = "stopped"
         elif info.get("v") != 1 or info.get("state") not in (
+            "starting",
             "active",
             "degraded",
             "retrying",
