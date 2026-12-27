@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
+from typing import NamedTuple
 import os
 import time
 
@@ -13,6 +14,14 @@ from currency_status import STALE_SECONDS
 
 class _Discard(Exception):
     """Stopped between operations. This is not a timeout reported by Windows."""
+
+
+class Reply(NamedTuple):
+    """Both desktop readers use this envelope. An error is never a snapshot."""
+    started: float
+    value: object | None
+    error: tuple[str, int | None] | None
+    phase: str
 
 
 class Reader:
@@ -90,7 +99,7 @@ class Reader:
             self.slowest = elapsed, self.phase
         self.phase, self.since = phase, now
 
-    def take(self):
+    def take(self) -> Reply | None:
         try:
             generation, started, value, error, phase = self.answers.get_nowait()
         except Empty:
@@ -99,8 +108,8 @@ class Reader:
         if self.closed.is_set() or generation != self.generation:
             return None
         if time.monotonic() - started >= STALE_SECONDS:
-            return started, None, error or ("Late", None), phase
-        return started, value, error, phase
+            return Reply(started, None, error or ("Late", None), phase)
+        return Reply(started, value, error, phase)
 
     def invalidate(self):
         self.generation += 1

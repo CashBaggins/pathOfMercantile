@@ -313,6 +313,68 @@ class Desktop(unittest.TestCase):
                 for token in loop.tk.splitlist(loop.eval("after info")):
                     loop.after_cancel(token)
 
+    def test_poll_editor_after_startup_delay_worker_error_and_recovery(self):
+        import gui
+        import scan_desk
+
+        d = scan_desk.Desk()
+        d.editor_feed = Mock()
+        d.start_journal()
+        r = d.journal_reader
+        self.addCleanup(r.close)
+        ui = Mock(desk=d)
+        d.journal, d.health = ["previous"], {"capture": "available"}
+        d.paired, d.free = 12, {"Ex": 5}
+        home = Path(self.enterContext(TemporaryDirectory()))
+
+        def poll(*, delay=0):
+            self.assertTrue(r.request(home, d.journal_identity(), d.wallet))
+            wait_for(lambda: not r.answers.empty())
+            # The worker finished on time. Tk could not consume its answer
+            # during the observed 12.172 s reader startup.
+            with patch.object(time, "monotonic", return_value=r.started + delay):
+                gui.ArbitrageOverlay.poll_editor(ui)
+            self.assertIsNone(r.started)
+            ui.after.assert_called_with(100, ui.poll_editor)
+
+        with (patch("desk_routes.Plans.snapshot", return_value=({}, {})) as plans,
+              patch("desk_journal.read", return_value=(["fresh"], {"at": "new"}))):
+            poll(delay=12.172)
+            self.assertIn("delayed", d.plans.problem)
+            self.assertEqual((d.journal, d.paired, d.free), (["previous"], 0, {}))
+            self.assertIn("errors", d.health)
+            plans.side_effect = PermissionError(13, "fixture")
+            poll()
+            self.assertEqual(d.journal, ["previous"])
+            plans.side_effect = None
+            poll()
+            self.assertFalse(d.plans.problem)
+            self.assertEqual((d.journal, d.health), (["fresh"], {"at": "new"}))
+            self.assertEqual(d.editor_feed.select.call_count, 3)
+
+    def test_successful_journal_reply_and_local_intent_race(self):
+        import scan_desk
+
+        d = scan_desk.Desk()
+        d.start_journal()
+        r = d.journal_reader
+        self.addCleanup(r.close)
+        home = Path(self.enterContext(TemporaryDirectory()))
+        with (patch("desk_routes.Plans.snapshot", return_value=({}, {})),
+              patch("desk_journal.read", return_value=(["current"], {"at": "now"})) as read):
+            d.observations(home, False)
+            wait_for(lambda: not r.answers.empty())
+            self.assertTrue(d.receive_journal())
+            self.assertEqual(d.journal, ["current"])
+            self.assertFalse(d.plans.problem)
+            read.return_value = ["superseded"], {}
+            self.assertTrue(r.request(home, d.journal_identity(), d.wallet))
+            wait_for(lambda: not r.answers.empty())
+            d.plans.queued["a"] = "pass"
+            self.assertFalse(d.receive_journal())
+            self.assertEqual(d.journal, ["current"])
+            self.assertEqual(d.plans.queued, {"a": "pass"})
+
     def test_unavailable_journal_keeps_share_independent_and_drops_obsolete_snapshot(self):
         import scan_desk
         d = scan_desk.Desk()

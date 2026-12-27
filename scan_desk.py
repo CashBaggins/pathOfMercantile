@@ -188,18 +188,26 @@ class Desk:
                 self.result, dict(self.plans.queued))
 
     def receive_journal(self):
-        answer = self.journal_reader.take()
-        if answer is None:
+        reply = self.journal_reader.take()
+        if reply is None:
             started = self.journal_reader.started
             if started is None or time.monotonic() - started < desk_poll.STALE_SECONDS:
                 return False
-            if self.plans.problem:
-                return False
-        if not answer or answer[2] is None:
-            self.plans.problem = "Journal delayed. Last reading only."
+        if reply is not None and reply.error is None and reply.value is not None:
+            changed = self.apply_journal(reply.value)
+        else:
+            # A late reply (including a delayed Tk dispatch) is not order evidence.
+            # Keep the last rows for review, without authorizing a saved-plan action.
+            problem = "Journal delayed. Last reading only."
+            changed = self.plans.problem != problem
+            self.plans.problem = problem
             self.paired, self.free, self.health = 0, {}, {"errors": ["Last reading only"]}
-            return True
-        return self.apply_journal(answer[2])
+        if changed and self.view == "prices":
+            # This request alone depends on the asynchronously updated route.
+            # The next normal poll can prepare it again once verified.
+            if self.plans.reference_only(self.plans.key) or self.plans.key not in self.plans.available():
+                self.request = None
+        return changed
 
     def apply_journal(self, data):
         profile, identity, wallet, plans, journal, health, paired, free = data

@@ -1,7 +1,8 @@
 """Contract fixtures for ordinary focused quotes. Only temporary journals are writable."""
 from copy import deepcopy
 import json
-from unittest import TestCase
+import sys
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 import desk_assessment
@@ -81,6 +82,115 @@ class Routes(TestCase):
             self.assertGreater(event["at"], event["alert"])
             events.append(event["decision"])
         return sorted(events)
+
+    def test_async_plan_recovery_and_closure_invalidate_only_saved_recheck(self):
+        from test_desk_poll import wait_for
+
+        d = self.d = scan_desk.Desk()
+        d.start_journal()
+        self.addCleanup(d.journal_reader.close)
+
+        def poll():
+            d.journal_at = 0
+            self.poll(self.first, 3)
+            wait_for(lambda: not d.journal_reader.answers.empty())
+            d.receive_journal()
+
+        self.publish(projection(self.original, self.key, "selected"))
+        poll()
+        self.assertEqual(d.plans.key, self.key)
+        d.action(("prices", self.key))
+        expected = d.request
+        self.assertEqual(expected["recheck"]["attempt_id"], self.key)
+        with patch.object(desk_routes.Plans, "snapshot", side_effect=PermissionError()):
+            poll()
+        self.assertEqual(d.plans.rows[self.key][0], self.original)
+        self.assertIsNone(d.start())
+        poll()
+        self.assertFalse(d.plans.problem)
+        poll()
+        self.assertEqual(d.request, expected)
+        self.publish(projection(self.original, self.key, "completed"))
+        poll()
+        self.assertFalse(d.plans.available())
+        self.assertIsNone(d.start())
+        self.assertFalse(self.events())
+
+    def test_async_journal_failure_leaves_manual_discovery_and_confirmation(self):
+        from market_search import document
+        from test_desk_poll import wait_for
+
+        d = self.d = scan_desk.Desk()
+        d.start_journal()
+        self.addCleanup(d.journal_reader.close)
+        with patch.object(desk_routes.Plans, "snapshot", side_effect=OSError()):
+            self.poll(self.first, 1)
+            wait_for(lambda: not d.journal_reader.answers.empty())
+            d.receive_journal()
+        self.assertTrue(d.plans.problem)
+        d.use_search(document("Manual", [("Divine Orb", "Exalted Orb")]))
+        self.assertEqual(d.request["mode"], "discovery")
+        d.action(0)
+        self.assertEqual(d.start()["selected"], self.pick)
+        self.poll(self.refresh, 2)
+        wait_for(lambda: not d.journal_reader.answers.empty())
+        d.receive_journal()
+        self.assertFalse(d.plans.problem)
+        self.assertEqual(d.attempt_key, self.key)
+        self.assertTrue(desk_observer.showing_orders(d))
+        self.assertEqual(d.plans.rows[self.key][0], self.original)
+        self.assertEqual(self.events(), [])
+
+    @skipUnless(sys.platform == "win32", "Windows desktop")
+    def test_async_journal_no_evidence_manual_log_pins_once_without_a_post(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import gui
+        import trade_log
+        from test_desk_poll import wait_for
+
+        # Withdrawn fixture, no watcher, hotkeys, screen reads or live files.
+        session = self.original["session"]
+        self.write("run_state.json", dict(last_scan_id=2, session=session, capture_id="one",
+                                          phase="finished", service="offline-test"))
+        self.write("ocr_complete.json", dict(latest_complete_scan=2, session=session,
+                                             status="complete", service="offline-test"))
+        self.write("alert.json", self.original)
+        self.enterContext(patch.multiple(gui, PROFILE=self.root, BASE_SHARED_DIR=self.root,
+            SETTINGS=SimpleNamespace(profile=self.root, session=session), ARBITRAGE_ALERT_FILE=self.root/"alert.json"))
+        self.enterContext(patch("session.analysis_unavailable", return_value=False))
+        self.enterContext(patch.object(gui.desk_shortlist, "connect", return_value=None))
+        self.enterContext(patch.object(gui.desk_observer, "EditorPoll", return_value=Mock(response=None)))
+        self.enterContext(patch("time.time", return_value=T))
+        root = gui.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with patch.object(gui.ArbitrageOverlay, "update_loop"):
+            w = gui.ArbitrageOverlay(root)
+            w.withdraw()
+        w.desk.sequence.poll = Mock()
+        w.open_trades = Mock()
+        with (patch.object(w, "after"), patch.object(gui.messagebox, "showerror") as error,
+              patch.object(desk_routes.Plans, "snapshot", side_effect=PermissionError())):
+            w.begin_read()
+            wait_for(lambda: not w.poller.answers.empty())
+            w.deliver_read()
+            wait_for(lambda: not w.desk.journal_reader.answers.empty())
+            w.poll_editor()
+            self.assertTrue(w.desk.plans.problem)
+            self.assertEqual(w.log_trade_button.winfo_manager(), "pack")
+            self.assertEqual(trade_log.history(self.root), [])
+            w.on_log_trade()
+            w.on_log_trade()
+            wait_for(lambda: not w.poller.answers.empty())
+            w.deliver_read()
+            error.assert_not_called()
+            w.open_trades.assert_called_once()
+            rows = trade_log.history(self.root)
+            self.assertEqual([r["Status"] for r in rows], ["Pending"])
+            self.assertEqual(trade_log.key(rows[0]), gui.alert_key(self.original))
+            self.assertEqual(self.events(), [])
+            self.assertEqual(self.j.db.execute("select count(*) from orders").fetchone()[0], 0)
 
     def test_restore_pending_then_selected_without_post_across_quotes_and_sessions(self):
         self.assertEqual(self.d.view, "main")
