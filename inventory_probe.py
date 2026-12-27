@@ -275,6 +275,13 @@ class Probe:
         self.closed = self.audit = False
         self.lost = self.errors = 0
         self.reported = 0
+        self.offers = None
+        if os.getenv("POM_NPC_OFFERS") == "1":
+            try:
+                from npc_probe import Offers
+                self.offers = Offers(session)
+            except Exception as exc:
+                print(f"NPC observations unavailable ({type(exc).__name__}).", flush=True)
 
     def _run(self):
         while True:
@@ -322,6 +329,8 @@ class Probe:
         if self.closed:
             return
         self.closed = True
+        if self.offers is not None:
+            self.offers.closed = True
         if self.worker:
             try:
                 self.pending.put(None, timeout=.15)

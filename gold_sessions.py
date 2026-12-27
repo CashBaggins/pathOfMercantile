@@ -85,7 +85,7 @@ class Session:
     def retain_arrivals(self, stream, events, *, cutoff):
         """Only completed pre-stop samples. Late delivery never extends play."""
         if self.finishing or not self.state or stream not in (
-                "inventory_v1", "inventory_probe_v1", "device_v1"):
+                "inventory_v1", "inventory_probe_v1", "npc_offers_v1", "device_v1"):
             return
         for event in events:
             try:

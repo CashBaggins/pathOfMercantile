@@ -330,6 +330,12 @@ def final_points(session, inventory, extra, device=None):
                 session.retain_arrivals("inventory_probe_v1", extra.finish_points(), cutoff=cutoff)
             except Exception as exc:
                 print(f"Final inventory probe unavailable ({type(exc).__name__}).", flush=True)
+        offers = getattr(extra, "offers", None)
+        if offers is not None:
+            try:
+                session.retain_arrivals("npc_offers_v1", offers.drain(final=True), cutoff=cutoff)
+            except Exception as exc:
+                print(f"Final NPC evidence unavailable ({type(exc).__name__}).", flush=True)
         if inventory is not None:
             try:
                 rows = inventory.take(None, None, None, None, "unknown")
@@ -402,6 +408,7 @@ def observe(db, session, stop=None, merchant=None):
           inventory_points(session.id) as extra,
           inventory_hint(expected_pid, extra) as pilot,
           final_points(session, inventory, extra, device)):
+        offers = getattr(extra, "offers", None)
         if probe:
             probe.evidence = evidence
 
@@ -601,6 +608,7 @@ def observe(db, session, stop=None, merchant=None):
                             trace["inventory_v1"] = points
                     except Exception as exc:
                         print(f"Skipping inventory evidence ({type(exc).__name__}).", flush=True)
+                offer_key = None
                 if extra is not None:
                     try:
                         valid = not interrupted and key is not None
@@ -611,6 +619,8 @@ def observe(db, session, stop=None, merchant=None):
                                           context.seed if trace["log"] else None,
                                           panel, visibility, trace.get("inventory_v1", ()),
                                           capture, cursor, clear)
+                        if valid and visibility in ("visible", "unreadable"):
+                            offer_key = key
                         if rows:
                             trace["inventory_probe_v1"] = rows
                     except Exception as exc:
@@ -633,6 +643,14 @@ def observe(db, session, stop=None, merchant=None):
                     # Optional evidence must never take down gold or bag observation.
                     trace["xp_bar"] = None
                     print(f"XP strip unavailable: {exc}", flush=True)
+                if offers is not None:
+                    try:
+                        rows = offers.drain()
+                        if rows:
+                            trace["npc_offers_v1"] = rows
+                    except Exception as exc:
+                        print(f"NPC evidence paused ({type(exc).__name__}).", flush=True)
+                        offers = None
                 if device is not None:
                     try:
                         copies = device.drain()
@@ -649,6 +667,7 @@ def observe(db, session, stop=None, merchant=None):
                 else:
                     # A bounded queue overflow is a real evidence gap. The next
                     # reading compares with the last retained balance only.
+                    offer_key = None
                     ledger.previous = previous_gold
                     ledger.interrupt()
                     wallet_sightings = WalletSightings()
@@ -668,6 +687,20 @@ def observe(db, session, stop=None, merchant=None):
                     panel == "exchange" or getattr(probe, "candidate", None) == "exchange"
                 )
                 delay = wallet_delay(visibility, sighting, exchange, delay)
+                if offers is not None:
+                    # Spend only the normal post-tick idle budget. No shorter
+                    # polling interval, new timer, or wait on the OCR worker.
+                    before = time.monotonic()
+                    try:
+                        offers.sample(extra, offer_key, context.code if trace["log"] else None,
+                                      context.seed if trace["log"] else None, panel,
+                                      visibility, capture, cursor, clear, budget=delay,
+                                      pressured=bool(getattr(session.writer, "queue", ())))
+                    except Exception as exc:
+                        print(f"NPC sampling paused ({type(exc).__name__}).", flush=True)
+                        offers = None
+                    if panel == "vendor":
+                        delay = max(0., delay-(time.monotonic()-before))
                 if device is not None:
                     ready = (saved and key is not None and not interrupted and trace["log"]
                              and panel in (None, "inventory")
