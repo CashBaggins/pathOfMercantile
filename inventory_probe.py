@@ -17,7 +17,7 @@ from PIL import Image
 
 from capture_evidence import Evidence
 import currency_tab as ct
-from inventory_evidence import Reader, _coverage
+from inventory_evidence import Reader, _coverage, observed_stack
 from loot_labels import Labels
 from wallet_reader import BOX, has_wallet_icon
 
@@ -189,7 +189,8 @@ class Decoder:
             if next(self.reader.index.possible(region), (None, 0))[1] < .93:
                 return None, None, None, None
         raw = self.reader.read_slot(tile, pos, None, bag=True)
-        return _registered_body(self.reader, tile, pos, raw)
+        observed = observed_stack(self.reader, tile, pos, raw)
+        return _registered_body(self.reader, tile, pos, observed)
 
     def decode(self, meta, frame):
         stamp, x0, y0, pixels, pointers = frame

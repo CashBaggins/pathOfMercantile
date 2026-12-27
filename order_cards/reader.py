@@ -446,13 +446,11 @@ class Reader:
                 )
                 count = native.resolve_term(tile, round(cx * 4 / 3), count)
                 if base:
-                    alt = native.badge(
-                        tile,
-                        origin,
-                        card[25:42, left : left + 50],
-                        self.tails.get(base, ()),
-                        counter,
-                    )
+                    strip = card[25:42, left : left + 50]
+                    tails = self.tails.get(base, ())
+                    alt = native.badge(tile, origin, strip, tails, counter)
+                    if not alt and currency and counter[0] is None:
+                        alt = native.outlined_badge(tile, origin, strip, tails)
                     if alt:
                         counter = alt if counter[0] in (None, alt[0]) else (None, 0.0)
                     elif (
