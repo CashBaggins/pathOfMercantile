@@ -123,3 +123,63 @@ class ReceiptEvidence(unittest.TestCase):
             out = iv.add_context({}, json.dumps(trace))
             self.assertNotIn("bag_items", out)
             self.assertEqual((out["inventory_v1"], out["seed"], out["login"]), (point, "s", login))
+
+    def test_a_bad_whole_check_does_not_invalidate_its_good_sibling(self):
+        full = dict(at=NOW, bag={X: -1, A: 0}, stash={X: 12, A: 0},
+                    carried={}, coverage=dict(panel="currency", views={"currency": dict(at=NOW)}))
+        self.assertIsNone(iv.paired(full, WALLET))
+        _, _, bag, scope = anchor(full)
+        self.assertIsNone(bag)
+        self.assertEqual(iv.covered({A, C, X}, scope), {A})
+        self.assertIn(X, scope["blocked"])
+        self.assertNotIn(C, scope["blocked"])
+        full["coverage"]["views"]["currency"]["at"] = "2025-12-31T23:59:00+00:00"
+        self.assertFalse(iv.receipt_evidence(full, WALLET)["observed"])
+
+    def test_unchanged_check_retains_legacy_and_verified_bags_only(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE currency_checks(first_utc,bag,coverage)")
+            for i in range(4):
+                at = f"2026-01-01T00:00:0{i}+00:00"
+                page = dict(panel="currency", views=dict(currency=dict(at=at)))
+                bad = dict(partial()["coverage"], scoped_bag={X: 11})
+                db.execute("INSERT INTO currency_checks VALUES(?,?,?)", (
+                    at, json.dumps({X: 11 if i < 3 else -1}),
+                    (None, json.dumps(page), json.dumps(bad), json.dumps(page))[i]))
+            _, events = iv.anchors(db, [], 0, 1e11, [])
+        self.assertEqual([e[2] for e in events], [{X: 11}, {X: 11}, None, None])
+        self.assertFalse(any(e[3].get("scoped_bag") for e in events[2:]))
+        self.assertEqual(iv.first_checks({X: 11}, events[2:], {}), {})
+
+    def test_bad_split_cannot_leave_a_booked_gain_provisional(self):
+        def field(t, count):
+            return dict(a=t, b=t+1, focus="foreground", code="field", scene="field", panel=None,
+                        wallet="visible", bag=json.dumps(dict(stash=False, counts={X: count})))
+        audit = partial()
+        del audit["bag"][X]
+        receipts = [(0, {X: 10, C: 7}, None), (4, WALLET, audit)]
+        with closing(sqlite3.connect(":memory:")) as db:
+            moves = iv.for_session(db, receipts, [field(1, 0), field(2, 1)], 1, 5, True)
+        self.assertEqual(iv.adjusted(WALLET, moves), WALLET)
+        self.assertEqual([(m["item"], m["delta"]) for m in iv.performance(receipts, moves, {})], [(X, 1)])
+
+    def test_corrupt_audit_is_not_a_legacy_inventory(self):
+        for raw in ("[1]", "null", "{"):
+            _, wallet, audit = iv.receipt(dict(Event="Inventory", Timestamp=NOW, BalanceRead=raw),
+                                           None, lambda row: WALLET)
+            self.assertFalse(iv.receipt_evidence(audit, wallet)["observed"])
+            self.assertIsNone(anchor(audit)[2])
+
+    def test_hidden_stash_and_unreadable_identity_never_promote(self):
+        a = partial()
+        a["coverage"]["views"] = {"essence": {"stacks": {X: 2}}}
+        self.assertEqual(iv.receipt_evidence(a, WALLET)["splits"], {A: (0, 0)})
+        for when in (True, None, [], "bad"):
+            a["at"] = a["coverage"]["partial_at"] = when
+            self.assertFalse(iv.receipt_evidence(a, WALLET)["observed"])
+
+    def test_mixed_sightings_leave_good_counts_and_login_intact(self):
+        trace = dict(seed="same", events=[dict(kind="login")], bag_items={X: 1, A: True, C: -1})
+        state = iv.add_context({}, json.dumps(trace))
+        self.assertEqual(state["bag_items"], {X: 1})
+        self.assertTrue(state["login"])
