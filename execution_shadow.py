@@ -10,7 +10,7 @@ import threading
 import time
 
 from execution_evidence import Journal, elapsed, key, pack, utc
-from execution_lifecycle import interpret, conflicts, dispute
+from execution_lifecycle import interpret, conflicts, dispute, review_evidence
 from execution_routes import import_decisions
 from execution_sources import import_panel, import_telemetry, import_wallet, wallet_tip
 import execution_inputs as inputs
@@ -125,7 +125,7 @@ def digest(view):
         view.get("unassigned_wallet"),
         view.get("interim_wallet"),
         view.get("support"),
-        view.get("review_window") or view.get("review_fragments"),
+        review_evidence(view),
         view.get("collection"),
         view.get("competing_attempts"),
         [
@@ -560,8 +560,7 @@ class Shadow:
                 if (
                     view.get("totals")
                     or view.get("exchange_only")
-                    or view.get("review_window")
-                    or view.get("review_fragments")
+                    or review_evidence(view)
                     or (view.get("support") or {}).get("claims")
                     or (view.get("collection") or {}).get("claims")
                 ):
@@ -679,7 +678,7 @@ class Shadow:
             if row["attempt_id"] in links:
                 row["log_trade"] = links[row["attempt_id"]]
             view = views[row["attempt_id"]]
-            if (view.get("review_window") or view.get("review_fragments") or {}).get("progress"):
+            if (review_evidence(view) or {}).get("progress"):
                 packet = trade_log.review_packet(view, self.j._attempt(row["attempt_id"])[1])
                 if packet:
                     row["trade_review"] = packet
@@ -714,9 +713,14 @@ class Shadow:
             )
             if aid in links:
                 lines.extend([f"**{links[aid]}**", ""])
-            if window := view.get("review_window") or view.get("review_fragments"):
+            if window := review_evidence(view):
                 if window["disputed"]:
                     lines.extend(["Overlapping or disputed review evidence. No attribution.", ""])
+                elif window["wallet"].get("display_only"):
+                    if aid in reviews:
+                        lines.extend([*reviews[aid]["lines"], ""])
+                    else:
+                        lines.extend(["Personal displays only. Inventory evidence incomplete.", ""])
                 else:
                     missing = ", ".join(window["unobserved"])
                     issues = ", ".join(window["issues"])

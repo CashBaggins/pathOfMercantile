@@ -6,7 +6,7 @@ This projection never creates orders, reduces holds, or supplies realized totals
 import execution_progress
 from execution_evidence import elapsed, units, utc
 from execution_replay import _audit, _boundaries, _read_accounts, _safe_exchange, require
-from execution_routes import CLOSE, FIELDS, IMPLICIT_LINK_SECONDS, decisions
+from execution_routes import CLOSE, FIELDS, IMPLICIT_LINK_SECONDS, association, decisions
 from trade_log import neutral_intermediates
 
 
@@ -188,11 +188,93 @@ def _wallet(report, legs, fragments):
     return wallet, sorted(unseen)
 
 
-def review(report, view, direct_change, *, fragments=False):
+def _span(report):
+    """Use the first wallet check only as a stop. Never subtract its balances."""
+    alert = report["forecast"]
+    start = utc(alert["timestamp"])
+    scan = utc(alert.get("scan_timestamp", start))
+    anchor = None
+    require(scan <= start, "future sizing")
+    for r in report["evidence"]:
+        f = r["facts"]
+        if r["at"] < scan:
+            continue
+        if r["at"] < start and r["kind"] == "gold":
+            require(not f["net"], "intervening charge")
+        if r["source"] != "wealth_log":
+            continue
+        if f["baseline_join"]:
+            require(
+                not anchor
+                and r["at"] == scan
+                and f["sizing_matches"] is True
+                and f["row"]["Event"] == "Scan"
+                and str(f["row"]["ScanID"]) == str(alert["scan_id"]),
+                "wrong sizing",
+            )
+            anchor = r
+            continue
+        row = f["row"]
+        if row["Event"] == "Refresh":
+            continue
+        require(
+            anchor and row["Event"] == "Inventory" and str(row["ScanID"]) == str(alert["scan_id"]),
+            "intervening edit or scan",
+        )
+        close = _audit(row)
+        end = utc(close["at"])
+        require(
+            start < end <= r["at"]
+            and not close.get("source")
+            and not close.get("partial_edit")
+            and close.get("coverage", {}).get("panel") == "currency",
+            "unknown comparison window",
+        )
+        return dict(display_only=True, start=start, end=end, sizing_id=anchor["id"], closing_id=r["id"])
+    raise ValueError("no closing observation")
+
+
+def _check_display(rows, group, card, debit, cards, debits):
+    """Require corroboration for the weaker link to a scan without a wallet pair."""
+    require(all(card[k] for k in FIELDS), "unreadable terms")
+    units(card["offered"], 1)
+    units(card["requested"], 1)
+    empty, first = card["appearance"]
+    require(empty <= debit["at"] and debit["previous"] <= first, "unrelated fee")
+    if cards:
+        # A completed order may sit uncollected through a break. Time out
+        # inference from the last personal sighting, never the order itself.
+        last = cards[-1]["last_display"]
+        require(last < debit["previous"], "overlapping orders")
+        require(elapsed(last, debit["at"]) <= IMPLICIT_LINK_SECONDS, "stale continuation")
+    card["last_display"] = group[-1]["at"]
+    badges, conflict = execution_progress._badges(group)
+    require(not conflict, "conflicting counters")
+    for name, limit in (("sell_badge", "offered"), ("buy_badge", "requested")):
+        require(all(p["value"] <= card[limit] for p in badges.get(name, ())), "impossible counter")
+    cleared = next(
+        (
+            r
+            for r in rows
+            if r["kind"] == "panel"
+            and r["at"] > group[-1]["at"]
+            and r["facts"].get("empty_counter")
+            and r["facts"].get("visible_count") == 0
+        ),
+        None,
+    )
+    index = len(cards) + 1
+    require(cleared and (index == len(debits) or cleared["at"] <= debits[index]["at"]), "no clear panel")
+    card["clear_id"] = cleared["id"]
+    card["clear_at"] = cleared["at"]
+
+
+def review(report, view, direct_change, *, fragments=False, display_only=False):
+    """A display-only sequence describes personal terms and fees, never a wallet receipt."""
     alert = report["forecast"]
     legs = alert["best_loop"]["orders"]
     session = alert["gold_read"]["session"]
-    wallet, unseen = _wallet(report, legs, fragments)
+    wallet, unseen = (_span(report), []) if display_only else _wallet(report, legs, fragments)
     start, end = wallet["start"], wallet["end"]
     rows = [r for r in report["evidence"] if start <= r["at"] <= end]
     require(
@@ -242,6 +324,12 @@ def review(report, view, direct_change, *, fragments=False):
                 direct=bool(direct_change(r)),
             )
         )
+    if display_only:
+        require(not issues and changes and all(e["direct"] for e in changes), "unreliable gold window")
+        by_id = {r["id"]: r for r in rows}
+        require(len({by_id[e["id"]]["facts"]["area"] for e in changes}) == 1, "location changed")
+        require(changes[0]["net"] < 0 and not association(report, by_id[changes[0]["id"]]), "no anchor")
+        require(len(legs) > 1, "isolated order")
     debits = [e for e in changes if e["net"] < 0]
     credits = [e for e in changes if e["net"] > 0]
     require(all(e["direct"] for e in credits), "uncertain credit")
@@ -257,6 +345,8 @@ def review(report, view, direct_change, *, fragments=False):
     for (empty, group), debit in zip(runs, debits):
         c = _display(empty, group)
         first = c["appearance"][1]
+        if display_only:
+            _check_display(rows, group, c, debit, cards, debits)
         # Same jitter allowance as the strict fee reader. For a recorder gap
         # retain the net movement only when it spans the observed appearance.
         if debit["direct"]:
@@ -272,6 +362,13 @@ def review(report, view, direct_change, *, fragments=False):
         i, leg = hits[0]
         prev = cards[-1] if cards else None
         require(i in ((prev["leg"], prev["leg"] + 1) if prev else (1,)), "unexpected route")
+        if display_only and prev and i != prev["leg"] and c["offered"] != leg["offered"]:
+            payout = prev["counters"].get("buy_badge")
+            require(
+                prev["take"] == c["give"]
+                and c["offered"] in (prev["requested"], payout and payout["value"]),
+                "unrelated later stake",
+            )
         c.update(leg=i, gold_id=debit["id"])
         unit, rem = divmod(units(leg["fee"], 1), units(leg["requested"], 1))
         require(not rem and unit, "unknown fee basis")
@@ -297,14 +394,17 @@ def review(report, view, direct_change, *, fragments=False):
                     None,
                 )
                 expected = dict(leg, fee=-debit["net"], requested=c["fee_units"])
-                require(
-                    editor
-                    and editor["facts"].get("ready")
-                    and not editor["facts"].get("gap")
-                    and editor["facts"]["observed"] == expected,
-                    "unconfirmed changed start",
-                )
-                c["editor_id"] = editor["id"]
+                # For personal displays only, the signed charge plus the complete
+                # order can stand alone. Never override contrary editor evidence.
+                if not display_only or editor:
+                    require(
+                        editor
+                        and editor["facts"].get("ready")
+                        and not editor["facts"].get("gap")
+                        and editor["facts"]["observed"] == expected,
+                        "unconfirmed changed start",
+                    )
+                    c["editor_id"] = editor["id"]
                 issues.append("changed start")
         elif i == prev["leg"]:
             require(
@@ -318,6 +418,16 @@ def review(report, view, direct_change, *, fragments=False):
                 or (credit and credit["net"] == -debit["net"]),
                 "no evidence of residual",
             )
+            if display_only:
+                require(c["offered"] < prev["offered"], "repeat without a reduction")
+                payout = prev["counters"].get("buy_badge")
+                if available:
+                    require(available["value"] == c["offered"], "conflicting residual")
+                if credit and payout:
+                    require(
+                        credit["net"] == (prev["requested"] - payout["value"]) * unit, "unrelated credit"
+                    )
+                require(available or credit and payout, "unverified repeat")
             if credit:
                 c["preceding_credit_id"] = credit["id"]
             issues.append("possible replacement")

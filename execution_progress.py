@@ -3,7 +3,7 @@
 The strict reducer owns posting and collection claims. Here even a full set of
 withdrawals corroborates only the personal displays, not ownership of a route.
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import execution_collection as bag
 from execution_evidence import key, units
@@ -307,6 +307,106 @@ def _return_interval(rows, previous, retry, debits, session):
         return dict(asset=asset, difference=qty, observations=series)
 
 
+def _comparison(rows, points, card, stop, group):
+    """Named cells only. Compare bounded observations, never infer a withdrawal.
+
+    A terminal display can fall between two consecutive inventory polls.
+    Preserve both clocks and any holes. Never chain across openings or
+    reclassify unmatched art as a known stack or a zero account balance.
+    """
+    clear = card["clear_at"]
+    source = [
+        p for p in points if p[0]["source"] == "inventory_v1" and card["appearance"][0] <= p[0]["at"] < stop
+    ]
+    start = max((i for i, (r, _, _) in enumerate(source) if r["at"] < card["terminal"][1]), default=0)
+    samples, total, unknown = [], Counter(), set()
+    prev = None
+    for row, rid, cells in source[start:]:
+        if not cells:
+            if prev or row["at"] >= card["terminal"][1]:
+                return
+            continue
+        if prev:
+            a, prior = prev
+            left, right = a["facts"], row["facts"]
+            prefix, _, x = left["point"]["id"].rpartition("/")
+            other, _, y = right["point"]["id"].rpartition("/")
+            if a["at"] < card["terminal"][1] and bag._guard(left) != bag._guard(right):
+                # After reopening use only the new baseline, never subtract across it.
+                prev = row, cells
+                if row["at"] >= clear:
+                    return
+                continue
+            if not (
+                prefix
+                and prefix == other
+                and x.isdecimal()
+                and y.isdecimal()
+                and int(x) < int(y)
+                and a["at"] < row["at"]
+                and bag._guard(left) == bag._guard(right)
+            ):
+                return
+            named = []
+            for i, (old, new) in enumerate(zip(prior, cells)):
+                if old[0] == new[0] == "?":
+                    unknown.add(i)
+                elif old[0] in ".+" and new[0] in ".+":
+                    if old[:3] != new[:3]:
+                        named.append((old, new))
+                else:
+                    return
+            if named:
+                rises = bag._rises(*zip(*named))
+                if not rises or not set(rises[0]) <= {card["give"], card["take"]}:
+                    return
+                adjacent = bag._adjacent(a, row)
+                witnessed = row["at"] >= clear or any(a["at"] < r["at"] <= row["at"] for r in group)
+                if not adjacent and (int(y) != int(x) + 1 or not witnessed):
+                    return
+                total.update(rises[0])
+                samples.append(
+                    dict(
+                        claim=rid,
+                        proof=[a["id"], row["id"]],
+                        bounds=[a["at"], row["at"]],
+                        available=max(left["available"], right["available"]),
+                        adjacent=adjacent,
+                        increases=dict(rises[0]),
+                    )
+                )
+        prev = row, cells
+        if row["at"] >= clear:
+            break
+    if not samples:
+        return
+    lo, hi = samples[0]["bounds"][0], samples[-1]["bounds"][1]
+    gaps = []
+    for row in rows:
+        f = row["facts"]
+        if row["kind"] == "context" and f["start"] < hi and f["stop"] > lo:
+            if f.get("focus") != "foreground" or f.get("panel") not in (None, "exchange"):
+                return
+        if row["kind"] == "gap" and lo <= row["at"] <= hi and f.get("reason") != "partial_card":
+            if f.get("reason") not in ("queue_full", "sampling_gap"):
+                return
+            gaps.append(row["id"])
+    for asset, field, badge in (("give", "offered", "sell_badge"), ("take", "requested", "buy_badge")):
+        qty = total[card[asset]]
+        count = (card["counters"].get(badge) or {}).get("value")
+        if qty > card[field] or (qty and count is not None and qty < count):
+            return
+        if asset == "give" and qty and count is not None and qty != count:
+            return
+    return dict(
+        source="inventory_v1",
+        increases=dict(total),
+        opaque_slots=sorted(unknown),
+        samples=samples,
+        gaps=gaps,
+    )
+
+
 def trace(window, rows, legs, session, groups):
     """Attach independent leg facts only. Failures cannot remove the base review."""
     cards = window["cards"]
@@ -401,6 +501,11 @@ def trace(window, rows, legs, session, groups):
                 item["compatible_credit_id"] = credit["id"]
                 if observed := _return_interval(rows, previous, card, debits, session):
                     item["residual_comparison"] = observed
+        if window["wallet"].get("display_only") and not item["counter_conflict"]:
+            try:
+                item["comparison"] = _comparison(rows, points, card, stop, group)
+            except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError, IndexError):
+                item["comparison"] = None  # A malformed optional point cannot erase a personal card.
         orders.append(item)
     gold_ids = {e["id"] for e in window["gold"]}
     return dict(
