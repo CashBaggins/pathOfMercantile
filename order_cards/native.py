@@ -124,10 +124,55 @@ def editor_text(pixels, key):
     return text or None
 
 
+# Grouped terms on bright parchment use the same type as the badges.
+# For every numeral require both the complete opaque core and the exact
+# expanded silhouette (the 243-coverage shade on the outlined face).
+# Only the intervening antialias pixels may saturate into the core.
+_SHADED = {
+    (12, 15, "72450293d34256"): ("0", "0f81fc31e70e607e07e07e03e03e03e07f0670e79c3f80"),
+    (6, 15, "a6923bebd74c5d"): ("1", "09ffc71c71c71c71c71c71c0"),
+    (9, 15, "e3603b1d1cc43b"): ("2", "3c7fb1d870381c1c0e0e0606060607fffe"),
+    (9, 17, "348bfab7559d5e"): ("3", "3c7fb1d8607038383c0f03c0e07038381c7cf800"),
+    (11, 17, "c939952bb518ae"): ("4", "0380701c0781b0360cc198630c638efffffc0600c01c0380"),
+    (9, 17, "814b0da29b9569"): ("5", "7f3fd808040301f03e0703c0e07038381c3cf800"),
+    (10, 17, "894baa28d4b4fe"): ("6", "0f87f385c0e0380e03fee3f07c1f83e0f83e1dc63f00"),
+    (9, 17, "b94d7cacf46761"): ("7", "c07fdfe060703018180c0e060703018180c0c000"),
+    (10, 17, "cbddddd6cc65cc"): ("8", "1e1fce3b06e1b8c7b1f03e1fcc7b0fc1f07c1b8e7f00"),
+    (11, 17, "8a29bab9960ffd"): ("9", "0f07f1c730e60fc1f83f0770effcfb80700c0380633c7f00"),
+}
+
+
+def _shaded_digit(patch, ink):
+    h, w = ink.shape
+    outer = patch.min(axis=2) >= 250
+    signature = w, h, sha256(outer).hexdigest()[:14]
+    candidate = _SHADED.get(signature)
+    # A fully lit rim can expand the component. Allow this only if its
+    # *entire* silhouette is already calibrated for the same term digit,
+    # and exactly one placement contains its complete two-layer glyph.
+    expanded = _TERMS.get(signature)
+    if not candidate and expanded is None:
+        return None
+    matches = []
+    for (width, height, digest), (digit, packed) in _SHADED.items():
+        if candidate and digit != candidate[0] or expanded and expanded != digit:
+            continue
+        if not (0 <= w-width <= 2 and 0 <= h-height <= 2):
+            continue
+        core = np.unpackbits(np.frombuffer(bytes.fromhex(packed), np.uint8))[:height*width]
+        for y in range(h-height+1):
+            for x in range(w-width+1):
+                area = np.s_[y:y+height, x:x+width]
+                if (sha256(outer[area].tobytes()).hexdigest()[:14] == digest
+                        and np.all(ink[area].reshape(-1)[core.astype(bool)])):
+                    matches.append(digit)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _print(strip, alphabet=_CLEAN):
     mask = cv.inRange(strip, (255,) * 3, (255,) * 3)
     _, labels, stats, _ = cv.connectedComponentsWithStats(mask)
-    found = []
+    found, shaded = [], []
     for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
         if not (6 <= w <= 12 and 15 <= h <= 18 or 3 <= w <= 4 and 5 <= h <= 7):
             continue
@@ -136,6 +181,20 @@ def _print(strip, alphabet=_CLEAN):
         if digit:
             found.append((int(x), int(y), int(w), int(h), digit))
             mask[labels == i] = 0
+        elif alphabet is _TERMS and h >= 15:
+            digit = _shaded_digit(strip[y:y+h, x:x+w], ink)
+            if digit:
+                shaded.append((i, (int(x), int(y), int(w), int(h), digit)))
+    # Only a fully accounted-for grouped term can use this extra proof.
+    # The ordinary parser still checks grouping, baseline, gaps, centring
+    # and agreement. Never change the badge or editor alphabet.
+    if shaded and any(mark[-1] == "," for mark in found):
+        tail = mask.copy()
+        for i, _ in shaded:
+            tail[labels == i] = 0
+        if not tail.any():
+            found.extend(mark for _, mark in shaded)
+            mask = tail
     return sorted(found), mask
 
 

@@ -112,6 +112,54 @@ class Counters(unittest.TestCase):
             self.assertIsNone(result["remaining"])
 
 
+class GroupedTerms(unittest.TestCase):
+    def test_shade_masks_must_reproduce_the_existing_print_alphabet(self):
+        self.assertEqual(len(native._SHADED), 10)
+        from hashlib import sha256
+
+        for (width, height, _), (digit, packed) in native._SHADED.items():
+            bits = np.unpackbits(np.frombuffer(bytes.fromhex(packed), np.uint8))
+            core = bits[:width*height].reshape(height, width).astype(bool)
+            key = (width, height, sha256(core).hexdigest()[:14])
+            self.assertEqual(native._CLEAN[key], digit)
+
+    @staticmethod
+    def term():
+        band = np.full((27, 66, 3), (128, 169, 183), np.uint8)
+        glyph = ["......###..", ".....+###..", ".....###+..", "....####+..",
+                 "...##.##+..", "...##.##+..", "..##..##+..", "..##..##+..",
+                 ".##...##+..", ".##...##+..", "###+++###+#", "###########",
+                 "##########.", "......##+..", "......##+..", "......###..",
+                 "......###.."]
+        for y, row in enumerate(glyph):
+            for x, mark in enumerate(row):
+                if mark != ".":
+                    band[5+y, 12+x] = 255 if mark == "#" else (252, 255, 255)
+        band[7, 20] = 255  # saturated edge joined to the opaque stroke
+        comma = np.array([[1, 1, 1], [1, 1, 1], [0, 1, 1], [1, 1, 0], [1, 0, 0]], bool)
+        band[18:23, 25:28][comma] = 255
+        for x in (30, 39, 48):
+            ink = np.array([list(line) for line in FONT["1"]])[1:-1, 1:-1] == "#"
+            band[5:20, x:x+6][ink] = 255
+        t = face()
+        t[36:63, 122:188] = band
+        return t
+
+    def test_exact_inner_and_outer_ink_with_grouping(self):
+        t = self.term()
+        self.assertEqual(native.term(t, 155), 4111)
+        self.assertIsNone(native.resolve_term(t, 155, (411, .98))[0])
+        # Missing core, extra shine, damaged antialias, broken punctuation
+        # and a clipped trailing digit must all veto.
+        for x, y, level in ((18, 5, 254), (21, 7, 255), (20, 8, 248),
+                            (25, 18, 0), (53, 6, 0), (36, 4, 255)):
+            bad = t.copy()
+            bad[36+y, 122+x] = level
+            with self.subTest(x=x, y=y):
+                self.assertIsNone(native.term(bad, 155))
+        self.assertFalse(any(m[-1] == "4" for m in native._print(t[36:63, 122:188])[0]))
+
+
 class BagPoints(unittest.TestCase):
     def test_proof_is_local_to_the_same_artwork_and_single_exposed_digit(self):
         name = "Perfect Essence of Battle"
