@@ -53,7 +53,12 @@ def reader_caption(status, source, sync, reading, saved):
     return status
 
 
-def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Auto-save on", last_read=None):
+def detail_height(check, height):
+    return STEP if check and check.examples and height >= MIN_HEIGHT + STEP else 0
+
+
+def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Auto-save on",
+           last_read=None, check=None):
     """Use explicit pixel columns so changing numbers never shuffle the table."""
     im = Image.new("RGB", (WIDTH, height), BG)
     draw = ImageDraw.Draw(im)
@@ -62,6 +67,8 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
         value = str(value)
         while limit and size > 11 and draw.textlength(value, font=font(face, size)) > limit:
             size -= 1
+        while limit and size == 11 and len(value) > 1 and draw.textlength(value, font=font(face, size)) > limit:
+            value = value[:-2] + "…"
         draw.text((x, y), value, fill=color, font=font(face, size), anchor=anchor)
         if anchor == "lm":
             return x + draw.textlength(value, font=font(face, size))
@@ -82,17 +89,35 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
     diamond(37, 28, 9, GOLD)
     diamond(37, 28, 6, HEADER)
     diamond(37, 28, 3, GOLD)
-    text(57, 28, "Net worth", 21, GOLD, SERIF)
+    label = "Net worth"
+    if check:
+        label = "Estimate" if mark.get("BagEstimate") else "Saved value"
+    text(57, 28, label, 21, GOLD, SERIF, limit=124)
     total = mark["TotalDiv" if unit == "Div" else "TotalEx"]
     amount = "Awaiting prices" if total is None else (
         f"{total:,.4f} Div" if unit == "Div" else f"{total:,.2f} Ex")
     text(190, 26, amount, 30, TEXT, BOLD, limit=342)
-    checked = datetime.fromisoformat(last_read).astimezone().strftime("%b %d   %H:%M:%S") if last_read else "—"
-    text(28, 60, "Last read   " + checked, 15, TEAL if last_read else MUTED)
-    if mark.get("BagEstimate"):
-        text(260, 60, "Includes bag estimate", 15, AMBER)
+    offset = detail_height(check, height)
+    if check:
+        reason = check.reason
+        if " (" in reason:
+            reason = reason.partition(" (")[0] + " · unclear stack"
+        text(28, 60, f"{check.stamp}   {reason}", 15, AMBER, limit=282)
+        text(320, 60, check.summary, 15, MUTED, limit=185)
+        if offset:
+            for i, (name, side, seen, saved) in enumerate(check.examples):
+                x = 28 + i * 385
+                text(x, 101, name, 15, TEXT, BOLD, limit=154)
+                text(x+260, 101, f"{side} ≥{seen:,}", 15, AMBER, SANS, "rm", 100)
+                text(x+359, 101, f"Saved {saved:,}", 15, MUTED, SANS, "rm", 93)
+            rule(117)
     else:
-        text(260, 60, "Balances saved   " + clock(view.saved), 15, MUTED)
+        checked = datetime.fromisoformat(last_read).astimezone().strftime("%b %d   %H:%M:%S") if last_read else "—"
+        text(28, 60, "Last read   " + checked, 15, TEAL if last_read else MUTED)
+        if mark.get("BagEstimate"):
+            text(260, 60, "Includes bag estimate", 15, AMBER)
+        else:
+            text(260, 60, "Balances saved   " + clock(view.saved), 15, MUTED)
     if mark["missing"]:
         text(633, 60, f"{len(mark['missing'])} unpriced", 15, AMBER, BOLD, "rm", 121)
     for i, name in enumerate(("Div", "Ex")):
@@ -102,11 +127,11 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
                                fill="#3e3526" if active else "#1c2428",
                                outline="#9d8051" if active else RULE)
         text(x+27, SWITCH_Y+14, name, 15, GOLD if active else MUTED, BOLD, "mm")
-    columns(104, ("EVENT", "LOCAL TIME", "RECORDED", "AT LATEST PRICES"))
-    start, end = history_range(len(view.history), first, height)
+    columns(104 + offset, ("EVENT", "LOCAL TIME", "RECORDED", "AT LATEST PRICES"))
+    start, end = history_range(len(view.history), first, height - offset)
     partial = False
     for i, entry in enumerate(view.history[start:end]):
-        y = FIRST + i * STEP
+        y = FIRST + offset + i * STEP
         if i % 2 == 0:
             draw.rectangle((16, y, 783, y + STEP - 1), fill="#192024")
         recorded, latest = entry.amounts(unit)
@@ -116,14 +141,14 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
         text(548, y+16, recorded, 17, AMBER if entry.recorded_partial else TEXT, SANS, "rm", 149)
         text(772, y+16, latest, 17, AMBER if entry.latest_partial else TEXT, BOLD, "rm", 196)
     if not view.history:
-        text(28, FIRST+16, "Your first scan or saved balance will appear here.", 16, MUTED)
+        text(28, FIRST+offset+16, "Your first scan or saved balance will appear here.", 16, MUTED)
     rule(height-36)
     text(28, height-19, "Audit balances", 15, GOLD, BOLD)
     draw.line((141, height-15, 149, height-23), fill=GOLD, width=2)
     draw.line((142, height-23, 149, height-23, 149, height-16), fill=GOLD, width=2)
     color = (TEAL if status in ("Checked", "Saved") else AMBER if status.endswith((" held", "· hold"))
              or status.startswith(
-        ("Check", "Held", "Review", "Reader", "Covered", "Move", "Open")) else MUTED)
+        ("Check", "Held", "Partial ·", "Review", "Reader", "Covered", "Move", "Open")) else MUTED)
     while len(status) > 1 and draw.textlength(status, font=font(SANS, 11)) > 199:
         status = status[:-2] + "…"
     text(175, height-19, status, 14, color, limit=200)

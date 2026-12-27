@@ -36,6 +36,7 @@ import desk_sequence
 import sequence_panel
 import scan_planner
 import wallet_panel
+from wallet_feedback import current_check
 from currency_status import CurrencyFeed
 from ascan_settings import get_settings, read_json, matches_run
 
@@ -993,6 +994,7 @@ class WealthTrackerWindow(tk.Toplevel):
         self.unit = "Div"
         self.first = 0
         self.scale = 1
+        self.started_at = time.time()
         self.source = self.sync = self.audit_window = None
         self.currency_feed = None
         self.reader_watch = None
@@ -1072,6 +1074,7 @@ class WealthTrackerWindow(tk.Toplevel):
 
     def _poll_reader(self, watch):
         previous_stamp = self.sync.last_read
+        previous_audit = getattr(self.sync, "audit", None)
         interruption, saved = "", False
         bag = None
         sightings = cells = None
@@ -1095,8 +1098,10 @@ class WealthTrackerWindow(tk.Toplevel):
                 self.update_wealth_display()
                 if self.on_balance_change:
                     self.after(400, self.on_balance_change)
-            elif self.sync.matches == 3 and not self.sync.pending:
-                # A check can retract an estimate even when saved quantities didn't change.
+            elif self.sync.matches == 3 and (not self.sync.pending or
+                                             getattr(self.sync, "partial_saved", None) is not None):
+                # Even a quantity-neutral partial writes a new dated receipt.
+                # Reuse the clear-check refresh so the prior visit cannot stand in for it.
                 self.update_wealth_display()
             elif bag is not None and not bag["stash"] and self.bag_tracker.matches == 3:
                 # Publish first. The recorder attaches area and panel evidence on its next tick.
@@ -1127,7 +1132,8 @@ class WealthTrackerWindow(tk.Toplevel):
             caption = wallet_panel.reader_caption(status, self.source.status, self.sync, reading, saved)
         except (AttributeError, TypeError, ValueError):
             caption = status  # Optional detail must never interrupt publication.
-        redraw = getattr(self, "reader_caption", None) != caption or previous_stamp != self.sync.last_read
+        redraw = (getattr(self, "reader_caption", None) != caption or previous_stamp != self.sync.last_read
+                  or previous_audit is not getattr(self.sync, "audit", None))
         self.reader_status, self.reader_caption = status, caption
         if watch:
             watch.phase = "publish"
@@ -1187,7 +1193,8 @@ class WealthTrackerWindow(tk.Toplevel):
             screens = [win32api.GetMonitorInfo(m) for m, _, _ in win32api.EnumDisplayMonitors()]
             self.audit_window = AuditWindow(self.master, self.sync, self.update_wealth_display,
                                             overlay_work_area(screens),
-                                            missing=self.report.mark["missing"] if self.report else ())
+                                            report=self.report, started=self.started_at,
+                                            bag_at=getattr(self.currency_feed, "bag_at", None))
         except (OSError, ValueError) as exc:
             messagebox.showerror("Wallet unavailable", str(exc))
 
@@ -1229,8 +1236,10 @@ class WealthTrackerWindow(tk.Toplevel):
         # Leave room for a complete history row even on a small work area.
         self.scale = min(1, width / WINDOW_WIDTH, height / wallet_panel.MIN_HEIGHT)
         height = max(wallet_panel.MIN_HEIGHT, round(height / self.scale))
-        self.first, _ = wallet_panel.history_range(len(self.report.history), self.first, height)
-        image = wallet_panel.render(self.report, unit=self.unit, first=self.first, height=height,
+        check = current_check(self.sync, self.report, self.started_at)
+        available = height - wallet_panel.detail_height(check, height)
+        self.first, _ = wallet_panel.history_range(len(self.report.history), self.first, available)
+        image = wallet_panel.render(self.report, unit=self.unit, first=self.first, height=height, check=check,
                                     status=self.reader_caption, last_read=self.sync.last_read if self.sync else None)
         if self.scale < 1:
             image = image.resize((round(WINDOW_WIDTH * self.scale), round(height * self.scale)),
