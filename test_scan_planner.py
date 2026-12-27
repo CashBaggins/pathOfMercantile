@@ -350,9 +350,16 @@ class ManualScanTests(unittest.TestCase):
         self.assertEqual(self.finish(),resolved)
 
     def test_refresh_after_both_retries_matches_against_original_ledger_once(self):
+        self.check_refresh_match({D: 2, C: 0, A: 0}, expect_match=True)
+
+    def test_refresh_after_retries_does_not_treat_new_ledger_columns_as_measured_zero(self):
+        self.check_refresh_match({D: 2}, expect_match=False)
+
+    def check_refresh_match(self, opening, *, expect_match):
         self.enterContext(patch.object(arb, "ROBUST_RATES_LOG_FILE", self.root/"live/robust_rates_log.csv"))
         self.enterContext(patch.object(arb.wealth, "latest_reference", return_value=({}, None)))
         arb.wealth.record.side_effect = record_wealth
+        protocol.write(self.wallet, opening)
         self.capture()
         self.finish()
         self.capture()
@@ -378,7 +385,7 @@ class ManualScanTests(unittest.TestCase):
 
         after = {D: 2, C: 5, A: 0}
         end = start + timedelta(minutes=8)
-        audit = dict(at=end.isoformat(), before={D: 2}, beforeAt=stamp,
+        audit = dict(at=end.isoformat(), before=opening, beforeAt=stamp,
                      stash=after, bag=dict.fromkeys(after, 0), warnings=[])
         record_wealth(self.root, after, "Inventory", audit=audit, when=end)
         events, balance = [], 60000
@@ -389,6 +396,9 @@ class ManualScanTests(unittest.TestCase):
                                area="Hideout", context="hideout", observed_utc=posted.isoformat(),
                                previous_utc=(posted-timedelta(seconds=1)).isoformat()))
         with patch.object(trade_log, "gold_events", return_value=events):
+            if not expect_match:
+                self.assertIsNone(trade_log.automatic_candidate(self.root, alert))
+                return
             self.assertEqual(trade_log.automatic_candidate(self.root, alert)["Status"], "Matched")
             saved = trade_log.resume_pending(self.root)
             self.assertEqual(saved["Status"], "Matched")
