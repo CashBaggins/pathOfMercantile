@@ -1,5 +1,8 @@
 """Synthetic consumer checks. No live data, capture, credentials or recordings."""
+from contextlib import closing
 from copy import deepcopy
+import json
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -180,3 +183,27 @@ class ComparisonBoundaries(unittest.TestCase):
         self.assertIsNone(project(s, anchors=checks)["area"])
         checks.insert(1, (.3, {ITEM: 2}, {}, None))
         self.assertEqual(project(s, anchors=checks)["area"], "A")
+
+    def test_corrupting_exclusions_cannot_restore_an_older_wallet(self):
+        # A later unchanged check has no wallet of its own. Damaging
+        # the held list must not let either path reuse a pre-hold total.
+        states = visit()
+        states[4]["bag_items"] = {ITEM: 1}
+        trip = journey()
+        point(trip[1], 41, 2)
+        first = {ITEM: 2, NAME: 10}
+        receipts = [(.1, first, dict(bag={}, stash=first))]
+        held = json.dumps(dict(panel="currency", held=[ITEM, NAME]))
+        for coverage, fresh, usable in ((None, False, True), (held, False, False),
+                                         ("{", False, False), ("{", True, True)):
+            with self.subTest(coverage=coverage, fresh=fresh), closing(sqlite3.connect(":memory:")) as db:
+                db.execute("CREATE TABLE currency_checks(first_utc,bag,coverage)")
+                db.executemany("INSERT INTO currency_checks VALUES (?,?,?)",
+                               [(stamp(.2), "{}", coverage), (stamp(.5), "{}", None)])
+                reset = [(.3, first, dict(bag={}, stash=first))] if fresh else []
+                seq = iv.anchors(db, receipts + reset, 0, 100, [])[1]
+                actual = project(states, anchors=[*seq, CLOSE])
+                rows, pending = show(trip, [gain(99, 2)], [*seq, anchor(99, 12)])
+                self.assertEqual(actual["area"], "A" if usable else None)
+                self.assertEqual(rows[0]["area"], "East" if usable else None)
+                self.assertEqual(pending, [])

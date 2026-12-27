@@ -270,6 +270,8 @@ def comparison_blocked(scope, item):
     """A failed attempt bounds this item, unlike a page that never checked it."""
     if not scope:
         return False
+    if scope.get("invalid"):
+        return True  # Damaged checkpoint. Even its attempted names are unknown.
     # Legacy and unchanged checks can carry exclusions without a receipt.
     for field in ("blocked", "held", "overlap", "manual", "deferred"):
         names = scope.get(field)
