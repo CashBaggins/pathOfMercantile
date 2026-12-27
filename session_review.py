@@ -617,6 +617,8 @@ def area_projection(states, projected, *, settled, estimates=()):
     for i, m in enumerate(projected):
         if m.get("allocation"):
             reconstructed[str(i)] = {k: m[k] for k in ("scene", "basis", "observed_at", "allocation")}
+        elif m.get("exchange_observation"):
+            continue  # additive evidence below leaves v1 enrichment identities intact
         elif m.get("inferred") or m.get("non_field"):
             locations[str(i)] = {k: m[k] for k in ("scene", "basis", "observed_at", "non_field") if k in m}
     offsets = {str(i): m["area_offset"] for i, m in enumerate(projected) if m.get("area_offset")}
@@ -839,6 +841,15 @@ def review(db, folder, session_id=None, *, enriched=True):
         links = gold_returns.links(states, changes, rows=rows, cash=cash)
         if links:
             data["gold_returns"] = {str(k): v for k, v in links.items()}
+    if projected:
+        import session_economy
+
+        try:
+            detail = session_economy.project(folder, data, projected)
+            if detail:
+                data["economy"] = detail
+        except BAD_DATA:
+            warnings.append("Economic intervals unavailable. Original statement retained.")
     return data
 
 
