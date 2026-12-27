@@ -2,6 +2,7 @@
 import csv
 import json
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -175,16 +176,7 @@ def _points(journal, aid, data, raw, start, stop):
             journal.observe(aid, "inventory_point", at or available, source, ref, fact)
 
 
-def import_telemetry(journal, aid, snapshot, start, stop):
-    """Copy observations only, never decide which order they belong to.
-
-    The gold recorder extends its current interval. Distinct revisions are
-    retained and unioned for coverage. Overlap from multiple sessions is not
-    double counted. Include the recorder's session, even after a restart.
-    """
-    start, stop = utc(start), utc(stop)
-    if start >= stop:
-        raise ValueError("Empty evidence window")
+def _read_telemetry(snapshot, start, stop):
     limits = (datetime.fromisoformat(start).timestamp(), datetime.fromisoformat(stop).timestamp())
     # Release the recorder snapshot BEFORE indexing, serializing or writing
     # the journal. A reader can otherwise delay the recorder's own commit.
@@ -213,6 +205,38 @@ def import_telemetry(journal, aid, snapshot, start, stop):
             "FROM gold_states WHERE stop>=? AND start<=? ORDER BY start",
             limits,
         ).fetchall()
+    return movements, checks, states
+
+
+def import_telemetry(journal, aid, snapshot, start, stop, batch=None):
+    """Copy observations only, never decide which order they belong to.
+
+    The gold recorder extends its current interval. Distinct revisions are
+    retained and unioned for coverage. Overlap from multiple sessions is not
+    double counted. Include the recorder's session, even after a restart.
+    """
+    start, stop = utc(start), utc(stop)
+    if start >= stop:
+        raise ValueError("Empty evidence window")
+    # Only share detached rows for exactly equal recorder windows in this
+    # poll. Different cursors retain their own overlap and commit boundaries.
+    slot = (snapshot, start, stop)
+    if batch is None:
+        movements, checks, states = _read_telemetry(*slot)
+    else:
+        if batch.get("window") != slot:
+            # A catch-up window can be large. Release the previous one before
+            # reading a different interval. A failed read never populates it.
+            batch.pop("window", None)
+            batch.pop("rows", None)
+            batch["reads"] = batch.get("reads", 0) + 1
+            before = time.perf_counter()
+            try:
+                batch["rows"] = _read_telemetry(*slot)
+                batch["window"] = slot
+            finally:
+                batch["read_seconds"] = batch.get("read_seconds", 0) + (time.perf_counter() - before)
+        movements, checks, states = batch["rows"]
     for row in movements:
         data = dict(row)
         if isinstance(data.get("crossed_areas"), str):
@@ -244,7 +268,12 @@ def import_telemetry(journal, aid, snapshot, start, stop):
     return min(stop, stamp(max(row["stop"] for row in states))) if states else None
 
 
-def import_wallet(journal, aid, ledger, stop):
+def _ledger_rows(ledger):
+    with Path(ledger).open(encoding="utf-8-sig", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def import_wallet(journal, aid, ledger, stop, batch=None):
     """Keep the exact sizing join separate from later balance reads and repricing."""
     import trade_log
 
@@ -252,68 +281,74 @@ def import_wallet(journal, aid, ledger, stop):
     baseline = alert.get("scan_timestamp", alert["timestamp"])
     currencies = {leg[k] for leg in alert["best_loop"]["orders"] for k in ("give", "take")}
     prior = None
-    with Path(ledger).open(encoding="utf-8-sig", newline="") as stream:
-        for row in csv.DictReader(stream):
-            if None in row or None in row.values():
-                raise ValueError("Incomplete wallet row")
-            # A later wallet catalog expansion backfills old rows with zeros.
-            # Preserve a stable private observation across header migrations.
-            row = {
-                k: v
-                for k, v in row.items()
-                if k in trade_log.wealth.FIELDS or v not in ("", "0") or k in currencies
-            }
-            at = row["Timestamp"]
-            # Header expansion can also add a route currency. Preserve the
-            # original absence. A nonzero change still fails the ID guard.
-            extra = [k for k in currencies if row.get(k) in ("", "0")]
-            if extra and (utc(at) >= utc(baseline) or row["Event"] == "Inventory"):
-                rid = key(scope, "wealth_log", key(aid, at, row["Event"], row["ScanID"]))
-                saved = journal.db.execute("SELECT body FROM readings WHERE id=?", (rid,)).fetchone()
-                if saved:
-                    original = json.loads(saved[0])["facts"]["row"]
-                    for k in extra:
-                        if k not in original:
-                            del row[k]
-            if utc(at) < utc(baseline):
-                if row["Event"] == "Edit":
+    # Each attempt builds its own sparse rows and validates its exact join.
+    # Never cache rows, including an incomplete last row, into the next tick.
+    if batch is None:
+        batch = {}
+    if batch.get("ledger") != ledger:
+        batch["wallet"] = _ledger_rows(ledger)
+        batch["ledger"] = ledger
+    for row in batch["wallet"]:
+        if None in row or None in row.values():
+            raise ValueError("Incomplete wallet row")
+        # A later wallet catalog expansion backfills old rows with zeros.
+        # Preserve a stable private observation across header migrations.
+        row = {
+            k: v
+            for k, v in row.items()
+            if k in trade_log.wealth.FIELDS or v not in ("", "0") or k in currencies
+        }
+        at = row["Timestamp"]
+        # Header expansion can also add a route currency. Preserve the
+        # original absence. A nonzero change still fails the ID guard.
+        extra = [k for k in currencies if row.get(k) in ("", "0")]
+        if extra and (utc(at) >= utc(baseline) or row["Event"] == "Inventory"):
+            rid = key(scope, "wealth_log", key(aid, at, row["Event"], row["ScanID"]))
+            saved = journal.db.execute("SELECT body FROM readings WHERE id=?", (rid,)).fetchone()
+            if saved:
+                original = json.loads(saved[0])["facts"]["row"]
+                for k in extra:
+                    if k not in original:
+                        del row[k]
+        if utc(at) < utc(baseline):
+            if row["Event"] == "Edit":
+                prior = None
+            if row["Event"] == "Inventory":
+                audit = json.loads(row.get("BalanceRead") or "null")
+                # A specialty tab can carry forward a currency reading but
+                # must never refresh its age or mask a change to the route.
+                if not audit or audit.get("warnings"):
                     prior = None
-                if row["Event"] == "Inventory":
-                    audit = json.loads(row.get("BalanceRead") or "null")
-                    # A specialty tab can carry forward a currency reading but
-                    # must never refresh its age or mask a change to the route.
-                    if not audit or audit.get("warnings"):
-                        prior = None
-                    elif not audit.get("source"):
-                        prior = row
-                    elif prior and any(prior.get(k) != row.get(k) for k in currencies):
-                        prior = None
-                continue
-            if utc(at) > utc(stop):
-                continue
-            exact = row["Event"] == "Scan" and row["ScanID"] == str(alert["scan_id"]) and at == baseline
-            if exact and prior:
-                journal.observe(
-                    aid,
-                    "inventory",
-                    prior["Timestamp"],
-                    "wealth_log",
-                    key(aid, prior["Timestamp"], "Inventory", prior["ScanID"]),
-                    dict(row=prior, baseline_join=False, sizing_matches=None, price_only=False),
-                )
-            sizing = None
-            if exact and "sizing_wallet_id" in alert:
-                wallet = {k: int(v or 0) for k, v in row.items() if k not in trade_log.wealth.FIELDS}
-                sizing = trade_log.wallet_id(wallet) == alert["sizing_wallet_id"]
-            facts = dict(
-                row=row, baseline_join=exact, sizing_matches=sizing, price_only=row["Event"] == "Refresh"
-            )
-            kind = "inventory" if row["Event"] == "Inventory" else "ledger"
-            # The exact sizing join is relative to this alert. A later scan
-            # may be both a new baseline and evidence for an older attempt.
+                elif not audit.get("source"):
+                    prior = row
+                elif prior and any(prior.get(k) != row.get(k) for k in currencies):
+                    prior = None
+            continue
+        if utc(at) > utc(stop):
+            continue
+        exact = row["Event"] == "Scan" and row["ScanID"] == str(alert["scan_id"]) and at == baseline
+        if exact and prior:
             journal.observe(
-                aid, kind, at, "wealth_log", key(aid, at, row["Event"], row["ScanID"]), facts
+                aid,
+                "inventory",
+                prior["Timestamp"],
+                "wealth_log",
+                key(aid, prior["Timestamp"], "Inventory", prior["ScanID"]),
+                dict(row=prior, baseline_join=False, sizing_matches=None, price_only=False),
             )
+        sizing = None
+        if exact and "sizing_wallet_id" in alert:
+            wallet = {k: int(v or 0) for k, v in row.items() if k not in trade_log.wealth.FIELDS}
+            sizing = trade_log.wallet_id(wallet) == alert["sizing_wallet_id"]
+        facts = dict(
+            row=row, baseline_join=exact, sizing_matches=sizing, price_only=row["Event"] == "Refresh"
+        )
+        kind = "inventory" if row["Event"] == "Inventory" else "ledger"
+        # The exact sizing join is relative to this alert. A later scan
+        # may be both a new baseline and evidence for an older attempt.
+        journal.observe(
+            aid, kind, at, "wealth_log", key(aid, at, row["Event"], row["ScanID"]), facts
+        )
 
 
 def import_book(journal, aid, metadata, market_csv, ref, *, source_rows=None):

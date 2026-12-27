@@ -6,9 +6,10 @@ never an edit to a reading. See EXECUTION_EVIDENCE.md for the producer contract.
 import hashlib
 import json
 import sqlite3
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from contextlib import closing, nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCHEMA = "execution-evidence/v1"
@@ -63,6 +64,24 @@ def utc(ts):
 
 def elapsed(a, b):
     return (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
+
+
+def posting_cards(cards):
+    """Index the inclusive [-1, +3] second fee window, preserving delivery order.
+
+    Historical reviews can include many later unrelated orders. Order by
+    capture clock only to find the slice. Ties and late evidence must still
+    reach the consumer in its original order.
+    """
+    ordered = sorted((datetime.fromisoformat(card["at"]), i) for i, card in enumerate(cards))
+
+    def near(at):
+        stamp = datetime.fromisoformat(at)
+        left = bisect_left(ordered, (stamp - timedelta(seconds=1),))
+        right = bisect_right(ordered, (stamp + timedelta(seconds=3), len(cards)))
+        return [cards[i] for i in sorted(index for _, index in ordered[left:right])]
+
+    return near
 
 
 def units(n, minimum=0):

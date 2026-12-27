@@ -1,6 +1,6 @@
 """One private, local reader for the combined session. No game, GUI or ledger writes."""
 from datetime import datetime, timedelta, timezone
-from contextlib import closing
+from contextlib import closing, contextmanager
 import csv
 import json
 import os
@@ -40,6 +40,23 @@ def write(path, data):
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(data, encoding="utf-8")
     os.replace(temp, path)
+
+
+@contextmanager
+def _receipt(db):
+    """Isolate a source failure inside the journal's single intake transaction."""
+    if not db.in_transaction:
+        raise sqlite3.OperationalError("Journal intake transaction lost")
+    db.execute("SAVEPOINT receipt")
+    try:
+        yield
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK TO receipt")
+            db.execute("RELEASE receipt")
+        raise
+    else:
+        db.execute("RELEASE receipt")
 
 
 def _startup(root, start):
@@ -307,7 +324,7 @@ class Shadow:
         if loss:
             self.health["expired_before"] = loss[0]
 
-    def _inputs(self, aid, alert, cursor, committed, now):
+    def _inputs(self, aid, alert, cursor, committed, now, batch):
         db = self.j.db
         start = utc(alert.get("scan_timestamp", alert["timestamp"]))
         events = [
@@ -329,17 +346,15 @@ class Shadow:
                         f"expired/{aid}/{loss}",
                         dict(reason="expired"),
                     )
-            with db:
-                db.execute("BEGIN")
+            with _receipt(db):
                 cursor = _import_events(self.j, aid, start, events, cursor)
                 db.execute("UPDATE consumer SET cursor=?,dirty=1 WHERE attempt=?", (cursor, aid))
             if len(events) == 512:
                 self.health["backlog"] = True
         try:
-            with db:
-                db.execute("BEGIN")
+            with _receipt(db):
                 self.editor.link(self.j, aid, utc(alert["timestamp"]), now)
-                import_wallet(self.j, aid, self.live / "wealth_log.csv", now)
+                import_wallet(self.j, aid, self.live / "wealth_log.csv", now, batch)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self.errors.append(f"Wallet {alert['scan_id']}: {exc}")
         snapshot = self.profile / "observations.sqlite3"
@@ -348,16 +363,16 @@ class Shadow:
         lower = max(start, shifted(committed, -30)) if committed else start
         if lower < now:
             try:
-                with db:
-                    db.execute("BEGIN")
-                    point = import_telemetry(self.j, aid, snapshot, lower, now)
+                with _receipt(db):
+                    point = import_telemetry(self.j, aid, snapshot, lower, now, batch)
                     if point and (not committed or point > committed):
                         db.execute("INSERT OR REPLACE INTO telemetry VALUES(?,?)", (aid, point))
                         committed = point
             except (OSError, ValueError, sqlite3.Error) as exc:
+                if not db.in_transaction:
+                    raise
                 self.errors.append(f"Recorder {alert['scan_id']}: {exc}")
-        with db:
-            db.execute("UPDATE consumer SET through=?,dirty=1 WHERE attempt=?", (now, aid))
+        db.execute("UPDATE consumer SET through=?,dirty=1 WHERE attempt=?", (now, aid))
         return committed
 
     def _project(self, aid, now):
@@ -431,6 +446,8 @@ class Shadow:
         return view
 
     def tick(self, now=None, *, final=False):
+        started = time.perf_counter()
+        cpu = time.thread_time()
         now = utc(now or clock())
         self.errors = []
         self.health = dict(
@@ -440,11 +457,13 @@ class Shadow:
         )
         db = self.j.db
         self._discover(now)
+        discovered = time.perf_counter()
         try:
             self._stage()
         except Exception as exc:
             self.health["capture"] = "unavailable"
             self.errors.append(f"Order feed: {exc}")
+        staged = time.perf_counter()
         old = self.summaries()
         old_digests = {aid: digest(v) for aid, v in old.items()}
         updates = {}
@@ -458,6 +477,7 @@ class Shadow:
         # Once per poll, before import. A racing commit can only cause an extra
         # read next time. The recorder checkpoint remains the sole resume clock.
         tip = wallet_tip(self.profile / "observations.sqlite3") if consumers else None
+        scheduled = []
         for aid, cursor, through, dirty, committed in consumers:
             if self.startup:
                 self.startup("projecting")
@@ -515,16 +535,48 @@ class Shadow:
                     and 0 < elapsed(through, now) < 30
                 ):
                     continue
+            scheduled.append((aid, alert, cursor, committed))
+
+        # The feed was staged durably first. Only this private journal participates
+        # in the write transaction. Share immutable source reads for one poll,
+        # isolate each failure and commit cursors with their own receipts before
+        # building any projections. Never cache uncommitted link rowids.
+        prepared = time.perf_counter()
+        batch = {}
+        ready = []
+        if scheduled:
+            with db:
+                db.execute("BEGIN")
+                for aid, alert, cursor, committed in scheduled:
+                    if self.startup:
+                        self.startup("collecting")
+                    try:
+                        count = len(self.errors)
+                        self._inputs(aid, alert, cursor, committed, now, batch)
+                        if len(self.errors) != count:
+                            retry.add(aid)
+                        ready.append((aid, alert))
+                    except Exception as exc:
+                        self.cache.pop(aid, None)
+                        retry.add(aid)
+                        self.errors.append(f"Scan {alert['scan_id']}: {exc}")
+                    if not db.in_transaction:
+                        # SQLite can roll back the entire transaction on I/O failure.
+                        raise sqlite3.OperationalError("Journal intake transaction lost")
+        reads = batch.get("reads", 0)
+        recorder_ms = round(1000 * batch.get("read_seconds", 0), 1)
+        batch.clear()
+        ingested = time.perf_counter()
+        for aid, alert in ready:
+            if self.startup:
+                self.startup("projecting")
             try:
-                count = len(self.errors)
-                self._inputs(aid, alert, cursor, committed, now)
-                if len(self.errors) != count:
-                    retry.add(aid)
                 updates[aid] = self._project(aid, now)
             except Exception as exc:
                 self.cache.pop(aid, None)
                 retry.add(aid)
                 self.errors.append(f"Scan {alert['scan_id']}: {exc}")
+        projected = time.perf_counter()
         self.ledger_version = version
         self.wallet_version = tip
         combined = {**old, **updates}
@@ -617,13 +669,35 @@ class Shadow:
             reconciled=sum(s["status"] == "reconciled" for s in combined.values()),
             review=sum(s["status"] == "review" for s in combined.values()),
         )
+        reconciled = time.perf_counter()
         self.render(combined)
+        # Diagnostics only. 'at' still dates the poll, and observer_reported
+        # still dates the sampled producer. Never rejuvenate either clock.
+        clocks = [started, discovered, staged, prepared, ingested, projected, reconciled, time.perf_counter()]
+        self.health["poll"] = dict(
+            consumers=len(scheduled),
+            recorder_reads=reads,
+            recorder_read_ms=recorder_ms,  # Included in intake, excludes wallet_tip.
+            worker_cpu_ms=round(1000 * (time.thread_time() - cpu), 1),
+            projected=len(ready),
+            ms={
+                name: round(1000 * (b - a), 1)
+                for name, a, b in zip(
+                    ("discover", "stage", "prepare", "intake", "project", "reconcile", "render"),
+                    clocks,
+                    clocks[1:],
+                )
+            },
+            previous_health_write_ms=getattr(self, "_health_write_ms", None),
+        )
         # Do not replace newer startup progress with a long-ago poll timestamp.
         # The supervisor immediately polls once more after a slow first pass.
         if self.startup and not final and elapsed(now, clock()) >= 5:
             self.startup("refreshing")
         else:
+            before_write = time.perf_counter()
             write(self.root / "health.json", json.dumps(self.health, indent=2))
+            self._health_write_ms = round(1000 * (time.perf_counter() - before_write), 1)
         return combined
 
     def _log_links(self, views):

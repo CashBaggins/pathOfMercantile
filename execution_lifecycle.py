@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
-from execution_evidence import elapsed, utc
+from execution_evidence import elapsed, posting_cards, utc
 import execution_routes as routes
 import execution_support
 import execution_collection
@@ -69,6 +69,7 @@ def _pending(report, rows, result):
     plan = report["forecast"]["best_loop"]["orders"]
     first = plan[0]
     cards = [r for r in rows if r["kind"] == "card" and r["source"] == "order_cards"]
+    near = posting_cards(cards)
     debits = []
     credits = []
     ignored = []
@@ -90,11 +91,10 @@ def _pending(report, rows, result):
             continue
         if closed and r["at"] >= closed:
             if debits and any(
-                -1 <= elapsed(r["at"], c["at"]) <= 3
-                and tuple(c["facts"].get(k) for k in routes.FIELDS) in seen_terms
+                tuple(c["facts"].get(k) for k in routes.FIELDS) in seen_terms
                 and _terms(c, p, c["facts"].get("requested"))
                 and p["fee"] * (c["facts"].get("requested") or 0) == -f["net"] * p["requested"]
-                for c in cards
+                for c in near(r["at"])
                 for p in plan
             ):
                 # Never let a fresh identical order after a pass impersonate
@@ -108,7 +108,7 @@ def _pending(report, rows, result):
                 break
             ignored.append(r["id"])
             continue
-        nearby = [c for c in cards if -1 <= elapsed(r["at"], c["at"]) <= 3]
+        nearby = near(r["at"])
         if not debits:
             if -f["net"] != first["fee"] or not any(
                 _terms(c, first, first["requested"])
