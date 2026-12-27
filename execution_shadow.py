@@ -125,7 +125,7 @@ def digest(view):
         view.get("unassigned_wallet"),
         view.get("interim_wallet"),
         view.get("support"),
-        view.get("review_window"),
+        view.get("review_window") or view.get("review_fragments"),
         view.get("collection"),
         view.get("competing_attempts"),
         [
@@ -561,6 +561,7 @@ class Shadow:
                     view.get("totals")
                     or view.get("exchange_only")
                     or view.get("review_window")
+                    or view.get("review_fragments")
                     or (view.get("support") or {}).get("claims")
                     or (view.get("collection") or {}).get("claims")
                 ):
@@ -677,7 +678,13 @@ class Shadow:
         for row in cohort["opportunities"]:
             if row["attempt_id"] in links:
                 row["log_trade"] = links[row["attempt_id"]]
+            view = views[row["attempt_id"]]
+            if (view.get("review_window") or view.get("review_fragments") or {}).get("progress"):
+                packet = trade_log.review_packet(view, self.j._attempt(row["attempt_id"])[1])
+                if packet:
+                    row["trade_review"] = packet
         write(self.root / "cohort.json", json.dumps(cohort, ensure_ascii=False, indent=2))
+        reviews = {r["attempt_id"]: r["trade_review"] for r in cohort["opportunities"] if "trade_review" in r}
         lines = [
             "# Execution journal · shadow only",
             "",
@@ -707,7 +714,7 @@ class Shadow:
             )
             if aid in links:
                 lines.extend([f"**{links[aid]}**", ""])
-            if window := view.get("review_window"):
+            if window := view.get("review_window") or view.get("review_fragments"):
                 if window["disputed"]:
                     lines.extend(["Overlapping or disputed review evidence. No attribution.", ""])
                 else:
@@ -722,6 +729,8 @@ class Shadow:
                         "Individual fills and settlement unverified." + (f" Check {issues}." if issues else ""),
                         "",
                     ])
+                    if aid in reviews:
+                        lines.extend([*reviews[aid]["lines"][1:], ""])
             if checkpoint := view.get("interim_wallet"):
                 lines.extend([f"Interim balance · {checkpoint['end']} · final balance unverified", ""])
             if view["confidence"] in ("linked receipts", "linked at interim check"):

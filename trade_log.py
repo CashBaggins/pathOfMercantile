@@ -509,9 +509,177 @@ def details(row):
     return lines
 
 
+def review_packet(view, alert):
+    """A read-only companion to history. Never an input to classify or store."""
+    from execution_evidence import key as digest
+
+    window = view.get("review_window") or view.get("review_fragments")
+    if not window or window["disputed"] or not window.get("progress"):
+        return
+    progress = window["progress"]
+    wallet = window["wallet"]
+    debits = [e for e in window["gold"] if e["net"] < 0]
+    direct = sum(-e["net"] for e in debits if e["direct"])
+    credits = sum(e["net"] for e in window["gold"] if e["net"] > 0)
+    net = ", ".join(f"{q:+,} {NAMES.get(k,k)}" for k, q in wallet["delta"].items())
+    missing = ", ".join(window["unobserved"])
+    lines = [
+        f"Observed wallet · {net}" + (f" · Unknown · {missing}" if missing else ""),
+        f"Direct debits {direct:,} gold · credits {credits:,} · "
+        + (
+            "gross cost unresolved across gap"
+            if any(not e["direct"] for e in debits)
+            else f"net spent {direct-credits:,} in window"
+        ),
+    ]
+    if window["issues"]:
+        lines.append("Check " + ", ".join(window["issues"]))
+    linked = {rid for o in view["orders"] for rid in o["posting_proofs"]}
+    if wallet.get("snapshots_only"):
+        lines.append("Separate observations only · settlement unverified")
+        for check in wallet["partial_checks"]:
+            names = ", ".join(
+                f"{qty:,} {NAMES.get(asset,asset)}" for asset, qty in sorted(check["confirmed"].items())
+            )
+            lines.append(f"Partial check {check['at']} · {names or 'no confirmed route amounts'}")
+        for debit in debits:
+            if debit["id"] in window["unpaired"]:
+                lines.append(f"{-debit['net']:,} gold debit without a personal card · {debit['at']}")
+        for asset, sighting in window.get("transit", {}).items():
+            lines.append(f"Seen in bag {sighting['quantity']} {NAMES.get(asset,asset)} · origin unverified")
+    by_id = {d["id"]: d for d in debits}
+    for card, step in zip(window["cards"], progress["orders"]):
+        debit = by_id[card["gold_id"]]
+
+        def name(field):
+            asset = card[field]
+            return NAMES.get(asset, asset) or "?"
+
+        terms = f"{card['offered'] or '?'} {name('give')} → {card['requested'] or '?'} {name('take')}"
+        notes = ["linked" if card["first_id"] in linked else "unlinked display"]
+        notes.append(f"{-debit['net']:,} gold debit" if debit["direct"] else "net across gap")
+        if not card["requested"] and card.get("fee_units"):
+            notes.append(f"debit fits a request for {card['fee_units']:,} {name('take')}")
+        if any(g["reason"] in ("away", "expired", "panel_closed") for g in step["gaps"]):
+            notes.append("interrupted view")
+        if step.get("possible_relist_of"):
+            notes.append("possible relist")
+        if step.get("compatible_credit_id"):
+            credit = next(g for g in window["gold"] if g["id"] == step["compatible_credit_id"])
+            notes.append(f"{credit['net']:,} gold credit fits unfilled request")
+        if comparison := step.get("residual_comparison"):
+            series = comparison["observations"]
+            notes.append(f"bag {series[0]['value']}→{series[-1]['value']} {name('give')} fits residual")
+        if step["partials"]:
+            partial = step["partials"][-1]
+            notes.append(
+                f"listed with {partial['remaining']} {name('give')} left, "
+                f"{partial['collectible']} {name('take')} available"
+            )
+        if step["counter_conflict"]:
+            notes.append("conflicting quantities")
+        else:
+            for badge, role in (("buy_badge", "take"), ("sell_badge", "give")):
+                counts = step["badges"].get(badge)
+                if counts and counts[0]["value"]:
+                    amounts = (
+                        "→".join(str(e["value"]) for e in counts)
+                        if len(counts) <= 4
+                        else (f"{counts[0]['value']}→…→{counts[-1]['value']}")
+                    )
+                    notes.append(("payout " if role == "take" else "residual ") + amounts)
+                rises = [str(m["increase"]) for m in step["movements"] if m["role"] == role]
+                if rises:
+                    changes = ", ".join(f"+{x}" for x in rises)
+                    notes.append(
+                        f"bag {changes} {name(role)}"
+                        if len(rises) <= 4
+                        else f"{len(rises)} bag increases in {name(role)}"
+                    )
+                agreed = step.get("agreement", {}).get(role)
+                if agreed:
+                    notes.append(f"{agreed['quantity']} {name(role)} pickup consistent with badge")
+        # A positive stack may be all that survived. Never add a snapshot
+        # to a measured increase, or replace an unknown item on the card.
+        for asset in dict.fromkeys(x["asset"] for x in step["observations"]):
+            if any(m["asset"] == asset for m in step["movements"]):
+                continue
+            samples = [x for x in step["observations"] if x["asset"] == asset]
+            # A later probe may identify the stack but miss its digits.
+            # Preserve the last legible sighting with an explicit caveat.
+            for sample in reversed(samples):
+                values = [v for _, v in sample["stacks"]]
+                if None not in values:
+                    qty = str(sum(values))
+                    break
+            else:
+                qty = "?"
+            later = " (later count unclear)" if qty != "?" and sample is not samples[-1] else ""
+            notes.append(f"seen in bag {qty} {NAMES.get(asset,asset)}{later}")
+        prefix = "Display near leg" if wallet.get("snapshots_only") else "Leg"
+        lines.append(f"{prefix} {card['leg']} · {terms} · " + " · ".join(notes))
+    return dict(
+        session=alert["session"],
+        alert=alert["timestamp"],
+        prediction=digest(alert),
+        receipts=[["wallet", wallet["end"]]]
+        + [["wallet", p["at"]] for p in wallet.get("partial_checks", ())]
+        + [[progress["session"], e["at"]] for e in window["gold"]],
+        lines=lines,
+    )
+
+
+def _reviews(folder, rows):
+    """Join the last atomic journal publication only on the history read path."""
+    from execution_evidence import key as digest, utc
+
+    def normalize(proofs):
+        return {(origin, utc(at)) for origin, at in proofs}
+
+    try:
+        from execution_shadow import folder as shadow_folder
+
+        path = shadow_folder(folder) / "cohort.json"
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_bytes())
+        result, blocked = {}, set()
+        occupied = [(key(r), normalize(_receipts(r))) for r in rows]
+        proposed = {}
+        for entry in data["opportunities"]:
+            review = entry.get("trade_review")
+            if not review:
+                continue
+            identity = (str(entry["scan"]), review["session"], review["alert"])
+            matched = [r for r in rows if key(r) == identity]
+            if identity in result:
+                blocked.add(identity)
+            if matched and (
+                len(matched) != 1
+                or matched[0]["Status"] not in ("Review", "Pending")
+                or digest(json.loads(matched[0]["Prediction"])) != review["prediction"]
+            ):
+                continue
+            events = normalize(review["receipts"])
+            if not events:
+                continue
+            if any(other != identity and events.intersection(seen) for other, seen in occupied):
+                continue
+            for event in events:
+                other = proposed.setdefault(event, identity)
+                if other != identity:
+                    blocked.update((other, identity))
+            if isinstance(review["lines"], list) and all(isinstance(x, str) for x in review["lines"]):
+                result[identity] = review["lines"]
+        return {k: v for k, v in result.items() if k not in blocked}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, ImportError):
+        return {}  # Optional shadow evidence must never hide the real ledger.
+
+
 def display_lines(folder):
     rows = history(folder)
-    if not rows:
+    reviews = _reviews(folder, rows)
+    if not rows and not reviews:
         yield "No trades logged."
     for row in reversed(rows):
         yield f"Scan {row['ScanID']}   {row.get('Status') or 'Legacy'}   {row['Path']}"
@@ -524,8 +692,15 @@ def display_lines(folder):
                 yield (f"  Leg {order['leg']}   {order['status']}   {describe(order)} posted"
                        f"   {describe(order, True)} filled   {order['fee']:,} gold, {order['refund']:,} returned")
         yield from details(row)
+        if key(row) in reviews:
+            yield "Shadow evidence · no additional trade"
+            yield from reviews.pop(key(row))
         if row.get("Notes"):
             yield row["Notes"]
         if row.get("Evidence") and evidence_text(row):
             yield evidence_text(row)
+        yield ""
+    for (scan, _, at), lines in sorted(reviews.items(), key=lambda item: item[0][2], reverse=True):
+        yield f"Scan {scan}   Shadow review · unbooked   {at}"
+        yield from lines
         yield ""

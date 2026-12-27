@@ -227,3 +227,31 @@ the route. The missing name appears in `Evidence.unobserved`. Confirming
 totals is disabled. A pending reservation stays pending. An edited first
 charge, travel or a hidden charge can still leave no automatic CSV row.
 Independent shadow observations do not authorize settlement or free capital.
+
+### Reading an interrupted trade
+
+`review_window.progress` keeps card counters, partial listings, gap IDs, stack
+sightings and bounded bag increases separately. Capture time orders the samples.
+A late receipt can add evidence once available. A primary inventory transition
+needs guarded samples from one exchange opening. Across a longer interval the
+reader also needs consecutive source IDs and a visible counter transition.
+Discontinuities break sums. Probe sightings can retain a legible quantity
+without adding to a primary increase. Even exact badge agreement is a
+comparison only. Never add it to `collection` claims.
+
+A partial currency check during execution can show different quantities from
+the closing check. If the strict review is unavailable, `review_fragments`
+can preserve the independently measured snapshots from the same attempt. It
+requires an anchored first post, witnessed personal displays, a continuous
+signed gold series and a validated wallet close. Wide appearance bounds stay
+unlinked. A skipped display needs an independently named stack between the
+surrounding displays. Its debit stays unpaired. A credit can agree with the
+unused request fee without proving its origin. Bag comparisons and returned
+amounts cannot establish a missing account balance.
+
+Both paths are private and advisory. A disputed projection yields to existing
+claims. Trade history reads the atomic cohort publication and joins the exact
+alert and forecast to Pending or Review rows. An unbooked review has no ledger
+row. Neither projection establishes settlement, clears a hold or contributes
+to income. Run `python -B -m unittest test_execution_progress` for synthetic
+controls. No recording or separate launch is required.
