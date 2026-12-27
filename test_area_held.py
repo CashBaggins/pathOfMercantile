@@ -185,3 +185,46 @@ class HeldTab(unittest.TestCase):
         self.assertEqual(len(show(route(), anchors=checks)[1]), 1)
         checks[1] = held(3, 11)
         self.assertFalse(show(route(), anchors=checks)[1])
+
+    def test_deposit_with_uncertain_origin_leaves_later_independent_stack_eligible(self):
+        # First stack could have come from either map. The exact slot is
+        # empty in the same observation as its matching tab increase.
+        states = [state(0, 2), state(2, 4, "West"), state(4, 5), state(5, 80, "East"),
+                  state(80, 90), state(90, 100, panel="stash"), state(100, 180, "East"),
+                  state(180, 200, panel="stash")]
+        point(states[2], 4.5, 0)
+        point(states[4], 81, 2)
+        point(states[4], 82, 2)
+        point(states[5], 95, 0, tag="inventory_v1", panel="currency", guard="Reading")
+        point(states[6], 102, 0, index=2)
+        point(states[6], 130, 1, index=2)
+        point(states[6], 132, 1, index=2)
+        checks = [anchor(1, 10), held(), held(195, 13)]
+        steps = [tile(95, 10, 12), tile(193, 12, 13)]
+
+        def replay(path, observations=steps, *, settled=False):
+            with patch("area_items._paired", return_value=observations):
+                if settled:
+                    return show(path, [gain(199, 3)], [*checks, anchor(199, 13)], [])
+                return show(path, anchors=checks, samples=[])
+
+        self.assertEqual([(m["delta"], m["observed_at"]) for m in replay(states)[1]], [(1, 130)])
+        out, pending = replay(states, settled=True)
+        self.assertFalse(pending)
+        self.assertEqual([(m["area"], m["delta"]) for m in ae.area_parts(out)], [("East", 1), (None, 2)])
+        for change in ("obscured", "same stack", "wrong instant", "no fresh vacancy", "stale vacancy", "prior count"):
+            variant = deepcopy(states)
+            variant[5].pop("inventory_v1")
+            point(variant[5], 94 if change == "wrong instant" else 95, 2 if change == "same stack" else 0,
+                  index=3 if change == "obscured" else 1, tag="inventory_v1", panel="currency", guard="Reading")
+            if change in ("no fresh vacancy", "stale vacancy"):
+                variant[6]["inventory_probe_v1"].pop(0)
+            if change == "stale vacancy":
+                point(variant[3], 79, 0, index=2)
+            if change == "prior count":
+                variant[4].pop("inventory_probe_v1")
+                point(variant[4], 81, 3)
+                point(variant[4], 82, 3)
+            with self.subTest(change=change):
+                self.assertEqual(replay(variant), ([], []))
+                self.assertEqual(replay(variant, settled=True), ([gain(199, 3)], []))
