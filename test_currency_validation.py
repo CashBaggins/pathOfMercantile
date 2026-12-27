@@ -232,6 +232,37 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(len(pins), 8)
         self.assertEqual({row["at"] for row in pins.values()}, {"2", "3"})
 
+    def test_fixed_catalog_has_all_three_empty_proofs(self):
+        target = self.root / "coverage.csv"
+        self.assertEqual(audit._coverage(target, self.reader, [], [], []), (0, 0))
+        with target.open(encoding="utf8") as f:
+            rows = {row["Label"]: row for row in csv.DictReader(f)}
+        for name in (*ct.FIXED, *ct.TIER_SLOTS):
+            self.assertEqual(rows[name]["Fixed vacancy paths"], "exact+edge+silhouette", name)
+            self.assertEqual(rows[name]["Fixed empty reference"], "ready", name)
+        self.assertEqual(rows["Gnawed Rib"]["Fixed vacancy paths"], "")
+        # Edge restoration cannot work without its original site-specific key.
+        with patch.dict(ct.VACANCIES, fixed={}, fixed_variants={}):
+            audit._coverage(target, self.reader, [], [], [])
+        with target.open(encoding="utf8") as f:
+            rows = {row["Label"]: row for row in csv.DictReader(f)}
+        self.assertEqual(rows["Divine Orb"]["Fixed vacancy paths"], "silhouette")
+
+    def test_newly_confirmed_vacancy_is_reviewable_and_distinct_from_loss(self):
+        meta = dict(source="tab", origin=ct.FIXED["Orb of Alchemy"], utc="test",
+                    item="Orb of Alchemy", reason="unverified vacancy", value=None)
+        blank = np.zeros((68, 68, 3), np.uint8)
+        with patch.object(audit, "_load", return_value=(b"", meta, blank)), patch.object(
+                audit, "_replay", return_value=(None, 0, None)) as replay:
+            _, row = audit._compare(self.reader, self.ring)
+            self.assertEqual(row["result"], "new_vacancy")
+            self.assertIn(row["result"], audit.CHANGES)
+            replay.return_value = (None, None, None)
+            self.assertEqual(audit._compare(self.reader, self.ring)[1]["result"], "lost")
+            meta.update(reason=None, value=8)
+            replay.return_value = (None, 0, None)
+            self.assertEqual(audit._compare(self.reader, self.ring)[1]["result"], "disagreed")
+
     def test_bad_crop_never_becomes_an_empty_result(self):
         self.ring.mkdir(parents=True)
         (self.ring / "0000.png").write_bytes(bytes(audit.MAX_BYTES + 1))

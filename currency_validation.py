@@ -38,7 +38,7 @@ INPUTS = (
     "vacancy_edges.npz",
 )
 BUCKETS = ("vacancy", "icon", "count", "changed")
-CHANGES = ("lost", "disagreed", "new_hold")
+CHANGES = ("lost", "disagreed", "new_hold", "new_vacancy")
 PER_BUCKET = 32
 MAX_REVIEWED = 256
 MAX_BYTES = 16 * 1024
@@ -248,7 +248,13 @@ def _compare(reader, path):
     item, value, issue = _replay(reader, meta, tile)
     ms = round((time.perf_counter() - start) * 1000, 3)
     old = (meta.get("item"), meta.get("value"), meta.get("reason"))
-    if old[2]:
+    # A fixed label echoed on a failed vacancy check never established a
+    # holding. Keep a newly proven zero in the review queue, separately from
+    # losing a possible stack or silently ignoring an unidentified object.
+    if (old[2] == "unverified vacancy" and old[1] is None
+            and (item, value, issue) == (None, 0, None)):
+        result = "new_vacancy"
+    elif old[2]:
         result = "held" if issue else "recovered" if item and value else "lost"
     elif issue:
         result = "zero_checked" if old[1] == 0 else "new_hold"
@@ -322,10 +328,23 @@ def _coverage(target, reader, cases, rows, failed):
             "Vacancy checks",
             "Reviewed dedicated",
             "Essence empty reference",
+            "Fixed vacancy paths",
         ]
     )
     fixed = {**ct.FIXED, **ct.TIER_SLOTS}
-    empty = set(reader.empty_tiers) | set(ct.VACANCIES["fixed"]) | set(ct.VACANCIES.get("fixed_variants", {}))
+    # Edge repair needs an existing approved digest. A reviewed silhouette
+    # is an independent route, even when a particular exact variant is absent.
+    edges = ct.vacancy_proof._profiles()
+    paths = {}
+    for name in fixed:
+        keys = (reader.empty_tiers.get(name), ct.VACANCIES["fixed"].get(name),
+                *ct.VACANCIES.get("fixed_variants", {}).get(name, ()))
+        methods = ["exact"] if any(keys) else []
+        if any(key in edges for key in keys):
+            methods.append("edge")
+        if ct.VACANCIES.get("silhouettes", {}).get(name):
+            methods.append("silhouette")
+        paths[name] = "+".join(methods)
     checks = Counter(
         tuple(r["origin"])
         for r in rows
@@ -347,15 +366,16 @@ def _coverage(target, reader, cases, rows, failed):
                 reviewed[name, "bag"],
                 reviewed[name, "tab"],
                 sightings[name],
-                ("ready" if name in empty else "needed") if name in fixed else "",
+                ("ready" if paths[name] else "needed") if name in fixed else "",
                 checks[fixed[name]] if name in fixed else "",
                 sum(reviewed[name, group] for group in ct.dedicated_tabs.SLOTS),
                 ("ready" if name in ct.dedicated_tabs.LAYOUT["essence"]["vacant"] else "needed")
                 if name in ct.dedicated_tabs.GROUPS["essence"] else "",
+                paths.get(name, ""),
             ]
         )
     atomic(target, output.getvalue().encode("utf-8"))
-    return len({name for name, panel in reviewed}), len(set(fixed) - empty)
+    return len({name for name, panel in reviewed}), sum(not value for value in paths.values())
 
 
 def refresh(profile, *, force=False):

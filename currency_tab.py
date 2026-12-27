@@ -458,7 +458,10 @@ def matches_silhouette(core, reference, *, inset=16):
     if reference is None or core.shape != (60, 60, 3):
         return False
     signature, colors = empty_features(core, inset=inset)
-    if signature != reference["signature"]:
+    # A reviewed variant may change the embossed pixels themselves. Match
+    # one complete body, numeral strip and peak signature from the same
+    # render. Never mix portions of different references or learn from play.
+    if signature != reference["signature"] and signature not in reference.get("variants", ()):
         return False
     # At most half a level of mean drift in any block/channel, with a
     # separate global limit so local changes cannot cancel each other.
