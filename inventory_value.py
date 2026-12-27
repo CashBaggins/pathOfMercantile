@@ -143,7 +143,7 @@ def receipt_evidence(audit, wallet):
                 return failed
             blocked.update(attempted.intersection(view.get("stacks", {})))
         blocked.update(attempted.intersection(_names(scope.get("portable"))))
-        blocked.update(k for k in attempted if dedicated_page(k))
+        blocked.update(k for k in attempted if dedicated_page(k, scope=scope))
     elif audit.get("warnings"):
         return failed
     elif scope:
@@ -159,7 +159,7 @@ def receipt_evidence(audit, wallet):
     elif panel == "currency" and "paired_items" in scope:
         from stash_coverage import dedicated_page
         paired_items = _names(scope["paired_items"])
-        blocked.update(k for k in attempted - paired_items if dedicated_page(k))
+        blocked.update(k for k in attempted - paired_items if dedicated_page(k, scope=scope))
 
     splits = {}
     carried = audit.get("carried", bag)
@@ -327,7 +327,7 @@ def covered(names, scope):
     if "paired_items" in scope and names:
         from stash_coverage import dedicated_page
         paired_items = set(scope["paired_items"])
-        return {n for n in names if n in paired_items or not dedicated_page(n)}
+        return {n for n in names if n in paired_items or not dedicated_page(n, scope=scope)}
     return names
 
 

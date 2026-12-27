@@ -1503,7 +1503,12 @@ class BalanceSync:
         if self.visit is None:
             self.visit = self.last_read
             panel = self.previous.panel
-            self.coverage["views"][panel]["at"] = self.visit
+            views = self.coverage["views"]
+            if views[panel]["at"] != self.visit:
+                # A revisit has its own first_utc. Don't mutate the capture
+                # clock inside the previous, already issued wallet receipt.
+                current = dict(views[panel], at=self.visit)
+                self.coverage = dict(self.coverage, views={**views, panel: current})
             self.visit_bag = json.dumps({k:n for k,n in self.previous.bag.items() if n},
                                         sort_keys=True, separators=(",", ":"))
             self._checkpoint()
@@ -1619,7 +1624,8 @@ class BalanceSync:
         if self.prior_manual and not issue:
             coverage["manual"] = sorted(self.prior_manual)
             for name in self.prior_manual.intersection(reading.stash):
-                if name not in stash and not self.coverage.get("views"):
+                if (name not in stash and not self.coverage.get("views")
+                        and not stash_coverage.minimum_only(name)):
                     stash[name], bag[name] = reading.stash[name], reading.bag[name]
                     updated[name] = stash[name] + bag[name]
         self.audit = dict(at=now.isoformat(), before=saved, stash=stash, bag=bag,
@@ -1664,10 +1670,11 @@ class BalanceSync:
             if warnings:
                 self._log_hold(self.audit["at"], warnings, reading.diagnostics)
         else:
-            if self.coverage.get("panel") == wallet_scope.PANEL and not self.db_path.is_file():
-                # An ascan-only profile has no currency_checks table. Retire
-                # the persisted hold even on a quantity-neutral recovery.
-                self.audit["scope_recovery"] = True
+            if (saved == updated and not self.db_path.is_file()
+                    and stash_coverage.needs_receipt(self.coverage, coverage)):
+                # Ascan-only profiles have no currency_checks table. Both
+                # entering and leaving a hold can be quantity-neutral.
+                self.audit.update(scope_recovery=True, unchanged=True)
             changed = wealth.save_balances(self.folder, saved, updated, audit=self.audit)
             if reading.panel == "currency":
                 self._edits.clear()

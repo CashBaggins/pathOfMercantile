@@ -164,10 +164,11 @@ class _Changes:
 
 def _scope_receipt(row):
     raw = row.get("BalanceRead")
-    if row.get("Event") == "Inventory" and raw and "currency_partial" in raw:
+    if row.get("Event") == "Inventory" and raw and ("currency_partial" in raw or "scope_recovery" in raw):
         try:
             audit = json.loads(raw)
-            if isinstance(audit, dict) and audit.get("source") == "currency_partial":
+            if isinstance(audit, dict) and (audit.get("source") == "currency_partial"
+                                            or audit.get("scope_recovery") and audit.get("unchanged")):
                 return audit
         except ValueError:
             pass

@@ -222,7 +222,17 @@ class WalletMinimums(unittest.TestCase):
                     for name in seen.keys() & eligible.keys():
                         self.assertEqual(eligible[name], a["before"][name])
                 else:
-                    self.assertFalse(seen)
+                    # Even a clear receipt can have a held dedicated stack.
+                    # Only positives on the visited page count, never one of
+                    # the other tabs retained in the same coverage object.
+                    c = a["coverage"]
+                    view = c["views"][c["panel"]]
+                    expected = set(c["held"]) & (view["stacks"].keys() | view["bag"].keys())
+                    self.assertEqual(set(seen), expected)
+                    for k in expected:
+                        self.assertEqual(seen[k], scope.VisibleMinimum(
+                            a["at"], view["stacks"].get(k), view["bag"].get(k)))
+                        self.assertNotIn(k, stash_coverage.funding_counts(wallet, c))
         self.assertGreater(len(checks), 1)
         self.assertTrue(all(c and c == checks[0] for c in checks))
 
