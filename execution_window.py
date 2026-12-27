@@ -48,6 +48,49 @@ def _runs(rows, session):
     return groups
 
 
+def _listing_reasons(f, terms, reasons):
+    """Check visible counters independently of the reader's derived flag."""
+    offered, requested = terms["offered"], terms["requested"]
+    held, bought = f.get("sell_badge"), f.get("buy_badge")
+    visibility = f["field_visibility"]
+    for key, count in (("sell_badge", held), ("buy_badge", bought)):
+        if count is not None:
+            require(visibility.get(key) == "visible", "hidden counter")
+            units(count, 1 if key == "sell_badge" else 0)
+    require(
+        f.get("remaining") in (None, held) and f.get("collectible") in (None, bought), "conflicting counters"
+    )
+    if f.get("status") == "partial":
+        require(held and bought and offered and held < offered, "unverified partial")
+    else:
+        require(f.get("status") in (None, "listed"), "conflicting listing status")
+    if bought is not None and requested is not None:
+        require(bought <= units(requested, 1), "impossible buy counter")
+    if held is not None and offered is not None:
+        require(held <= units(offered, 1), "impossible remainder")
+        if bought is not None:
+            require((held < offered) == (bought > 0), "conflicting counters")
+            if requested is not None:
+                # Same limit as the strict replay, only with both counters.
+                require(bought * offered >= (offered - held) * requested, "partial below limit")
+
+    # Older readers also flagged a reduced listing when the buy badge
+    # was unreadable. Ignore only that derived reason for review. Keep
+    # the original observation intact and never infer a fill from it.
+    if (
+        "inconsistent_listing" in reasons
+        and "buy_badge" in reasons
+        and bought is None
+        and visibility.get("buy_badge") in ("covered", "unreadable")
+        and f.get("status") == "listed"
+        and f.get("offered") is not None
+        and held is not None
+        and held < offered
+    ):
+        return reasons - {"inconsistent_listing"}
+    return reasons
+
+
 def _display(empty, group):
     values = {}
     for k in (*FIELDS, "slot", "native_id"):
@@ -63,6 +106,8 @@ def _display(empty, group):
     for r in group:
         f = r["facts"]
         reasons = set(f.get("reasons") or ())
+        if f["label"] == "listed":
+            reasons = _listing_reasons(f, values, reasons)
         require(
             (not f.get("ambiguous") or reasons)
             and reasons

@@ -2,6 +2,7 @@
 import json
 from copy import deepcopy
 from unittest import TestCase
+from unittest.mock import patch
 
 import execution_lifecycle as lifecycle
 from test_execution_replay import t, find
@@ -112,7 +113,126 @@ def paired(case):
     closing["BalanceRead"] = json.dumps(audit)
 
 
+def with_listing(sell=3, buy=None, *, legacy=False, covered=False):
+    case = sample()
+    for kind in ("panel", "card"):
+        event = deepcopy(find(case, 5.1, kind))
+        event.update(at=t(5), id="opening/" + kind)
+        case["evidence"].append(event)
+    f = find(case, 5, "card")["facts"]
+    visibility = f["field_visibility"]
+    reasons = []
+    for name, count in (("sell_badge", sell), ("buy_badge", buy)):
+        visibility[name] = "visible" if count is not None else ("covered" if covered else "unreadable")
+        if count is None:
+            reasons.append(name)
+    if covered:
+        reasons.append("incomplete_view")
+    if legacy:
+        reasons.append("inconsistent_listing")
+    f.update(
+        label="listed",
+        status="partial" if sell and sell < f["offered"] and buy else "listed",
+        sell_badge=sell,
+        remaining=sell,
+        buy_badge=buy,
+        collectible=buy,
+        occluded=covered,
+        reasons=reasons,
+        ambiguous=bool(reasons),
+        visibility="partial" if reasons else "visible",
+    )
+    return case, f
+
+
 class ReviewWindows(TestCase):
+    def test_recovering_offer_leaves_review_and_independent_claims_intact(self):
+        original, f = with_listing()
+        f.update(offered=None, remaining=None)
+        f["field_visibility"]["offered"] = "unreadable"
+        f["reasons"].append("offered")
+        expected = lifecycle.interpret(original, t(15))["review_window"]
+        for legacy in (True, False):
+            case, _ = with_listing(legacy=legacy)
+            result = lifecycle.interpret(case, t(15))
+            self.assertEqual(result.pop("review_window"), expected)
+            with patch.object(lifecycle.execution_window, "review", side_effect=ValueError):
+                self.assertEqual(result, lifecycle.interpret(case, t(15)))
+
+    def test_unreadable_listing_counter_preserves_review_only(self):
+        for legacy in (False, True):
+            for covered in (False, True):
+                with self.subTest(legacy=legacy, covered=covered):
+                    case, facts = with_listing(legacy=legacy, covered=covered)
+                    # Independent terms across frames can support a review even
+                    # when the terminal card alone cannot identify a post.
+                    terminal = find(case, 5.1, "card")["facts"]
+                    terminal.update(give=None, ambiguous=True, reasons=["give"])
+                    terminal["field_visibility"]["give"] = "unreadable"
+                    facts["take"] = None
+                    facts["field_visibility"]["take"] = "covered" if covered else "unreadable"
+                    facts["reasons"].append("take")
+                    original = deepcopy(facts)
+                    self.assertNotIn("review_window", lifecycle.interpret(case, t(14)))
+                    view = lifecycle.interpret(case, t(15))
+                    window = view["review_window"]
+                    self.assertEqual(window["wallet"]["delta"], {"A": 3})
+                    card = window["cards"][0]
+                    self.assertEqual(card["terminal"], [t(5), t(5.1)])
+                    self.assertEqual(card["counters"], {})
+                    self.assertEqual(facts, original)
+                    self.assertFalse(view["orders"] or view["totals"] or view.get("exchange_only"))
+                    self.assertNotEqual(view["route"]["disposition"], "completed")
+                    case["evidence"] *= 2
+                    self.assertEqual(view, lifecycle.interpret(case, t(16)))
+
+    def test_listing_counter_consistency_without_relying_on_flags(self):
+        for sell, buy, expected in (
+            (1, None, True),
+            (4, 2, True),
+            (4, 1, False),
+            (3, 8, False),
+            (5, 0, True),
+            (None, 2, True),
+            (3, 0, False),
+            (0, None, False),
+            (6, None, False),
+            (5, 1, False),
+            (-1, None, False),
+            (3, -1, False),
+        ):
+            with self.subTest(sell=sell, buy=buy):
+                case, _ = with_listing(sell, buy)
+                view = lifecycle.interpret(case, t(15))
+                self.assertEqual("review_window" in view, expected)
+                self.assertFalse(view.get("exchange_only") or view["totals"])
+
+    def test_old_conflict_exception_requires_corroboration(self):
+        for changes in (
+            dict(remaining=2),
+            dict(buy_badge=0, collectible=0),
+            dict(collectible=0),
+            dict(status="partial"),
+            dict(sell_badge=5, remaining=5),
+            dict(session="elsewhere"),
+            dict(offered=6),
+            dict(slot="other"),
+            dict(give="X"),
+            dict(reasons=["inconsistent_listing", "buy_badge", "same_currency"]),
+        ):
+            with self.subTest(changes=changes):
+                case, facts = with_listing(legacy=True)
+                facts.update(changes)
+                self.assertNotIn("review_window", lifecycle.interpret(case, t(16)))
+        for name, state in (("sell_badge", "covered"), ("buy_badge", "visible")):
+            case, facts = with_listing(legacy=True)
+            facts["field_visibility"][name] = state
+            self.assertNotIn("review_window", lifecycle.interpret(case, t(16)))
+        case, facts = with_listing(legacy=True)
+        facts["native_id"] = "first"
+        find(case, 5.1, "card")["facts"]["native_id"] = "second"
+        self.assertNotIn("review_window", lifecycle.interpret(case, t(16)))
+
     def test_intermediate_in_bag_is_not_a_paired_measurement(self):
         case = sample()
         case["evidence"] *= 2
