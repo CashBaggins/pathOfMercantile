@@ -241,6 +241,9 @@ class ArbitrageOverlay(tk.Toplevel):
         # --- Start Polling ---
         self.bind("<Destroy>", self.stop_poll, add="+")
         if self.desk:
+            import desk_goal
+            if desk_goal.available():
+                self.desk.goal = desk_goal.Goal()
             self.desk.start_journal()
             self.desk.editor_feed = desk_observer.EditorPoll(PROFILE)
             self.desk.sequence = desk_sequence.Feed(PROFILE, SETTINGS)
@@ -252,6 +255,8 @@ class ArbitrageOverlay(tk.Toplevel):
     def stop_editor_poll(self, event):
         if event.widget is self:
             self.desk.editor_feed.stop.set()
+            if self.desk.goal:
+                self.desk.goal.reader.close()
             if self.desk.shortlist:
                 self.desk.shortlist.close()
 
@@ -355,6 +360,26 @@ class ArbitrageOverlay(tk.Toplevel):
         if target == "stop_capture":
             return self.cancel_scan(self.cancel_event)
         self.desk.sequence.touch()
+        if target == "target_goal":
+            if self.editor or self.desk.progress or self.desk.picker is None or self.desk.goal is None:
+                return
+            import desk_goal
+
+            def finish(doc):
+                self.editor.destroy()
+                self.editor = None
+                if doc is not None:
+                    self.desk.use_search(doc)
+                    self.desk.sequence.note = ""
+                    self.desk.sequence.invalidate()
+                self.update_actions()
+                self.update_display()
+
+            self.editor = desk_goal.Editor(self.canvas, self.desk, PROFILE, finish)
+            self.editor.place(x=0, y=0, relwidth=1, relheight=1)
+            self.update_actions()
+            self.update_display()
+            return
         if isinstance(target, tuple) and target[0] == "sequence":
             return self.choose_search(target)
         if isinstance(target, tuple) and target[0] == "check_entry" and not self.editor:

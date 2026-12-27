@@ -119,6 +119,7 @@ class Desk:
         self.wallet_report = lambda: None
         self.funds_for = None
         self.holdings_revision = 0
+        self.goal = None
         self.source = self.target = self.picker = None
         self.page = 0
         self.refresh_coverage()
@@ -724,9 +725,8 @@ class Desk:
         return self.active
 
 
-def render(desk, now=None):
-    """Return the panel and its actual hit regions in unscaled design coordinates."""
-    desk.rendered_preview = None
+def panel():
+    """Shared native-size canvas, fonts and hit regions for desk views."""
     image = Image.new("RGB", (WIDTH, HEIGHT), BG)
     draw = ImageDraw.Draw(image)
     hits = []
@@ -755,12 +755,20 @@ def render(desk, now=None):
     def rule(y):
         draw.line((26, y, 774, y), fill=RULE)
 
+    return image, desk_pages.Paint(text, button, rule, draw, hits)
+
+
+def render(desk, now=None):
+    """Return the panel and its actual hit regions in unscaled design coordinates."""
+    desk.rendered_preview = None
+    image, paint = panel()
+    text, button, rule, draw, hits = paint
+
     def market_label(groups):
         n = len(protocol.pairs(dict(trade_sessions=groups)))
         return f"{n} markets   ·   ~{desk_pages.duration(planner.estimate(groups))}"
 
     if desk.picker is not None:
-        paint = desk_pages.Paint(text, button, rule, draw, hits)
         desk_holdings.render(paint, desk, image, time.time() if now is None else now)
         return image, hits
     if desk.edit is not None:
@@ -800,7 +808,6 @@ def render(desk, now=None):
             seconds = -1
         expired = not 0 <= seconds < protocol.QUOTE_TTL
         age = f"Oldest quote {desk_pages.duration(seconds)} ago" if seconds >= 0 else "Check quote clock"
-    paint = desk_pages.Paint(text,button,rule,draw,hits)
     if desk.view == "options" and not desk.progress and not desk.saved:
         desk_choice_panel.draw(paint, desk, current)
         return image, hits

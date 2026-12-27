@@ -184,4 +184,6 @@ def render(paint, desk, image, now):
     discovery = bool(desk.draft or desk.crosses)
     button(388, 321, 197, "Include in discovery" if discovery else "Choose a search first",
            ("convert", None) if ready and discovery else None)
+    if desk.goal is not None:
+        button(593, 321, 79, "Target", "target_goal")
     button(680, 321, 100, "Cancel", "cancel")
