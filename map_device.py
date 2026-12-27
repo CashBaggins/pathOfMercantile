@@ -1,0 +1,240 @@
+"""Offline, deterministic device evidence projection. No capture or persistence.
+
+Feed project() ordered observations with stable id, at (ISO with offset),
+session, player and kind. Pass gameplay_log entries through unchanged apart
+from that envelope. device_copy() is the boundary for deliberate copies.
+A result replaces the previous projection, never an incremental stock delta.
+"""
+from datetime import datetime
+from hashlib import sha256
+import re
+
+from gold_activities import activity
+
+
+def _item(text):
+    if not isinstance(text, str) or len(text) > 16000:
+        return
+    lines = text.strip().lstrip("\ufeff").splitlines()
+    if "--------" not in lines or lines.index("--------") not in (3, 4) or lines[-1] == "--------":
+        return
+    category = re.fullmatch(r"Item Class: (Waystones?|(?:Precursor )?Tablets?)", lines[0])
+    rarity = re.fullmatch(r"Rarity: (Normal|Magic|Rare|Unique)", lines[1])
+    if not category or not rarity or any(s.startswith("Item Class:") for s in lines[2:]):
+        return
+    title = lines[2:lines.index("--------")]
+    if not all(t.strip() and len(t) <= 200 for t in title):
+        return
+    way = category[1].startswith("Waystone")
+    tier = re.search(r"\(Tier (\d{1,2})\)", title[-1]) if way else None
+    count = None
+    if not way:
+        counts = [s for s in lines if re.fullmatch(r"\s*\d+ uses? remaining\s*", s, re.I)]
+        if len(counts) == 1 and len(counts[0].split()[0]) <= 5:
+            count = int(counts[0].split()[0])
+        lines = [s for s in lines if s not in counts]
+    normalized = "\n".join(lines)
+    return dict(kind="waystone" if way else "tablet", name=title[0], base=title[-1],
+                rarity=rarity[1], tier=int(tier[1]) if tier else None, text=normalized,
+                key=sha256(normalized.encode()).hexdigest()), count
+
+
+def device_copy(ctx, *, id, at, session, player, foreground_pid, text, slot=None, batch=False):
+    """Only call for an explicit item copy. Caller supplies verified foreground game PID."""
+    if (batch or not foreground_pid or foreground_pid != ctx.pid or ctx.scene != "Atlas"
+            or not player or player != ctx.watch):
+        return None
+    parsed = _item(text)
+    if not parsed:
+        return None
+    item, count = parsed
+    return dict(kind="device_copy", id=id, at=at, session=session, player=player,
+                pid=str(ctx.pid), item=item, remaining=count,
+                slot=str(slot) if slot is not None else None)
+
+
+def _row(e, kind, status, **data):
+    return dict(v=1, id=e["id"], kind=kind, status=status, player=e["player"],
+                session=e["session"], at=e["at"], **data)
+
+
+def _capacity(item):
+    # Advanced copies give a lower bound. Ordinary copy text may omit affix labels.
+    mods = len(re.findall(r"(?m)^\{ (?:Prefix|Suffix) Modifier\b", item["text"]))
+    return 1 + (mods >= 3) + (mods >= 6)
+
+
+def _special(e):
+    area = e.get("area") or ""
+    return (e.get("special") or activity(area) != "map"
+            or area.endswith("_Quest") or area.startswith("MapUberBoss"))
+
+
+class _Device:
+    def __init__(self):
+        self.pending = self.opening = self.pid = None
+        self.copy_ids = set()
+        self.slots = {}
+        self.instances = {}
+        self.layouts = set()
+        self.areas = set()
+        self.runs = set()
+        self.rows = []
+
+    def release(self, status):
+        if self.pending:
+            self.pending["status"] = status
+            self.pending = None
+            self.copy_ids.clear()
+
+    def copy(self, e):
+        item = e["item"]
+        if item["kind"] == "waystone":
+            if self.pending and self.pending["item"]["key"] == item["key"]:
+                self.copy_ids.add(e["id"])
+                return
+            self.release("superseded")
+            self.pending = _row(e, "selection", "pending", item=item)
+            self.copy_ids.add(e["id"])
+            self.rows.append(self.pending)
+        elif item["kind"] == "tablet":
+            slot, count = e.get("slot"), e.get("remaining")
+            row = _row(e, "tablet", "observed", item=item, slot=slot, remaining=count,
+                       count_basis="observed" if count is not None else "unknown")
+            self.rows.append(row)
+            if slot is not None:
+                self.slots[slot] = (e["id"], count)
+            else:
+                # An unlocated replacement may have displaced a known tablet.
+                self.slots.clear()
+
+    def participants(self, e, item, special):
+        # Only positive device evidence can identify a participating slot.
+        active = e.get("active_slots")
+        locked = set(e.get("locked_slots", ()))
+        cap = _capacity(item) if item and not special else 0
+        eligible = e.get("slot_order", ("1", "2", "3"))[:cap]
+        result = []
+        for slot, (ref, n) in self.slots.items():
+            if slot in locked or n == 0:
+                continue
+            if active is not None:
+                if slot not in active:
+                    continue
+            elif slot not in eligible:
+                # A missed stone or absent modifier labels may mask participation.
+                if not special:
+                    self.slots[slot] = (ref, None)
+                continue
+            after = n - 1 if n is not None else None
+            result.append(dict(tablet_id=ref, participation="observed" if active is not None
+                               else "probable", remaining=after,
+                               count_basis="estimated" if after is not None else "unknown"))
+            self.slots[slot] = (ref, after)
+        return result
+
+    def launch(self, e):
+        # An opening means a successful new activation, never an Atlas scene or portal sighting.
+        run = e.get("run_id") or e["id"]
+        if run in self.runs:
+            return
+        self.runs.add(run)
+        special = _special(e)
+        direct = e.get("used_selection_id")
+        selected = self.pending
+        reason = "opening" if e["kind"] == "opening" else "new_entry"
+        if not selected:
+            reason = "missing_copy"
+        elif (e.get("conflict") or (direct and direct not in self.copy_ids)
+              or (e.get("item_key") and e["item_key"] != selected["item"]["key"])):
+            reason, selected = "conflict", None
+        elif special and not (direct or e.get("waystone_opening")):
+            reason, selected = "special_destination", None
+        self.release("associated" if selected else "uncertain")
+        row = _row(e, "use", ("observed" if direct else "probable") if selected else "unknown",
+                   area=e.get("area"), run_id=run, selection_id=selected["id"] if selected else None,
+                   evidence="direct_use" if selected and direct else reason,
+                   tablets=self.participants(e, selected and selected["item"], special))
+        self.rows.append(row)
+        if e["kind"] == "opening":
+            self.opening = row
+
+    def entry(self, e):
+        area = e["area"]
+        family = activity(area)
+        if family in ("town", "hideout"):
+            return
+        if not area.startswith("Map"):
+            self.release("uncertain")
+            return
+        # A changed instance after death is not another expenditure. Keep
+        # previous layouts across hideout and side visits, including long delays.
+        iid, seed = e.get("client_instance_id"), e.get("seed")
+        layout = (area, seed)
+        seen = iid and iid in self.instances
+        repeated = seed and layout in self.layouts
+        if seen and self.instances[iid] != layout:
+            self.release("uncertain")
+            return
+        incomplete = area in self.areas and not seed and not seen
+        self.areas.add(area)
+        if iid:
+            self.instances[iid] = layout
+        if seed:
+            self.layouts.add(layout)
+        if self.opening:
+            opened = self.opening
+            if (opened["area"] in (None, area)
+                    and (e.get("run_id") == opened["run_id"] or
+                         (not e.get("run_id") and not (seen or repeated or incomplete)))):
+                self.opening = None
+                opened["area"] = area
+                opened["entry_id"] = e["id"]
+                return
+        if seen or repeated or incomplete or e.get("run_id") in self.runs:
+            self.release("uncertain")
+            return
+        self.opening = None
+        self.launch(e)
+
+    def consume(self, e):
+        kind = e["kind"]
+        pid = str(e["pid"]) if e.get("pid") else None
+        changed = self.pid and pid and self.pid != pid
+        if changed or kind in ("login", "gap", "end"):
+            self.release("unlaunched" if kind == "end" else "uncertain")
+            self.slots.clear()
+            self.opening = None
+            if changed or kind in ("login", "end"):
+                self.layouts.clear()
+                self.instances.clear()
+                self.areas.clear()
+        if pid:
+            self.pid = pid
+        if kind == "device_copy":
+            self.copy(e)
+        elif kind == "entry":
+            self.entry(e)
+        elif kind == "opening":
+            self.launch(e)
+        elif kind == "cancel":
+            self.release("unlaunched")
+
+
+def project(events):
+    """Replay in source order. A corrected observation replaces its original position."""
+    latest = {}
+    for e in events:
+        if e is None:
+            continue
+        key = e["session"], e["player"], e["id"]
+        if not all(key) or datetime.fromisoformat(e["at"]).tzinfo is None:
+            raise ValueError("Expected scoped observation ID and offset-aware timestamp")
+        latest[key] = e
+    devices = {}
+    for (session, player, _), event in latest.items():
+        if (session, player) not in devices:
+            devices[session, player] = _Device()
+        device = devices[session, player]
+        device.consume(event)
+    return [row for device in devices.values() for row in device.rows]
