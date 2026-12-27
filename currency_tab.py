@@ -397,6 +397,52 @@ class IconIndex:
         blocks = pixels[:, :, :50].reshape(-1, 7, 5, 10, 5, 3).mean(axis=(2, 4))
         self.refs = self.features(blocks.reshape(len(pixels), 70, 3), pixels.mean(axis=(1, 2)),
                                   pixels.var(axis=(1, 2)).sum(axis=1) * (35 * 53))
+        # Shortlist common unbadged silhouettes once. A low RGB runner
+        # alone cannot rule out a sibling on a desaturated or tinted tile.
+        self.palettes = {}
+        ids = [i for i, k in enumerate(self.keys) if stack_marks.LIMITS.get(k, 0) > 1
+               and k not in stack_marks.FAMILIES and "Essence of " not in k]
+        bottles = [self.keys[i] for i in ids if stash_coverage.dedicated_page(self.keys[i]) == "delirium"]
+        self.bottles = {key: j for j, key in enumerate(bottles)}
+        if ids:
+            gray = blocks[ids].mean(axis=3).reshape(len(ids), -1)
+            gray -= gray.mean(axis=1, keepdims=True)
+            gray /= np.maximum(1, np.linalg.norm(gray, axis=1, keepdims=True))
+            for i, j in zip(*np.nonzero(np.triu(gray @ gray.T, 1) >= .96)):
+                a, b = ids[i], ids[j]
+                left, right = pixels[a].mean(axis=2), pixels[b].mean(axis=2)
+                if cv2.matchTemplate(left, right, cv2.TM_CCOEFF_NORMED)[0, 0] >= .98:
+                    self.palettes.setdefault(self.keys[a], []).append(self.keys[b])
+                    self.palettes.setdefault(self.keys[b], []).append(self.keys[a])
+            # Even distinct bottle shapes can score highly after a colour
+            # swap. Check their own palette for contradictions too. Empty
+            # sibling lists can only veto, never rescue a rejected leader.
+            for key in self.bottles:
+                self.palettes.setdefault(key, [])
+        if self.bottles:
+            self.halves = self._halves(np.stack([icons[key] for key in self.bottles]))
+
+    @staticmethod
+    def _halves(images):
+        """Per-channel centred RGB, as for the ordinary whole-icon comparison."""
+        normalized = []
+        images = images.astype(np.float32, copy=False)
+        for axis in (1, 2):
+            for part in np.array_split(images, 2, axis=axis):
+                part = part - part.mean(axis=(1, 2), keepdims=True)
+                flat = part.reshape(len(images), -1)
+                normalized.append(flat / np.maximum(1, np.linalg.norm(flat, axis=1, keepdims=True)))
+        return normalized
+
+    def contradicts(self, name, observed):
+        # A partially replaced label can still have an excellent full RGB
+        # score. A different strong winner on a whole half can only veto.
+        if name in self.bottles:
+            for refs, current in zip(self.halves, self._halves(observed[None])):
+                scores = refs @ current[0]
+                if scores.max() >= .94 and scores.max() - scores[self.bottles[name]] >= .018:
+                    return True
+        return False
 
     def possible(self, region):
         h, w = region.shape[0] - 34, region.shape[1] - 52
@@ -422,6 +468,51 @@ class IconIndex:
 def chroma(pixels):
     rgb = pixels.astype(np.float32)
     return rgb - rgb.mean(axis=2, keepdims=True)
+
+
+def _shared_palette(observed, leader, rivals, *, retry):
+    """Verify a common silhouette with independent colour across the icon.
+
+    Keep the mean *colour* of the liquid/ink. Ordinary template correlation
+    centres each channel separately, losing much of that information.
+    Never realign just the colour or let an arbitrary nearest hue win.
+    """
+    def agrees(sample, ref, others, minimum, margin):
+        power = cv2.norm(ref)
+        if not power or not .7 * power <= cv2.norm(sample) <= 2 * power:
+            return False
+
+        def similarity(v):
+            return cv2.matchTemplate(sample, v, cv2.TM_CCORR_NORMED)[0, 0]
+
+        score = similarity(ref)
+        return score >= minimum and all(score - similarity(v) >= (margin if retry else 0)
+                                        for v in others)
+
+    # First require the fine colour structure, then tolerate different
+    # native resampling phases only in the regional checks. A reflection
+    # or a different-coloured patch in one region cannot certify the others.
+    if not agrees(chroma(observed), chroma(leader), map(chroma, rivals), .89 if retry else .8, .06):
+        return False
+    stack = np.stack((observed, leader, *rivals))
+    for axis in (1, 2):
+        for block in np.array_split(stack, 3, axis=axis):
+            view, ref, *others = [cv2.blur(p.astype(np.float32), (5, 5)) for p in block]
+            if not .75 * ref.mean() <= view.mean() <= 1.8 * ref.mean():
+                return False
+            if cv2.matchTemplate(view.mean(axis=2), ref.mean(axis=2),
+                                 cv2.TM_CCOEFF_NORMED)[0, 0] < (.96 if retry else .9):
+                return False
+            color = chroma(ref)
+            # A nearly neutral band has no reliable hue. It cannot veto a
+            # distinct shape on tiny channel noise, nor certify a close tie.
+            if np.mean(color * color) < 6**2:
+                if retry:
+                    return False
+                continue
+            if not agrees(chroma(view), color, map(chroma, others), .92 if retry else .89, .03):
+                return False
+    return True
 
 
 def bag_vacancy_kind(tile):
@@ -802,11 +893,37 @@ class Reader:
                 return name, scores[name], other
         return name, best, second
 
+    def _shared_art(self, region, name, bag, retry):
+        leader = self.icons[name]
+        siblings = self.index.palettes[name]
+        x, y = cv2.minMaxLoc(cv2.matchTemplate(region, leader, cv2.TM_CCOEFF_NORMED))[3]
+        # On a retry every plausible RGB competitor must also have the
+        # common shape at this registration. Never rewrite the raw margin.
+        if retry:
+            for key, bound in self._candidates(region, None, 1, bag):
+                if bound < .87:
+                    break
+                if key == name:
+                    continue
+                if bag and key in self.bag_icons:
+                    alternate = cv2.matchTemplate(region, self.bag_icons[key], cv2.TM_CCOEFF_NORMED)
+                    if alternate.max() >= .87:
+                        return False
+                scores = cv2.matchTemplate(region, self.icons[key], cv2.TM_CCOEFF_NORMED)
+                _, score, _, pose = cv2.minMaxLoc(scores)
+                if score >= .87 and (key not in siblings or pose != (x, y)):
+                    return False
+        h, w = leader.shape[:2]
+        patch = region[y:y+h, x:x+w]
+        return (not self.index.contradicts(name, patch)
+                and _shared_palette(patch, leader, [self.icons[k] for k in siblings], retry=retry))
+
     def identify(self, tile, fixed, *, bag=False, position=None, competition=None):
         expected, expected_tier = stack_marks.TIERS.get(fixed, (fixed, 1))
         region = tile[20:67, 2:67]
         tier = stack_marks.badge(tile) if not fixed or expected in stack_marks.FAMILIES else 1
         name, best, second = self._rank_icons(region, expected, tier, bag)
+        native = best
         if competition is not None:
             # Reuse this full-catalog competition, including runner-up. Never
             # infer an unprinted unit from the narrower rescaled retry.
@@ -828,9 +945,18 @@ class Reader:
             leader, score, runner = self._rank_icons(compact, expected, tier, bag)
             if leader == name and score > best:
                 best, second = score, runner
-        # Some Omens use the same shape in several colours. Never choose one
-        # by iteration order when the margin is too close to trust.
-        if best < .89 or best-second < .018:
+                region = compact
+        # A strong but non-distinct full-size leader can be corroborated
+        # by the same artwork in a distinct palette. No tie by iteration.
+        if best < .89:
+            return None, best
+        retry = best-second < .018
+        if not fixed and name in self.index.palettes:
+            if retry and (tier != 1 or native < .94 or best <= second or not self.index.palettes[name]):
+                return None, best
+            if not self._shared_art(region, name, bag, retry):
+                return None, best
+        elif retry:
             return None, best
         if name in stack_marks.FAMILIES:
             if tier is None or (fixed and tier != expected_tier):
