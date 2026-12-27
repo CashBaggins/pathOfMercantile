@@ -509,11 +509,62 @@ def details(row):
     return lines
 
 
+def _display_lines(window, view, alert, debits, credits):
+    """Keep terminal observations separate from route attribution and P&L."""
+    steps = window["progress"]["orders"]
+    lines = [
+        f"{len(steps)} personal orders shown complete · Settlement and profit unverified",
+        f"Gold in window · {debits:,} debited · {credits:,} credited · {debits-credits:,} net spent",
+    ]
+    costs = {e["id"]: e["net"] for e in window["gold"]}
+    for c, s in zip(window["cards"], steps):
+        leg = c["leg"]
+        give, take = (NAMES.get(c[k], c[k]) for k in ("give", "take"))
+        quote = alert["best_loop"]["orders"][leg - 1]
+        prefix = "Possible relist" if s.get("possible_relist_of") else f"Leg {leg}"
+        notes = [f"{prefix} · Posted {c['offered']} {give} → {c['requested']} {take}"]
+        if not s.get("possible_relist_of") and (c["offered"], c["requested"]) != (
+            quote["offered"],
+            quote["requested"],
+        ):
+            notes.append(f"quoted {quote['offered']} → {quote['requested']}")
+        notes.append(f"{-costs[c['gold_id']]:,} gold")
+        if s.get("compatible_credit_id"):
+            notes.append(f"prior credit {costs[s['compatible_credit_id']]:,} fits unused request")
+        if s["partials"]:
+            notes.append("partial fill observed")
+        lines.append(" · ".join(notes))
+        notes = []
+        for badge, label, asset in (
+            ("buy_badge", "first visible payout", take),
+            ("sell_badge", "residual", give),
+        ):
+            if shown := c["counters"].get(badge):
+                notes.append(f"{label} {shown['value']} {asset}")
+        if diff := s.get("comparison"):
+            delta = ", ".join(f"+{q} {NAMES.get(k,k)}" for k, q in diff["increases"].items())
+            notes.append(f"visible stacks {delta}")
+            if c["take"] not in diff["increases"]:
+                notes.append("payout pickup unresolved")
+            if diff["gaps"] or not all(x["adjacent"] for x in diff["samples"]):
+                notes.append("sampling gap")
+            if diff["opaque_slots"]:
+                notes.append("partial bag coverage")
+        else:
+            notes.append("pickup unresolved")
+        lines.append("  " + " · ".join(notes))
+    reason = (
+        "Opening wallet stale" if "stale sizing wallet" in view["issues"] else "No isolated wallet proof"
+    )
+    lines.append(f"{reason} · Need independent pickup and balance evidence before attributing proceeds.")
+    return lines
+
+
 def review_packet(view, alert):
     """A read-only companion to history. Never an input to classify or store."""
     from execution_evidence import key as digest
 
-    window = view.get("review_window") or view.get("review_fragments")
+    window = view.get("review_window") or view.get("review_fragments") or view.get("observed_sequence")
     if not window or window["disputed"] or not window.get("progress"):
         return
     progress = window["progress"]
@@ -521,6 +572,16 @@ def review_packet(view, alert):
     debits = [e for e in window["gold"] if e["net"] < 0]
     direct = sum(-e["net"] for e in debits if e["direct"])
     credits = sum(e["net"] for e in window["gold"] if e["net"] > 0)
+    packet = dict(
+        session=alert["session"],
+        alert=alert["timestamp"],
+        prediction=digest(alert),
+        receipts=[["wallet", wallet["end"]]]
+        + [["wallet", p["at"]] for p in wallet.get("partial_checks", ())]
+        + [[progress["session"], e["at"]] for e in window["gold"]],
+    )
+    if wallet.get("display_only"):
+        return dict(packet, lines=_display_lines(window, view, alert, direct, credits))
     net = ", ".join(f"{q:+,} {NAMES.get(k,k)}" for k, q in wallet["delta"].items())
     missing = ", ".join(window["unobserved"])
     lines = [
@@ -618,15 +679,7 @@ def review_packet(view, alert):
             notes.append(f"seen in bag {qty} {NAMES.get(asset,asset)}{later}")
         prefix = "Display near leg" if wallet.get("snapshots_only") else "Leg"
         lines.append(f"{prefix} {card['leg']} · {terms} · " + " · ".join(notes))
-    return dict(
-        session=alert["session"],
-        alert=alert["timestamp"],
-        prediction=digest(alert),
-        receipts=[["wallet", wallet["end"]]]
-        + [["wallet", p["at"]] for p in wallet.get("partial_checks", ())]
-        + [[progress["session"], e["at"]] for e in window["gold"]],
-        lines=lines,
-    )
+    return dict(packet, lines=lines)
 
 
 def _reviews(folder, rows):

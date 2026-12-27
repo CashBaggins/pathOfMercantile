@@ -488,6 +488,21 @@ def interpret(report, now):
                     )
                 except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
                     pass  # No alternative attribution. Retain the strict prefix.
+        if (
+            result.get("unassigned_cards")
+            and not duplicates
+            and not result.get("support")
+            and not result.get("review_window")
+            and not result.get("review_fragments")
+            and not result.get("totals")
+            and not result.get("exchange_only")
+        ):
+            try:
+                result["observed_sequence"] = execution_window.review(
+                    report, result, _direct_change, display_only=True
+                )
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
+                pass  # Retain earlier independent observations.
     try:
         execution_collection.attach(result, report, rows)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
@@ -496,11 +511,16 @@ def interpret(report, now):
     return result
 
 
+def review_evidence(view):
+    """Read-only proposals in descending order of evidence strength."""
+    return view.get("review_window") or view.get("review_fragments") or view.get("observed_sequence")
+
+
 def dispute(item, issue):
     """Remove economic attribution without discarding independent observations."""
     item.update(status="review", confidence="conflict", totals=None)
     item.pop("exchange_only", None)
-    if window := item.get("review_window") or item.get("review_fragments"):
+    if window := review_evidence(item):
         window["disputed"] = True
     if evidence := item.get("competition"):
         evidence.update(disputed=True, posts=[])
@@ -570,7 +590,7 @@ def conflicts(summaries):
     # Proposed review links must yield to stronger evidence, never revoke it.
     proposals = defaultdict(set)
     for aid, item in summaries.items():
-        if window := item.get("review_window") or item.get("review_fragments"):
+        if window := review_evidence(item):
             proposals[("inventory", window["wallet"]["end"])].add(aid)
             for checkpoint in window["wallet"].get("partial_checks", ()):
                 proposals[("inventory", checkpoint["at"])].add(aid)
@@ -582,6 +602,8 @@ def conflicts(summaries):
                     proposals[point["id"]].add(aid)
                 for rid in leg["card_ids"]:
                     proposals[rid].add(aid)
+                for sample in (leg.get("comparison") or {}).get("samples", ()):
+                    proposals[("withdrawal", sample["claim"])].add(aid)
                 for movement in leg["movements"]:
                     proposals[("withdrawal", movement["claim"])].add(aid)
             for event in window["gold"]:
@@ -593,6 +615,6 @@ def conflicts(summaries):
             others = (group | owners.get(ref, set())) - {aid}
             if others:
                 entry = summaries[aid]
-                (entry.get("review_window") or entry["review_fragments"])["disputed"] = True
+                review_evidence(entry)["disputed"] = True
                 collisions[aid].update(others)
     return collisions
