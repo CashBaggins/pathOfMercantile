@@ -20,6 +20,38 @@ _CORES = {
 }
 PROVEN = frozenset(_CORES.values())
 
+# Keep the mandatory cross-check alphabet above independent of additional
+# positive readings. A new glyph alone cannot invalidate a calibrated badge.
+_CLEAN = {
+    **_CORES,
+    (9, 17, "db01ef939f2a0d"): "3",
+    (10, 17, "9361081773f5c4"): "6",
+    (9, 17, "2873c13096c461"): "7",
+    (11, 17, "26574fe33efeee"): "9",
+}
+# The centre strip also has a lighter listed face. Exact connected ink only.
+# Commas are visible here, never in the numeric badges on the two icons.
+_TERMS = {
+    **_CLEAN,
+    (12, 16, "c78ab068007a10"): "0",
+    (12, 15, "dc60c7ecbebf05"): "0",
+    (12, 16, "6e185bebc468d1"): "0",
+    (12, 16, "52f3e5bb44f607"): "0",
+    (6, 15, "a6923bebd74c5d"): "1",
+    (10, 15, "3910f092658a81"): "2",
+    (10, 17, "7bb12cc84a11fb"): "3",
+    (11, 17, "10dbd433ecd692"): "4",
+    (11, 17, "81e267e26f894f"): "4",
+    (9, 17, "814b0da29b9569"): "5",
+    (12, 18, "cfcbb64eb81798"): "6",
+    (9, 17, "b94d7cacf46761"): "7",
+    (9, 17, "665b057def5b0d"): "7",
+    (11, 18, "957143177f60f6"): "8",
+    (3, 5, "d0526f10c528da"): ",",
+    (3, 6, "8b7b02db306450"): ",",
+    (4, 7, "47739e22a34ec0"): ",",
+}
+
 # Editor uses a different face from the card. Each fingerprint describes
 # a single connected component, never a whole amount or a currency.
 _FEE = {
@@ -92,15 +124,15 @@ def editor_text(pixels, key):
     return text or None
 
 
-def _print(strip):
+def _print(strip, alphabet=_CLEAN):
     mask = cv.inRange(strip, (255,) * 3, (255,) * 3)
     _, labels, stats, _ = cv.connectedComponentsWithStats(mask)
     found = []
     for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
-        if not (6 <= w <= 12 and 15 <= h <= 17):
+        if not (6 <= w <= 12 and 15 <= h <= 18 or 3 <= w <= 4 and 5 <= h <= 7):
             continue
         ink = labels[y : y + h, x : x + w] == i
-        digit = _CORES.get((w, h, sha256(ink).hexdigest()[:14]))
+        digit = alphabet.get((w, h, sha256(ink).hexdigest()[:14]))
         if digit:
             found.append((int(x), int(y), int(w), int(h), digit))
             mask[labels == i] = 0
@@ -120,20 +152,39 @@ def _string(marks):
 
 
 def term(tile, center):
+    return resolve_term(tile, center)[0]
+
+
+def resolve_term(tile, center, prior=(None, 0.0)):
+    """Reconcile the native print with the reduced reading of the same pixels."""
     band = tile[36:63, center - 33 : center + 33]
-    marks, residue = _print(band)
+    marks, residue = _print(band, _TERMS)
+    unknown = None, 0.0
+    commas = [i for i, m in enumerate(marks) if m[-1] == ","]
+    if commas:
+        # One complete group, with punctuation on its own lower baseline.
+        # Never collapse disconnected fragments into a plausible amount.
+        if not 5 <= len(marks) <= 7 or commas != [len(marks) - 4]:
+            return unknown
+        x, y, w, h, _ = marks[-4]
+        base = marks[0][1] + (2 if marks[0][-1] in "68" else 0)
+        if y - base not in (12, 13) or y + h - base not in (18, 19):
+            return unknown
+        marks[-4] = (x, base, w, h, ",")
     word = _string(marks)
-    if not word or word == "0" or residue.any():
-        return None
+    if not word or word == "0":
+        return prior
     x0, x1 = marks[0][0], marks[-1][0] + marks[-1][2]
-    if (
-        abs(x0 + x1 - 66) > 5
-        or x0 < 2
-        or x1 > 64
-        or any(not 2 <= y <= 7 for _, y, _, _, _ in marks)
-    ):
-        return None
-    return int(word)
+    # Native centres are biased slightly right (0..4 in doubled pixels).
+    # Keep the range narrower than even a 6px "1". Losing a whole edge
+    # digit then cannot leave another centred amount. A reduced reading of
+    # that same off-centre fragment is not independent confirmation.
+    value = int(word.replace(",", ""))
+    if not -1 <= x0 + x1 - 66 <= 4 or x0 < 2 or x1 > 64:
+        return unknown if prior[0] == value else prior
+    if residue.any() or any(not 2 <= y <= 7 for _, y, _, _, _ in marks):
+        return prior
+    return (value, 1.0) if prior[0] in (None, value) else unknown
 
 
 def _corr(a, b):
