@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import sqlite3
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -160,6 +160,78 @@ def gross(values):
     return known(max(0, n) if n is not None else None for n in values)
 
 
+def _visit_changes(spans):
+    """Return the bag changes covered by a whole field visit, or None for a gap.
+
+    A hidden inventory can separate two openings during observed play. It
+    cannot supply either endpoint. Repeated frames of one opening count once.
+    Changes are compared to the ledger below, never added to it.
+    """
+    if not spans[0].get("bag") or not spans[-1].get("bag"):
+        return None
+    previous = None
+    end = spans[0]["a"]
+    instance = spans[0]["scene"], spans[0].get("seed")
+    separated = compared = False
+    changes = set()
+    for s in spans:
+        if (s["a"] != end or s["focus"] != "foreground" or s.get("panel")
+                or s.get("entry") or s.get("login") or s.get("unreliable")
+                or (s["scene"], s.get("seed")) != instance):
+            return None
+        end = s["b"]
+        if s.get("wallet") == "hidden" and not s.get("bag"):
+            separated = True
+            continue
+        if s.get("wallet") != "visible":
+            return None
+        if not s.get("bag"):
+            # A pending frame inside an opening is not a new comparison.
+            # A larger observed stack can contradict an apparent flat result.
+            if any(n > previous.get(k, 0) for k, n in s.get("bag_items", {}).items()):
+                return None
+            continue
+        try:
+            view = json.loads(s["bag"])
+            if not isinstance(view, dict) or view.get("stash") is not False:
+                return None
+            bag = inventory_value.counts(view.get("counts"))
+        except (TypeError, ValueError):
+            return None
+        if previous is not None and (separated or previous != bag):
+            compared = True
+            for item in previous.keys() | bag.keys():
+                delta = bag.get(item, 0) - previous.get(item, 0)
+                if delta:
+                    changes.add((s["a"], item, delta))
+        previous, separated = bag, False
+    return changes if compared else None
+
+
+def _currency_covered(visits, assigned, unplaced, gross_div):
+    """Check unplaced increases only inside the visit or on the same receipt."""
+    for m in assigned:
+        if m["div"] is None or m.get("t") in unplaced:
+            return False
+        if ("confirmed" in m or m.get("inferred")) and m.get("confirmed") is None:
+            return False
+    if any(bisect_left(unplaced, v[0]["a"]) < bisect_left(unplaced, v[-1]["b"]) for v in visits):
+        return False
+    # Settled estimates (including allocated receipts) already have their own
+    # evidence. A direct bag movement, or a claim of zero, needs bag coverage.
+    direct = {(m["t"], m["item"], m.get("delta")) for m in assigned
+              if not m.get("inferred") and m.get("t") is not None and m.get("item")}
+    if gross_div and not direct:
+        return True
+    observed = set()
+    for spans in visits:
+        changes = _visit_changes(spans)
+        if changes is None:
+            return False
+        observed.update(changes)
+    return direct == observed
+
+
 def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=True, limit=LIMIT, wallet_rows=None):
     """Group revisits by log ID. Charge only short, round-trip hideout visits."""
     links = gold_returns.links(states, changes, rows=wallet_rows)
@@ -169,6 +241,8 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
         if not visits or visits[-1][0] != code:
             visits.append((code, []))
         visits[-1][1].append(s)
+    field_visits = {}
+    previous_field = None
     rows = {}
     stops = {}
     for i, (code, spans) in enumerate(visits):
@@ -176,6 +250,7 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
         if not code or kind in UNRESOLVED:
             continue
         if kind in HUBS:
+            previous_field = None
             if (
                 kind != "hideout"
                 or not 0 < i < len(visits) - 1
@@ -192,15 +267,21 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
             row = rows.pop(code, Row(code, area_code=code))
             rows[code] = row
             row.current = active and i == len(visits) - 1
+            # Only a known departure separates visits for coverage. Missing
+            # spans leave a hole between endpoints without adding to the clock.
+            if previous_field != code:
+                field_visits.setdefault(code, []).append([])
+            field_visits[code][-1].extend(spans)
+            previous_field = code
             for s in spans:
                 if place(s) != code:
                     row.label = place(s)
         for s in spans:
             row.add_time(kind, s["focus"], s["b"] - s["a"])
     recent = list(rows.items())[::-1][:limit]
-    compared = {code for code, equal in area_evidence.observations(states) if equal}
     moves = list(area_evidence.area_parts(moves))
-    unplaced = any(not m["area"] and not m.get("non_field") and not m.get("area_offset") and m.get("delta", 1) > 0 for m in moves)
+    unplaced = sorted(m["t"] for m in moves if not m["area"] and m.get("t") is not None
+                      and not m.get("non_field") and not m.get("area_offset") and m.get("delta", 1) > 0)
     for code, row in recent:
         gold = [
             e["net"]
@@ -229,11 +310,10 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
         row.div_estimated = any(m.get("inferred") or ("confirmed" in m and m["confirmed"] is None)
                                 for m in assigned)
         row.div_provisional = any(m.get("provisional") for m in assigned)
-        row.div_partial = row.div_provisional or unplaced or any(m["div"] is None for m in assigned)
-        if settled and not assigned and code in compared and not unplaced:
-            row.div = 0.0
-        if row.div == 0 and row.div_partial:
-            row.div = None
+        row.div_partial = (not settled or row.div_provisional
+                           or not _currency_covered(field_visits[code], assigned, unplaced, row.div))
+        if row.div is None or row.div == 0:
+            row.div = None if row.div_partial else 0.0
         observed = [b for b in samples if b[4] == code]
         exact = [b for b in blocks if b[4] == code]
         # One denominator for the three area pairs, including short hideout returns.
