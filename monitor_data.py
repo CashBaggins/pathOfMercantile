@@ -12,6 +12,7 @@ import grind
 import gold_returns
 import session_eligibility
 import area_evidence
+import area_items
 import inventory_value
 import wealth
 from gold_activities import map_scene
@@ -160,7 +161,7 @@ def gross(values):
     return known(max(0, n) if n is not None else None for n in values)
 
 
-def _visit_changes(spans):
+def _visit_changes(spans, *, check_zero=True):
     """Return the bag changes covered by a whole field visit, or None for a gap.
 
     A hidden inventory can separate two openings during observed play. It
@@ -173,6 +174,7 @@ def _visit_changes(spans):
     end = spans[0]["a"]
     instance = spans[0]["scene"], spans[0].get("seed")
     separated = compared = False
+    readings = {}
     changes = set()
     for s in spans:
         if (s["a"] != end or s["focus"] != "foreground" or s.get("panel")
@@ -204,14 +206,24 @@ def _visit_changes(spans):
                 delta = bag.get(item, 0) - previous.get(item, 0)
                 if delta:
                     changes.add((s["a"], item, delta))
+        if check_zero:
+            readings[s["a"]] = bag
         previous, separated = bag, False
+    if compared and check_zero:
+        # A validated stack is a lower bound, never income. Compare it with
+        # the full bag at capture time, even if it arrived after a later read.
+        times = list(readings)
+        for at, _, _, cells, tab in area_items._frames(spans, [s["a"] for s in spans]):
+            bag = readings[times[bisect_right(times, at) - 1]]
+            if not tab and any(n is not None and n > bag.get(item, 0) for _, item, n in cells):
+                return None
     return changes if compared else None
 
 
-def _currency_covered(visits, assigned, unplaced, gross_div):
+def _currency_covered(visits, assigned, unplaced, gross_div, *, unresolved_receipts=()):
     """Check unplaced increases only inside the visit or on the same receipt."""
     for m in assigned:
-        if m["div"] is None or m.get("t") in unplaced:
+        if m["div"] is None or m.get("t") in unplaced or m.get("confirmed") in unresolved_receipts:
             return False
         if ("confirmed" in m or m.get("inferred")) and m.get("confirmed") is None:
             return False
@@ -225,7 +237,7 @@ def _currency_covered(visits, assigned, unplaced, gross_div):
         return True
     observed = set()
     for spans in visits:
-        changes = _visit_changes(spans)
+        changes = _visit_changes(spans, check_zero=not gross_div)
         if changes is None:
             return False
         observed.update(changes)
@@ -280,8 +292,12 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
             row.add_time(kind, s["focus"], s["b"] - s["a"])
     recent = list(rows.items())[::-1][:limit]
     moves = list(area_evidence.area_parts(moves))
-    unplaced = sorted(m["t"] for m in moves if not m["area"] and m.get("t") is not None
-                      and not m.get("non_field") and not m.get("area_offset") and m.get("delta", 1) > 0)
+    # First sight determines visit overlap. A later wallet check can confirm
+    # several movements together even when they were first seen separately.
+    unresolved = [m for m in moves if not m["area"] and not m.get("non_field")
+                  and not m.get("area_offset") and m.get("delta", 1) > 0]
+    unplaced = sorted(m["t"] for m in unresolved if m.get("t") is not None)
+    unresolved_receipts = {m["confirmed"] for m in unresolved if m.get("confirmed") is not None}
     for code, row in recent:
         gold = [
             e["net"]
@@ -310,8 +326,9 @@ def area_rows(states, changes, moves, blocks, active, samples=(), *, settled=Tru
         row.div_estimated = any(m.get("inferred") or ("confirmed" in m and m["confirmed"] is None)
                                 for m in assigned)
         row.div_provisional = any(m.get("provisional") for m in assigned)
-        row.div_partial = (not settled or row.div_provisional
-                           or not _currency_covered(field_visits[code], assigned, unplaced, row.div))
+        row.div_partial = not settled or row.div_provisional or not _currency_covered(
+            field_visits[code], assigned, unplaced, row.div, unresolved_receipts=unresolved_receipts
+        )
         if row.div is None or row.div == 0:
             row.div = None if row.div_partial else 0.0
         observed = [b for b in samples if b[4] == code]
