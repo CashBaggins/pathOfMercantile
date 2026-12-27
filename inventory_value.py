@@ -37,23 +37,133 @@ def counts(data):
     return {k: v for k, v in data.items() if v}
 
 
+_PARTIAL = "currency_partial"
+_EXCLUSIONS = ("held", "overlap", "deferred", "manual", "corrections", "bag_aliases", "blocked")
+
+
+def _partial(audit, scope):
+    # A warning is a presentation detail. Removing it cannot change custody.
+    return (audit.get("source") == _PARTIAL or scope.get("panel") == _PARTIAL
+            or "partial_at" in scope or "unidentified" in audit)
+
+
+def _quantity(n):
+    return type(n) is int and n >= 0
+
+
+def _names(values):
+    if not isinstance(values, (list, tuple, set, frozenset, dict)):
+        return set()
+    return {name for name in values if isinstance(name, str) and name}
+
+
+def receipt_evidence(audit, wallet):
+    """Validate this receipt, independent of prices, prior holdings or the next visit.
+
+    'splits' maps names to (bag, stash), including verified zeros. 'observed'
+    also admits explicit legacy totals without location evidence. 'blocked'
+    names fence a comparison even if no valid split survives. Other names are
+    outside scope. These are observation facts, never authority to settle a trade.
+    """
+    if audit is None or audit == {}:
+        return dict(splits={}, blocked=set(),
+                    observed={k for k in _names(wallet) if _quantity(wallet[k])})
+    if not isinstance(audit, dict):
+        return dict(splits={}, blocked=_names(wallet), observed=set())
+
+    raw = audit.get("coverage", {})
+    scope = raw if isinstance(raw, dict) else {}
+    panel = scope.get("panel")
+    source = audit.get("source")
+    partial = _partial(audit, scope)
+    stash, bag = audit.get("stash"), audit.get("bag")
+    confirmed = _names(scope.get("confirmed"))
+    attempted = confirmed | _names(stash) | _names(bag)
+    exclusions = [scope.get(key, ()) for key in _EXCLUSIONS]
+    exclusions.extend((scope.get("unresolved", {}), audit.get("blocked", ()),
+                       audit.get("ownership_conflicts", ())))
+    blocked = set().union(*map(_names, exclusions))
+    failed = dict(splits={}, blocked=blocked | attempted, observed=set())
+    if not scope and not source and not attempted and "coverage" not in audit and not (
+            {"stash", "bag", "partial_edit", "warnings"} & audit.keys()):
+        return receipt_evidence(None, wallet)
+    if (not isinstance(raw, dict) or not isinstance(stash, dict) or not isinstance(bag, dict)
+            or audit.get("partial_edit") or audit.get("unidentified", False) is not False
+            or any(not isinstance(group, (list, tuple, set, frozenset, dict)) for group in exclusions)):
+        return failed
+
+    at = audit.get("at")
+    if partial:
+        if source != _PARTIAL or panel != _PARTIAL or at is None:
+            return failed
+        # Single-clock records have no independent timestamp. A modern receipt
+        # cannot lose its comparison clock and fall back to that representation.
+        if ("partial_at" in scope or "views" in scope or "unidentified" in audit
+                or "last_clear" in audit) and scope.get("partial_at") != at:
+            return failed
+        from stash_coverage import dedicated_page
+        blocked.update(_names(scope.get("portable")))
+        blocked.update(k for k in attempted if dedicated_page(k))
+    elif audit.get("warnings"):
+        return failed
+    elif scope:
+        if panel not in ("currency", "essence", "ritual", "runes"):
+            return failed
+        if source != panel and not (source is None and panel == "currency"):
+            return failed
+        if "views" in scope:
+            views = scope["views"]
+            view = views.get(panel) if isinstance(views, dict) else None
+            if not isinstance(view, dict) or at is None or view.get("at") != at:
+                return failed
+    elif source in ("currency", "essence", "ritual", "runes", "partial_review"):
+        return failed
+
+    if scope and panel != "currency":
+        blocked.update(attempted - confirmed)
+    elif panel == "currency" and "paired_items" in scope:
+        from stash_coverage import dedicated_page
+        paired_items = _names(scope["paired_items"])
+        blocked.update(k for k in attempted - paired_items if dedicated_page(k))
+
+    splits = {}
+    carried = audit.get("carried", bag)
+    if not isinstance(carried, dict):
+        return failed
+    for name in attempted - blocked:
+        # Early whole receipts allowed one side to be sparse. A scoped receipt
+        # must carry both keys. Only a proven pair can explain a sparse wallet.
+        default = None if scope else 0
+        n, m = bag.get(name, default), stash.get(name, default)
+        total = wallet.get(name, 0)
+        carried_n = carried.get(name, 0)
+        if (all(map(_quantity, (n, m, total, carried_n)))
+                and n + m == total and carried_n == n):
+            splits[name] = n, m
+        else:
+            blocked.add(name)
+    return dict(splits=splits, observed=set(splits), blocked=blocked)
+
+
+def _whole_bag(audit, proof):
+    if not isinstance(audit, dict) or not audit or audit.get("warnings"):
+        return None
+    scope = audit.get("coverage", {})
+    if (not isinstance(scope, dict) or _partial(audit, scope) or audit.get("partial_edit")
+            or not isinstance(audit.get("bag"), dict) or not isinstance(audit.get("stash"), dict)
+            or audit["bag"].keys() | audit["stash"].keys() != proof["splits"].keys()):
+        return None
+    # A dedicated page also records unrelated bag stacks, without measuring
+    # those items' stash balances. They belong only to the original whole bag.
+    try:
+        return counts(audit.get("carried", audit["bag"]))
+    except ValueError:
+        return None
+
+
 def paired(audit, wallet):
-    """A manually corrected read might disagree with one or both OCR panels."""
-    if not audit or audit.get("warnings") or "stash" not in audit or "bag" not in audit:
-        return None
-    bag = counts(audit["bag"])
-    total = Counter(counts(audit["stash"])) + Counter(bag)
-    if any(
-        wallet.get(k, 0) != total[k]
-        for k in audit["stash"].keys() | audit["bag"].keys()
-    ):
-        return None
-    # A dedicated page confirms only its own names. Preserve other bag
-    # stacks as a comparison baseline without claiming their stash amounts.
-    carried = counts(audit.get("carried", bag))
-    if any(carried.get(k, 0) != n for k, n in audit["bag"].items()):
-        return None
-    return carried
+    """Only an intact whole observation can supply a bag subtraction baseline."""
+    return _whole_bag(audit, receipt_evidence(audit, wallet))
 
 
 def anchors(db, receipts, start, end, states):
@@ -65,20 +175,23 @@ def anchors(db, receipts, start, end, states):
         if t < start:
             initial = wallet
         elif t <= end:
-            scope = (audit or {}).get("coverage")
-            if scope and scope.get("panel") == "currency_partial":
-                # Only replay these explicitly checked splits. An incomplete
-                # bag is never the baseline for a future bag subtraction.
-                keys = set(scope.get("confirmed", ()))
-                stash, split = audit.get("stash", {}), audit.get("bag", {})
-                if (audit.get("source") == "currency_partial" and keys == stash.keys() == split.keys()
-                        and all(wallet.get(k, 0) == stash[k] + split[k] for k in keys)):
-                    scope = dict(scope, scoped_bag=counts(split))
-                else:
-                    scope = dict(scope, confirmed=[])
-            events.append((t, wallet, paired(audit, wallet), scope))
-            if audit:
-                audited.add(audit.get("at"))
+            proof = receipt_evidence(audit, wallet)
+            bag = _whole_bag(audit, proof)
+            record = audit if isinstance(audit, dict) else {}
+            scope = record.get("coverage")
+            if not isinstance(scope, dict):
+                scope = None
+            if _partial(record, scope or {}):
+                # Carry failed attempts separately even when every split failed.
+                # Do not trust a projected scoped_bag supplied in persisted input.
+                scope = dict(scope or {}, panel=_PARTIAL, confirmed=sorted(proof["splits"]),
+                             blocked=sorted(proof["blocked"]),
+                             scoped_bag={k: n for k, (n, _) in proof["splits"].items() if n})
+            elif scope and proof["blocked"]:
+                scope = dict(scope, blocked=sorted(proof["blocked"]))
+            events.append((t, wallet, bag, scope))
+            if isinstance(record.get("at"), str):
+                audited.add(record["at"])
     if db.execute(
         "SELECT 1 FROM sqlite_master WHERE name='currency_checks'"
     ).fetchone():
@@ -114,9 +227,9 @@ def covered(names, scope):
     """Which balances could this check establish, including unchanged zeroes?"""
     if not scope:
         return names
-    names = names.difference(*(scope.get(k, ()) for k in ("held", "overlap", "manual", "deferred")))
+    names = names.difference(*(_names(scope.get(k)) for k in _EXCLUSIONS))
     if scope["panel"] != "currency":
-        return names.intersection(scope["confirmed"])
+        return names.intersection(_names(scope.get("confirmed")))
     if "paired_items" in scope and names:
         from stash_coverage import dedicated_page
         paired_items = set(scope["paired_items"])
@@ -185,7 +298,12 @@ def add_context(s, trace):
         try:
             data = json.loads(trace)
             if data.get("bag_items"):
-                s["bag_items"] = counts(data["bag_items"])
+                try:
+                    s["bag_items"] = counts(data["bag_items"])
+                except ValueError:
+                    # This optional sighting is independent of the identity,
+                    # login boundary and timestamped observations in the trace.
+                    s.pop("bag_items", None)
             # Point sightings have their own UTC, and can arrive after the bag
             # closes. Only the location projection consumes these frames.
             if isinstance(data.get("bag_cells"), list):
