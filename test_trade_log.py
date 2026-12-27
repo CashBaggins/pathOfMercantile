@@ -303,6 +303,66 @@ class Trades(unittest.TestCase):
         self.assertIsNone(t.resume_pending(self.root))
         self.assertEqual(t.history(self.root), [row])
 
+    def hidden_transit(self, fees=(-300, -160, -1800), **changes):
+        plan = [dict(give=A, take="Transit", offered=16, requested=3, fee=300),
+                dict(give="Transit", take=C, offered=3, requested=1, fee=160),
+                dict(give=C, take=A, offered=1, requested=9, fee=1800)]
+        self.events(fees)
+        audit = {"coverage": {"panel": "currency"}}
+        audit.update(changes)
+        after = dict(BEFORE, **{A: 9})
+        audit.update(at=at(120), before=BEFORE, beforeAt=at(-10), warnings=[],
+                     bag=dict.fromkeys(after, 0), stash=after)
+        wealth.record(self.root, after, "Inventory", audit=audit, when=datetime.fromisoformat(at(120)))
+        return dict(ALERT, gold_read=dict(session="s", balance=188943),
+                    best_loop=dict(ALERT["best_loop"], orders=plan, gold_cost=2260))
+
+    def test_hidden_transit_can_only_record_observed_subset_for_review(self):
+        alert = self.hidden_transit((-300, -160, -1800, 200, -200))
+        row = t.reconcile(self.root, alert)
+        self.assertEqual(row["Status"], "Review")
+        obs = json.loads(row["Evidence"])
+        self.assertEqual(obs["unobserved"], ["Transit"])
+        self.assertNotIn("Transit", obs["net"])
+        self.assertFalse(row["ActualNet"] or row["ActualOrders"] or row["ActualGold"])
+        self.assertIn("Transit", " ".join(t.details(row)))
+        self.assertEqual(t.reconcile(self.root, alert), row)
+        self.assertEqual(len(t.history(self.root)), 1)
+        with self.assertRaises(ValueError):
+            t.confirm_totals(self.root, row)
+
+    def test_hidden_transit_preserves_pending_reservation(self):
+        alert = self.hidden_transit()
+        pending = t.store(self.root, t.prediction(alert))
+        self.assertEqual(t.resume_pending(self.root), pending)
+        self.assertEqual(t.history(self.root), [pending])
+
+    def test_missing_currency_does_not_bridge_wrong_fees_or_session(self):
+        alert = self.hidden_transit()
+        self.assertEqual(t.automatic_candidate(self.root, alert)["Status"], "Review")
+        self.assertIsNone(t.automatic_candidate(self.root, dict(alert, gold_read=dict(session="x"))))
+        plan = alert["best_loop"]["orders"]
+        plan[1]["offered"] = 4
+        self.assertIsNone(t.automatic_candidate(self.root, alert))
+        plan[1]["offered"] = 3
+        plan[1]["fee"], plan[2]["fee"] = 1800, 160
+        self.assertIsNone(t.automatic_candidate(self.root, alert))
+
+    def test_competing_alert_cannot_reuse_a_receipt(self):
+        self.events()
+        self.inventory()
+        first = t.reconcile(self.root, ALERT)
+        other = dict(ALERT, session="other desk")
+        self.assertIsNone(t.reconcile(self.root, other))
+        self.assertEqual(t.history(self.root), [first])
+
+    def test_automatic_retry_cannot_release_pending_from_wallet_alone(self):
+        pin = t.reconcile(self.root, ALERT, requested=True)
+        self.inventory()
+        self.assertEqual(t.resume_pending(self.root), pin)
+        self.events()
+        self.assertEqual(t.resume_pending(self.root)["Status"], "Matched")
+
     def test_old_baseline_requires_review(self):
         self.events()
         self.inventory(age=950)

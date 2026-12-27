@@ -204,3 +204,26 @@ Check `execution` and `errors` in the bridge's local `status.json`. `execution-b
 To verify a recovery independently, call `execution_archive.restore_check(archive_path, new_local_path, digest)` with Path arguments. The destination must be fresh. Keep recovered evidence separate from the active writer. The archive includes linked readings and forecasts. It does not guarantee retention of source pixels, external market files or recordings. The live league still requires a first successful scheduled cycle and restore check.
 
 Run `python -B -m unittest test_execution_performance test_execution_shadow test_order_editor test_automation test_execution_economics` for the integration checks.
+
+## Review evidence across one wallet interval
+
+When individual settlement is incomplete, the shadow journal can expose a
+`review_window` on the existing attempt. Read its `wallet.delta` together with
+`unobserved`. Missing intermediate balances have no delta. A named stack seen
+between two legs can corroborate the direction without establishing either
+stash balance. A new personal order needs a separate empty-to-occupied
+transition. The UTC pairs `appearance` and `terminal` bound observations.
+Counter readings may follow earlier withdrawals. Each has its own evidence ID.
+
+Keep `requested` as displayed and `fee_units` as a separate inference from a
+direct debit. A movement across a gap records only the observed difference.
+Credits, travel, repeated directions and changed first terms remain visible
+for review. A disputed window cannot support attribution. Never add a window
+to the same attempt's order totals, trading profit, map earnings or CSV.
+
+Log Trade can queue a Review when a fully funded intermediate has no paired
+reading, the measured changes match, and an ordered charge sequence supports
+the route. The missing name appears in `Evidence.unobserved`. Confirming
+totals is disabled. A pending reservation stays pending. An edited first
+charge, travel or a hidden charge can still leave no automatic CSV row.
+Independent shadow observations do not authorize settlement or free capital.

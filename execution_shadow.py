@@ -125,6 +125,7 @@ def digest(view):
         view.get("unassigned_wallet"),
         view.get("interim_wallet"),
         view.get("support"),
+        view.get("review_window"),
         view.get("collection"),
         view.get("competing_attempts"),
         [
@@ -559,6 +560,7 @@ class Shadow:
                 if (
                     view.get("totals")
                     or view.get("exchange_only")
+                    or view.get("review_window")
                     or (view.get("support") or {}).get("claims")
                     or (view.get("collection") or {}).get("claims")
                 ):
@@ -705,6 +707,21 @@ class Shadow:
             )
             if aid in links:
                 lines.extend([f"**{links[aid]}**", ""])
+            if window := view.get("review_window"):
+                if window["disputed"]:
+                    lines.extend(["Overlapping or disputed review evidence. No attribution.", ""])
+                else:
+                    missing = ", ".join(window["unobserved"])
+                    issues = ", ".join(window["issues"])
+                    change = sum(e["net"] for e in window["gold"])
+                    lines.extend([
+                        f"Review only through {window['wallet']['end']} · "
+                        f"{len(window['cards'])} terminal displays · {change:+,} observed gold change",
+                        f"Paired changes · {amounts(window['wallet']['delta'])}"
+                        + (f" · Unknown · {missing}" if missing else ""),
+                        "Individual fills and settlement unverified." + (f" Check {issues}." if issues else ""),
+                        "",
+                    ])
             if checkpoint := view.get("interim_wallet"):
                 lines.extend([f"Interim balance · {checkpoint['end']} · final balance unverified", ""])
             if view["confidence"] in ("linked receipts", "linked at interim check"):
