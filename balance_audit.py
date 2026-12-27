@@ -55,8 +55,12 @@ class AuditWindow(tk.Toplevel):
         self.geometry(f"+{x}+{top}" if x >= 0 and top >= 0 else "")
         audit = sync.audit
         matched = report is not None and saved == report.wallet
-        check = current_check(sync, report, started) if matched else None
+        check = current_check(sync, report, started, pages=True) if matched else None
         outdated = audit and audit.get("source") == "currency_partial" and not check
+        coverage = sync.coverage
+        visit = coverage.get("views", {}).get(coverage.get("panel"), {}).get("at")
+        if not sync.pending and visit and audit and visit != audit.get("at"):
+            audit = None  # A newer checkpoint superseded the older detailed split.
         missing = report.mark.get("missing", ()) if matched else ()
         warnings = audit["warnings"] if audit else []
         pending = sync.pending and not warnings
@@ -77,7 +81,6 @@ class AuditWindow(tk.Toplevel):
         if missing:
             extra = "  ·  All names in python ascan.py --wealth" if len(missing) > 4 else ""
             line("No price   " + ", ".join(missing[:4]) + extra, AMBER)
-        coverage = sync.coverage
         eligible = funding_counts(saved, coverage) if matched and coverage and not outdated else None
         market = report.market if report else None
         for detail in observation_clocks(coverage, sync.last_read, bag_at,
@@ -93,7 +96,7 @@ class AuditWindow(tk.Toplevel):
             line("Eligible applies to saved stock before open orders and final checks.")
         elif eligible is not None and any(saved.values()):
             line("No saved holdings qualify for funding on this check.", AMBER)
-        if audit:
+        if audit or check:
             if check:
                 line("Paired    ≥ minimum this visit   ·   — unknown   ·   Plain numbers are confirmed totals.")
             elif outdated:
@@ -109,6 +112,8 @@ class AuditWindow(tk.Toplevel):
                 if coverage.get("overlap"):
                     line("Seen on two tabs. Verify the total for " +
                          ", ".join(coverage["overlap"][:3]), AMBER)
+        elif visit:
+            line("The last check has no matching detailed receipt. Saved balances are shown below.")
         else:
             line("Open a supported stash tab and inventory together for a few seconds.")
         if review:
@@ -123,7 +128,7 @@ class AuditWindow(tk.Toplevel):
         elif audit and audit.get("partial_edit"):
             line("Partial review saved. Waiting for a clear Currency and bag check.", AMBER)
         elif check:
-            if len(warnings) > 1:
+            if len(warnings) > 1 and check.blocked is not None:
                 line("Also check   " + ", ".join(warnings[1:4]), AMBER)
         elif warnings:
             line("Incomplete reading. Saved balances kept. Check " + ", ".join(warnings[:3]) +
@@ -144,8 +149,11 @@ class AuditWindow(tk.Toplevel):
         editable_end = len(rows)
         if check:
             shown = {row[0] for row in rows}
+            more = check.visible.keys()
+            if check.blocked is not None:
+                more = more | check.confirmed.keys()
             rows.extend((name, None, None, None, None, None)
-                        for name in sorted((check.visible.keys() | check.confirmed.keys()) - shown))
+                        for name in sorted(more - shown))
         colors = (BG, HEADER)
         widths = (227, 60, 56, 68, 62, 62, 72, 74, 78)
 
@@ -190,7 +198,7 @@ class AuditWindow(tk.Toplevel):
                     cells(grid, i, (name, stash, bag, total, before, None, "—"),
                           AMBER if name not in check.confirmed else TEXT, colors[i % 2])
                     continue
-            held = warnings and (not check or name not in check.confirmed)
+            held = name in check.visible if check else bool(warnings)
             color = AMBER if held else TEAL if total != before else TEXT
             if review and name not in review["enter"]:
                 active = name in proposed

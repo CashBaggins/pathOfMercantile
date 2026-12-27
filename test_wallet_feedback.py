@@ -179,6 +179,35 @@ class PartialFeedback(unittest.TestCase):
         self.sync.last_read = AT
         self.assertIsNone(current_check(self.sync, refreshed, None))
 
+    @with_minimums
+    def test_held_page_checkpoint_uses_only_this_visit_and_its_confirmation_clock(self):
+        from dataclasses import replace
+        later = "2026-01-01T21:03:00+00:00"
+        written = "2026-01-01T21:03:01+00:00"
+        panel = {"at": later, "stacks": {A: 3}, "bag": {A: 1}}
+        scope = {"panel": "essence", "held": [A], "confirmed": [], "views": {
+            "essence": panel, "currency": {"at": AT, "stacks": {A: 6}}}}
+        self.sync.pending = False
+        self.sync.audit = None
+        self.sync.coverage = scope
+        self.sync.last_read = written
+        # Fixture for Wallet's additive clear-page interface. An old reader
+        # returning no minima leaves the default audit intact.
+        with patch.object(wallet_scope, "visible_minimums", return_value={}) as shared:
+            self.assertIsNone(current_check(self.sync, self.view, None, pages=True))
+            shared.assert_called_once_with(dict(at=later, source="essence", coverage=scope),
+                                          written=written, after=self.visit[0])
+            shared.return_value = {A: wallet_scope.VisibleMinimum(later, 3, 1)}
+            check = current_check(self.sync, self.view, None, pages=True)
+            self.assertEqual(check.cells(A), (3, 1, "≥4"))
+            self.assertEqual(check.cells(B), (None, None, None))
+            self.assertEqual(check.summary, "1 observed minimum")
+            self.assertIsNone(current_check(self.sync, self.view, None))
+            edited = replace(self.view, receipts=(self.visit, (self.visit[0]+185, self.visit[1], None)))
+            self.assertIsNone(current_check(self.sync, edited, None, pages=True))
+            self.sync.last_read = AT
+            self.assertIsNone(current_check(self.sync, self.view, None, pages=True))
+
     def test_latest_visit_excludes_repeated_and_delayed_evidence_and_other_sessions(self):
         from dataclasses import replace
         t, wallet, audit = self.visit

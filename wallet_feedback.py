@@ -11,13 +11,15 @@ class PartialCheck:
     stamp: str
     reason: str
     confirmed: dict  # name -> (bag, stash), from the shared receipt validator
-    blocked: int
+    blocked: int | None
     visible: dict    # name -> wallet_scope.VisibleMinimum
     examples: tuple
     before: dict     # persisted quantities before the check, independent of review rebasing
 
     @property
     def summary(self):
+        if self.blocked is None:
+            return f"{len(self.visible)} observed minimum" + ("s" if len(self.visible) != 1 else "")
         return f"{len(self.confirmed)} confirmed · {self.blocked} blocked"
 
     def cells(self, name):
@@ -33,28 +35,36 @@ class PartialCheck:
 
 def partial_check(audit, saved, *, written, after):
     """One persisted visit. Only isolated historical inspection can omit a lower bound."""
-    if not isinstance(audit, dict) or audit.get("source") != "currency_partial":
+    if not isinstance(audit, dict) or audit.get("partial_edit") or audit.get("invalid"):
         return None
     scope = audit.get("coverage")
     at = audit.get("at")
-    if (audit.get("partial_edit") or audit.get("invalid") or not isinstance(scope, dict)
-            or scope.get("panel") != "currency_partial" or not isinstance(at, str)
-            or scope.get("partial_at") != at):
+    if not isinstance(scope, dict) or not isinstance(at, str):
+        return None
+    panel = scope.get("panel")
+    if panel != audit.get("source", "currency"):
+        return None
+    if panel == "currency_partial":
+        if scope.get("partial_at") != at or not isinstance(audit.get("blocked"), (list, tuple)):
+            return None
+        blocked = len(audit["blocked"])
+        warnings = audit.get("warnings")
+        reason = str(warnings[0]) if isinstance(warnings, (list, tuple)) and warnings else "Partial check"
+        reason = reason.replace(" (unknown stack)", " · unknown item")
+    elif panel in ("currency", "essence", "ritual", "runes") and not audit.get("warnings"):
+        blocked, reason = None, panel.title()
+    else:
         return None
     capture, end, start = map(_capture_time, (at, written, after))
     if (capture is None or end is None or capture > end
             or after is not None and (start is None or capture <= start)):
         return None
-    warnings = audit.get("warnings")
-    reason = str(warnings[0]) if isinstance(warnings, (list, tuple)) and warnings else "Partial check"
-    reason = reason.replace(" (unknown stack)", " · unknown item")
-    blocked = audit.get("blocked")
-    if not isinstance(blocked, (list, tuple)):
-        return None
-    confirmed = ReceiptTimeline().observe(end, saved, audit)["splits"]
     import wallet_scope
     minimums = getattr(wallet_scope, "visible_minimums", None)
     visible = minimums(audit, written=written, after=after) if minimums else {}
+    if blocked is None and not visible:
+        return None  # Keep the ordinary clear display when nothing is held.
+    confirmed = ReceiptTimeline().observe(end, saved, audit)["splits"]
     before = audit.get("before") if isinstance(audit.get("before"), dict) else {}
     examples = []
     # Preserve wallet order. More detail belongs in Audit balances.
@@ -66,21 +76,43 @@ def partial_check(audit, saved, *, written, after):
             if len(examples) == 2:
                 break
     stamp = datetime.fromtimestamp(capture).strftime("%m/%d %H:%M:%S")
-    return PartialCheck(stamp, reason, confirmed, len(blocked), visible, tuple(examples), before)
+    return PartialCheck(stamp, reason, confirmed, blocked, visible, tuple(examples), before)
 
 
-def current_check(sync, report, started):
-    """Bind the reader to the latest wallet receipt, never a price row or file time."""
-    if not sync or not sync.pending or not report or not report.receipts:
+def current_check(sync, report, started, *, pages=False):
+    """Bind the reader to the latest wallet visit, never a price row or file time.
+
+    Page details are requested only from the audit. A quantity-neutral page can
+    have a newer checkpoint than the last wallet event, even after a reload.
+    """
+    if not sync or not report or (not sync.pending and not pages):
         return None
-    written, counts, receipt = report.receipts[-1]
+    prior_rows = reversed(report.receipts)
+    written, counts, receipt = next(prior_rows, (None, None, None))
+    if counts is not None and counts != {k: n for k, n in report.wallet.items() if n}:
+        return None
     audit = sync.audit
-    # The live review can rebase "before" after a save. Only display the
-    # persisted observations, including the original comparison amounts.
-    if (not isinstance(receipt, dict) or not audit or receipt.get("source") != "currency_partial"
-            or audit.get("source") != receipt["source"] or audit.get("at") != receipt.get("at")
-            or counts != {k: n for k, n in report.wallet.items() if n}):
-        return None
+    if sync.pending:
+        # The live review can rebase "before". Keep persisted comparisons.
+        if (not isinstance(receipt, dict) or not audit or receipt.get("source") != "currency_partial"
+                or audit.get("source") != receipt["source"] or audit.get("at") != receipt.get("at")):
+            return None
+        boundaries = (sync.last_read, receipt.get("last_clear"))
+    else:
+        scope = sync.coverage
+        panel = scope.get("panel")
+        at = scope.get("views", {}).get(panel, {}).get("at")
+        if panel not in ("currency", "essence", "ritual", "runes") or not at or not sync.last_read:
+            return None
+        boundaries = ()
+        if not isinstance(receipt, dict) or receipt.get("at") != at:
+            prior_rows = reversed(report.receipts)
+            # Never stitch the old audit's splits onto a later page visit.
+            written = sync.last_read
+            receipt = (audit if audit and audit.get("at") == at and audit.get("coverage") == scope
+                       else dict(at=at, coverage=scope, source=panel))
+        elif receipt.get("coverage") != scope:
+            return None
     # A standalone reader can establish a new observation during this run,
     # but cannot attach an old one to an unknown gameplay session.
     boundary = report.mark.get("SessionStart")
@@ -89,18 +121,16 @@ def current_check(sync, report, started):
     cutoff = _capture_time(boundary)
     if cutoff is None:
         return None
-    for stamp in (sync.last_read, receipt.get("last_clear")):
+    for stamp in boundaries:
         if stamp is not None:
             t = _capture_time(stamp)
             if t is None:
                 return None
             cutoff = max(cutoff, t)
-    prior_rows = reversed(report.receipts)
-    next(prior_rows)
     for previous_write, _, previous in prior_rows:
         # Edits are boundaries at write time. For observations use capture
         # time, since a legitimate next capture can precede a delayed write.
-        if previous and not previous.get("partial_edit"):
+        if isinstance(previous, dict) and previous and not previous.get("partial_edit"):
             prior = _capture_time(previous.get("at", previous_write))
         else:
             prior = previous_write
