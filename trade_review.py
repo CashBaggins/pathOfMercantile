@@ -91,7 +91,7 @@ class TradeWindow(tk.Toplevel):
         for widget in self.body.winfo_children():
             widget.destroy()
         if not self.rows:
-            line(self.body, "No trades yet. Log an alert or return to the currency tab after trading.")
+            line(self.body, "No saved trades. See Order activity for unverified postings and pickups.")
             return
         self.row = row = self.rows[self.selector.current()]
         status = row.get("Status") or "Legacy estimate"
@@ -104,8 +104,11 @@ class TradeWindow(tk.Toplevel):
             return
         self.plan = json.loads(row["Prediction"])["best_loop"]["orders"]
         table(self.body, ["Change", "Predicted", "Actual", "Difference"], log.comparison(row), 2)
-        for text in log.details(row):
-            line(self.body, text, AMBER if "shortfall" in text else MUTED)
+        if status == "Pending":
+            line(self.body, "Settlement unverified. Enter actual orders only if you know the fills and fees.", MUTED)
+        else:
+            for text in log.details(row):
+                line(self.body, text, AMBER if "shortfall" in text else MUTED)
         if log.evidence_text(row):
             line(self.body, log.evidence_text(row), GOLD)
         table(self.body, ["Leg", "Predicted exchange", "Gold cost"],

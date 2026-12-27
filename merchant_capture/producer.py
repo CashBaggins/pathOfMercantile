@@ -36,11 +36,11 @@ def ownership(folder, timeout=5):
         yield
 
 
-def closed_sessions(path):
+def closed_sessions(path, *, timeout=0.2):
     """Only immutable, drained, fully recognized streams, never the current writer."""
     with closing(
         sqlite3.connect(
-            Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2
+            Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout
         )
     ) as db:
         return [
@@ -53,8 +53,10 @@ def closed_sessions(path):
         ]
 
 
-def complete(db):
-    with db:
+def _seal(db):
+    # UPDATE needs the writer lock even when it would change zero rows.
+    # Recheck the full predicate in the write, never seal on a queue hint.
+    if db.execute("SELECT 1 FROM producer WHERE state='drained' LIMIT 1").fetchone():
         db.execute(
             """
           UPDATE producer SET state='closed' WHERE state='drained'
@@ -64,6 +66,11 @@ def complete(db):
             WHERE i.stream=producer.stream AND f.id IS NULL)
         """
         )
+
+
+def complete(db):
+    with db:
+        _seal(db)
 
 
 def begin(archive, gold_session, now):
@@ -135,12 +142,14 @@ def begin(archive, gold_session, now):
                 "INSERT INTO producer VALUES (?,?,?,'open',?,NULL)",
                 (sid, "live/" + sid, gold_session, now),
             )
-    complete(db)
+        # Starting and opportunistic recovery share one commit. A failed
+        # seal cannot cause a retry to manufacture a second producer.
+        _seal(db)
     return sid
 
 
 def drained(archive, sid, now, *, final):
-    """Caller has joined the writer. Pending facts keep a stream unsealable."""
+    """Only after the last input. Pending facts keep a stream unsealable."""
     db = archive.db
     with db:
         stream = "live/" + sid
@@ -160,4 +169,4 @@ def drained(archive, sid, now, *, final):
         )
         if result.rowcount != 1:
             raise ValueError("producer was not open")
-    complete(db)
+        _seal(db)

@@ -13,6 +13,7 @@ import desk_assessment
 import desk_review
 import desk_choice_panel
 import desk_choices
+import desk_feedback
 import desk_journal
 import desk_holdings
 import desk_observer
@@ -982,8 +983,11 @@ def render(desk, now=None):
         desk_pages.forecast(paint,desk,now if now is not None else time.time(),age,expired)
         return image,hits
     if desk.saved:
+        feedback = None
+        if desk.saved.get("Status") == "Pending" and desk_feedback.saved_for(desk.saved, record):
+            feedback = desk_feedback.current(desk, current)
         image.paste(alert_panel.render(record, desk.saved, now=datetime.fromtimestamp(now).astimezone()
-                                       if now is not None else None), (0, 76))
+                                       if now is not None else None, feedback=feedback), (0, 76))
         text(26, 343, "Trade history keeps the forecast and observed changes.", 15, MUTED)
         return image, hits
 

@@ -131,6 +131,7 @@ def status(owner, state, consumer=None):
         pixel_bytes=owner.pixel_bytes,
         over_budget=owner.omitted,
         recognition_errors=owner.recognition_errors,
+        persistence=owner.persistence(),
         ocr=owner.ocr_mode,
         fault=owner.failure,
         calibration=owner.calibration,

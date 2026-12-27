@@ -21,10 +21,25 @@ def pack(value):
 class Archive:
     """Durable input before OCR. Pending work survives stop or recognition failure."""
 
-    def __init__(self, path, budget=64 * 1024**2):
+    def __init__(self, path, budget=64 * 1024**2, *, timeout=3, worker=None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        db = self.db = sqlite3.connect(self.path, timeout=3)
+        self.db = sqlite3.connect(self.path, timeout=timeout)
+        self.worker = worker
+        if worker is None:
+            try:
+                self._install()
+            except Exception:
+                self.db.close()
+                raise
+        self.budget = budget
+        self.reference = None
+        self.decoded = None
+        self.used = {}
+        self.omitted = self.recognition_errors = 0
+
+    def _install(self):
+        db = self.db
         db.executescript(
             """
             PRAGMA journal_mode=WAL;
@@ -51,11 +66,18 @@ class Archive:
                     LEFT JOIN fact f ON f.id=i.id WHERE f.id IS NULL ORDER BY i.rowid"""
                 )
                 db.execute("INSERT OR IGNORE INTO capture_schema VALUES (1)")
-        self.budget = budget
-        self.reference = None
-        self.decoded = None
-        self.used = {}
-        self.omitted = self.recognition_errors = 0
+
+    def _insert(self, statement, values):
+        # Live workers share a gate for the short transaction only. Keep
+        # compressed data and decoded text intact through a busy rollback.
+        if self.worker is None:
+            return self.db.execute(statement, values)
+
+        def insert():
+            with self.db:
+                self.db.execute(statement, values)
+
+        self.worker(insert)
 
     def add(self, stream, t, kind, image=None, **meta):
         row = dict(stream=stream, t=t, kind=kind, version=1, **meta)
@@ -97,13 +119,14 @@ class Archive:
                 "SELECT coalesce(sum(length(image)),0) FROM input WHERE stream=?",
                 (stream,),
             ).fetchone()[0]
-        if self.used[stream] + len(blob) > self.budget:
-            self.omitted += 1
+        omitted = self.used[stream] + len(blob) > self.budget
+        if omitted:
             row.update(kind="gap", reason="pixel budget reached", omitted=kind)
             blob = b""
-        self.db.execute(
+        self._insert(
             "INSERT INTO input VALUES(?,?,?,?,?)", (key, stream, t, pack(row), blob)
         )
+        self.omitted += omitted
         if anchor and blob:
             self.reference = (stream, t, key, image.copy())
         self.used[stream] = self.used.get(stream, 0) + len(blob)
@@ -155,6 +178,9 @@ class Archive:
                         row["rows"] = read_notice(pixels, row["side"], row["ys"], tess)
                 elif row["kind"] == "notice":
                     row["rows"] = []
+            except sqlite3.Error:
+                # A blocked dependency read is not a permanent optical gap.
+                raise
             except Exception as exc:
                 # No exception text containing private paths or OCR content.
                 self.recognition_errors += 1
@@ -162,7 +188,7 @@ class Archive:
                     kind="gap", reason="recognition failed: " + type(exc).__name__
                 )
             with self.db:
-                self.db.execute(
+                self._insert(
                     "INSERT OR IGNORE INTO fact VALUES(?,?)", (key, pack(row))
                 )
         return len(pending)
