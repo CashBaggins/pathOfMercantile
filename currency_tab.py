@@ -918,6 +918,41 @@ class Reader:
         return (not self.index.contradicts(name, patch)
                 and _shared_palette(patch, leader, [self.icons[k] for k in siblings], retry=retry))
 
+    def _highlighted_body(self, region, ranks):
+        """Prove a tinted socket against native artwork, never an ordinary positive.
+
+        The yellow selection effect brightens R and G together, darkens B,
+        and leaves opaque details intact. Reject changes elsewhere, including
+        a second piece of artwork that merely resembles a bright leader.
+        """
+        name, best, second = ranks
+        if (not .80 <= best < .89 or best - second < .075 or name not in SAMPLE_ICONS
+                or name in stack_marks.FAMILIES or name in self.index.palettes
+                or name in self.bag_icons or stack_marks.LIMITS[name] <= 1):
+            return False
+        tint = cv2.inRange(region, (96, 96, 0), (120, 120, 24))
+        if cv2.countNonZero(tint) < 180:
+            return False
+        ref = self.icons[name]
+        _, _, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(region, ref, cv2.TM_CCOEFF_NORMED))
+        patch = region[y:y+ref.shape[0], x:x+ref.shape[1]]
+        delta = patch.astype(np.int16) - ref
+        red, green, blue = cv2.split(delta)
+        if (red.min() < 0 or green.min() < 0 or blue.max() > 0
+                or np.abs(red - green).max() > 10):
+            return False
+        bright = np.abs(delta[ref.max(axis=2) >= 155])
+        if (len(bright) < 150 or bright.mean() > 2
+                or np.count_nonzero(bright.max(axis=1) <= 4) < .95 * len(bright)):
+            return False
+        # Compare all rivals again on a scratch body. The original tile,
+        # raw ranking, badge, digits and their obstruction guards stay intact.
+        body = region.copy()
+        body[tint != 0] = (14, 14, 55)
+        leader, fit, other = self._rank_icons(body, None, 1, True)
+        return (leader == name and fit >= .95 and fit - other >= .075
+                and cv2.minMaxLoc(cv2.matchTemplate(body, ref, cv2.TM_CCOEFF_NORMED))[3] == (x, y))
+
     def identify(self, tile, fixed, *, bag=False, position=None, competition=None):
         expected, expected_tier = stack_marks.TIERS.get(fixed, (fixed, 1))
         region = tile[20:67, 2:67]
@@ -1088,6 +1123,10 @@ class Reader:
             if (bag and not fixed and position in BAG and ranks
                     and match[0] in (None, ranks[0])):
                 fit = bag_units.expanded_fit(self, tile[20:67, 2:67], ranks)
+                if (not match[0] and match[1] == ranks[1] and .80 <= ranks[1] < .89
+                        and stack_marks.badge(tile) == 1
+                        and self._highlighted_body(tile[20:67, 2:67], ranks)):
+                    match = ranks[0], ranks[1]
             cached = self._matches[position] = (digest, match, tuple(ranks), fit)
         name, score = cached[1]
         if bag and not fixed and cached[3] is not None:
@@ -1103,7 +1142,7 @@ class Reader:
                 return name, None, "unverified unit", score
         count, reason = self.read_count(tile, name, panel="bag" if bag else "tab")
         if name and count:
-            if bag and name == "Scroll of Wisdom" and score < .89:
+            if bag and score < .89:
                 return name, count, "highlighted", score
             return name, count, None, score
         if fixed or name or count or score > .72 or not bag:
