@@ -88,7 +88,7 @@ class Desk:
         # Only a deliberate fixed-basket selection populates crosses. A checklist
         # on the laptop is a capture baseline, never a desktop discovery choice.
         self.crosses = set()
-        self.draft = None
+        self.draft = self.search_view = None
         self.sequence = None
         self.shortlist = None
         self.extras = {}
@@ -126,6 +126,7 @@ class Desk:
         self.evidence = {}
         self.editor_feed = None
         self.capture_state = {}
+        self.can_cancel = self.cancelling = False
         self.queued = self.rendered_preview = None
         self.rendered_check = None
         self.attempt_key = None
@@ -292,9 +293,6 @@ class Desk:
                 self.progress = "Capture active" if capturing else ""
                 if self.shortlist:
                     self.shortlist.poll({}, {})
-                if self.queued and capturing:
-                    import early_check
-                    early_check.notify(self.queued)
                 if capturing and self.active:
                     state = self.capture_state
                     self.check_pause(profile, state, state.get("last_scan_id"))
@@ -336,12 +334,18 @@ class Desk:
             elif self.previous >= 0:
                 self.note = f"Last scan   {self.previous}"
             self.block = inputs.block
-            if capturing and state.get("handoff") and (self.block or last == self.previous):
+            # The watcher can retire a failed run before the child creates
+            # its event. Relay only its committed cursor for this exact pick.
+            # A blocked desk or a transient read error is never a receipt.
+            if (capturing and self.queued and state.get("handoff") and last == self.previous
+                    and state.get("capture_id") == self.queued.get("capture_id")):
                 import early_check
                 early_check.notify(state)
             if capturing or not complete or last != self.previous:
                 self.progress = "Preparing capture"
-                if not complete:
+                if state.get("handoff") and complete:
+                    self.progress = f"Scan {self.previous}    ·    Saving history" if last != self.previous else "Preparing focused check"
+                elif not complete:
                     size = len(state.get("pairs", ()))
                     processed, captured = inputs.processed, inputs.captured
                     self.progress = (f"Scan {self.previous}    ·    Captured {min(captured, size)}/{size}"
@@ -386,13 +390,10 @@ class Desk:
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
             if self.shortlist:
                 self.shortlist.poll({}, {})
-            if capturing and self.queued:
-                # The share may have vanished before we saw the boundary. Wake only
-                # our own waiting child, which still needs the real OCR and desk receipts.
-                import early_check
-                early_check.notify(self.queued)
             self.block = "Check shared files  ·  Run ascan --check"
             self.request = None
+            if capturing and not self.progress:
+                self.progress = "Capture active"
 
     def check_pause(self, profile, state, number):
         if number is None or not planner.planned(state.get("session")):
@@ -405,7 +406,7 @@ class Desk:
             self.progress = f"{reason}    ·    {pause['count']}/{len(state.get('pairs', ()))} saved"
 
     def prepare(self):
-        self.request = None
+        self.request = self.search_view = None
         if self.view == "options":
             desk_choice_panel.prepare(self)
             return
@@ -435,6 +436,7 @@ class Desk:
                                        source=None if selected else self.source,
                                        target=None if selected else self.target,
                                        draft=None if selected or self.target else self.draft)
+        self.search_view = self.request if planner.discovery(self.request) else None
 
     def discovery_document(self):
         """Keep a holding added from Sell holdings when reopening or extending discovery."""
@@ -827,6 +829,12 @@ def render(desk, now=None):
         return image,hits
 
     plan = desk.active if desk.progress else desk.request
+    if (not plan and desk.block and not desk.progress and desk.search_view
+            and desk.view == "main" and desk.draft and not desk.interrupted_choice
+            and desk.choice is None and not desk.target and not desk.show_outcome):
+        # Presentation only during an unavailable read. Desk.start still
+        # requires a new request from a coherent snapshot.
+        plan = desk.search_view
     reviewing = bool(assessment and desk.ideas and desk.choice is not None and not desk.progress
                      and not desk.target and desk.view == "main")
     title = ("Selection lost" if reviewing and assessment["status"] == "selection_unavailable" else
@@ -844,7 +852,8 @@ def render(desk, now=None):
         else:
             text(320, 25, markets, 16, TEXT, BOLD, limit=173)
     action = "Recheck route" if plan and plan.get("selected") else "Scan sale" if desk.target else "Start discovery"
-    status = desk.block or ("Waiting for scan result" if desk.interrupted_choice and desk.interrupted_choice.choice is not None else
+    status = desk.block or ("Stopping" if desk.cancelling else
+                           "Waiting for scan result" if desk.interrupted_choice and desk.interrupted_choice.choice is not None else
                            "Select a row to stage recheck" if desk.awaiting_choice and reviewing else
                            "Input paused" if desk.pause else "Scanning" if desk.progress else
                            "Review only" if desk.review_only else
@@ -856,6 +865,9 @@ def render(desk, now=None):
                        "Including " + planner.label(plan["source"]))
     if desk.progress:
         text(26, 55, scope_label, 15, MUTED, limit=290)
+        if desk.can_cancel:
+            button(309, 37, 207, "Stopping…" if desk.cancelling else "Cancel scan   (Pause key)",
+                   None if desk.cancelling else "stop_capture")
     else:
         if desk.sequence:
             title = (
@@ -907,6 +919,11 @@ def render(desk, now=None):
     selected = result.get("selected")
     number = record.get("scan_id")
     if desk.progress:
+        if desk.cancelling:
+            text(26, 128, "Stopping at a safe point", 22, GOLD, BOLD)
+            text(26, 174, "Saved captures stay in history. No orders are cancelled.", 16, TEXT)
+            text(26, 220, desk.progress, 16, MUTED)
+            return image, hits
         if desk.queued and not desk.pause and not (plan or {}).get("preview_ref"):
             item = desk.queued["item"]
             candidate = item["candidate"]
@@ -915,7 +932,9 @@ def render(desk, now=None):
             text(774, 130, f"{quote} Div quoted   ·   {candidate['gold']:,} gold", 17, BLUE, BOLD,
                  right=True, limit=390)
             text(26, 184, desk_shortlist._route(candidate), 18, TEXT, BOLD, limit=748)
-            text(26, 230, "Keep PoE focused. Finishing this market and saving the captured books.", 16, MUTED)
+            saving = bool(desk.capture_state.get("handoff"))
+            text(26, 230, "Keep PoE focused. Waiting for OCR and the saved discovery result." if saving else
+                 "Keep PoE focused. Finishing this market and saving the captured books.", 16, MUTED)
             text(26, 309, desk.block or desk.progress, 16, GOLD)
             return image, hits
         if (desk.shortlist and desk.shortlist.preview and not desk.pause
@@ -928,7 +947,8 @@ def render(desk, now=None):
             text(26, 173, "Close the exchange. Return to the trader with PoE focused.", 17, TEXT)
             text(26, 220, "Ctrl + Shift + F8    Resume remaining markets", 18, GOLD, BOLD)
             text(26, 323, "Cancelling keeps the saved captures for history only.", 16, MUTED)
-            button(622, 307, 152, "Cancel scan", "cancel_capture")
+            if not desk.can_cancel:
+                button(622, 307, 152, "Cancel scan", "cancel_capture")
             return image, hits
         computing = "sizing" in desk.progress or "Verifying" in desk.progress
         text(26, 173, "Checking whole quantities, exchange fees and remaining liquidity." if computing else
@@ -1075,7 +1095,10 @@ def render(desk, now=None):
             if plan["selected"] and result.get("previews"):
                 button(634,307,140,"Quote details" if report else "Order details","detail")
     elif plan:
-        if record.get("problem") and "History only" not in desk.note:
+        early_stop = result.get("mode") == "early_stop" or bool(record.get("handoff"))
+        if early_stop:
+            note = f"Scan {number} stopped early   ·   No focused result   ·   History only"
+        elif record.get("problem") and "History only" not in desk.note:
             note = f"Scan {number} skipped    ·    {record['problem']}"
         elif report:
             note = f"Scan {number}    ·    " + ("Partial discovery" if desk.ideas else
@@ -1102,7 +1125,11 @@ def render(desk, now=None):
                         else "Edit search to change markets, pins or exclusions")
                 if feed.automatic and desk.draft == feed.automatic[1] and not desk.source:
                     hint = "Startup selection   ·   " + hint
-            text(26, 91, note if lost else hint or note, 15, AMBER if lost or feed.note or record.get("problem") else MUTED, BOLD)
+            if planner.discovery(plan) and (early_stop or record.get("problem") or "History only" in desk.note):
+                text(26, 91, "SELECTED SEARCH", 13, TEAL, BOLD, limit=155)
+                text(774, 91, note, 14, AMBER, BOLD, right=True, limit=579)
+            else:
+                text(26, 91, note if lost else hint or note, 15, AMBER if lost or feed.note or record.get("problem") else MUTED, BOLD)
             if sequence_panel.coverage(paint, plan["pairs"]):
                 sequence_panel.strip(paint, desk)
                 return image, hits

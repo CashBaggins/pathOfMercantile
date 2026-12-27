@@ -8,6 +8,23 @@ import scan_planner as planner
 import scan_protocol as protocol
 
 
+# One manual launch, including its optional focused child run. Separate from
+# the session stop event and from the watcher's completed-result signal.
+cancel_handle = None
+
+
+def cancel_requested():
+    if cancel_handle is None:
+        return False
+    import win32event
+    return win32event.WaitForSingleObject(cancel_handle, 0) == win32event.WAIT_OBJECT_0
+
+
+def check_cancel():
+    if cancel_requested():
+        raise SystemExit(protocol.EXIT_CANCELLED)
+
+
 class FocusLost(SystemExit):
     """Bypass navigation retries until a new, explicit request."""
 
@@ -100,18 +117,32 @@ def wait_for_request(profile, state, count, nav, *, book=False):
     protocol.write(path, dict(token=token, count=count, book=book))
     try:
         while True:
+            check_cancel()
             focused = nav.game_is_focused()  # also checks for an overlay shutdown
-            decision = protocol.read(accept, {})
+            try:
+                decision = protocol.read(accept, {})
+            except PermissionError:
+                # A replacement may still have the token file open. No
+                # authority to move. Use the existing paused poll cadence.
+                decision = {}
             if decision.get("token") == token:
-                accept.unlink()
                 if decision.get("cancel"):
                     raise SystemExit(protocol.EXIT_CANCELLED)
                 if focused:
                     return
+                # Invalidate an unfocused request even if another process
+                # still has the response file open. Require a new resume.
+                token = uuid.uuid4().hex
+                protocol.write(path, dict(token=token, count=count, book=book))
             time.sleep(0.15)
     finally:
-        path.unlink(missing_ok=True)
-        accept.unlink(missing_ok=True)
+        for file in (path, accept):
+            try:
+                file.unlink(missing_ok=True)
+            except PermissionError:
+                # A stale token cannot authorize a later pause. Cleanup must
+                # not replace a completed cancel with a preflight failure.
+                print(f"[PAUSED] Could not clear {file.name}", flush=True)
 
 
 def _saved_lot(dirs, stem, request):
@@ -180,6 +211,7 @@ def run(profile, shared, session, scan, config, request, cycle, nav, *, handoff=
     while True:
         try:
             with ExitStack() as guard:
+                check_cancel()
                 # Retain the original focus latch across the queue drain and the run switch.
                 if incoming:
                     guard.enter_context(incoming.guard.pop_all())
@@ -196,17 +228,21 @@ def run(profile, shared, session, scan, config, request, cycle, nav, *, handoff=
                     revalidate(profile, shared, state, config, request, len(checkpoint), missing)
                     if nav._exchange_layout(resuming=True):
                         raise FocusLost("Close the exchange before resuming.")
+                check_cancel()
                 nav.require_game_focus()
                 if not (resuming and handoff and handoff.boundary(checkpoint, interrupted=True)):
                     try:
                         cycle(scan, groups, checkpoint)
                     except FocusLost:
+                        check_cancel()
                         if not handoff or not handoff.boundary(checkpoint, interrupted=True):
                             raise
+                check_cancel()
                 if handoff and handoff.info:
                     handoff.guard = guard.pop_all()
                 break
         except FocusLost as exc:
+            check_cancel()
             if len(checkpoint) == total:
                 break  # Only the optional closing Escape was interrupted.
             if request.get("preview_ref"):

@@ -78,6 +78,18 @@ def set_last_processed_scan(scan_id):
         protocol.write(LAST_PROCESSED_FILE, {'last_processed_id': scan_id})
     except IOError as e:
         print(f"CRITICAL ERROR: Could not write to {LAST_PROCESSED_FILE}: {e}")
+        return False
+    return True
+
+
+def _retire_scan(number, state):
+    # A wake means the cursor has advanced, including recovery of an alert
+    # published just before a failed cursor write. The child still verifies
+    # the exact archive receipt, OCR service and immutable selected terms.
+    if set_last_processed_scan(number) and state.get("handoff"):
+        import early_check
+        early_check.notify(state)
+
 
 def get_latest_complete_scan():
     """Reads the OCR_COMPLETE_FILE to see the latest finished scan."""
@@ -1278,7 +1290,7 @@ def poll_scan():
             except ValueError:
                 published = {}  # An unreadable previous alert cannot prove completion.
             if matches_run(published, state, SETTINGS.session):
-                set_last_processed_scan(current)
+                _retire_scan(current, state)
                 return
             if done != current:
                 try:
@@ -1288,7 +1300,7 @@ def poll_scan():
                     _read_arrivals(state)
                 except ValueError as error:
                     reject_scan(current, error)
-                    set_last_processed_scan(current)
+                    _retire_scan(current, state)
         if done != current:
             return
     if done > previous:
@@ -1300,10 +1312,7 @@ def poll_scan():
                 run_analysis(done)
         else:
             run_analysis(done)
-        set_last_processed_scan(done)
-        if SETTINGS.profile and current == done and state.get("handoff"):
-            import early_check
-            early_check.notify(state)
+        _retire_scan(done, state if SETTINGS.profile and current == done else {})
 
 
 # --- Main Watcher Loop ---

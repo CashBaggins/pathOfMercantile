@@ -235,6 +235,7 @@ class Feed:
         self.last_path = profile / "live" / "last-discovery.json"
         self.jobs = SimpleQueue()
         self.running = False
+        self.started = None
         self.token = None
         self.context = None
         self.report = None
@@ -455,6 +456,7 @@ class Feed:
             raise ValueError("Suggestion changed. Review the current choices.")
 
     def run(self, check_only=False):
+        self.started = time.monotonic()
         self.token = object()
         if not check_only:
             self.report = None

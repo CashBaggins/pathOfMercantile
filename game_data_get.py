@@ -34,6 +34,8 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
     discovery = isinstance(checkpoint, scan_pause.DiscoveryProgress)
 
     def stop_here():
+        # Never cancel mid-click, while typing or while publishing a lot.
+        scan_pause.check_cancel()
         if discovery and checkpoint.handoff and checkpoint.handoff.boundary(checkpoint):
             checkpoint.handoff.close_exchange(nav)
             return True
@@ -77,6 +79,7 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
         # Select Have once, at the first remaining market in the group.
         have_selected = False
         for target_currency in target_currencies:
+            scan_pause.check_cancel()
             if discovery and checkpoint.skip():
                 if stop_here():
                     return
@@ -88,6 +91,7 @@ def capture_cycle(current_scan_id, trade_sessions, checkpoint=None):
                         return
                     continue
                 have_selected = True
+                scan_pause.check_cancel()
             print(f"\n--- Processing Pair: {target_currency} vs. {base_currency} ---")
             try:
                 if not select(target_currency, "currency_want_window"):
@@ -129,6 +133,7 @@ def run_plan(profile, shared, session, scan, config, league, request, device, cy
             scan_pause.run(profile, shared, session, scan, config, request, cycle, device, handoff=handoff)
         if handoff and handoff.info:
             focused, selected = handoff.focused(shared, request)
+            scan_pause.check_cancel()
             with protocol.capture(shared, scan+1, session, focused, league, local=profile / "live",
                                   expected=state) as check:
                 handoff.event("focused", scan_id=scan+1, capture_id=check["capture_id"])
@@ -137,8 +142,9 @@ def run_plan(profile, shared, session, scan, config, league, request, device, cy
             handoff.event("awaiting_result", scan_id=scan+1)
     except BaseException as exc:
         if handoff and handoff.info:
-            handoff.event("interrupted" if isinstance(exc, SystemExit) else "unavailable",
-                          reason=type(exc).__name__)
+            cancelled = isinstance(exc, SystemExit) and exc.code == protocol.EXIT_CANCELLED
+            handoff.event("cancelled" if cancelled else "interrupted" if isinstance(exc, SystemExit)
+                          else "unavailable", reason=type(exc).__name__)
         raise
     finally:
         if handoff:
@@ -149,6 +155,11 @@ if __name__ == '__main__':
     if SETTINGS.profile:
         from ascan import check_live
         from session import scan_stopping, wait_or_stop
+        if cancel_name := os.environ.get("POM_SCAN_CANCEL"):
+            import win32event
+            from session import SYNCHRONIZE
+            scan_pause.cancel_handle = win32event.OpenEvent(SYNCHRONIZE, False, cancel_name)
+            scan_pause.check_cancel()
         if scan_stopping():
             sys.exit("Scan cancelled before startup.")
         try:
@@ -190,6 +201,7 @@ if __name__ == '__main__':
         print("Focus Path of Exile 2 within 15 seconds. Waiting for the game...")
         deadline = time.monotonic() + 15
         while not nav.game_is_focused():
+            scan_pause.check_cancel()
             if time.monotonic() > deadline:
                 sys.exit("Scan cancelled. Path of Exile 2 is not in front.")
             time.sleep(0.2)
@@ -202,6 +214,7 @@ if __name__ == '__main__':
     # --- Main Loop ---
     for cycle_num in range(NUMBER_OF_CYCLES):
         nav.require_game_focus()
+        scan_pause.check_cancel()
         last_id = load_or_initialize_scan_id()
         current_scan_id = last_id + 1
         print(f"\n{'='*60}\n--- STARTING CYCLE {cycle_num + 1}/{NUMBER_OF_CYCLES} | SCAN ID: {current_scan_id} ---\n{'='*60}")

@@ -227,12 +227,14 @@ class Handoff:
     def wait(self):
         import session
         import win32event
-        handles = [self.ready, session.scan_stop(), session.scan_owner(),
-                   session.scan_owner("POM_ANALYSIS_PID")]
-        if win32event.WaitForMultipleObjects([h for h in handles if h is not None],
-                                            False, win32event.INFINITE) != win32event.WAIT_OBJECT_0:
-            raise ValueError("Desk or watcher stopped.")
-        if session.scan_stopping() or session.analysis_unavailable():
+        import scan_pause
+        handles = [self.ready, scan_pause.cancel_handle, session.scan_stop(),
+                   session.scan_owner(), session.scan_owner("POM_ANALYSIS_PID")]
+        result = win32event.WaitForMultipleObjects([h for h in handles if h is not None],
+                                                   False, win32event.INFINITE)
+        # Cancel wins even if the watcher committed in the same instant.
+        scan_pause.check_cancel()
+        if result != win32event.WAIT_OBJECT_0 or session.scan_stopping() or session.analysis_unavailable():
             raise ValueError("Desk or watcher stopped.")
 
     def focused(self, shared, original):
@@ -244,6 +246,8 @@ class Handoff:
             raise ValueError("Discovery or OCR changed. Start a new scan.")
         request = planner.prepare(original["baseline"], prior, (), self.pick["item"]["candidate"],
                                   preview_ref=self.info["ref"])
+        import scan_pause
+        scan_pause.check_cancel()
         config = planner.bind(self.profile, shared, session, prior + 1, request, handoff=self.info)
         return config, request
 
@@ -252,7 +256,9 @@ class Handoff:
             try:
                 pick = protocol.read(self.path, {})
                 if pick.get("capture_id") == self.state["capture_id"]:
-                    self.event("interrupted", reason="before_boundary")
+                    import scan_pause
+                    self.event("cancelled" if scan_pause.cancel_requested() else "interrupted",
+                               reason="before_boundary")
             except (ValueError, OSError):
                 pass
         if self.guard:

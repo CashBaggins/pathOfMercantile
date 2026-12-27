@@ -889,7 +889,7 @@ def _read_book(have, want, *, rejected=None):
                 # Defer diagnostic I/O until Alt has been released.
                 rejected.append((frame, captured, str(exc)))
             continue
-        if min(depth) or depth == blank:
+        if (depth and min(depth)) or depth == blank:
             print(f"  [CAPTURE] Verified {have} / {want} on frame {attempt}, levels {depth}")
             return image, captured, depth
         # An empty side can also be a rendering transition. Confirm before archiving.
@@ -956,7 +956,8 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have,
         require_game_focus()
         # The current OCR / execution contract needs both sides. Keep real no-depth
         # evidence out of model fallback and the executable CSV, and finish the scan.
-        destination = "pending" if min(depth) else "failed"
+        two_sided = bool(depth and min(depth))
+        destination = "pending" if two_sided else "failed"
         screenshots_dir = str(get_settings().active_share / destination)
         os.makedirs(screenshots_dir, exist_ok=True)
         screenshot_path = os.path.join(screenshots_dir, f'{file_basename}.png')
@@ -966,9 +967,11 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have,
             "timestamp_utc": captured.strftime("%Y-%m-%d %H:%M:%S"),
             "currency_want": currency_want,
             "currency_have": currency_have,
-            "status": "unprocessed" if min(depth) else "no_depth",
+            "status": "unprocessed" if two_sided else "no_depth",
             "visible_levels": list(depth),
         }
+        if not depth:
+            metadata["panel"] = "competing_only"
         if capture_id and service:
             metadata.update(capture_id=capture_id, service=service)
         if get_settings().profile:
@@ -985,10 +988,10 @@ def capture_market_data(scan_id, screenshot_index, currency_want, currency_have,
         with open(screenshot_path + ".part", "xb") as frame:
             image.save(frame, format="PNG")
         os.rename(screenshot_path + ".part", screenshot_path)
-        scan_protocol.mark("image_published" if min(depth) else "empty_archived", file_basename)
+        scan_protocol.mark("image_published" if two_sided else "empty_archived", file_basename)
         print(f"  [SUCCESS] Screenshot saved to {screenshot_path}")
-        if not min(depth):
-            print("  [INCOMPLETE] Confirmed empty side. This market is excluded and its capture preserved.")
+        if not two_sided:
+            print("  [INCOMPLETE] No two-sided depth. This market is excluded and its capture preserved.")
 
         human_like_delay(0.6, 1.05)
     finally:
