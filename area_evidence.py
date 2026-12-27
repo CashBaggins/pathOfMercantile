@@ -266,6 +266,18 @@ def partial_check(anchor):
     return bool(anchor and len(anchor) > 3 and anchor[3] and anchor[3].get("panel") == "currency_partial")
 
 
+def comparison_blocked(scope, item):
+    """A failed attempt bounds this item, unlike a page that never checked it."""
+    if not scope:
+        return False
+    # Legacy and unchanged checks can carry exclusions without a receipt.
+    for field in ("blocked", "held", "overlap", "manual", "deferred"):
+        names = scope.get(field)
+        if isinstance(names, (list, tuple, set, frozenset, dict)) and item in names:
+            return True
+    return False
+
+
 def bag_units(anchor, item):
     """Read one covered split, never a bag baseline for wallet subtraction.
 
@@ -296,7 +308,7 @@ def opening_for(anchors, t, item):
             continue
         scope = anchor[3] if len(anchor) > 3 else None
         if scope:
-            if any(item in scope.get(k, ()) for k in ("held", "deferred", "manual", "overlap")):
+            if comparison_blocked(scope, item):
                 return
             if scope["panel"] != "currency" and item not in scope.get("confirmed", ()):
                 continue
@@ -781,10 +793,17 @@ def _first_trip(states, row, check, points, runs):
                              lower=prior["a"], upper=end)
 
 
-def _wallet_at(anchors, since, at):
-    """An unchanged paired check has a bag split but no new wallet."""
-    return next((wallet for stamp, wallet, *_ in reversed(anchors)
-                 if since <= stamp <= at and wallet is not None), None)
+def _wallet_at(anchors, since, at, item):
+    """A bag-only recheck can reuse a total, never across a failed comparison."""
+    for stamp, wallet, _, *rest in reversed(anchors):
+        if not since <= stamp <= at:
+            continue
+        scope = rest[0] if rest else None
+        if comparison_blocked(scope, item):
+            return None
+        if wallet is not None and covered({item}, scope):
+            return wallet
+    return None
 
 
 def _windows(states):
@@ -826,7 +845,7 @@ def _map_deposits(states, rows, anchors, points, checks, runs, between):
         if (remaining is None or not check[1] or bag_units(start, name) != 0
                 or any(r["t"] <= start[0] for r in group)):
             continue
-        wallet = _wallet_at(anchors, states[0]["a"], start[0])
+        wallet = _wallet_at(anchors, states[0]["a"], start[0], name)
         total = sum(r["delta"] for r in group)
         # A covered partial explicitly checked both sides even for an
         # opening zero absent from the sparse wallet. Legacy reads may not.
@@ -899,7 +918,7 @@ def classify(states, moves, anchors, *, recovery=None, diagnostics=None):
         if (check and after is None) or (scoped and not check):
             continue
         if check and receipt:
-            wallet = _wallet_at(anchors, states[0]["a"], t)
+            wallet = _wallet_at(anchors, states[0]["a"], t, name)
             if (wallet is None or check[1] is None
                     or check[1].get(name, 0) - wallet.get(name, 0) != m["delta"]):
                 continue

@@ -12,7 +12,7 @@ import json
 
 import area_probe
 from currency_status import CurrencyFeed
-from area_evidence import bag_units
+from area_evidence import bag_units, comparison_blocked
 from inventory_value import covered
 
 
@@ -821,12 +821,11 @@ def _windows(name, anchors, end):
         last = at
         if at > end:
             break
+        if comparison_blocked(scope, name):
+            start = balance = carried = None
+            continue
         remaining = bag_units(anchor, name)
         if remaining is None and not covered({name}, scope):
-            if scope and any(
-                name in scope.get(k, ()) for k in ("held", "overlap", "manual", "deferred")
-            ):
-                start = balance = None
             continue
         after = wallet.get(name, 0) if wallet is not None else balance
         if start is not None and at > start and after is not None and remaining is not None:

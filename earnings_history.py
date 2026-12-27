@@ -126,23 +126,14 @@ def wallet_intervals(context, session, receipts, requested):
     assets.discard("Gold")
     prior = {}
     for t, counts, audit, opening, kind in receipts:
-        split = inventory_value.paired(audit, counts)
-        coverage = (audit or {}).get("coverage") or {}
-        visible = assets
-        if coverage:
-            visible = assets.intersection((audit.get("stash") or {}).keys())
-            if coverage.get("panel") != "currency":
-                visible.intersection_update(coverage.get("confirmed", ()))
-            for field in ("held", "deferred", "overlap", "manual"):
-                visible.difference_update(coverage.get(field, ()))
-        for asset in sorted(visible):
+        evidence = inventory_value.receipt_evidence(audit, counts)
+        # A requested asset only selects a series. Advance that series
+        # on evidence of its total, including an explicitly covered zero.
+        for asset in sorted(assets.intersection(evidence["observed"])):
             observed = counts.get(asset, 0)
             if asset in prior and start <= t <= end:
                 t0, old = prior[asset]
                 delta = observed - old - opening.get(asset, 0)
-                split_known = split is not None and asset in (
-                    set(audit["stash"]) | set(audit["bag"])
-                )
                 row = dict(
                     context,
                     id=f"{t}/{asset}",
@@ -155,11 +146,8 @@ def wallet_intervals(context, session, receipts, requested):
                     opening=opening.get(asset, 0),
                     crosses_start=t0 < start,
                 )
-                if split_known:
-                    row.update(
-                        bag=audit["bag"].get(asset, 0),
-                        stash=audit["stash"].get(asset, 0),
-                    )
+                if asset in evidence["splits"]:
+                    row["bag"], row["stash"] = evidence["splits"][asset]
                 yield row
             prior[asset] = t, observed
 
@@ -228,15 +216,7 @@ def collect(folder, account, league, events, *, selected=None, measurement=None,
             if review["end"] != session["seen"]:
                 session = dict(session, seen=review["end"])
             prices, receipts = timeline(folder, history, session, review)
-            wanted = assets
-            if selected is not None:
-                # A requested currency outside the wallet's coverage is not a zero.
-                known = set()
-                for _, counts, audit, _, _ in receipts:
-                    known.update(counts)
-                    known.update((audit or {}).get("stash", {}))
-                wanted = known & assets
-            intervals = list(wallet_intervals(context, session, receipts, wanted))
+            intervals = list(wallet_intervals(context, session, receipts, assets))
             # Keep the complete interval for cross-session merchant matching.
             # This breakdown describes performance, not the cause of a transaction.
             gaps = {g["t"]: g["items"] for g in review.get("between_sessions", ())}

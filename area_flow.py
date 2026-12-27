@@ -417,7 +417,7 @@ def _group(states, starts, full, item, end, group, anchors, checks, points, retu
     if before is None or after is None or not check[1]:
         return {}, "missing comparison"
     a = opening[0]
-    wallet = _wallet_at(anchors, starts[0], a)
+    wallet = _wallet_at(anchors, starts[0], a, item)
     if (
         wallet is None or (not wallet and not partial_check(opening))
         or a < starts[0]
