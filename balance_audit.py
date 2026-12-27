@@ -6,7 +6,8 @@ from tkinter import messagebox
 
 import wealth
 import wallet_review
-from wallet_feedback import partial_check
+from stash_coverage import funding_counts
+from wallet_feedback import current_check, quote_source, quoted_labels
 from ascan_settings import read_json
 from wallet_panel import BG, HEADER, RULE, GOLD, TEXT, MUTED, TEAL, AMBER, WIDTH
 
@@ -21,7 +22,7 @@ def audit_rows(saved, audit):
         yield name, stash.get(name), bag.get(name), total, old, saved.get(name, 0)
 
 
-def observation_clocks(coverage, last_read, bag_at, feed_at, scan_at):
+def observation_clocks(coverage, last_read, bag_at, feed_at, scan_at, source="Scan"):
     """Local clocks for independently refreshed sources. A hold advances none of them."""
     def clock(t):
         if t is None:
@@ -37,12 +38,12 @@ def observation_clocks(coverage, last_read, bag_at, feed_at, scan_at):
         return clock(last_read if last_read and coverage.get("panel") == name else t)
 
     return (f"Bag  {clock(bag_at)}    ·    Currency  {panel('currency')}    ·    Last clear pair  {clock(last_read)}",
-            f"Price feed  {clock(feed_at)}     ·     Scan  {clock(scan_at)}",
+            f"Price feed  {clock(feed_at)}     ·     {source} logged  {clock(scan_at)}",
             "    ·    ".join(f"{n.title()}  {panel(n)}" for n in ("essence", "ritual", "runes")))
 
 
 class AuditWindow(tk.Toplevel):
-    def __init__(self, root, sync, refresh, work, *, missing=(), bag_at=None, feed_at=None, scan_at=None):
+    def __init__(self, root, sync, refresh, work, *, report=None, started=None, bag_at=None):
         saved = read_json(sync.folder / "my_currency.json")
         super().__init__(root)
         self.title("Wallet audit")
@@ -53,7 +54,10 @@ class AuditWindow(tk.Toplevel):
         x = left + WIDTH + 16 if right - left >= WIDTH * 2 + 50 else left
         self.geometry(f"+{x}+{top}" if x >= 0 and top >= 0 else "")
         audit = sync.audit
-        check = partial_check(audit, saved) if sync.pending else None
+        matched = report is not None and saved == report.wallet
+        check = current_check(sync, report, started) if matched else None
+        outdated = audit and audit.get("source") == "currency_partial" and not check
+        missing = report.mark.get("missing", ()) if matched else ()
         warnings = audit["warnings"] if audit else []
         pending = sync.pending and not warnings
         review = wallet_review.current(audit, saved) if sync.pending else None
@@ -68,23 +72,39 @@ class AuditWindow(tk.Toplevel):
                      font=font, wraplength=704).pack(fill="x", pady=(0, 6))
 
         line("Wallet audit", GOLD, ("Georgia", -22))
+        if check:
+            line(f"{check.stamp}   ·   {check.reason}   ·   {check.summary}", AMBER, strong)
         if missing:
             extra = "  ·  All names in python ascan.py --wealth" if len(missing) > 4 else ""
             line("No price   " + ", ".join(missing[:4]) + extra, AMBER)
         coverage = sync.coverage
-        for detail in observation_clocks(coverage, sync.last_read, bag_at, feed_at, scan_at):
+        eligible = funding_counts(saved, coverage) if matched and coverage and not outdated else None
+        market = report.market if report else None
+        for detail in observation_clocks(coverage, sync.last_read, bag_at,
+                                        report.reference_stamp if report else None,
+                                        market.stamp if market else None, market.source if market else "Scan"):
             line(detail)
+        counts = quoted_labels(report)
+        if counts:
+            line("Quotes     " + "   ".join(f"{k} {n}/{total}" for k, (n, total) in counts.items()))
+        line("Page reads     Mapped Essences · visible Ritual stacks and first-page Augments runes")
+        line("No page read     Liquids · Idols · Soul cores · Expedition · Custom upgrade tabs")
+        if eligible:
+            line("Eligible applies to saved stock before open orders and final checks.")
+        elif eligible is not None and any(saved.values()):
+            line("No saved holdings qualify for funding on this check.", AMBER)
         if audit:
             if check:
-                line(f"{check.stamp}   ·   {check.summary}   ·   {check.reason}", AMBER)
-                line("≥ visible minimum on that surface. — unknown. A minimum cannot fund a trade.")
+                line("Paired    ≥ minimum this visit   ·   — unknown   ·   Plain numbers are confirmed totals.")
+            elif outdated:
+                line("Previous partial check. Open Currency and inventory together for a fresh reading.", AMBER)
             else:
                 stamp = datetime.fromisoformat(audit["at"]).astimezone().strftime("%m/%d %H:%M:%S")
                 panel = audit.get("source", "currency").title()
                 line(f"{panel} and bag   {stamp}    ·    — unobserved. Saved retains hidden amounts.")
             if coverage:
                 uncertain = coverage.get("held", [])
-                if uncertain:
+                if uncertain and eligible is None:
                     line("Recheck before funding   " + ", ".join(uncertain[:4]), AMBER)
                 if coverage.get("overlap"):
                     line("Seen on two tabs. Verify the total for " +
@@ -113,7 +133,7 @@ class AuditWindow(tk.Toplevel):
         else:
             line("Edit the last column to correct any balance. Reading pauses while this window is open.")
 
-        rows = list(audit_rows(saved, audit))
+        rows = list(audit_rows(saved, None if outdated and not review else audit))
         if review:
             details = {row[0]: row for row in rows}
             names = sorted(proposed, key=lambda n: (proposed[n] is not None, proposed[n] == saved.get(n), n))
@@ -121,20 +141,26 @@ class AuditWindow(tk.Toplevel):
             rows.extend(details[n] for n in details if n not in proposed)
         # Extra evidence is display-only. Never add a new editable balance or
         # copy a surface minimum into a total, proposal or manual correction.
-        rebased = getattr(sync, "partial_saved", None)
         editable_end = len(rows)
         if check:
             shown = {row[0] for row in rows}
             rows.extend((name, None, None, None, None, None)
                         for name in sorted((check.visible.keys() | check.confirmed.keys()) - shown))
         colors = (BG, HEADER)
-        widths = (233, 67, 68, 78, 81, 82, 93)
+        widths = (227, 60, 56, 68, 62, 62, 72, 74, 78)
 
         def cells(parent, row, values, color, bg, title=False):
+            if not title:
+                name = values[0]
+                state = None
+                if eligible is not None and saved.get(name):
+                    state = "Eligible" if name in eligible else "Held"
+                values = (*values[:6], state, quote_source(report, name), *values[6:])
             for i, (value, width) in enumerate(zip(values, widths)):
                 label = tk.Label(parent, text="—" if value is None else value,
                                  font=strong if title or i == 3 else regular,
-                                 bg=bg, fg=color if title or i in (0, 3) else MUTED,
+                                 bg=bg, fg=(color if title or i in (0, 3) else
+                                            AMBER if value in ("Missing", "Held") else MUTED),
                                  padx=8, anchor="w" if i == 0 else "e")
                 label.place(x=sum(widths[:i]), y=row*28, width=width, height=28)
 
@@ -142,7 +168,8 @@ class AuditWindow(tk.Toplevel):
         body.pack(fill="x", pady=6)
         header = tk.Frame(body, bg=RULE, width=sum(widths), height=28)
         header.pack(anchor="w")
-        cells(header, 0, ("Currency", "Stash", "Bag", "Total", "Before", "Saved", "Review" if review else "Set to"), GOLD, RULE, True)
+        cells(header, 0, ("Currency", "Stash", "Bag", "Paired", "Before", "Saved",
+                          "Scope", "Price", "Review" if review else "Set to"), GOLD, RULE, True)
         self.update_idletasks()
         height = min(len(rows)*28, max(120, bottom-top-self.winfo_reqheight()-135))
         view = tk.Canvas(body, width=sum(widths), height=height, bg=BG, highlightthickness=0)
@@ -158,16 +185,13 @@ class AuditWindow(tk.Toplevel):
             default = total if pending and total is not None else current
             if check:
                 stash, bag, total = check.cells(name)
-                if total is None:
-                    before = None
-                elif rebased and rebased[1] is audit.get("before"):
-                    # In memory the review is rebased to the newly saved wallet.
-                    before = rebased[0].get(name)
+                before = check.before.get(name) if name in check.confirmed else None
                 if i >= editable_end:
-                    cells(grid, i, (name, stash, bag, total, None, None, "—"),
-                          AMBER if total is None else TEXT, colors[i % 2])
+                    cells(grid, i, (name, stash, bag, total, before, None, "—"),
+                          AMBER if name not in check.confirmed else TEXT, colors[i % 2])
                     continue
-            color = AMBER if warnings and (not check or total is None) else TEAL if total != before else TEXT
+            held = warnings and (not check or name not in check.confirmed)
+            color = AMBER if held else TEAL if total != before else TEXT
             if review and name not in review["enter"]:
                 active = name in proposed
                 color = (TEAL if total != current else TEXT) if active else MUTED
@@ -179,7 +203,7 @@ class AuditWindow(tk.Toplevel):
                              insertbackground=TEXT, relief="flat")
             if not review:
                 entry.insert(0, str(default))
-            entry.place(x=sum(widths[:-1])+10, y=i*28+2, width=77, height=24)
+            entry.place(x=sum(widths[:-1])+6, y=i*28+2, width=widths[-1]-12, height=24)
             entries[name] = entry
 
         def save():

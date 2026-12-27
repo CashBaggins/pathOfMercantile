@@ -10,14 +10,22 @@ from unittest.mock import MagicMock, patch
 from PIL import ImageChops
 
 from balance_audit import AuditWindow, audit_rows, observation_clocks
-from wallet_feedback import partial_check
+from wallet_feedback import current_check, partial_check, quote_source, quoted_labels
+import wallet_scope
 import wallet_panel
-from wealth import HistoryEntry, WalletReport
+from wealth import HistoryEntry, Market, WalletReport
 
 
 AT = "2026-01-01T21:00:00+00:00"
 CLEAR = "2026-01-01T20:00:00+00:00"
 A, B, C = "Orb of Alchemy", "Chaos Orb", "Regal Orb"
+
+
+def historical(audit, saved):
+    return partial_check(audit, saved, written=AT, after=None)
+
+
+with_minimums = unittest.skipUnless(hasattr(wallet_scope, "visible_minimums"), "Wallet companion required")
 
 
 class PartialFeedback(unittest.TestCase):
@@ -31,22 +39,29 @@ class PartialFeedback(unittest.TestCase):
                                         views={"currency": {"at": CLEAR, "stacks": {}}},
                                         unresolved={A: CLEAR, B: CLEAR}))
 
+        self.sync = SimpleNamespace(audit=self.audit, coverage=self.audit["coverage"],
+                                    pending=True, last_read=CLEAR, folder=Path("."), automatic=True)
+        self.visit = (datetime.fromisoformat(AT).timestamp(), {A: 6, B: 11}, self.audit)
+        self.view = WalletReport(self.saved, CLEAR, dict(SessionStart=CLEAR, rates={B: .1}),
+                                 None, CLEAR, None, None, (), (self.visit,))
+
+    @with_minimums
     def test_minima_are_separate_never_input_or_income(self):
         before = deepcopy((self.audit, self.saved))
         for _ in range(4):
-            check = partial_check(self.audit, self.saved)
+            check = historical(self.audit, self.saved)
             self.assertEqual(check.summary, "0 confirmed · 3 blocked")
             self.assertEqual(check.reason, "Extra 7 · unknown item")
-            self.assertEqual(check.examples, ((A, "Stash", 10, 6), (B, "Stash", 13, 11)))
-            self.assertEqual(check.cells(B), ("≥13", "≥5", None))
+            self.assertEqual(check.examples, ((A, "Stash", 10, 6), (B, "Seen", 18, 11)))
+            self.assertEqual(check.cells(B), (13, 5, "≥18"))
             self.assertEqual(check.cells(C), (None, None, None))
-            self.assertEqual(check.cells("Unseen"), (None, "≥1", None))
+            self.assertEqual(check.cells("Unseen"), (None, 1, "≥1"))
             self.assertEqual(list(audit_rows(self.saved, self.audit)),
                              [(n, None, None, None, None, q) for n, q in self.saved.items()])
         self.assertEqual(before, (self.audit, self.saved))
         recovered = dict(source="currency", at=AT, warnings=[], before=self.saved,
                          stash={A: 10, B: 18, C: 0}, bag={A: 0, B: 0, C: 0})
-        self.assertIsNone(partial_check(recovered, recovered["stash"]))
+        self.assertIsNone(historical(recovered, recovered["stash"]))
         self.assertEqual(list(audit_rows(recovered["stash"], recovered))[1], (B, 18, 0, 18, 11, 18))
 
     @unittest.skipUnless(sys.platform == "win32", "Windows desktop loop")
@@ -70,9 +85,26 @@ class PartialFeedback(unittest.TestCase):
         self.assertEqual(ui.source.poll.call_count, 3)
         self.assertEqual(sync.last_read, CLEAR)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows desktop loop")
+    def test_unchanged_partial_receipt_refreshes_at_publication_not_every_tick(self):
+        import gui
+
+        sync = SimpleNamespace(last_read=CLEAR, pending=True, matches=3, audit=self.audit,
+                               partial_saved=(self.saved, self.saved), observe=lambda _: False,
+                               display_status=lambda _: "Check Extra 7")
+        ui = SimpleNamespace(sync=sync, audit_window=None, source=MagicMock(status="Reading"),
+                             reader_status="", bag_tracker=MagicMock(), report=True,
+                             update_wealth_display=MagicMock(), redraw=MagicMock(), currency_feed=None)
+        gui.WealthTrackerWindow._poll_reader(ui, None)
+        sync.matches = 4
+        sync.partial_saved = None
+        gui.WealthTrackerWindow._poll_reader(ui, None)
+        ui.update_wealth_display.assert_called_once()
+
+    @with_minimums
     def test_audit_widgets_keep_only_saved_edit_defaults(self):
-        sync = SimpleNamespace(folder=Path("."), automatic=True, audit=self.audit,
-                               coverage=self.audit["coverage"], pending=True, last_read=CLEAR)
+        self.view.mark["missing"] = [A]
+        self.sync.coverage["deferred"] = [A]
         # Stub the Tk boundary, including the window constructor. No screen or files.
         window = object.__new__(AuditWindow)
         for name in ("title", "configure", "attributes", "resizable", "geometry",
@@ -81,38 +113,111 @@ class PartialFeedback(unittest.TestCase):
         window.winfo_reqheight = lambda: 200
         with (patch("tkinter.Toplevel.__init__", return_value=None),
               patch("balance_audit.tk") as tk, patch("balance_audit.read_json", return_value=self.saved)):
-            AuditWindow.__init__(window, None, sync, None, (0, 0, 1800, 940), missing=["Unpriced"])
+            AuditWindow.__init__(window, None, self.sync, None, (0, 0, 1800, 940), report=self.view)
             inserted = [c.args[1] for c in tk.Entry.return_value.insert.call_args_list]
             labels = [c.kwargs["text"] for c in tk.Label.call_args_list]
             self.assertEqual(inserted, ["6", "11", "0"])
             self.assertIn("≥10", labels)
-            self.assertIn("≥5", labels)
+            self.assertIn("≥18", labels)
+            self.assertIn("Eligible", labels)
+            self.assertIn("Held", labels)
+            self.assertIn("Feed", labels)
+            self.assertIn("Missing", labels)
             self.assertIn("Unseen", labels)
-            self.assertIn("No price   Unpriced", labels)
+            self.assertIn("No price   " + A, labels)
 
     def test_known_failure_preserves_verified_sibling_and_explicit_zero(self):
         a = self.audit
         a.update(warnings=["Bag R2 C3 (Chaos Orb)"], unidentified=False, blocked=[B],
                  stash={A: 4, C: 0}, bag={A: 2, C: 0}, visible=dict(stash={A: 4}, bag={A: 2}))
         a["coverage"].update(unresolved={B: CLEAR}, confirmed=[A, C])
-        check = partial_check(a, self.saved)
+        check = historical(a, self.saved)
         self.assertEqual(check.summary, "2 confirmed · 1 blocked")
         self.assertEqual(check.cells(C), (0, 0, 0))
         self.assertEqual(check.cells(A), (4, 2, 6))
         self.assertEqual(check.cells(B), (None, None, None))
         self.assertFalse(check.examples)
         a["coverage"]["deferred"] = [A]
-        self.assertEqual(partial_check(a, self.saved).cells(A), ("≥4", "≥2", None))
+        self.assertEqual(historical(a, self.saved).cells(A), (None, None, None))
 
     def test_no_reuse_across_visits_edits_or_corrupt_rows(self):
         for fields in (dict(at=CLEAR), dict(partial_edit=True), dict(invalid=True), dict(coverage={}),
                        dict(source="ritual"), dict(at=None)):
-            self.assertIsNone(partial_check({**self.audit, **fields}, self.saved))
+            self.assertIsNone(historical({**self.audit, **fields}, self.saved))
         self.audit["visible"] = dict(stash={A: 0, B: -2, C: True}, bag={A: "9", B: 13})
-        check = partial_check(self.audit, self.saved)
-        self.assertEqual(check.visible, {B: (None, 13)})
-        self.assertEqual(check.examples, ((B, "Bag", 13, 11),))
-        self.assertFalse(partial_check(self.audit, {B: 8}).examples)
+        check = historical(self.audit, self.saved)
+        self.assertEqual(check.visible, {})
+        self.assertFalse(check.examples)
+        self.audit["visible"] = dict(stash={}, bag={B: 13})
+        self.assertFalse(historical(self.audit, {B: 8}).examples)
+
+    @with_minimums
+    def test_same_frame_subtotals_together_exceed_saved_without_both_doing_so(self):
+        self.audit["visible"] = dict(stash={A: 4, B: 10}, bag={A: 3, B: 1})
+        with patch.object(wallet_scope, "visible_minimums", wraps=wallet_scope.visible_minimums) as shared:
+            check = current_check(self.sync, self.view, None)
+        shared.assert_called_once_with(self.audit, written=self.visit[0],
+                                       after=datetime.fromisoformat(CLEAR).timestamp())
+        self.assertEqual(check.examples, ((A, "Seen", 7, 6),))
+        self.assertEqual(check.cells(B), (10, 1, "≥11"))
+        self.assertEqual(check.cells(A), (4, 3, "≥7"))
+        self.audit["coverage"].update(manual=[A], bag_aliases=[B])
+        self.assertFalse(current_check(self.sync, self.view, None).visible)
+
+    @with_minimums
+    def test_refresh_keeps_same_minimum_and_original_comparison_after_review_rebase(self):
+        from dataclasses import replace
+        persisted = deepcopy(self.audit)
+        persisted["before"][C] = 5
+        self.audit["before"] = self.saved
+        report = replace(self.view, receipts=((*self.visit[:2], persisted),))
+        check = current_check(self.sync, report, None)
+        self.assertEqual(check.before[C], 5)
+        refreshed = replace(report, reference_stamp=AT, mark={**report.mark, "rates": {}})
+        self.assertEqual(current_check(self.sync, refreshed, None), check)
+        self.assertEqual(quote_source(refreshed, B), "Missing")
+        self.sync.last_read = AT
+        self.assertIsNone(current_check(self.sync, refreshed, None))
+
+    def test_latest_visit_excludes_repeated_and_delayed_evidence_and_other_sessions(self):
+        from dataclasses import replace
+        t, wallet, audit = self.visit
+        def check(*receipts):
+            return current_check(self.sync, replace(self.view, receipts=receipts), None)
+        self.assertIsNotNone(check((t+1, wallet, {"at": t-1}), (t+2, wallet, audit)))
+        self.assertIsNone(check((t-1, wallet, audit)))
+        self.assertIsNone(check(self.visit, self.visit))
+        self.assertIsNone(check((t+5, wallet, {"at": t+2}), (t+6, wallet, audit)))
+        self.assertIsNone(check((t+1, wallet, None), (t+2, wallet, audit)))
+        self.assertIsNone(check(self.visit, (t+1, wallet, None)))
+        self.assertIsNone(check(self.visit, (t+1, wallet, dict(source="ritual", at=t+1))))
+        self.assertIsNone(check((t, {A: 7, B: 11}, audit)))
+        self.view.mark["SessionStart"] = t+1
+        self.assertIsNone(check(self.visit))
+        self.view.mark.clear()
+        self.assertIsNone(current_check(self.sync, self.view, t+1))
+        self.assertIsNotNone(current_check(self.sync, self.view, t-1))
+        self.sync.pending = False
+        self.assertIsNone(current_check(self.sync, self.view, t-1))
+
+    def test_prices_match_report_sources_independently_of_ownership(self):
+        from dataclasses import replace
+        self.assertIsNone(quote_source(None, B))
+        self.assertEqual(quote_source(self.view, B), "Feed")
+        for v in (0, True, -1, float("nan")):
+            self.view.mark["rates"][A] = v
+            self.assertEqual(quote_source(self.view, A), "Missing")
+        for name in ("Scan", "Replay"):
+            market = Market(name, 1, AT, {B: 0.1})
+            self.assertEqual(quote_source(replace(self.view, market=market), B), name)
+        keys = ["Omen of the Hunt", "Omen of Corruption", "Diluted Liquid Guilt",
+                "Greater Essence of the Mind", "Cat Idol", "Greater Mind Rune", "Soul Core of Vizoma"]
+        self.view.mark["rates"].update({k: 0.02 for k in keys[::2]})
+        with patch("stack_marks.LIMITS", dict.fromkeys(keys, 10)):
+            self.assertEqual(quoted_labels(self.view),
+                             {"Omens": (1, 2), "Liquids": (1, 1), "Idols": (1, 1),
+                              "Cores": (1, 1), "Essences": (0, 1), "Runes": (0, 1)})
+        self.assertEqual(self.saved, {A: 6, B: 11, C: 0})
 
     def test_independent_local_clocks_keep_last_clear_currency(self):
         scope = self.audit["coverage"]
@@ -125,16 +230,17 @@ class PartialFeedback(unittest.TestCase):
         refreshed = observation_clocks(scope, AT, bag.timestamp(), AT, None)
         self.assertEqual(clocks[0], refreshed[0])
         self.assertNotEqual(clocks[1], refreshed[1])
-        self.assertIn("Scan  —", clocks[1])
+        self.assertIn("Scan logged  —", clocks[1])
         self.assertEqual(observation_clocks(scope, AT, bag.timestamp(), AT, "bad"), refreshed)
         self.assertIn("Bag  —", observation_clocks({}, None, None, None, None)[0])
 
+    @with_minimums
     @unittest.skipUnless(sys.platform == "win32", "Windows fonts")
     def test_price_gap_and_hold_independent_scroll_reaches_last_row(self):
         history = tuple(HistoryEntry(AT, str(i), 1, 2, 1, 2, False, False) for i in range(9))
         mark = {"TotalDiv": 5, "TotalEx": 500, "missing": []}
         view = WalletReport(self.saved, CLEAR, mark, None, CLEAR, None, None, history)
-        check = partial_check(self.audit, self.saved)
+        check = historical(self.audit, self.saved)
         original = wallet_panel.render(view, check=check)
         mark["missing"] = [A]
         changed = wallet_panel.render(view, check=check)
