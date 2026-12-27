@@ -80,6 +80,59 @@ def _matches(actual, expected):
     return error.max() < 80 and cv2.blur(error, (3, 3)).max() < 43
 
 
+def expanded_fit(reader, region, ranking):
+    """Register a 71px axis against the 70px catalog. Lower icon only.
+
+    A fractional grid pitch can stretch either axis. Translation alone
+    cannot align both ends. Cache only the geometry and score, never a
+    count or an authorization to ignore the upper part of the object.
+    """
+    name, best, second = ranking
+    if (stack_marks.LIMITS.get(name) != 1 or best < .80 or best - second < .075
+            or best + .018 > 1 or name not in references()[0]):
+        return None
+    fits = []
+    for dx, dy in ((0, 1), (1, 0), (1, 1)):
+        # Sample in sprite coordinates, not relative to the smaller crop.
+        # The region starts at (2,20). Account for pixel centers.
+        transform = np.float32([[1 + dx/70, 0, 2.5*dx/70],
+                                [0, 1 + dy/70, 20.5*dy/70]])
+        body = cv2.warpAffine(region, transform, (65-dx, 47-dy),
+                              flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                              borderMode=cv2.BORDER_REPLICATE)
+        _, score, _, (x, y) = cv2.minMaxLoc(
+            cv2.matchTemplate(body, reader.icons[name], cv2.TM_CCOEFF_NORMED))
+        left, top = x - 5, y - 4
+        # Require a meaningful improvement even when the original lower
+        # icon already passed but the complete object was out of register.
+        if score >= max(.95, best + .018) and 0 <= left <= 2-dx and 0 <= top <= 2-dy:
+            fits.append((score, left, top, dx, dy, body))
+    if not fits:
+        return None
+    score, left, top, dx, dy, body = max(fits, key=lambda fit: fit[0])
+    winner, aligned, runner = reader._rank_icons(body, None, 1, True)
+    if winner == name and aligned >= .95 and aligned - max(runner, .87) >= .075:
+        return name, score, left, top, dx, dy
+    return None
+
+
+def verify_expanded(tile, fit):
+    """Check the original badge and complete native footprint on every read."""
+    name, score, left, top, dx, dy = fit
+    art, aliases = references()
+    if (tile.shape != (68, 68, 3) or name not in art
+            or stack_marks.LIMITS.get(name) != 1 or stack_marks.badge(tile) != 1):
+        return None
+    native = tile[top:top+66+dy, left:left+66+dx]
+    actual = cv2.resize(cv2.cvtColor(native, cv2.COLOR_RGB2GRAY), (33, 33),
+                        interpolation=cv2.INTER_AREA)
+    if not _matches(actual, art[name]):
+        return None
+    if name in aliases:
+        return name, None, SHARED, score
+    return name, 1, None, score
+
+
 def verify(reader, tile, name, score, ranking=None):
     """Return (count, issue) or None. Never derive a quantity from a missing glyph."""
     if stack_marks.LIMITS.get(name) != 1 or tile.shape != (68, 68, 3):

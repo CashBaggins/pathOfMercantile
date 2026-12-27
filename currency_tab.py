@@ -749,7 +749,13 @@ class Reader:
         best, second, name = 0, 0, None
         contenders = {}
         for key, bound in self._candidates(region, expected, tier, bag):
-            if best >= .89 and bound < .87:
+            # Near the threshold a stretched unit needs a .075 lead, not
+            # the ordinary .018. Search to that margin on both sides of
+            # .89, including competitors below .87. Allow rounding slack.
+            if bag and .80 <= best < .95 and stack_marks.LIMITS.get(name) == 1:
+                if bound < best - .08:
+                    break
+            elif best >= .89 and bound < .87:
                 break
             template = self.icons[key]
             # Only a complete badge permits excluding the badge area from
@@ -931,8 +937,16 @@ class Reader:
         if not cached or digest != cached[0]:
             ranks = []
             match = self.identify(tile, fixed, bag=bag, position=position, competition=ranks)
-            cached = self._matches[position] = (digest, match, tuple(ranks))
+            fit = None
+            if (bag and not fixed and position in BAG and ranks
+                    and match[0] in (None, ranks[0])):
+                fit = bag_units.expanded_fit(self, tile[20:67, 2:67], ranks)
+            cached = self._matches[position] = (digest, match, tuple(ranks), fit)
         name, score = cached[1]
+        if bag and not fixed and cached[3] is not None:
+            registered = bag_units.verify_expanded(tile, cached[3])
+            if registered is not None:
+                return registered
         if bag and not fixed and position in BAG and stack_marks.LIMITS.get(name) == 1:
             # The count band and complete shape are checked on every view.
             unit = bag_units.verify(self, tile, name, score, cached[2])
