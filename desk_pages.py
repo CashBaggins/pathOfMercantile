@@ -2,6 +2,7 @@
 from collections import namedtuple
 from datetime import datetime
 
+import desk_feedback
 import desk_journal
 import portfolio
 import scan_planner as planner
@@ -312,10 +313,37 @@ def model(p, d, now):
     p.text(198, 336, "Rechecks the original route. Sizing can differ.", 15, MUTED, limit=398)
 
 
+def display_history(p, d, feedback):
+    """Unlinked displays have no order action, debits, collected totals or settlement."""
+    p.text(26, 135, feedback.summary, 16, AMBER, BOLD, limit=746)
+    if not feedback.cards:
+        p.text(26, 178, feedback.reason, 16, TEXT, limit=746)
+        return
+    p.line(164, [(26, 60, "STEP"), (89, 220, "GIVE SHOWN"), (325, 225, "ASK SHOWN"), (570, 196, "CARD")])
+    if d.offset >= len(feedback.cards):
+        d.offset = 0
+    for i, (card, trace) in enumerate(feedback.cards[d.offset:d.offset+4]):
+        y = 189 + i * 30
+        p.row(y, i)
+        give = planner.label(card["give"]) if card["give"] else "—"
+        take = planner.label(card["take"]) if card["take"] else "—"
+        description = "Shown complete" if feedback.complete else "Display only"
+        if trace.get("possible_relist_of"):
+            description = "Possible relist"
+        p.line(y, [(26, 60, str(card["leg"]), MUTED),
+                   (89, 220, f"{quantity(card['offered'])} {give}", TEXT),
+                   (325, 225, f"{quantity(card['requested'])} {take}", BLUE),
+                   (570, 196, description, MUTED)])
+    p.rule(299)
+    p.text(26, 310, feedback.reason, 15, TEXT, limit=746)
+    p.text(26, 338, "Displayed terms only. No proceeds booked from these cards.", 15, MUTED, limit=566)
+    p.page(len(feedback.cards), d.offset, 4)
+
+
 def journal(p, d, now, age, expired):
     p.button(675, 80, 99, "Back", ("page", "journal" if d.view in ("exits", "posting") else "main"))
     if not d.journal:
-        p.text(26, 105, "Order journal    /    Shadow only", 19, GOLD, BOLD)
+        p.text(26, 105, "Order activity    /    Observations", 19, GOLD, BOLD)
         p.text(
             26,
             172,
@@ -341,30 +369,35 @@ def journal(p, d, now, age, expired):
     seen = d.health.get("at")
     last = orders[-1].get("last_seen") if orders else None
     msg = (
-        ("Feed uncertain" if stale else "Card") + " " + clock(last or seen)
+        ("Feed uncertain" if stale else "Card" if last else "Journal") + " " + clock(last or seen)
         if last or seen
         else "No feed clock"
     )
     p.text(
         26,
         97,
-        f"Shadow    /    Scan {v['scan']}    ·    {msg}",
+        f"Activity    /    Scan {v['scan']}    ·    {msg}",
         17,
         AMBER if stale else BLUE,
         BOLD,
         limit=429,
     )
     status = v["status"]
+    feedback = desk_feedback.describe(d, v, now)
+    if feedback and not orders:
+        return display_history(p, d, feedback)
     label = {
         "awaiting_collection": "Awaiting pickup",
         "between_legs": "Collected",
-        "awaiting_wallet": "Check wallet",
+        "awaiting_wallet": "Settlement pending",
         "route_observed": "Route · review",
         "reconciled": "Paired · review",
         "partial": "Partial fill",
         "recovery": "Returned",
         "review": "Needs review",
     }.get(status, status.capitalize())
+    if feedback:
+        label = "Last observation" if feedback.withheld else "Linked orders"
     p.line(
         135,
         [
@@ -379,7 +412,7 @@ def journal(p, d, now, age, expired):
         [
             (26, 182, "ORDER"),
             (-347, 132, "GIVE → ASK"),
-            (-499, 143, "SPENT → GOT"),
+            (-499, 143, "FILL SEEN"),
             (-609, 100, "BACK"),
             (-773, 158, "FEE / CREDIT"),
         ],
@@ -402,11 +435,12 @@ def journal(p, d, now, age, expired):
             ],
         )
     p.rule(299)
-    note = "Check Trade history. Shadow observations do not update official totals."
-    if status == "review":
-        note = (v.get("issues") or ["Review incomplete evidence"])[0]
+    note = "Observations alone do not update official totals."
+    if feedback:
+        p.text(26, 310, feedback.summary, 15, AMBER, BOLD, limit=746)
+        note = feedback.reason
     elif v.get("totals"):
-        note = "Paired wallet   ·   " + amounts(v["totals"]["net"]) + "   ·   Review before booking"
+        note = "Paired wallet   ·   " + amounts(v["totals"]["net"]) + "   ·   Check saved totals in Trade history"
     elif orders:
         last = orders[-1]
         unit = planner.label(last["give"])
@@ -418,9 +452,9 @@ def journal(p, d, now, age, expired):
             note = f"{last['returned']} {unit} back · Confirm free balances before relisting."
         elif status in ("awaiting_collection", "cancelled"):
             first = last.get("first_display", {})
-            note = f"Card showed {quantity(first.get('buy_badge'))} {planner.label(last['take'])} / {quantity(first.get('sell_badge'))} {unit} back · Collect and check wallet."
+            note = f"Card showed {quantity(first.get('buy_badge'))} {planner.label(last['take'])} / {quantity(first.get('sell_badge'))} {unit} back · Check for items to collect."
         elif status == "awaiting_wallet":
-            note = "Check currency stash and bag together for settlement."
+            note = "If no check was saved after pickup, open currency stash and inventory together."
     if desk_journal.returned(v):
         p.button(26, 319, 130, "Compare exits", ("page", "exits"), True)
     left = 170 if desk_journal.returned(v) else 26
@@ -437,7 +471,7 @@ def journal(p, d, now, age, expired):
 
 def posting(p, d, v):
     o = next((row for row in v["orders"] if row["order_id"] == d.posting), None)
-    p.text(26, 96, f"Shadow    /    Scan {v['scan']}    ·    Posting detail", 18, BLUE, BOLD)
+    p.text(26, 96, f"Activity    /    Scan {v['scan']}    ·    Posting detail", 18, BLUE, BOLD)
     if not o:
         p.text(26, 169, "Evidence changed · Check the journal", 16, AMBER)
         return
@@ -450,7 +484,10 @@ def posting(p, d, v):
         return " – ".join(dict.fromkeys(duration(n) for n in span))
 
     part = o.get("last_observed_fill") or (o.get("partials") or [{}])[-1]
-    taken = o.get("withdrawn", {})
+    taken = o.get("withdrawn") or {}
+    disputed = v.get("confidence") in ("conflict", "uncertain") or (v.get("collection") or {}).get("disputed")
+    if disputed or not any(taken.values()):
+        taken = {}
     fields = [
         (
             "Posted",
@@ -465,9 +502,9 @@ def posting(p, d, v):
             bounds("market_wait_s"),
         ),
         (
-            "Collected",
-            f"{quantity(taken.get('received', o.get('received')))} {y}   ·   "
-            f"{quantity(taken.get('returned', o.get('returned')))} {x} back",
+            "Collected" if taken else "Pickup",
+            (f"{quantity(taken.get('received'))} {y}   ·   {quantity(taken.get('returned'))} {x} back"
+             if taken else "Unverified"),
             "Pickup delay",
             bounds("collection_delay_s"),
         ),

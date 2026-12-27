@@ -15,7 +15,7 @@ TITLES = {
     "Review": "Trade saved  ·  Needs review",
     "Confirmed": "Trade totals confirmed",
     "Verified": "Order details verified",
-    "Pending": "Forecast saved  ·  Waiting for wallet",
+    "Pending": "Forecast saved  ·  Settlement pending",
 }
 
 
@@ -47,7 +47,7 @@ def receipt(row):
             ("Value at scan prices", value)), note
 
 
-def render(alert, row=None, *, now=None):
+def render(alert, row=None, *, now=None, feedback=None):
     """A saved trade replaces the quote. Only a pending attempt retains the order plan."""
     image = Image.new("RGB", (WIDTH, HEIGHT), BG)
     draw = ImageDraw.Draw(image)
@@ -98,8 +98,10 @@ def render(alert, row=None, *, now=None):
 
     if row:
         # A pending trade can outlive the session. Never offer its old prices as a new trade.
-        text(28, 96, "Waiting for the next wallet change", 23, TEXT, BOLD)
-        text(28, 137, "Collect all orders, then open your currency tab and inventory together.", 17, MUTED)
+        summary = feedback.summary if feedback else "No confirmed settlement"
+        reason = feedback.reason if feedback else "Check open orders and collections in game. A quote cannot confirm a fill."
+        text(28, 96, summary, 18, TEXT, BOLD, limit=744)
+        text(28, 137, reason, 16, MUTED, limit=744)
         text(28, 178, "View trade shows the original plan. Done leaves this attempt pending.", 16, MUTED)
         return image
 

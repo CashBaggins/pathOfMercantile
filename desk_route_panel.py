@@ -3,6 +3,7 @@ from datetime import datetime
 
 import desk_assessment
 import desk_decision
+import desk_feedback
 import desk_journal
 from desk_pages import amounts, duration, quantity
 from desk_quotes import stamp
@@ -22,15 +23,24 @@ def age(record, now):
     return "Price time unknown"
 
 
-def progress(view, i):
+def progress(view, i, feedback=None):
     if not view:
         return "No linked evidence", MUTED
-    if view.get("status") == "review" or view.get("issues") or view.get("unassigned_cards"):
-        return "Review evidence", AMBER
+    review = view.get("status") == "review" or view.get("issues") or view.get("unassigned_cards")
+    limited = feedback and feedback.withheld
     try:
         leg = view["route"]["legs"][i]
         orders = [o for o in view["orders"] if o["planned_post_id"] == leg["post_id"]]
         if not orders:
+            shown = [(c, t) for c, t in feedback.cards if c["leg"] == i + 1] if feedback else []
+            if len(shown) > 1:
+                relist = any(t.get("possible_relist_of") for _, t in shown)
+                return f"{len(shown)} cards" + (" · Possible relist" if relist else " shown"), AMBER
+            if shown:
+                c, _ = shown[0]
+                give = quantity(c["offered"]) if c["give"] else "—"
+                take = quantity(c["requested"]) if c["take"] else "—"
+                return f"Shown   {give} → {take}", BLUE
             return "No matched post", MUTED
         if len(orders) != 1:
             return "Multiple orders · review", AMBER
@@ -41,6 +51,18 @@ def progress(view, i):
             or any(o[k] != leg["terms"][k] for k in ("give", "take", "offered", "requested"))
         ):
             return "Terms differ · review", AMBER
+        if view.get("confidence") in ("conflict", "uncertain") or (view.get("collection") or {}).get("disputed"):
+            return "Order link disputed", AMBER
+        if review or limited:
+            if o["progress"] == "listed":
+                return "Listed · Review orders" if review else "Listed at last read", AMBER
+            if o["progress"] == "awaiting_collection":
+                return "Pickup unverified", AMBER
+            if o["progress"] == "partial":
+                return "Partial at last read", AMBER
+            if o["progress"] == "collected" and o.get("pickups"):
+                return "Collected at last read", BLUE
+            return "Collection unverified", AMBER
         unit = label(o["take"])
         if o["progress"] == "partial":
             received = o["partials"][-1]["received"]
@@ -57,7 +79,8 @@ def progress(view, i):
                 return "Return collected", BLUE
             n = o["withdrawn"].get("received")
             if n is not None:
-                return f"Collected · {quantity(n)} {unit}", TEAL
+                shown = f"Collected · {quantity(n)} {unit}"
+                return shown if desk_decision.fits(shown, 194) else f"Collected · {quantity(n)}", TEAL
         if o["progress"] == "listed":
             return "Listed at last read", BLUE
     except (KeyError, IndexError, TypeError, AttributeError, ValueError):
@@ -65,7 +88,7 @@ def progress(view, i):
     return "Check order evidence", AMBER
 
 
-def rows(p, d, orders, view):
+def rows(p, d, orders, view, feedback):
     cells = [
         (f"{o['offered']:,} {label(o['give'])}", f"{o['requested']:,} {label(o['take'])}") for o in orders
     ]
@@ -85,7 +108,7 @@ def rows(p, d, orders, view):
     for i in range(at, min(at + size, len(orders))):
         y = 137 + (i - at) * (66 if wide else 33) + (16 if wide else 0)
         p.row(y, i, h=66 if wide else 33)
-        status, ink = progress(view, i)
+        status, ink = progress(view, i, feedback)
         p.line(
             y,
             [
@@ -151,7 +174,8 @@ def draw(p, d, now, *, archive=False):
             (-774, 128, f"{winner['gold_cost']:,} gold", GOLD),
         ],
     )
-    rows(p, d, winner["orders"], view)
+    feedback = desk_feedback.describe(d, view, now, original)
+    rows(p, d, winner["orders"], view, feedback)
     keys = plans.available()
     pending = plans.queued.get(key)
     outstanding = len(route.get("outstanding", []))
@@ -164,12 +188,14 @@ def draw(p, d, now, *, archive=False):
         note = "Resume plan records renewed interest only. Check current prices and orders separately."
     if outstanding:
         note = f"{outstanding} outstanding at last read. Collection tracking continues even after a pass."
-    if view and (view["status"] == "review" or view.get("issues") or view.get("unassigned_cards")):
-        note = "Unlinked or uncertain evidence. Check the exchange and any outstanding orders."
+    if feedback:
+        note = feedback.summary
+        if d.view != "prices" and not pending:
+            p.text(26, 303, feedback.reason, 15, MUTED, limit=742)
     if pending:
         note = f"{pending.capitalize()} saved   ·   Waiting for the order journal."
     p.text(
-        26, 277, plans.problem or note, 15, AMBER if plans.problem or outstanding else MUTED, BOLD, limit=742
+        26, 277, plans.problem or note, 15, AMBER if plans.problem or outstanding or feedback else MUTED, BOLD, limit=742
     )
     if d.view == "prices":
         hint = d.block or (

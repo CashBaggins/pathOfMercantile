@@ -1,5 +1,6 @@
 """At-a-glance quote evidence. Only the engine's focused orders are instructions."""
 import desk_assessment
+import desk_feedback
 import desk_observer
 import desk_review
 import desk_route_panel
@@ -81,9 +82,9 @@ def observed(view, orders):
     if state == "review":
         return "Order evidence uncertain. Check the exchange and order activity.", AMBER
     if state == "route_observed":
-        return "Exchange receipts seen across a recording gap. Review settlement in trade history.", AMBER
+        return "Receipts observed across a recording gap. Settlement and profit unverified.", AMBER
     if state == "awaiting_wallet":
-        return "Open currency stash and inventory together to check settlement.", GOLD
+        return "Open Order activity to check settlement and wallet evidence.", GOLD
     if state == "reconciled":
         total = view["totals"]
         return (
@@ -269,6 +270,9 @@ def draw(p, d, now, age, expired, warning):
     view = desk_observer.activity(d, now)
     activity = observed(view, orders)
     settled = view and view["status"] == "reconciled"
+    feedback = desk_feedback.current(d, now) if activity and not settled else None
+    if feedback:
+        activity = feedback.summary, AMBER
     check = d.rendered_check = desk_observer.compare(d, now)
     mismatch = check["step"] if check and check.get("changed") else None
     if settled:
@@ -361,7 +365,9 @@ def draw(p, d, now, age, expired, warning):
         else ("Editor unavailable    ·    Check quantities and fee by hand", "", MUTED)
     )
     if not check:
-        if settled:
+        if feedback:
+            hint = feedback.reason
+        elif settled:
             hint = ""
         elif state != "covered" or activity:
             hint = "Editor unavailable    ·    No fields verified"
@@ -372,7 +378,7 @@ def draw(p, d, now, age, expired, warning):
         p.text(26, 286, hint, 16, ink, BOLD)
         p.text(26, 306, detail, 15, TEXT, BOLD)
     else:
-        p.text(26, 286, action, 16, AMBER if warning or d.block else color, BOLD)
+        p.text(26, 286, action, 16, AMBER if warning or d.block or feedback else color, BOLD)
         p.text(26, 306, hint, 14, ink, BOLD)
 
     step = check.get("step", d.leg) if check else d.leg
