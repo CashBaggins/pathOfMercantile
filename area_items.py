@@ -255,7 +255,7 @@ def _trips(states):
     return visits, nested, stash
 
 
-def _signals(states, starts, exposure=None):
+def _signals(states, starts, exposure=None, tab_masks=None):
     visits, nested, stash = _trips(states)
     empty, groups, seen = {}, defaultdict(list), defaultdict(list)
     cleared = {}
@@ -268,6 +268,8 @@ def _signals(states, starts, exposure=None):
     labels = {s["code"]: s["scene"] for s in states if s["scene"]}
     epoch = 0
     for at, j, mask, points, currency in _frames(states, starts):
+        if currency and tab_masks is not None and tab_masks.setdefault(at, mask) != mask:
+            tab_masks[at] = ""  # simultaneous conflict cannot confirm a vacancy
         while epoch <= j:
             s = states[epoch]
             if s.get("login") or s.get("unreliable") or s["focus"] == "unobserved":
@@ -663,13 +665,14 @@ def _series(ring, paired, lo, hi, opening=None):
     return {}  # disjoint positive changes require a continuous observer
 
 
-def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing, exposure):
+def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing, exposure, tab_masks=None):
     """Reserve each excursion and tab step once within one item comparison."""
     previous = opening
     scope = None
     parts = []
     waiting = []
     boundary = settled = lo
+    unlocated_at = None
     debt = 0
     for at, stamp in sorted(ticks.items()):
         if at <= lo:
@@ -740,6 +743,18 @@ def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing, ex
             boundary, waiting = at, []
             continue
         if available[0].competing_until is not None and available[0].competing_until > settled:
+            # An ambiguous return can end custody of that stack without
+            # locating its origin. Require the exact slot to clear on the
+            # same paired frame as the matching rise. Never allocate it.
+            prior_stack = available[0]
+            mask = tab_masks.get(at, "") if tab_masks else ""
+            pos = bisect_right(seen, at) - 1
+            if (len(available) == 1 and not waiting and prior_stack.repeated
+                    and not (prior_stack.on_tab or prior_stack.interrupted or prior_stack.digit_hold)
+                    and prior_stack.units == change and mask[prior_stack.slot:prior_stack.slot + 1] == "."
+                    and pos >= 0 and prior_stack.at <= seen[pos] < at
+                    and exposure.get(seen[pos]) == {prior_stack.slot: change}):
+                boundary = settled = unlocated_at = at
             continue
         waiting.append((at, change))
         # Require ALL still-possible stacks. A matching subset can conceal
@@ -792,7 +807,13 @@ def _match(name, options, ticks, seen, lo, hi, opening, barriers, *, closing, ex
             settled = boundary = at
             waiting = []
             continue
-        parts.extend(x.part(at) for x in available)
+        for x in available:
+            if unlocated_at is not None and not (
+                x.vacancy is not None and x.vacancy >= x.entry
+                or x.carry_reset is not None and x.carry_reset > unlocated_at
+            ):
+                continue  # a vacancy before the ambiguous deposit cannot start the next stack
+            parts.append(x.part(at))
         settled = at
         boundary, waiting = at, []
     if closing is not None:
@@ -1090,7 +1111,8 @@ def project(states, rows, anchors, samples, prices):
     tabs = _tab(samples, states, starts)
     paired = _tab(_paired(states, starts), states, starts)
     exposure = defaultdict(dict)
-    stacks, seen = _signals(states, starts, exposure)
+    tab_masks = {}
+    stacks, seen = _signals(states, starts, exposure, tab_masks)
     end = states[-1]["b"]
     barriers = [
         s["a"]
@@ -1153,6 +1175,7 @@ def project(states, rows, anchors, samples, prices):
                     barriers,
                     closing=new,
                     exposure=exposure[name],
+                    tab_masks={t: tab_masks[t] for t in paired[name] if t in tab_masks} if holds else None,
                 )
             if holds:
                 reserved = _held_parts(parts, stacks[name], holds, new, group, hi)
