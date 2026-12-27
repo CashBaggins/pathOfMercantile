@@ -53,13 +53,16 @@ def _quantity(n):
     return type(n) is int and n >= 0
 
 
-def _stamp(at):
+def _capture_time(at):
     if isinstance(at, str):
         try:
-            return datetime.fromisoformat(at).tzinfo is not None
-        except ValueError:
-            return False
-    return type(at) is int or (type(at) is float and math.isfinite(at))
+            value = datetime.fromisoformat(at)
+            return value.timestamp() if value.tzinfo is not None else None
+        except (ValueError, OverflowError, OSError):
+            return None
+    if type(at) is int or (type(at) is float and math.isfinite(at)):
+        return at
+    return None
 
 
 def _names(values):
@@ -86,7 +89,7 @@ def _page_at(scope, at):
         return True
     views = scope["views"]
     view = views.get(panel) if isinstance(views, dict) else None
-    return isinstance(view, dict) and _stamp(at) and view.get("at") == at
+    return isinstance(view, dict) and _capture_time(at) is not None and view.get("at") == at
 
 
 def receipt_evidence(audit, wallet):
@@ -124,7 +127,7 @@ def receipt_evidence(audit, wallet):
     legacy = not partial and "views" not in scope and "carried" not in audit
     at = audit.get("at")
     if partial:
-        if source != _PARTIAL or panel != _PARTIAL or not _stamp(at):
+        if source != _PARTIAL or panel != _PARTIAL or _capture_time(at) is None:
             return failed
         # Single-clock records have no independent timestamp. A modern receipt
         # cannot lose its comparison clock and fall back to that representation.
@@ -174,6 +177,34 @@ def receipt_evidence(audit, wallet):
     return dict(splits=splits, observed=set(splits), blocked=blocked)
 
 
+class ReceiptTimeline:
+    """Order a ledger stream by each asset's last supported capture, not write latency."""
+
+    def __init__(self):
+        self.latest = {}
+
+    def observe(self, written, wallet, audit):
+        proof = receipt_evidence(audit, wallet)
+        # Legacy records without a capture clock establish evidence at the row.
+        at = audit.get("at", written) if isinstance(audit, dict) else written
+        captured = _capture_time(at)
+        if captured is None or captured > written:
+            rejected = proof["observed"].copy()  # Never seed the clock from a future claim.
+        else:
+            # An older capture cannot override a newer one. A repeated instant
+            # adds no freshness, even when both quantities are identical.
+            rejected = {k for k in proof["observed"] if k in self.latest and captured <= self.latest[k]}
+        # Keep every attempted comparison as a boundary. Silently skipping a
+        # duplicate could reopen a location inference across the rejected row.
+        proof["blocked"].update(rejected)
+        proof["observed"].difference_update(rejected)
+        for k in rejected:
+            proof["splits"].pop(k, None)
+        for k in proof["observed"]:
+            self.latest[k] = captured
+        return proof
+
+
 def _whole_bag(audit, proof):
     if not proof["splits"] or _partial(audit, audit.get("coverage", {})):
         return None
@@ -197,13 +228,23 @@ def anchors(db, receipts, start, end, states):
     events = []
     audited = set()
     initial = None
+    timeline = ReceiptTimeline()
+    earlier = []
     for t, wallet, audit in receipts:
         if t < start:
             initial = wallet
+            earlier.append((t, wallet, audit))
         elif t <= end:
-            proof = receipt_evidence(audit, wallet)
-            bag = _whole_bag(audit, proof)
+            # Only a capture overlapping the previous ledger history needs
+            # that history decoded. Ordinary session reads are already newer.
             record = audit if isinstance(audit, dict) else {}
+            captured = _capture_time(record.get("at", t))
+            if earlier and captured is not None and captured <= earlier[-1][0]:
+                for row in earlier:
+                    timeline.observe(*row)
+                earlier.clear()
+            proof = timeline.observe(t, wallet, audit)
+            bag = _whole_bag(audit, proof)
             scope = record.get("coverage")
             if not isinstance(scope, dict):
                 scope = None
@@ -218,7 +259,7 @@ def anchors(db, receipts, start, end, states):
             elif scope:
                 scope = None
             events.append((t, wallet, bag, scope))
-            if isinstance(record.get("at"), str):
+            if isinstance(record.get("at"), str) and captured is not None and captured <= t:
                 audited.add(record["at"])
     if db.execute(
         "SELECT 1 FROM sqlite_master WHERE name='currency_checks'"

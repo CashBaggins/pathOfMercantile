@@ -2,6 +2,7 @@
 from contextlib import closing
 import csv
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -230,12 +231,15 @@ class IndependentWallet(unittest.TestCase):
         # E and A picked up before a partial check. The unreadable A must
         # survive until its later full confirmation with no second gain.
         self.items.update({ct.FIXED[A]: UNREAD, ct.FIXED[E]: stack(E, 14)})
-        self.check()
-        partial = wealth.last_read(self.root)
-        wallet = self.saved()
-        self.items[ct.FIXED[A]] = stack(A, 10)
-        self.check()
-        full = wealth.last_read(self.root)
+        # Capture and simulated ledger rows share the same clock.
+        with patch.object(ct, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = [datetime.fromtimestamp(t, timezone.utc) for t in (5, 10)]
+            self.check()
+            partial = wealth.last_read(self.root)
+            wallet = self.saved()
+            self.items[ct.FIXED[A]] = stack(A, 10)
+            self.check()
+            full = wealth.last_read(self.root)
         receipts = [(0, self.initial, {}), (5, wallet, partial), (10, self.saved(), full)]
         def frame(t, values, login=False):
             return dict(a=t, b=t+1, focus="foreground", scene="field", code="field",

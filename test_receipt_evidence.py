@@ -9,7 +9,7 @@ import inventory_value as iv
 
 
 X, A, C = "Exalted Orb", "Orb of Annulment", "Chaos Orb"
-NOW = "2026-01-01T00:00:00+00:00"
+NOW = "1970-01-01T00:00:01+00:00"  # anchor() writes at epoch second 1.
 WALLET = {X: 11, C: 7}
 
 
@@ -85,7 +85,7 @@ class ReceiptEvidence(unittest.TestCase):
                 a = partial()
                 a["coverage"]["scoped_bag"] = {X: 3}
                 if failure == "stale":
-                    a["coverage"]["partial_at"] = "2025-12-31T23:59:59+00:00"
+                    a["coverage"]["partial_at"] = "1970-01-01T00:00:00+00:00"
                 elif failure == "absent_time":
                     del a["coverage"]["partial_at"]
                 elif failure == "wrong_source":
@@ -133,7 +133,7 @@ class ReceiptEvidence(unittest.TestCase):
         self.assertEqual(iv.covered({A, C, X}, scope), {A})
         self.assertIn(X, scope["blocked"])
         self.assertNotIn(C, scope["blocked"])
-        full["coverage"]["views"]["currency"]["at"] = "2025-12-31T23:59:00+00:00"
+        full["coverage"]["views"]["currency"]["at"] = "1970-01-01T00:00:00+00:00"
         self.assertFalse(iv.receipt_evidence(full, WALLET)["observed"])
 
     def test_unchanged_check_retains_legacy_and_verified_bags_only(self):

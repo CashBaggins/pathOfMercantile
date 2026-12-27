@@ -125,8 +125,9 @@ def wallet_intervals(context, session, receipts, requested):
         assets.update(opening)
     assets.discard("Gold")
     prior = {}
+    timeline = inventory_value.ReceiptTimeline()
     for t, counts, audit, opening, kind in receipts:
-        evidence = inventory_value.receipt_evidence(audit, counts)
+        evidence = timeline.observe(t, counts, audit)
         # A requested asset only selects a series. Advance that series
         # on evidence of its total, including an explicitly covered zero.
         for asset in sorted(assets.intersection(evidence["observed"])):
