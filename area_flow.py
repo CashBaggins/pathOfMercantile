@@ -8,9 +8,8 @@ from bisect import bisect_right
 from collections import defaultdict
 import json
 
-from area_evidence import _wallet_at, opening_for, reopened_at_home
+from area_evidence import _wallet_at, bag_units, opening_for, partial_check, reopened_at_home
 from area_probe import ProbeRun, compatible
-from inventory_value import covered
 
 FIELD = {"map", "unique map", "trial area"}
 HOME = {"town", "hideout"}
@@ -414,19 +413,13 @@ def _explain(span, item, group, before, after, points, returns, runs, full, chai
 def _group(states, starts, full, item, end, group, anchors, checks, points, returns, runs, native):
     opening = opening_for(anchors, end, item)
     check = checks.get(end)
-    if (
-        not opening
-        or not check
-        or opening[2] is None
-        or check[2] is None
-        or not check[1]
-        or not covered({item}, check[3] if len(check) > 3 else None)
-    ):
+    before, after = bag_units(opening, item), bag_units(check, item)
+    if before is None or after is None or not check[1]:
         return {}, "missing comparison"
     a = opening[0]
     wallet = _wallet_at(anchors, starts[0], a)
     if (
-        not wallet
+        wallet is None or (not wallet and not partial_check(opening))
         or a < starts[0]
         or end <= a
         or end > states[-1]["b"]
@@ -444,7 +437,6 @@ def _group(states, starts, full, item, end, group, anchors, checks, points, retu
         or check[1].get(item, 0) - wallet.get(item, 0) != sum(r["delta"] for r in group)
     ):
         return {}, "mixed or nonconserving settlement"
-    before, after = opening[2].get(item, 0), check[2].get(item, 0)
     lo = bisect_right(starts, a)
     origin = states[lo - 1]
     first = full.get(origin["a"])

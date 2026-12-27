@@ -12,6 +12,7 @@ import json
 
 import area_probe
 from currency_status import CurrencyFeed
+from area_evidence import bag_units
 from inventory_value import covered
 
 
@@ -812,25 +813,26 @@ def _windows(name, anchors, end):
     start = balance = carried = None
     last = None
     repeated = {at for at, count in Counter(a[0] for a in anchors).items() if count > 1}
-    for at, wallet, bag, scope in anchors:
+    for anchor in anchors:
+        at, wallet, _, scope = anchor
         if at in repeated or last is not None and at < last:
             start = balance = None
             continue
         last = at
         if at > end:
             break
-        if not covered({name}, scope):
+        remaining = bag_units(anchor, name)
+        if remaining is None and not covered({name}, scope):
             if scope and any(
                 name in scope.get(k, ()) for k in ("held", "overlap", "manual", "deferred")
             ):
                 start = balance = None
             continue
         after = wallet.get(name, 0) if wallet is not None else balance
-        if start is not None and at > start and after is not None and bag is not None:
-            yield start, at, balance, after, carried, bag.get(name, 0)
-        balance = after
-        start = at if after is not None and bag is not None else None
-        carried = bag.get(name, 0) if bag is not None else None
+        if start is not None and at > start and after is not None and remaining is not None:
+            yield start, at, balance, after, carried, remaining
+        balance, carried = after, remaining
+        start = at if after is not None and carried is not None else None
     if start is not None and start < end:
         yield start, end, balance, None, carried, None
 

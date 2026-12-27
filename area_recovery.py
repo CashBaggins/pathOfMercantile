@@ -8,7 +8,7 @@ import json
 from PIL import Image
 
 from capture_evidence import LIMITS, VERSION
-from inventory_value import covered
+from area_evidence import bag_units
 
 
 def _read(path, session, start, end, *, reread=None):
@@ -117,11 +117,7 @@ def deposits(samples, item, quantity, balance, lower, stash_start, confirmed):
 def lookup(folder, session, start, anchors):
     """Return an optional first-sighting lookup. It cannot create a wallet movement."""
     ring = folder / "live" / "capture-evidence" / "currency"
-    checks = {
-        t: (wallet, bag, scope)
-        for t, wallet, bag, scope in anchors
-        if wallet is not None and bag is not None
-    }
+    checks = {a[0]: a for a in anchors if a[1] is not None}
     through = max(checks, default=start)
 
     def samples():
@@ -136,8 +132,8 @@ def lookup(folder, session, start, anchors):
             or t != movement["t"]
         ):
             return
-        wallet, bag, scope = checks[t]
-        if bag.get(item) or not wallet.get(item) or not covered({item}, scope):
+        wallet = checks[t][1]
+        if bag_units(checks[t], item) != 0 or not wallet.get(item):
             return
         # Only the closing continuous stash visit can corroborate a deposit.
         stash_start = spans[-1]["a"]

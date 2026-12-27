@@ -144,7 +144,7 @@ def reopened_at_home(spans, at):
     return False
 
 
-def candidate(spans, item, before, delta, *, receipt, recovered=None, points=None):
+def candidate(spans, item, before, delta, *, receipt, recovered=None, points=None, scoped_base=None):
     """Only one possible field visit, with intact collection and no economic action.
 
     A corroborated lower bound can place an item *before* later vendor/stash
@@ -153,9 +153,12 @@ def candidate(spans, item, before, delta, *, receipt, recovered=None, points=Non
     visit = None
     origin = None
     opening_stash = True
-    needs_bag = needs_sighting = False
+    needs_bag = False
+    # A scoped opening/closing pair can support a sighting of this item,
+    # but cannot support a whole-bag "single visit" inference on its own.
+    needs_sighting = scoped_base is not None
+    base = before.get(item, 0) if scoped_base is None else scoped_base
     closing_stash = False
-    base = before.get(item, 0)
     target = base + delta
     last = None
     for s in spans:
@@ -188,7 +191,8 @@ def candidate(spans, item, before, delta, *, receipt, recovered=None, points=Non
                 opening_stash
                 and s["kind"] in HUBS
                 and panel in (None, "stash")
-                and (not view or view["counts"] == before)
+                and (not view or view["counts"] == before
+                     or (before is None and view["counts"].get(item, 0) == base))
             ):
                 needs_sighting |= not view
                 continue
@@ -256,6 +260,33 @@ def candidate(spans, item, before, delta, *, receipt, recovered=None, points=Non
             origin = None
     if origin and not needs_sighting:
         return *origin, "single visit", None
+
+
+def partial_check(anchor):
+    return bool(anchor and len(anchor) > 3 and anchor[3] and anchor[3].get("panel") == "currency_partial")
+
+
+def bag_units(anchor, item):
+    """Read one covered split, never a bag baseline for wallet subtraction.
+
+    anchors() validates both panels against the wallet before providing
+    scoped_bag. It stores positive counts sparsely, so an absent key is
+    zero only inside that validated scope. No split means unknown.
+    """
+    if not anchor:
+        return None
+    _, wallet, bag = anchor[:3]
+    scope = anchor[3] if len(anchor) > 3 else None
+    if partial_check(anchor):
+        bag = scope.get("scoped_bag")
+        if wallet is None or not isinstance(bag, dict) or item not in scope.get("confirmed", ()):
+            return None
+        n = bag.get(item, 0)
+        if type(n) is not int or not 0 <= n <= wallet.get(item, 0):
+            return None
+    if bag is None or not covered({item}, scope):
+        return None
+    return bag.get(item, 0)
 
 
 def opening_for(anchors, t, item):
@@ -378,9 +409,10 @@ def _field_deposit(window, name, delta, opening, closing, points):
     field bag. Require repeated independent sightings, followed by the exact
     deposit in that instance. This never creates or retimes a transaction.
     """
-    if (opening[1] is None or closing[1] is None or opening[2].get(name)
-            or closing[2].get(name) or name not in opening[1]
-            or closing[1].get(name, 0) - opening[1][name] != delta):
+    if (opening[1] is None or closing[1] is None or bag_units(opening, name) != 0
+            or bag_units(closing, name) != 0
+            or (name not in opening[1] and not partial_check(opening))
+            or closing[1].get(name, 0) - opening[1].get(name, 0) != delta):
         return
     last = window[-1]
     key = last["code"], last.get("seed")
@@ -722,10 +754,9 @@ def _first_trip(states, row, check, points, runs):
     First-seen stored wealth and receipts timed at sync never qualify.
     """
     name, total, at = row["item"], row["delta"], row["t"]
-    end, wallet, bag = check[:3]
+    end, wallet = check[:2]
     if (at >= end or row["seen"] in ("Wallet check", "Edit") or not wallet
-            or wallet.get(name, 0) < total or bag is None or bag.get(name)
-            or not covered({name}, check[3] if len(check) > 3 else None)):
+            or wallet.get(name, 0) < total or bag_units(check, name) != 0):
         return
     prior = source = None
     for s in states:
@@ -791,20 +822,22 @@ def _map_deposits(states, rows, anchors, points, checks, runs, between):
                 code, scene, basis, _ = match
                 row.update(area=code, scene=scene, inferred=True, basis=basis, observed_at=row["t"])
             continue
-        if (not check or not start or not check[1] or check[2] is None or start[2] is None
-                or start[2].get(name)
-                or not covered({name}, check[3] if len(check) > 3 else None)
+        remaining = bag_units(check, name)
+        if (remaining is None or not check[1] or bag_units(start, name) != 0
                 or any(r["t"] <= start[0] for r in group)):
             continue
         wallet = _wallet_at(anchors, states[0]["a"], start[0])
         total = sum(r["delta"] for r in group)
-        if not wallet or name not in wallet or check[1].get(name, 0) - wallet[name] != total:
+        # A covered partial explicitly checked both sides even for an
+        # opening zero absent from the sparse wallet. Legacy reads may not.
+        if (wallet is None or (name not in wallet and not partial_check(start))
+                or check[1].get(name, 0) - wallet.get(name, 0) != total):
             continue
         window = between(start[0], end)
         if (not window or window[0]["a"] > start[0] or window[-1]["b"] < end
                 or window[-1]["kind"] not in ("town", "hideout")):
             continue
-        match = _map_trip(window, name, total, points, check[2].get(name, 0), runs,
+        match = _map_trip(window, name, total, points, remaining, runs,
                           lower=start[0], upper=end)
         if not match or len({r["t"] for r in group}) != len(group):
             continue
@@ -850,9 +883,10 @@ def classify(states, moves, anchors, *, recovery=None, diagnostics=None):
         # A different stash page doesn't confirm this item's balance.
         name = m["item"]
         opening = opening_for(anchors, m["t"], name)
-        if not opening or opening[2] is None:
+        before = bag_units(opening, name)
+        if before is None:
             continue
-        t, _, before = opening[:3]
+        t = opening[0]
         window = between(t, m["t"])
         if not window or window[0]["a"] > t or window[-1]["b"] < m["t"]:
             continue
@@ -860,20 +894,22 @@ def classify(states, moves, anchors, *, recovery=None, diagnostics=None):
             continue
         receipt = m["seen"] == "Wallet check"
         check = closing.get(m["confirmed"])
-        if check and (check[2] is None or not covered({name}, check[3] if len(check) > 3 else None)):
+        after = bag_units(check, name)
+        scoped = partial_check(opening) or partial_check(check)
+        if (check and after is None) or (scoped and not check):
             continue
         if check and receipt:
             wallet = _wallet_at(anchors, states[0]["a"], t)
             if (wallet is None or check[1] is None
                     or check[1].get(name, 0) - wallet.get(name, 0) != m["delta"]):
                 continue
-        if check and check[2].get(name, 0) > before.get(name, 0) + m["delta"]:
+        if check and after > before + m["delta"]:
             continue
-        if receipt and exchange_interval(window, name, before.get(name, 0) + m["delta"]):
+        if receipt and exchange_interval(window, name, before + m["delta"]):
             m["non_field"] = "exchange interval"
             continue
         if probes and not area_probe.bracket(probes, window, name, t, m["t"],
-                                             before.get(name, 0), m["delta"], points, runs):
+                                             before, m["delta"], points, runs):
             continue
         if check and receipt and m["confirmed"] == m["t"]:
             deposit = _field_deposit(window, name, m["delta"], opening, check, points)
@@ -888,18 +924,17 @@ def classify(states, moves, anchors, *, recovery=None, diagnostics=None):
         if any(s.get("panel") in {"exchange", "market", "merchant", "purchase", "buyback"} for s in window):
             continue
         clues = points if check and receipt and m["confirmed"] == m["t"] else None
-        match = candidate(window, name, before, m["delta"], receipt=receipt, points=clues)
-        if not match and recovery and receipt and not before.get(name):
+        evidence = dict(receipt=receipt, points=clues, scoped_base=before if scoped else None)
+        match = candidate(window, name, opening[2], m["delta"], **evidence)
+        if not match and recovery and receipt and not before:
             recovered = recovery(window, m, t)
             if recovered is not None:
-                match = candidate(
-                    window, name, before, m["delta"], receipt=True, points=clues, recovered=recovered
-                )
+                match = candidate(window, name, opening[2], m["delta"], recovered=recovered, **evidence)
         if (
             match
             and match[3] is not None
-            and _conflict_after(window, match[3], name, before.get(name, 0) + m["delta"],
-                                points, check[2].get(name, 0) if check else 0)
+            and _conflict_after(window, match[3], name, before + m["delta"],
+                                points, after if check else 0)
         ):
             continue
         if match:
