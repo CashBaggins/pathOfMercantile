@@ -7,7 +7,6 @@ human-facing warnings or use a zero-filled Counter as a vacancy certificate.
 from collections import Counter
 from dataclasses import dataclass, replace
 
-import stack_marks
 from stash_coverage import STORAGE_REVISION, dedicated_page, minimum_only
 
 
@@ -27,6 +26,7 @@ class Evidence:
 def evidence(rows, warnings, aliases, layout, competition):
     from currency_tab import FIXED, TIER_SLOTS, FLEX, BAG
     import bag_units
+    import stack_marks
 
     locked = [*FIXED, *TIER_SLOTS]
     if layout not in (1, 2) or len(rows) != len(locked) + len(FLEX) + len(BAG):
