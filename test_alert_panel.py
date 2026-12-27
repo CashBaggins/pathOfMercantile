@@ -71,7 +71,19 @@ class OverlayTests(unittest.TestCase):
             self.window = w = gui.ArbitrageOverlay(root)
             w.withdraw()
         w.open_trades = Mock()
-        w.read_alert_file_and_update()
+        self.read()
+
+    def read(self):
+        # Drain the real read without running any system-wide hooks or Tk dialogs.
+        import time
+        w = self.window
+        with patch.object(w, "after"):
+            w.begin_read()
+            until = time.monotonic() + 3
+            while w.poller.answers.empty() and time.monotonic() < until:
+                time.sleep(.005)
+            self.assertFalse(w.poller.answers.empty())
+            w.deliver_read()
 
     def write_alert(self, alert):
         (self.folder/"alert.json").write_text(json.dumps(alert))
@@ -93,18 +105,53 @@ class OverlayTests(unittest.TestCase):
         w.history_button.invoke()
         w.open_trades.assert_called_once_with(row)
         w.dismiss_button.invoke()
-        w.read_alert_file_and_update()
+        self.read()
         self.assertFalse(w.dismiss_button.winfo_manager())
         self.assertEqual(w.history_button["text"], "Trade history")
         self.assertIsNone(w.check_trade())
         self.assertEqual(trade_log.history(self.folder), [row])
         self.write_alert(dict(ALERT, scan_id=11))
-        w.read_alert_file_and_update()
+        self.read()
         self.assertIsNone(w.saved_trade)
         self.assertEqual(w.dismiss_button["text"], "Skip trade")
         self.assertEqual(w.log_trade_button.winfo_manager(), "pack")
         w.show_trade(row)
         self.assertIsNone(w.saved_trade)
+
+    def test_dismissal_survives_incomplete_alert_and_identical_recovery(self):
+        w = self.window
+        w.on_dismiss()
+        (self.folder / "alert.json").write_text('{"scan_id":')
+        self.read()
+        self.assertTrue(w.link)
+        self.write_alert(ALERT)
+        self.read()
+        self.assertFalse(w.link)
+        self.assertIsNone(w.current_alert_data)
+        self.assertFalse(w.log_trade_button.winfo_manager())
+        self.assertEqual(w.dismissed_timestamp, ALERT["timestamp"])
+
+    def test_changed_or_failed_post_click_read_never_logs_or_retries(self):
+        w = self.window
+        with patch.object(trade_log, "reconcile") as reconcile:
+            w.begin_read()
+            w.on_log_trade()
+            self.write_alert(dict(ALERT, scan_id=11))
+            self.read()  # Any response to the pre-click read is discarded.
+            self.read()
+            self.assertEqual(w.alert_record["scan_id"], 11)
+            self.assertIsNone(w.log_request)
+            self.assertTrue(w.current_alert_data)
+            (self.folder / "alert.json").write_text("{")
+            w.on_log_trade()
+            self.read()
+            self.assertTrue(w.link)
+            self.assertIsNone(w.current_alert_data)
+            self.write_alert(dict(ALERT, scan_id=11))
+            self.read()
+            self.assertFalse(w.link)
+            self.assertTrue(w.current_alert_data)
+            reconcile.assert_not_called()
 
     def test_skipping_does_not_create_a_trade(self):
         w = self.window
@@ -117,6 +164,8 @@ class OverlayTests(unittest.TestCase):
     def test_done_on_pending_still_allows_review_and_confirmation(self):
         w = self.window
         w.log_trade_button.invoke()
+        self.assertIsNone(w.saved_trade)
+        self.read()
         self.assertEqual(w.saved_trade["Status"], "Pending")
         w.dismiss_button.invoke()
         with patch.object(trade_log, "reconcile", return_value=outcome(False)):
@@ -129,20 +178,22 @@ class OverlayTests(unittest.TestCase):
 
     def test_relaunch_restores_only_the_saved_receipt(self):
         w = self.window
+        import desk_poll
         self.settings.session = "new"
-        w.read_alert_file_and_update()
-        w.restore_trade()
+        w.cursor = desk_poll.Cursor()  # new GUI session
+        self.read()
+        w.restore_trade(w.packet)
         self.assertIsNone(w.current_alert_data)
         self.assertIsNone(w.saved_trade)
         row = trade_log.store(self.folder, outcome())
-        w.restore_trade()
-        w.read_alert_file_and_update()
+        w.restore_trade(w.packet)
+        self.read()
         self.assertEqual(w.saved_trade, row)
         self.assertIsNone(w.current_alert_data)
         self.assertEqual(w.history_button["text"], "View trade")
         self.assertFalse(w.log_trade_button.winfo_manager())
-        self.write_alert(dict(ALERT, session="other"))
-        w.read_alert_file_and_update()
-        w.restore_trade()
+        self.write_alert(dict(ALERT, session="other", scan_id=11))
+        self.read()
+        w.restore_trade(w.packet)
         self.assertIsNone(w.saved_trade)
         self.assertIsNone(w.current_alert_data)

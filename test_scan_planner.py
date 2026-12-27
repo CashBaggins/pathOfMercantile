@@ -654,6 +654,9 @@ class ManualScanTests(unittest.TestCase):
             w = gui.ArbitrageOverlay(root)
             w.withdraw()
 
+        w.packet = gui.desk_poll.sample(w.poller, self.root, self.root, self.alert, True, True)
+        w.received, w.link = time.monotonic(), ""
+
         def ready(check_only=False):
             feed = w.desk.sequence
             feed.token = object()

@@ -17,6 +17,7 @@ import desk_journal
 import desk_observer
 import desk_orders
 import desk_routes
+import desk_poll
 import desk_route_panel
 import sequence_panel
 import desk_quotes
@@ -60,6 +61,26 @@ class InterruptedChoice(NamedTuple):
     ideas: list
     choice: int | None
     awaiting: bool
+
+
+def read_journal(reader, profile, identity, wallet):
+    current, displayed, details = identity[:3]
+    if reader:
+        reader.stage("route")
+    plans = desk_routes.Plans.snapshot(profile, current, displayed)
+    if reader:
+        reader.stage("journal")
+    paired, free = 0, {}
+    try:
+        journal, health = desk_journal.read(profile)
+        if journal and details:
+            if reader:
+                reader.stage("balances")
+            paired = desk_journal.latest_pair(profile)
+            free = desk_journal.free_balances(profile, wallet)
+    except (OSError, sqlite3.Error, csv.Error, KeyError, ValueError, TypeError, AttributeError):
+        journal, health, paired = None, {"errors": ["Last reading only"]}, 0
+    return profile, identity, wallet, plans, journal, health, paired, free
 
 
 class Desk:
@@ -115,6 +136,7 @@ class Desk:
         self.paired = 0
         self.free = {}
         self.journal_at = 0
+        self.journal_reader = None
         self.model = None
         self.tested = ""
         self.posting = None
@@ -149,22 +171,57 @@ class Desk:
                 self.warn("Depth unavailable · Recheck before posting")
         if time.monotonic() < self.journal_at:
             return
-        self.plans.poll(self,profile)
         self.journal_at = time.monotonic() + (1 if self.attempt_key or self.plans.key else 5)
-        try:
-            self.journal, self.health = desk_journal.read(profile)
-            if self.journal and self.view in ("journal", "exits"):
-                self.paired = desk_journal.latest_pair(profile)
-                self.free = desk_journal.free_balances(profile, self.wallet)
-        except (OSError, sqlite3.Error, csv.Error, KeyError, ValueError, TypeError, AttributeError):
-            self.paired = 0
-            self.free = {}
-            self.health = {"errors": ["Last reading only"]}
+        identity = self.journal_identity()
+        if self.journal_reader:
+            if not self.journal_reader.request(profile, identity, self.wallet):
+                self.journal_at = 0
+        else:
+            self.apply_journal(read_journal(None, profile, identity, self.wallet))
+
+    def start_journal(self):
+        self.journal_reader = desk_poll.Reader("Desk journal", read_journal)
+
+    def journal_identity(self):
+        # Reject a read begun before a local choice, even at the same result revision.
+        return (self.attempt_key, self.plans.key, self.view in ("journal", "exits"),
+                self.result, dict(self.plans.queued))
+
+    def receive_journal(self):
+        answer = self.journal_reader.take()
+        if answer is None:
+            started = self.journal_reader.started
+            if started is None or time.monotonic() - started < desk_poll.STALE_SECONDS:
+                return False
+            if self.plans.problem:
+                return False
+        if not answer or answer[2] is None:
+            self.plans.problem = "Journal delayed. Last reading only."
+            self.paired, self.free, self.health = 0, {}, {"errors": ["Last reading only"]}
+            return True
+        return self.apply_journal(answer[2])
+
+    def apply_journal(self, data):
+        profile, identity, wallet, plans, journal, health, paired, free = data
+        if identity != self.journal_identity():
+            self.journal_at = 0
+            return False
+        def displayed():
+            return (self.plans.key, self.plans.rows, self.plans.queued, self.plans.problem,
+                    self.journal, self.health, self.paired, self.free)
+
+        previous = displayed()
+        self.plans.apply(self, profile, plans)
+        if journal is not None:
+            self.journal = journal
+        self.health = health
+        self.paired, self.free = (paired, free) if wallet == self.wallet else (0, {})
+        return displayed() != previous
 
     def journal_index(self):
         return next((i for i, v in enumerate(self.journal) if v["attempt_id"] == self.attempt), 0)
 
-    def poll(self, profile, shared, record, saved, dismissed, capturing):
+    def poll(self, profile, shared, record, saved, dismissed, capturing, *, inputs=None, failure=""):
         """Read only. A service recovery, new alert or click never starts capture."""
         watching = (desk_observer.showing_orders(self) and self.plans.key == self.attempt_key
                     and self.attempt_key in self.plans.available() and self.plans.pinned(self.attempt_key))
@@ -179,11 +236,12 @@ class Desk:
         self.record = {} if dismissed else record
         key = (self.record.get("scan_id"), self.record.get("timestamp"))
         changed = key != self.result
+        self.result = key
         self.observations(profile, changed)
         assessment = desk_assessment.read(self.record) or {}
         invalid = assessment.get("status") == "invalid"
         self.ideas = self.record.get("plan", {}).get("candidates", []) if not saved and not invalid else []
-        if key != self.result:
+        if changed:
             if watching and not self.record:
                 self.view, self.offset = "route", 0
             keep_shortlist = (self.view == "shortlist" and self.shortlist and not (saved or dismissed or capturing)
@@ -199,7 +257,6 @@ class Desk:
             if self.model and key[0] is not None and self.model[0] != key and not self.record.get("waiting_balance"):
                 self.tested=desk_quotes.verify_model(self.model,self.record,self.evidence)
                 self.model=None
-            self.result = key
             # A new result (including automatic re-sizing) must not discard edits.
             self.sale = 0
             self.detail = False
@@ -222,11 +279,26 @@ class Desk:
         self.request = None
         try:
             self.wallet = read_json(profile / "my_currency.json")
-            config = read_json(shared / "trade_config.json")
+            if failure:
+                self.block = failure
+                self.progress = "Capture active" if capturing else ""
+                if self.shortlist:
+                    self.shortlist.poll({}, {})
+                if self.queued and capturing:
+                    import early_check
+                    early_check.notify(self.queued)
+                if capturing and self.active:
+                    state = self.capture_state
+                    self.check_pause(profile, state, state.get("last_scan_id"))
+                return
+            if inputs is None:
+                # Synchronous entry point for offline replays. Tk supplies a snapshot.
+                inputs = desk_poll.desk_inputs(profile, shared, protocol.read(shared / "run_state.json", {}))
+            config = inputs.config
             if self.baseline and config != self.baseline:
                 self.warn("Shared checklist changed · Selection kept")
             self.baseline = config
-            state = protocol.read(shared / "run_state.json", {})
+            state = inputs.state
             self.capture_state = state
             if (self.queued and state.get("session") == self.queued["session"]
                     and state.get("last_scan_id") == self.queued["scan_id"] + 1
@@ -238,7 +310,7 @@ class Desk:
                 self.shortlist.poll(state, self.record if not invalid else {})
                 if self.option_source and not invalid:
                     self.shortlist.restore_choices(state, self.record, self.option_source)
-            done = protocol.read(shared / "ocr_complete.json", {})
+            done = inputs.done
             self.previous = state.get("last_scan_id", -1)
             if state and self.interrupted_choice:
                 held = self.interrupted_choice
@@ -255,12 +327,7 @@ class Desk:
                              f"{done.get('processed', 0)}/{done.get('expected', 0)}   ·   History only")
             elif self.previous >= 0:
                 self.note = f"Last scan   {self.previous}"
-            try:
-                protocol.service_id(shared, read_json(profile / "league.json")["league"])
-            except protocol.Offline:
-                self.block = "OCR offline  ·  Check laptop watchdog"
-            if complete and not self.block and any((shared / "pending").glob("scan_*")):
-                self.block = "Check pending laptop captures"
+            self.block = inputs.block
             if capturing and state.get("handoff") and (self.block or last == self.previous):
                 import early_check
                 early_check.notify(state)
@@ -268,18 +335,11 @@ class Desk:
                 self.progress = "Preparing capture"
                 if not complete:
                     size = len(state.get("pairs", ()))
-                    prefix = f"scan_{self.previous:06d}_*.png"
-                    processed = len(list((shared / "completed").glob(prefix)))
-                    captured = processed + sum(len(list((shared / d).glob(prefix))) for d in ("pending", "failed"))
+                    processed, captured = inputs.processed, inputs.captured
                     self.progress = (f"Scan {self.previous}    ·    Captured {min(captured, size)}/{size}"
                                      f"    ·    OCR {processed}/{size}")
-                    if capturing and self.active and planner.planned(state.get("session")):
-                        path = scan_pause.marker(profile, state["session"], self.previous)
-                        pause = protocol.read(path, {})
-                        if pause:
-                            self.pause = (path, pause["token"])
-                            reason = "Book unverified" if pause.get("book") else "Paused"
-                            self.progress = f"{reason}    ·    {pause['count']}/{size} saved"
+                    if capturing and self.active:
+                        self.check_pause(profile, state, self.previous)
                 elif last != self.previous:
                     self.progress = f"Scan {self.previous}    ·    Verifying captures and market depth"
                     if planner.planned(state.get("session")):
@@ -325,6 +385,16 @@ class Desk:
                 early_check.notify(self.queued)
             self.block = "Check shared files  ·  Run ascan --check"
             self.request = None
+
+    def check_pause(self, profile, state, number):
+        if number is None or not planner.planned(state.get("session")):
+            return
+        path = scan_pause.marker(profile, state["session"], number)
+        pause = protocol.read(path, {})
+        if pause:
+            self.pause = (path, pause["token"])
+            reason = "Book unverified" if pause.get("book") else "Paused"
+            self.progress = f"{reason}    ·    {pause['count']}/{len(state.get('pairs', ()))} saved"
 
     def prepare(self):
         self.request = None

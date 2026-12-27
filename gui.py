@@ -26,6 +26,7 @@ import wealth
 import trade_log
 import alert_panel
 import scan_desk
+import desk_poll
 import scan_protocol
 import desk_shortlist
 import early_check
@@ -231,10 +232,13 @@ class ArbitrageOverlay(tk.Toplevel):
         self.scan_status = tk.Label(button_frame, text="Ctrl+Shift+F8 to scan", fg=wallet_panel.MUTED,
                                     bg=BACKGROUND_COLOR, font=("Segoe UI", -14))
         self.scan_status.pack(side=tk.LEFT, expand=True)
+        self.setup_poll()
         self.update_actions()
 
         # --- Start Polling ---
+        self.bind("<Destroy>", self.stop_poll, add="+")
         if self.desk:
+            self.desk.start_journal()
             self.desk.editor_feed = desk_observer.EditorPoll(PROFILE)
             self.desk.sequence = desk_sequence.Feed(PROFILE, SETTINGS)
             self.desk.shortlist = desk_shortlist.connect(PROFILE, BASE_SHARED_DIR, SETTINGS.session)
@@ -251,6 +255,9 @@ class ArbitrageOverlay(tk.Toplevel):
     def poll_editor(self):
         """Retire comparisons on their capture clock even between regular GUI polls."""
         try:
+            if self.desk.receive_journal():
+                self.update_actions()
+                self.update_display()
             key = desk_observer.editor_key(self.desk)
             self.desk.editor_feed.select(key)
             check = desk_observer.compare(self.desk, time.time()) if key else None
@@ -377,11 +384,14 @@ class ArbitrageOverlay(tk.Toplevel):
 
     def sync_desk(self):
         from session import analysis_unavailable
-        self.desk.poll(PROFILE, BASE_SHARED_DIR, self.alert_record, self.saved_trade,
-                       self.dismissed_timestamp, self.scan_process is not None)
+        inputs = self.packet.inputs if self.packet else None
+        self.desk.poll(PROFILE, BASE_SHARED_DIR, self.alert_record if inputs else {},
+                       self.saved_trade, self.dismissed_timestamp, self.scan_process is not None,
+                       inputs=inputs, failure=self.link or ("" if inputs else "Checking shared files"))
         if analysis_unavailable():
             self.desk.block = "Analysis unavailable · Reload ascan"
-        self.desk.sequence.poll(self.desk)
+        if not self.link:
+            self.desk.sequence.poll(self.desk)
         if self.editor and hasattr(self.editor, "sync"):
             self.editor.sync()
         self.update_actions()
@@ -431,6 +441,10 @@ class ArbitrageOverlay(tk.Toplevel):
                 return
             print("Capture already running. Ignoring repeat request.", flush=True)
             return
+        if self.log_request or self.link or (
+                self.received is not None and time.monotonic() - self.received >= desk_poll.STALE_SECONDS):
+            self.scan_status.config(text=self.link or "Waiting for current scan state")
+            return
         if isinstance(self.desk, scan_desk.Desk) and self.editor:
             return
         if isinstance(self.desk, scan_desk.Desk):
@@ -458,6 +472,7 @@ class ArbitrageOverlay(tk.Toplevel):
                 self.update_actions()
                 self.update_display()
             self.scan_process = subprocess.Popen([sys.executable, str(GAME_SCANNER_SCRIPT)], **options)
+            self.poller.invalidate()
         except OSError as error:
             self.scan_status.config(text="Launch failed. Check the log.")
             if self.desk:
@@ -477,6 +492,11 @@ class ArbitrageOverlay(tk.Toplevel):
             self.after(250, self.poll_capture)
             return
         self.scan_process = None
+        if code == 0 and self.desk and self.desk.active:
+            # A successful child published at least one new scan. A slow
+            # mapping cannot bring the previous quote back in the interim.
+            self.cursor.minimum = self.desk.active["previous"] + 1
+        self.poller.invalidate()
         self.preview_keys = None
         status = {0: "Capture ended. Check results.",
                   protocol.EXIT_CANCELLED: "Scan cancelled. Saved captures kept for history.",
@@ -547,11 +567,11 @@ class ArbitrageOverlay(tk.Toplevel):
             if self.scan_process is None and not self.quit_until:
                 self.scan_status.config(text="Finish selection" if editing else
                                         "Waiting for result" if self.desk.progress else
-                                        "Scan unavailable" if self.desk.block else
+                                        self.link or ("Scan unavailable" if self.desk.block else
                                         "Choose an alternative" if self.desk.awaiting_choice else
                                         "Choose a search" if not self.desk.request else
                                         "Ctrl+Shift+F8 to recheck" if focused or self.desk.request.get("selected")
-                                        else "Manual scan")
+                                        else "Manual scan"))
             if editing or self.desk.progress or self.desk.review_only:
                 if not editing and not self.desk.progress:
                     self.scan_status.config(text="Review only   ·   Return to scan")
@@ -585,42 +605,106 @@ class ArbitrageOverlay(tk.Toplevel):
             return
         self.dismiss_button.pack(side=tk.RIGHT, before=self.scan_status)
 
-    def update_loop(self):
-        try:
-            self.read_alert_file_and_update()
+    def setup_poll(self):
+        self.poller = desk_poll.Reader("Desk share", desk_poll.sample)
+        self.cursor = desk_poll.Cursor()
+        self.packet = self.received = self.log_request = None
+        self.link = "Checking shared files"
+        if self.desk:
+            self.desk.block = self.link
+        self.restore_pending = bool(SETTINGS.profile)
+        self.last_error = None
+
+    def stop_poll(self, event):
+        if event.widget is self:
+            self.poller.close()
             if self.desk:
-                self.sync_desk()
+                self.desk.journal_reader.close()
+
+    def begin_read(self):
+        if self.poller.request(PROFILE, BASE_SHARED_DIR, ARBITRAGE_ALERT_FILE,
+                               bool(SETTINGS.profile), bool(self.desk)):
+            self.after(30, self.deliver_read)
+
+    def update_loop(self):
+        # Keep the normal cadence. Nothing queues behind a slow OS file open.
+        try:
+            self.begin_read()
+            if self.poller.started is not None and (
+                    time.monotonic() - (self.received or self.poller.started) >= desk_poll.STALE_SECONDS):
+                self.unavailable("Shared files slow", self.poller.phase)
+            if self.desk:
                 update_views(self)
         finally:
             sizing = self.desk and self.desk.progress.startswith(("Funding", "Verifying")) and self.scan_process is None
             self.after(175 if sizing else POLL_INTERVAL_MS, self.update_loop)
 
-    def read_alert_file_and_update(self):
+    def deliver_read(self):
+        result = self.poller.take()
+        if result is None:
+            if self.poller.started is not None:
+                self.after(90 if self.link else 30, self.deliver_read)
+            elif self.log_request:
+                self.begin_read()
+            return
+        started, packet, error, phase = result
+        if error:
+            self.unavailable("Check shared files", phase, error)
+            return
         try:
-            record = read_json(ARBITRAGE_ALERT_FILE)
-            if SETTINGS.profile:
-                state = read_json(BASE_SHARED_DIR / "run_state.json")
-                if not matches_run(record, state, SETTINGS.session):
-                    record = {}
-                if (not record and not self.alert_record and self.saved_trade and
-                        (self.saved_trade["ScanID"], self.saved_trade["Session"]) !=
-                        (str(state.get("last_scan_id")), state.get("session"))):
-                    self.saved_trade = None
-                    self.dismissed_timestamp = None
-                    self.update_actions()
-                    self.update_display()
-        except (OSError, ValueError, TypeError, AttributeError):
-            # Never redisplay a closed alert or lose a saved receipt on a share hiccup.
-            if self.saved_trade or self.dismissed_timestamp:
-                return
-            record = {}
-        if not isinstance(record, dict):
-            record = {}
-        if record != self.alert_record:
+            record = self.cursor.accept(packet, SETTINGS.session) if SETTINGS.profile else packet.alert
+        except (ValueError, TypeError, KeyError, AttributeError):
+            self.unavailable("Waiting for coherent result", "identity")
+            return
+        if self.last_error:
+            print("[DESK] Shared files responsive again.", flush=True)
+        self.packet, self.received = packet, started
+        self.link, self.last_error = "", None
+        self.apply_alert(record, packet)
+        if self.restore_pending:
+            self.restore_pending = False
+            self.restore_trade(packet)
+        if self.desk:
+            self.sync_desk()
+        elif self.scan_process is None and not self.quit_until:
+            self.scan_status.config(text="Ctrl+Shift+F8 to scan")
+        if self.log_request:
+            displayed, self.log_request = self.log_request, None
+            self.finish_log(displayed)
+
+    def unavailable(self, reason, phase, error=None):
+        # Retain the last identity for skip/receipt decisions. Withhold its
+        # orders and all hotkey authority until a new observation arrives.
+        self.link = reason
+        self.packet = self.received = self.log_request = self.current_alert_data = None
+        self.preview_keys = self.display_trace = None
+        self.log_trade_button.config(state=tk.DISABLED)
+        self.scan_status.config(text=reason)
+        if self.last_error != (phase, error):
+            print(f"[DESK] {reason} ({phase}, {error or 'waiting'})", flush=True)
+            self.last_error = (phase, error)
+        if self.desk:
+            self.sync_desk()
+        else:
+            self.update_actions()
+            self.update_display()
+
+    def apply_alert(self, record, packet):
+        state = packet.state
+        if (not record and not self.alert_record and self.saved_trade and
+                (self.saved_trade["ScanID"], self.saved_trade["Session"]) !=
+                (str(state.get("last_scan_id")), state.get("session"))):
+            self.saved_trade = None
+            self.dismissed_timestamp = None
+            self.update_actions()
+            self.update_display()
+        if record != self.alert_record or (
+                record and not self.current_alert_data and not self.saved_trade
+                and not self.dismissed_timestamp and record.get("best_loop")):
             self.display_trace = None
             if SETTINGS.profile and record and self.desk and state.get("capture_id"):
                 self.display_trace = scan_protocol.Timing(state, "desk")
-                self.display_trace.mark("alert_read")
+                self.display_trace.mark("alert_read", at=packet.at)
             self.alert_record = record
             self.last_alert_timestamp = record.get("timestamp")
             self.dismissed_timestamp = None
@@ -666,6 +750,9 @@ class ArbitrageOverlay(tk.Toplevel):
                 trace, self.display_trace = self.display_trace, None
                 trace.mark("canvas_submitted")
                 self.after_idle(trace.save, PROFILE / "live")
+            return
+        if self.link and not self.saved_trade:
+            self.draw_text(self.link)
             return
         scan_id_text = f" (Scan {self.alert_record['scan_id']})" if "scan_id" in self.alert_record else ""
 
@@ -736,6 +823,7 @@ class ArbitrageOverlay(tk.Toplevel):
     # --- Button Commands (MODIFIED for new data structure) ---
     def on_dismiss(self):
         """Done only closes the receipt. Skip opts out of an unsaved opportunity."""
+        self.log_request = None
         if self.saved_trade:
             print(f"Closed trade summary for Scan {self.saved_trade['ScanID']}.", flush=True)
             self.dismissed_timestamp = self.saved_trade["AlertUTC"]
@@ -762,11 +850,19 @@ class ArbitrageOverlay(tk.Toplevel):
             messagebox.showwarning("Log Error", "No active profitable loop data to log.")
             return
 
-        displayed = self.alert_record
-        self.read_alert_file_and_update()
+        if self.link or self.log_request or self.scan_process is not None:
+            return
+        self.log_request = self.alert_record
+        self.scan_status.config(text="Checking displayed quote")
+        self.log_trade_button.config(state=tk.DISABLED)
+        self.poller.invalidate()  # The manual decision requires a read started after the click.
+        self.begin_read()
+
+    def finish_log(self, displayed):
+        self.log_trade_button.config(state=tk.NORMAL if self.current_alert_data else tk.DISABLED)
         if (self.alert_record != displayed or not self.current_alert_data or not desk_assessment.fresh(displayed)
                 or self.desk and (self.desk.view in ("route", "prices") or self.desk.plans.reference_only(self.desk.attempt_key))):
-            messagebox.showwarning("Scan changed", "The displayed scan is no longer current.")
+            self.scan_status.config(text="Scan changed · Review the result")
             return
         if SETTINGS.profile:
             saved = self.check_trade(requested=True)
@@ -798,13 +894,12 @@ class ArbitrageOverlay(tk.Toplevel):
         else:
             messagebox.showerror("Log Error", f"Failed to write to {EXECUTED_TRADES_FILE}.")
 
-    def restore_trade(self):
+    def restore_trade(self, packet):
         """On launch show the most recent scan's receipt, never its expired quote."""
         if self.alert_record:
             return
         try:
-            alert = read_json(ARBITRAGE_ALERT_FILE)
-            state = read_json(BASE_SHARED_DIR / "run_state.json")
+            alert, state = packet.alert, packet.state
             if not matches_run(alert, state, state.get("session")):
                 return
             row = saved_for_alert(alert)
@@ -901,7 +996,7 @@ class WealthTrackerWindow(tk.Toplevel):
         self.source = self.sync = self.audit_window = None
         self.currency_feed = None
         self.reader_watch = None
-        self.reader_status = "Reader offline"
+        self.reader_status = self.reader_caption = "Reader starting"
         if SETTINGS.profile:
             self.resizable(False, True)
             self.canvas.bind("<Configure>", self.resize_panel)
@@ -943,6 +1038,9 @@ class WealthTrackerWindow(tk.Toplevel):
                 self.reader_watch.error = type(exc).__name__
             if self.currency_feed:
                 end_reader(self.currency_feed, failed=True)
+            self.reader_status = self.reader_caption = "Reader offline"
+            if self.report:
+                self.redraw()
             print(f"Currency reader unavailable. F5 manual entry remains available. {exc}", flush=True)
             return
         self.inventory_publisher = None
@@ -1025,8 +1123,12 @@ class WealthTrackerWindow(tk.Toplevel):
             status = "Reader retrying"
             if self.reader_status != status:
                 print(f"Currency reader paused. {exc}", flush=True)
-        redraw = self.reader_status != status or previous_stamp != self.sync.last_read
-        self.reader_status = status
+        try:
+            caption = wallet_panel.reader_caption(status, self.source.status, self.sync, reading, saved)
+        except (AttributeError, TypeError, ValueError):
+            caption = status  # Optional detail must never interrupt publication.
+        redraw = getattr(self, "reader_caption", None) != caption or previous_stamp != self.sync.last_read
+        self.reader_status, self.reader_caption = status, caption
         if watch:
             watch.phase = "publish"
         if self.currency_feed:
@@ -1035,7 +1137,7 @@ class WealthTrackerWindow(tk.Toplevel):
                 tabs = {k: v["at"] for k,v in coverage.get("views", {}).items() if v.get("at")}
                 if coverage.get("panel") and self.sync.last_read:
                     tabs[coverage["panel"]] = self.sync.last_read
-                self.currency_feed.publish(self.report, status, self.sync.last_read, bag=bag,
+                self.currency_feed.publish(self.report, caption, self.sync.last_read, bag=bag,
                                            sightings=sightings, tabs=tabs, cells=cells)
             except Exception as exc:
                 interruption = "feed unavailable"
@@ -1129,7 +1231,7 @@ class WealthTrackerWindow(tk.Toplevel):
         height = max(wallet_panel.MIN_HEIGHT, round(height / self.scale))
         self.first, _ = wallet_panel.history_range(len(self.report.history), self.first, height)
         image = wallet_panel.render(self.report, unit=self.unit, first=self.first, height=height,
-                                    status=self.reader_status, last_read=self.sync.last_read if self.sync else None)
+                                    status=self.reader_caption, last_read=self.sync.last_read if self.sync else None)
         if self.scale < 1:
             image = image.resize((round(WINDOW_WIDTH * self.scale), round(height * self.scale)),
                                  Image.Resampling.LANCZOS)
@@ -1491,8 +1593,6 @@ if __name__ == "__main__":
         except Exception as exc:
             print(f"Desktop window links unavailable. {exc}", flush=True)
     open_stack(root, overlay, wealth_window)
-    if SETTINGS.profile and not overlay.alert_record:
-        root.after(600, overlay.restore_trade)
     
     def toggle_wealth_window():
         wealth_window.toggle_visibility()

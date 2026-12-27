@@ -170,6 +170,10 @@ def wallet_signal(data, session_id, desk):
         return Signal("Stopped", detail, "warn")
     if state == "Reader retrying":
         return Signal("Retrying", detail, "warn")
+    if state.startswith(("Reading ", "Bag 1/", "Bag 2/")):
+        return Signal("Reading", state + "   ·   " + detail)
+    if state.startswith("Held · ") or state.endswith((" held", "· hold")):
+        return Signal("Held", state + "   ·   " + detail, "warn")
     if state == "Audit open" or (state == "Away" and not desk.get("audit")):
         return Signal("Paused", state + "   ·   " + detail)
     if desk.get("audit") or state.startswith(("Check ", "Held ", "Review",
@@ -219,7 +223,11 @@ def laptop(shared, league):
 
 def desk_ocr(view):
     block = view.get("block", "")
-    if block.startswith(("OCR offline", "Check shared")):
+    if block.startswith("Shared files slow"):
+        return Signal("Delayed", block, "warn")
+    if block.startswith("Check shared"):
+        return Signal("Unknown", block, "bad")
+    if block.startswith("OCR offline"):
         return Signal("Offline", block, "bad")
     if block.startswith(("Checking", "Check pending")):
         return Signal("Checking" if block.startswith("Checking") else "Pending", block, "warn")

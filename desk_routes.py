@@ -132,20 +132,30 @@ class Plans:
         self.profile = None
         self.restored = False
 
-    def poll(self, desk, profile):
-        self.profile = profile
+    @staticmethod
+    def snapshot(profile, current, displayed):
         try:
-            rows = read(profile, desk.attempt_key, self.key)
-            if desk.attempt_key in rows and rows[desk.attempt_key][0] != desk.record:
-                raise ValueError("Desk and journal disagree on original terms")
-            if self.key and self.key in self.rows and self.key not in rows:
-                raise ValueError("Displayed plan no longer available")
+            rows = read(profile, current, displayed)
             queued = {
                 k: choice
                 for k, (original, v) in rows.items()
                 if (choice := pending(profile, original, v["route"]))
             }
+            return rows, queued
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return None
+
+    def poll(self, desk, profile):
+        self.apply(desk, profile, self.snapshot(profile, desk.attempt_key, self.key))
+
+    def apply(self, desk, profile, snapshot):
+        self.profile = profile
+        if snapshot is None:
+            self.problem = "Journal unavailable or inconsistent. Last reading only."
+            return
+        rows, queued = snapshot
+        if ((desk.attempt_key in rows and rows[desk.attempt_key][0] != desk.record)
+                or (self.key and self.key in self.rows and self.key not in rows)):
             self.problem = "Journal unavailable or inconsistent. Last reading only."
             return
         self.rows, self.queued, self.problem = rows, queued, ""

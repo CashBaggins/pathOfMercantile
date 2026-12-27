@@ -37,6 +37,22 @@ def unit_at(x, y):
         return "Div" if x < SWITCH_X + 54 else "Ex"
 
 
+def reader_caption(status, source, sync, reading, saved):
+    """Describe only confirmed writes. A previous hold can outlive an open panel."""
+    if status in ("Reader retrying", "Audit open") or status.startswith("Reading "):
+        return status
+    if saved or (reading is not None and sync.matches >= 3 and not sync.pending):
+        held = set(getattr(reading, "bag_aliases", ())) | set(getattr(reading, "unknown", ()))
+        if held:
+            return f"{'Saved' if saved or sync.status.startswith('Saved') else 'Checked'} · {len(held)} held"
+    if sync.pending and not saved:
+        if source in ("Watching", "Away"):
+            return f"{source} · hold"
+        if source == "Reading" and status.startswith("Check "):
+            return "Held · " + status[6:].split(" · ")[0]
+    return status
+
+
 def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Auto-save on", last_read=None):
     """Use explicit pixel columns so changing numbers never shuffle the table."""
     im = Image.new("RGB", (WIDTH, height), BG)
@@ -105,8 +121,11 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
     text(28, height-19, "Audit balances", 15, GOLD, BOLD)
     draw.line((141, height-15, 149, height-23), fill=GOLD, width=2)
     draw.line((142, height-23, 149, height-23, 149, height-16), fill=GOLD, width=2)
-    color = (TEAL if status in ("Checked", "Saved") else AMBER if status.startswith(
+    color = (TEAL if status in ("Checked", "Saved") else AMBER if status.endswith((" held", "· hold"))
+             or status.startswith(
         ("Check", "Held", "Review", "Reader", "Covered", "Move", "Open")) else MUTED)
+    while len(status) > 1 and draw.textlength(status, font=font(SANS, 11)) > 199:
+        status = status[:-2] + "…"
     text(175, height-19, status, 14, color, limit=200)
     if partial:
         text(390, height-19, "* Partial", 14, AMBER)

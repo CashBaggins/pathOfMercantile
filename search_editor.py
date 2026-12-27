@@ -1,6 +1,6 @@
 """In-place Markets view for the desktop alert. All edits remain drafts until Use."""
 from queue import Empty, Queue
-from threading import Thread
+from threading import Lock, Thread
 import tkinter as tk
 from tkinter import ttk
 
@@ -9,6 +9,20 @@ import market_search as library
 import scan_planner as planner
 import scan_protocol as protocol
 from wallet_panel import BG, HEADER, RULE, MUTED, GOLD, TEXT, TEAL, AMBER, BLUE
+
+
+# Closing an editor cannot cancel an OS read. Reopened editors retain
+# all local requests while a single older history lookup is outstanding.
+_history = Lock()
+
+
+def search_history(profile, shared):
+    if not _history.acquire(blocking=False):
+        return library.history(profile)
+    try:
+        return library.history(profile, shared)
+    finally:
+        _history.release()
 
 
 class Editor(tk.Frame):
@@ -136,7 +150,7 @@ class Editor(tk.Frame):
         if not self.chosen:
             self.info.config(text="Start with Suggestions, choose a saved search or add markets manually.")
         self.background("Themes", self.provider)
-        self.background("History", lambda: library.history(profile, shared))
+        self.background("History", lambda: search_history(profile, shared))
         self.after(140, self.check)
         self.query.focus_set()
 
@@ -203,11 +217,12 @@ class Editor(tk.Frame):
             return
         self.busy.add(group)
 
+        answers = self.answers
         def run():
             try:
-                self.answers.put((group, fn(), None))
+                answers.put((group, fn(), None))
             except Exception as exc:
-                self.answers.put((group, [], str(exc)))
+                answers.put((group, [], str(exc)))
 
         Thread(target=run, daemon=True).start()
 
