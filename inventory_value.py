@@ -143,7 +143,7 @@ def receipt_evidence(audit, wallet):
                 return failed
             blocked.update(attempted.intersection(view.get("stacks", {})))
         blocked.update(attempted.intersection(_names(scope.get("portable"))))
-        blocked.update(k for k in attempted if dedicated_page(k))
+        blocked.update(k for k in attempted if dedicated_page(k, scope=scope))
     elif audit.get("warnings"):
         return failed
     elif scope:
@@ -159,7 +159,7 @@ def receipt_evidence(audit, wallet):
     elif panel == "currency" and "paired_items" in scope:
         from stash_coverage import dedicated_page
         paired_items = _names(scope["paired_items"])
-        blocked.update(k for k in attempted - paired_items if dedicated_page(k))
+        blocked.update(k for k in attempted - paired_items if dedicated_page(k, scope=scope))
 
     splits = {}
     carried = audit.get("carried", bag)
@@ -223,6 +223,46 @@ def paired(audit, wallet):
     return _whole_bag(audit, receipt_evidence(audit, wallet))
 
 
+def _attach_visible(scope, audit, bag, written, after):
+    """Expose one visit's proven location minima, never a substitute split."""
+    # Only a derived scope is returned. Persisted fields of these names have
+    # no authority, even on an otherwise valid whole checkpoint.
+    scope.pop("visible_at", None)
+    scope.pop("visible", None)
+    if not audit or scope.get("invalid"):
+        return
+    page = audit.get("coverage")
+    if not isinstance(page, dict) or page.get("panel") != scope.get("panel"):
+        return
+    partial = scope.get("panel") == _PARTIAL
+    if not partial and (not page.get("held") or bag is None):
+        return
+    attempted = set()
+    if partial:
+        # A wildcard legitimately blocks all totals but can accompany valid
+        # visible stacks. A contradictory exact claim cannot become a minimum.
+        if (not isinstance(audit.get("bag"), dict) or not isinstance(audit.get("stash"), dict)
+                or type(audit.get("unidentified")) is not bool or _exclusions(audit, page) is None):
+            return
+        attempted = audit["bag"].keys() | audit["stash"].keys()
+        if audit["unidentified"] and (attempted or page.get("confirmed")):
+            return
+    from wallet_scope import visible_minimums
+    items = visible_minimums(audit, written=written, after=after)
+    for k in attempted | _names(audit.get("ownership_conflicts")) | _names(page.get("overlap")):
+        items.pop(k, None)
+    if not partial:
+        # A stored carried bag is independent of the page cache. A disagreement
+        # on a held item's location cannot be used to associate a later change.
+        items = {k: v for k, v in items.items() if bag.get(k) == v.bag}
+    if items:
+        scope["visible_at"] = _capture_time(audit["at"])
+        scope["visible"] = {
+            "stash": {k: v.stash for k, v in items.items() if v.stash},
+            "bag": {k: v.bag for k, v in items.items() if v.bag},
+        }
+
+
 def anchors(db, receipts, start, end, states):
     """Join even unchanged checks to the last ledger quantities. Old checks have no split."""
     events = []
@@ -258,7 +298,7 @@ def anchors(db, receipts, start, end, states):
                 scope = dict(scope, blocked=sorted(proof["blocked"]))
             elif scope:
                 scope = None
-            events.append((t, wallet, bag, scope))
+            events.append((t, wallet, bag, scope, record))
             if isinstance(record.get("at"), str) and captured is not None and captured <= t:
                 audited.add(record["at"])
     if db.execute(
@@ -267,7 +307,9 @@ def anchors(db, receipts, start, end, states):
         columns = {r[1] for r in db.execute("PRAGMA table_info(currency_checks)")}
         split = "bag" if "bag" in columns else "NULL"
         field = "coverage" if "coverage" in columns else "NULL"
-        for at, raw, coverage in db.execute(f"SELECT first_utc,{split},{field} FROM currency_checks"):
+        last = "confirmed_utc" if "confirmed_utc" in columns else "first_utc"
+        for at, raw, coverage, confirmed in db.execute(
+                f"SELECT first_utc,{split},{field},{last} FROM currency_checks"):
             t = datetime.fromisoformat(at).timestamp()
             if at in audited or not start <= t <= end:
                 continue
@@ -286,7 +328,7 @@ def anchors(db, receipts, start, end, states):
             except (ValueError, TypeError):
                 # Keep the failed comparison in sequence. No implied empty bag
                 # or substitution from the recording for a damaged checkpoint.
-                events.append((t, None, None, dict(panel="currency", invalid=True)))
+                events.append((t, None, None, dict(panel="currency", invalid=True), {}))
                 continue
             if bag is None:
                 # Before split persistence only trust a stash observation covering that instant.
@@ -296,8 +338,24 @@ def anchors(db, receipts, start, end, states):
                         if view["stash"]:
                             bag = counts(view["counts"])
                         break
-            events.append((t, None, bag, scope))
-    return initial, sorted(events, key=lambda e: e[0])
+            record = {}
+            checked = _capture_time(confirmed)
+            if scope and raw and checked is not None and checked >= t:
+                record = dict(at=at, source=scope["panel"], coverage=scope)
+            events.append((t, None, bag, scope, record))
+
+    # Repeated checks keep their original capture time. Apply the visit fence
+    # across both streams (including edits), without changing exact coverage.
+    result = []
+    after = start
+    for t, wallet, bag, scope, record in sorted(events, key=lambda e: e[0]):
+        if scope:
+            _attach_visible(scope, record, bag, t, after)
+        captured = _capture_time(record.get("at", t))
+        if captured is not None and after < captured <= t:
+            after = captured
+        result.append((t, wallet, bag, scope))
+    return initial, result
 
 
 def repeated_booking(previous, row):
@@ -327,7 +385,7 @@ def covered(names, scope):
     if "paired_items" in scope and names:
         from stash_coverage import dedicated_page
         paired_items = set(scope["paired_items"])
-        return {n for n in names if n in paired_items or not dedicated_page(n)}
+        return {n for n in names if n in paired_items or not dedicated_page(n, scope=scope)}
     return names
 
 
@@ -422,7 +480,7 @@ def replay(states, initial, events, *, live, first=None):
     """Walk a single session. A panel or recording gap breaks the bag comparison."""
     wallet = initial
     previous = zone = None
-    from_check = False
+    paired_scope = None
     interrupted = False
     moves = []
     pending = Counter()
@@ -451,14 +509,8 @@ def replay(states, initial, events, *, live, first=None):
             for m in moves:
                 pending[m["item"]] += m["delta"]
             wallet = updated
-            previous = (
-                bag
-                if wallet is not None
-                and bag is not None
-                and all(n <= wallet.get(k, 0) + pending[k] for k, n in bag.items())
-                else None
-            )
-            from_check = previous is not None
+            previous = bag if wallet is not None else None
+            paired_scope = (scope or {}) if previous is not None else None
             zone = None
             interrupted = True
             event = next(queue, None)
@@ -469,7 +521,7 @@ def replay(states, initial, events, *, live, first=None):
             moves.clear()
             pending.clear()
             previous = None
-            from_check = False
+            paired_scope = None
         place = (s["code"], s["scene"], s.get("seed"))
         gap = last_end is not None and s["a"] > last_end
         last_end = s["b"]
@@ -481,7 +533,7 @@ def replay(states, initial, events, *, live, first=None):
         view = json.loads(s["bag"]) if s.get("bag") else None
         if s["panel"] not in (None, "map") or (view and view["stash"]):
             if (
-                from_check
+                paired_scope is not None
                 and view
                 and view["stash"]
                 and s["panel"] in (None, "stash")
@@ -489,7 +541,7 @@ def replay(states, initial, events, *, live, first=None):
             ):
                 continue
             previous = None
-            from_check = False
+            paired_scope = None
             continue
         if (
             not view
@@ -502,7 +554,24 @@ def replay(states, initial, events, *, live, first=None):
             raise ValueError("Ambiguous inventory source")
         bag = counts(view["counts"])
         if previous is not None:
-            for name in sorted(previous.keys() | bag.keys()):
+            names = previous.keys() | bag.keys()
+            if paired_scope is not None:
+                # A matching stash echo need not be the last frame before a
+                # withdrawal. A held stack (even one with no ledger entry)
+                # can reappear in the first standalone bag. Rebase that name
+                # only. A second standalone read can still show real pickups.
+                names = covered(names, paired_scope)
+                if paired_scope.get("views"):
+                    # With a measured split, a drop can be a deposit and
+                    # stored units can explain an increase. Wait for an
+                    # exact total rather than guessing either delta.
+                    names = {k for k in names if bag.get(k, 0) > previous.get(k, 0)
+                             and wallet.get(k, 0) == previous.get(k, 0)}
+                else:
+                    # Legacy checks lack page coverage. Keep their existing
+                    # count guard, applied independently to each name.
+                    names = {k for k in names if previous.get(k, 0) <= wallet.get(k, 0) + pending[k]}
+            for name in sorted(names):
                 delta = bag.get(name, 0) - previous.get(name, 0)
                 if not delta or wallet.get(name, 0) + pending[name] + delta < 0:
                     continue
@@ -520,7 +589,7 @@ def replay(states, initial, events, *, live, first=None):
                     )
                 )
         previous, zone, interrupted = bag, place, bool(s.get("unreliable"))
-        from_check = False
+        paired_scope = None
     if live:
         yield from moves
 

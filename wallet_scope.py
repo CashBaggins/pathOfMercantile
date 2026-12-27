@@ -7,8 +7,7 @@ human-facing warnings or use a zero-filled Counter as a vacancy certificate.
 from collections import Counter
 from dataclasses import dataclass, replace
 
-import stack_marks
-from stash_coverage import dedicated_page
+from stash_coverage import STORAGE_REVISION, dedicated_page, minimum_only
 
 
 PANEL = "currency_partial"
@@ -27,6 +26,7 @@ class Evidence:
 def evidence(rows, warnings, aliases, layout, competition):
     from currency_tab import FIXED, TIER_SLOTS, FLEX, BAG
     import bag_units
+    import stack_marks
 
     locked = [*FIXED, *TIER_SLOTS]
     if layout not in (1, 2) or len(rows) != len(locked) + len(FLEX) + len(BAG):
@@ -129,6 +129,7 @@ def project(reading, saved, prior, manual, corrections, at, last_clear):
     conflicts = {k for k in remote & names if saved.get(k, 0) != tab[k] + bag[k]}
     deferred.update(conflicts)
     held = (set(prior.get("held", ())) - safe) | set(reading.bag_aliases)
+    held.update(k for k in remote & names if minimum_only(k) and (saved.get(k) or tab[k] or bag[k]))
     previous = prior.get("unresolved", {})
     unresolved = {k: v for k, v in previous.items() if k not in safe}
     for k in blocked | corrections | conflicts:
@@ -150,6 +151,10 @@ def project(reading, saved, prior, manual, corrections, at, last_clear):
                     unresolved=unresolved, deferred=sorted(deferred), held=sorted(held),
                     manual=sorted(manual), bag_aliases=sorted(reading.bag_aliases),
                     corrections=sorted(corrections))
+    # Only name a new split policy if we actually issued splits. A fully
+    # blocked receipt retains the previous visit's coverage and no authority.
+    if safe:
+        coverage["storage_revision"] = STORAGE_REVISION
     coverage.pop("paired_items", None)
     # Keep sparse positive observations even if a free slot defeats every
     # total. These are lower bounds and must never become a bag baseline.
@@ -159,3 +164,76 @@ def project(reading, saved, prior, manual, corrections, at, last_clear):
                  blocked=sorted(blocked), ownership_conflicts=sorted(conflicts),
                  unidentified=facts.unrestricted)
     return updated, audit
+
+
+@dataclass(frozen=True)
+class VisibleMinimum:
+    """Positive units read on one paired visit. Never a balance or a free amount."""
+    at: str
+    stash: int | None
+    bag: int | None
+
+    @property
+    def minimum(self):
+        return sum(n for n in (self.stash, self.bag) if n is not None)
+
+
+def visible_minimums(audit, *, written, after):
+    """Read unconfirmed subtotals from one partial receipt or held page visit.
+
+    Use the enclosing write and the later of the session boundary and previous
+    visit as clock bounds. Pass after=None for a single historical inspection.
+    Replace the entire result on each visit. No carry, delta or inferred zeros.
+    Exact splits remain exclusively with inventory_value.ReceiptTimeline.
+    """
+    from inventory_value import _capture_time
+
+    if not isinstance(audit, dict) or audit.get("partial_edit") or audit.get("invalid"):
+        return {}
+    scope, at = audit.get("coverage"), audit.get("at")
+    if not isinstance(scope, dict) or not isinstance(at, str) or scope.get("invalid"):
+        return {}
+    capture, end, start = map(_capture_time, (at, written, after))
+    if (capture is None or end is None or capture > end
+            or after is not None and (start is None or capture <= start)):
+        return {}
+
+    panel = scope.get("panel")
+    if panel == PANEL:
+        visible = audit.get("visible")
+        if (audit.get("source") != PANEL or scope.get("partial_at") != at
+                or not isinstance(visible, dict) or "confirmed" not in scope):
+            return {}
+        stash, bag = visible.get("stash"), visible.get("bag")
+        allowed = None
+    else:
+        # A clean check can still withhold a total for hidden storage.
+        # Never read a cached sibling page or treat its absence as a zero.
+        views = scope.get("views")
+        if (panel not in ("currency", "essence", "ritual", "runes")
+                or audit.get("source", "currency") != panel or audit.get("warnings")
+                or "partial_at" in scope or "unidentified" in audit or not isinstance(views, dict)):
+            return {}
+        view = views.get(panel)
+        if not isinstance(view, dict) or view.get("at") != at:
+            return {}
+        held = scope.get("held")
+        if not isinstance(held, (list, tuple)) or any(not isinstance(k, str) for k in held):
+            return {}
+        allowed = set(held)
+        stash, bag = view.get("stacks"), view.get("bag")
+    if not isinstance(stash, dict) or not isinstance(bag, dict):
+        return {}
+    # A known identity with an unreadable count may have other intact stacks.
+    # An alias or manual correction calls the attribution itself into question.
+    excluded = (scope.get("confirmed", ()), scope.get("paired_items", ()), scope.get("bag_aliases", ()),
+                scope.get("manual", ()), scope.get("corrections", ()))
+    if any(not isinstance(group, (tuple, list)) or
+           any(not isinstance(k, str) for k in group) for group in excluded):
+        return {}
+    result = {}
+    for k in (stash.keys() | bag.keys()).difference(*excluded):
+        if (isinstance(k, str) and k.strip() and (allowed is None or k in allowed)
+                and all(type(v[k]) is int and v[k] > 0 for v in (stash, bag) if k in v)):
+            result[k] = VisibleMinimum(at, stash.get(k), bag.get(k))
+    return result

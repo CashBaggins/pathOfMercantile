@@ -11,20 +11,41 @@ from pathlib import Path
 import sqlite3
 
 
+STORAGE_REVISION = 2
+
+
 @lru_cache(maxsize=1)
 def _families():
-    # Guard uncalibrated pages too. A price category does not prove ownership
-    # or a page visit. These names only prevent a disappearance becoming zero.
     catalog = json.loads(Path(__file__).with_name("currency_extras.json").read_text(encoding="utf-8"))
     return {k: family.lower() for family in
             ("Runes", "Idols", "SoulCores", "Breach", "Delirium", "Fragments")
             for k in catalog[family]}
 
 
-def dedicated_page(item):
-    """Stable name rule shared by capture and historical replay without OpenCV."""
-    if item.startswith(("Essence of ", "Lesser Essence of ", "Greater Essence of ",
-                        "Perfect Essence of ")):
+def _paired_material(item):
+    # These already had a positive paired Currency + bag route. Keep it,
+    # but no longer infer sales when they leave for unseen storage.
+    return (item == "Verisium" or item.endswith(" Verisium") or "'s Crest of the " in item
+            or item == "Veridical Starlit Ore")
+
+
+def dedicated_page(item, *, scope=None):
+    """Current custody risk, or the rules in effect when a receipt was issued."""
+    # Before revision 2 the reader explicitly recorded local splits (including
+    # zeroes) for these names without listing them in paired_items. Applying
+    # today's rules retroactively would discard unrelated whole-bag baselines.
+    if scope is None or "storage_revision" in scope:
+        # Alloys and Sagas are quoted across several other price families.
+        if (_paired_material(item) or item.endswith((" Alloy", "'s Saga", " Artifact", " Flux"))
+                or item in ("Exotic Coinage", "Runic Splinter", "Thaumaturgic Flux (unknown level)")):
+            return "expedition"
+    # No legacy paired reader could identify these new item forms.
+    if item == "Expedition Logbook":
+        return "expedition"
+    if item.endswith(" Wombgift"):
+        return "breach"
+    if item.endswith(" Essence") or item.startswith((
+            "Essence of ", "Lesser Essence of ", "Greater Essence of ", "Perfect Essence of ")):
         return "essence"
     if item.startswith("Omen of ") or item == "An Audience with the King":
         return "ritual"
@@ -37,15 +58,39 @@ def dedicated_page(item):
     return _families().get(item)
 
 
+@lru_cache(maxsize=1024)
+def minimum_only(item):
+    """No established paired balance for these routes, even on a clean visit."""
+    owner = dedicated_page(item)
+    if owner == "essence":
+        from dedicated_tabs import GROUPS
+        return item not in GROUPS["essence"]
+    if owner == "expedition":
+        return not _paired_material(item)
+    # A family suffix alone does not establish a paired route. Conversely
+    # a missing quote is no reason to discard an existing calibrated item.
+    if owner in ("idols", "soulcores", "breach"):
+        from stack_marks import LIMITS
+        return item.endswith(" Wombgift") or item not in LIMITS
+    return False
+
+
 def observed(views, panel, item):
     """Last directly observed stash amount, including zero, or None."""
     view = views.get(panel)
     if not view or item in view.get("unknown", ()):
         return None
-    if item in view["stacks"]:
-        return view["stacks"][item]
-    if panel == "essence" and dedicated_page(item) == panel and view.get("layout") in (1, 2):
+    stack = view["stacks"].get(item)
+    if stack:
+        return stack
+    if minimum_only(item):
+        return None
+    if stack == 0:
         return 0
+    if panel == "essence" and view.get("layout") in (1, 2):
+        from dedicated_tabs import GROUPS
+        if item in GROUPS["essence"]:
+            return 0
     if panel == "currency" and dedicated_page(item):
         return 0
     return None
@@ -67,6 +112,10 @@ def reconcile(reading, saved, prior, at):
     current = dict(at=at, stacks={k: n for k, n in reading.stash.items()
                                   if n and (k in portable or dedicated_page(k))},
                    bag={k: n for k, n in reading.bag.items() if n and (k in portable or dedicated_page(k))})
+    # A bag stack can also be seen on a visit to an unrelated page. Keep
+    # its units on this view only. An unseen owner is neither a sale nor a
+    # confirmed acquisition, even if the prior balance happens to match.
+    held.update(item for item in current["bag"] if item not in reading.stash and minimum_only(item))
     visible_stash = reading.stash.copy()
     if panel == "essence":
         current.update(layout=reading.layout, unknown=sorted(GROUPS[panel].difference(reading.stash)))
@@ -101,15 +150,20 @@ def reconcile(reading, saved, prior, at):
         visible = count + carried
         old = saved.get(item, 0)
         owner = dedicated_page(item)
+        if owner and minimum_only(item):
+            if old or visible:
+                held.add(item)
+            continue
         if item in portable:
-            # A positive observation is a lower bound. It can establish a
-            # larger total but a smaller one may simply mean a hidden stack.
-            # Never add another page's saved sighting, even if it reappears.
+            # Conflicting positive locations may show the same stack twice.
+            # Even a larger second observation cannot settle the difference.
             overlap.discard(item)
             hidden = max((view.get("stacks", {}).get(item, 0) for key, view in views.items()
                           if key != panel), default=0)
             if hidden and count:
                 overlap.add(item)
+                held.add(item)
+                continue
             if visible < old:
                 if visible or hidden != old or views.get(panel, {}).get("stacks", {}).get(item):
                     held.add(item)
@@ -127,13 +181,14 @@ def reconcile(reading, saved, prior, at):
             previously = observed(views, panel, item)
             overlap.discard(item)
             if hidden:
-                # Even A -> B -> A with an unchanged bag can be a single
-                # stack moving back and forth between captures. A confirmed
-                # lower bound is safer than manufacturing a second stack.
+                # A -> B -> A can be a single transfer. Keep only this
+                # visit's minimum while two pages appear to hold the stack.
                 if count:
                     overlap.add(item)
+                    held.add(item)
+                    continue
                 if visible < old:
-                    if visible or old != hidden:
+                    if visible or old != hidden or panel == owner:
                         held.add(item)
                     continue
             elif panel == "currency" and not visible and not old:
@@ -159,8 +214,8 @@ def reconcile(reading, saved, prior, at):
     # A partial tab may reveal the bag but cannot update unrelated quantities.
     # Record the actual bag independently for replay and transfer detection.
     held.update(k for k in reading.unknown if saved.get(k))
-    coverage = dict(panel=panel, views={**views, panel: current}, held=sorted(held),
-                    overlap=sorted(overlap))
+    coverage = dict(storage_revision=STORAGE_REVISION, panel=panel, views={**views, panel: current},
+                    held=sorted(held), overlap=sorted(overlap))
     if aliases:
         coverage["bag_aliases"] = sorted(aliases)
     if portable:
@@ -183,6 +238,24 @@ def reconcile(reading, saved, prior, at):
     if corrections:
         coverage["corrections"] = sorted(corrections)
     return updated, stash, bag, coverage, opening
+
+
+def needs_receipt(prior, current):
+    """Without currency_checks, preserve changes of custody even at unchanged totals."""
+    if prior.get("panel") == "currency_partial":
+        return True
+    for key in ("held", "deferred", "overlap", "manual", "portable", "corrections", "bag_aliases"):
+        if set(prior.get(key, ())) != set(current.get(key, ())):
+            return True
+    # Even before the first hold, losing a split on reload can make a
+    # later empty owner tab appear to have liquidated a hidden stack.
+    panel = current["panel"]
+    old = prior.get("views", {}).get(panel, {})
+    view = current["views"][panel]
+    if any(old.get(k, {}) != view.get(k, {}) for k in ("stacks", "bag")):
+        return True
+    # A page change retires the displayed minimum. Ignore clock ticks.
+    return bool(current["held"]) and prior.get("panel") != panel
 
 
 def funding_counts(wallet, coverage):
