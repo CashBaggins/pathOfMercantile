@@ -93,7 +93,45 @@ def _windows(markers, rows, changes, states):
                        mixed=any(s["kind"] not in history.HUBS for s in spans))
 
 
-def _cash(history_data, windows, changes):
+def _continuous(states, a, b, code, *, wallet=False):
+    """No missing interval, other interaction, login or change of place."""
+    cursor = a
+    exchange = False
+    for s in states:
+        if s["b"] <= a or s["a"] >= b:
+            continue
+        if (not code or s["a"] > cursor or s.get("code") != code or s.get("kind") not in history.HUBS
+                or s.get("focus") != "foreground" or s.get("login") or s.get("unreliable")
+                or s.get("panel") not in (None, "exchange")
+                or (wallet and s.get("wallet") != "visible")):
+            return False
+        exchange |= s.get("panel") == "exchange"
+        cursor = max(cursor, s["b"])
+    return exchange and cursor >= b > a
+
+
+def _exchange_gold(changes, states):
+    """Gold observations can bracket a charge and return without a scan or fill."""
+    counts = Counter(g["seq"] for g in changes)
+    prior = None
+    for g in changes:
+        debit, prior = prior, None
+        if (counts[g["seq"]] != 1 or g.get("panels") != ["exchange"]
+                or g.get("visibility") != "visible" or g.get("kind") not in history.HUBS
+                or g.get("mixed") or g.get("away") or g.get("movement") or g.get("trade")
+                or not _continuous(states, g["a"], g["b"], g.get("code"), wallet=True)):
+            continue
+        if g["net"] < 0:
+            prior = g
+            yield g["seq"], None
+        elif (debit and 0 < g["net"] <= -debit["net"] and debit["b"] <= g["a"]
+              and debit.get("balance") is not None
+              and debit["balance"] + g["net"] == g.get("balance")
+              and _continuous(states, debit["a"], g["b"], g["code"], wallet=True)):
+            yield g["seq"], debit["seq"]
+
+
+def _cash(history_data, windows, changes, states=()):
     """Retag only whole unexplained lines. Keep reviewed splits and clock flags."""
     cash = history_data.get("cash")
     if not cash:
@@ -103,7 +141,13 @@ def _cash(history_data, windows, changes):
     positions = defaultdict(list)
     for i, line in enumerate(lines):
         positions[line["seq"]].append(i)
-    for w in windows:
+    # A narrower observation may survive even when a different part of the
+    # wallet interval is mixed. A protected debit cannot justify a new return.
+    estimates = [dict(gold=[seq], debit=debit) for seq, debit in _exchange_gold(changes, states)]
+    accepted = set()
+    for w in [*windows, *estimates]:
+        if w.get("debit") is not None and w["debit"] not in accepted:
+            continue
         for seq in w["gold"]:
             if len(positions[seq]) != 1:
                 continue
@@ -116,8 +160,11 @@ def _cash(history_data, windows, changes):
                     or (line["category"], line["basis"]) != history.infer(source[seq])):
                 continue
             label = "Other exchange fees" if line["amount"] < 0 else "Exchange returns"
+            accepted.add(seq)
+            basis = (f"Scan {w['scan']}" if "scan" in w else
+                     f"Return after debit {w['debit']}" if w.get("debit") is not None else "Visible charge")
             lines[i] = dict(line, category=label, campaign="Unknown",
-                            basis=f"Scan {w['scan']} · estimated from exchange interval · {line['basis']}")
+                            basis=f"{basis} · estimated from exchange interval · {line['basis']}")
     if lines == cash["lines"]:
         return None
     result = history.totals_for(lines, changes)
@@ -186,7 +233,7 @@ def project(folder, data, projected):
     try:
         windows = list(_windows(data["currency"], projected, data["changes"], data["states"]))
     except (KeyError, ValueError, TypeError, IndexError, AttributeError):
-        data["warnings"].append("Incomplete exchange evidence. Original gold statement retained.")
+        data["warnings"].append("Incomplete scan evidence. Scan associations unavailable.")
         windows = []
     result = {}
     evidence = {str(i): m["exchange_observation"] for i, m in enumerate(projected)
@@ -195,9 +242,15 @@ def project(folder, data, projected):
         result["exchange"] = evidence
     if windows:
         result["windows"] = windows
-        statement = _cash(data.get("history") or {}, windows, data["changes"])
+    try:
+        # A signed historical enrichment has its own matched cash and pace.
+        # Do not replace one side of that comparison with a fresh estimate.
+        statement = None if data.get("enrichment") else _cash(
+            data.get("history") or {}, windows, data["changes"], data["states"])
         if statement:
             result.update(statement)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        data["warnings"].append("Incomplete exchange evidence. Original gold statement retained.")
     if data["ended"] and any(m["delta"] > 0 and not m.get("area") and not m.get("non_field")
                             and m["seen"] == "Wallet check" for m in projected):
         try:

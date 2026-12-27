@@ -724,12 +724,14 @@ def review(db, folder, session_id=None, *, enriched=True):
     # its archived rendering need the separate location evidence.
     projection = dict(locations={}, area_rates=[], area_reconstruction={})
     projected = []
+    report_evidence = {}
     if timing_available and (earnings or receipts):
         try:
             _, anchors = inventory_value.anchors(db, receipts, start, end, states)
             projected, estimates = area_evidence.display(
                 folder, session_id, start, states, earnings, anchors, prices,
                 review_rows=state_rows if s["ended"] is not None else None,
+                report_evidence=report_evidence if s["ended"] is not None else None,
             )
             if projected or estimates:
                 projection = area_projection(states, projected, settled=s["ended"] is not None, estimates=estimates)
@@ -841,7 +843,7 @@ def review(db, folder, session_id=None, *, enriched=True):
         links = gold_returns.links(states, changes, rows=rows, cash=cash)
         if links:
             data["gold_returns"] = {str(k): v for k, v in links.items()}
-    if projected:
+    if projected or changes:
         import session_economy
 
         try:
@@ -850,6 +852,18 @@ def review(db, folder, session_id=None, *, enriched=True):
                 data["economy"] = detail
         except BAD_DATA:
             warnings.append("Economic intervals unavailable. Original statement retained.")
+        if (projected and report_evidence and not data.get("enrichment")
+                and not data.get("archived_locations")):
+            from report_origin import reconcile
+
+            try:
+                detail = data.get("economy", {})
+                links, adjusted = reconcile(data, projected, detail, **report_evidence)
+                if links:
+                    rates = area_performance(states, [*adjusted, *data.get("area_estimates", ())], settled=True)
+                    data["economy"] = dict(detail, origins=links, area_rates=rates)
+            except BAD_DATA:
+                warnings.append("Additional economic origins unavailable. Original area totals retained.")
     return data
 
 
