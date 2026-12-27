@@ -1,6 +1,7 @@
 """One private, local reader for the combined session. No game, GUI or ledger writes."""
 from datetime import datetime, timedelta, timezone
 from contextlib import closing
+import csv
 import json
 import os
 import sqlite3
@@ -122,6 +123,7 @@ def digest(view):
         view.get("unlinked_debits"),
         view.get("unassigned_cards"),
         view.get("unassigned_wallet"),
+        view.get("interim_wallet"),
         view.get("support"),
         view.get("collection"),
         view.get("competing_attempts"),
@@ -622,11 +624,57 @@ class Shadow:
             write(self.root / "health.json", json.dumps(self.health, indent=2))
         return combined
 
+    def _log_links(self, views):
+        """Presentation only. An official row can never supply a missing fill."""
+        import trade_log
+
+        index = {}
+        for row in trade_log.history(self.profile):
+            index.setdefault(trade_log.key(row), []).append(row)
+        if not index:
+            return {}
+        links = {}
+        for aid, view in views.items():
+            alert = self.j._attempt(aid)[1]
+            identity = (str(alert["scan_id"]), alert["session"], alert["timestamp"])
+            matches = index.get(identity)
+            if not matches:
+                continue
+            row = matches[0]
+            if len(matches) != 1 or json.loads(row["Prediction"]) != alert:
+                links[aid] = "Conflicting Log Trade identity · review"
+                continue
+            label = row["Status"]
+            receipt = view["totals"] or view.get("exchange_only")
+            if label in ("Verified", "Matched") and receipt:
+                net = json.loads(row["ActualNet"])
+                if (any(net.get(k, 0) != receipt["net"].get(k, 0) for k in net.keys() | receipt["net"].keys())
+                        or int(row["Charged"]) != receipt["gross"] or int(row["Refunded"]) != receipt["credits"]):
+                    label += " · amounts disagree"
+            links[aid] = f"Existing Log Trade entry · {label} · same attempt, count once"
+        return links
+
     def render(self, views):
-        stamp = key(views)
+        import trade_log
+
+        try:
+            version = trade_log.ledger(self.profile).stat().st_mtime_ns
+        except FileNotFoundError:
+            version = None
+        except OSError:
+            version = "unavailable"
+        stamp = key(views, version)
         if stamp == self.last_render:
             return
+        try:
+            links = self._log_links(views) if version is not None else {}
+        except (OSError, csv.Error, ValueError, KeyError, TypeError, AttributeError):
+            links = dict.fromkeys(views, "Log Trade comparison unavailable")
+            stamp = None  # Retry next tick. Never block the evidence worker.
         cohort = measured.cohort(views)
+        for row in cohort["opportunities"]:
+            if row["attempt_id"] in links:
+                row["log_trade"] = links[row["attempt_id"]]
         write(self.root / "cohort.json", json.dumps(cohort, ensure_ascii=False, indent=2))
         lines = [
             "# Execution journal · shadow only",
@@ -640,6 +688,8 @@ class Shadow:
         if not views:
             lines.append("Waiting for an actionable desktop alert.")
         for aid, view in sorted(views.items(), key=lambda item: item[1]["alert_utc"], reverse=True):
+            if aid in links:
+                view = dict(view, log_trade=links[aid])
             revision = key(view)
             if self.written.get(aid) != revision:
                 write(self.root / f"{aid}.json", json.dumps(view, ensure_ascii=False, indent=2))
@@ -653,6 +703,15 @@ class Shadow:
                     "",
                 ]
             )
+            if aid in links:
+                lines.extend([f"**{links[aid]}**", ""])
+            if checkpoint := view.get("interim_wallet"):
+                lines.extend([f"Interim balance · {checkpoint['end']} · final balance unverified", ""])
+            if view["confidence"] in ("linked receipts", "linked at interim check"):
+                lines.extend(["Linked from personal cards, gold and paired balances. Shadow only.", ""])
+                for order in view["orders"]:
+                    if order.get("input_identity"):
+                        lines.extend([f"Leg {order['leg']} input icon unreadable · {order['input_identity']}", ""])
             prediction = view["prediction"]
             collection = view.get("collection") or {}
             if collection.get("withdrawals"):

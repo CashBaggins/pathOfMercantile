@@ -217,6 +217,18 @@ def _fresh_appearance(rows, previous, actual, session, staged):
             continue
         if r["id"] in prior_ids and not empty:
             continue
+        # A withdrawal tooltip can hide the last frame after identity was
+        # established. Never use it as an anchor or ignore a conflict.
+        if (
+            len(cards) >= 2
+            and not cleared
+            and facts.get("occluded")
+            and _readable(facts)
+            and all(facts[k] == actual[k] for k in FIELDS)
+            and facts.get("slot") == cards[-1]["facts"]["slot"]
+            and facts.get("label") == cards[-1]["facts"]["label"]
+        ):
+            continue
         if (
             not empty
             or cleared

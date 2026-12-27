@@ -6,6 +6,7 @@ from execution_evidence import elapsed, utc
 import execution_routes as routes
 import execution_support
 import execution_collection
+import execution_receipts
 from execution_replay import (
     _orders,
     _pickups,
@@ -343,7 +344,17 @@ def interpret(report, now):
     )
     report = dict(report, evidence=readings)
     strict = reconstruct(report)
-    if strict["totals"]:
+    linked = None
+    if not strict["totals"] and not duplicates and any(r["kind"] == "inventory" for r in rows):
+        try:
+            linked = execution_receipts.recover(report, rows)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
+            # Incomplete serial evidence must never erase the regular prefix,
+            # individual pickups, cancellations or independent support checks.
+            pass
+    if linked:
+        result.update(linked)
+    elif strict["totals"]:
         result.update(
             orders=strict["orders"],
             bounds=strict["bounds"],
@@ -431,7 +442,7 @@ def interpret(report, now):
             "conflicting evidence id" if duplicates else "unsupported posting schedule"
         )
     routes.attach(result, report, rows)
-    if not result["totals"] and not result.get("exchange_only"):
+    if not result["totals"] and not result.get("exchange_only") and not result.get("interim_wallet"):
         if result.get("unassigned_cards"):
             result["issues"].extend(strict["issues"])
         currencies = {p[k] for p in alert["best_loop"]["orders"] for k in ("give", "take")}
@@ -514,6 +525,8 @@ def conflicts(summaries):
         if s.get("first_debit_id"):
             owners[s["first_debit_id"]].add(aid)
         for order in s["orders"]:
+            if order.get("input_identity"):
+                owners[tuple(order["bag_debit_proof"])].add(aid)
             if link := order.get("continuation"):
                 for rid in link["cards"]:
                     owners[rid].add(aid)

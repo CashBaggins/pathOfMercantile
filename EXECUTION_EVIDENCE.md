@@ -185,6 +185,16 @@ Only a guarded `currency_partial` receipt can bridge to the first full check. `p
 
 Run `python -B -m unittest test_execution_continuation` with a disposable test environment. Normal collection uses the existing session worker and requires no additional launch.
 
+### Serial orders collected after an interim wallet
+
+The shadow reader also checks consecutive single-order visits when the strict replay cannot establish the full route. Each order needs an empty-to-occupied transition, one slot, compatible visible terms, a distinct direct debit and the original association checks. The posted request may differ from the quote. The named payout, explicit counts and charge must agree. An unreadable input icon additionally requires an observed pickup from the preceding order, the staged stack and an exact outgoing bag change at posting. Raw card fields remain untouched. An empty panel alone never proves a pickup.
+
+`interim_wallet` describes a check with capital still committed. Original order IDs persist as the last known state progresses from listed or partial to awaiting collection and awaiting wallet. The last open reading and first completed display bound the fill, including any time away. Bag changes must be observed within exchange visits. A transfer to the stash cannot become a withdrawal across visits. Each earlier paired check must independently balance against the commitments and pickups at that time. A subsequent wallet can confirm independently observed proceeds. Never choose an endpoint by matching a forecast.
+
+Successful recovery is `route_observed` with `confidence=linked receipts`, `bounds.interim_ids` when present and `exchange_only` amounts. The mark stays in the interrupted category, outside settled totals. Conflicts revoke the attribution. Extra orders, cancellation, relisting, missing coverage or other activity fall back to the existing strict, partial and review paths. No new timeout or user action is involved.
+
+Where a Log Trade row already exists, the private report, per-attempt JSON and cohort reference the same attempt by scanner session, scan, alert timestamp and prediction. This is a read-only comparison. Keep one outcome per attempt. Do not add shadow amounts to official results. This reader never promotes, edits or verifies a CSV row.
+
 ## Scheduled private snapshot
 
 The existing [desktop bridge](archive_sync.py) runs [execution backup](execution_archive.py) after checking the active league. No extra job, game dependency, database credentials or NAS deployment is required. The first eligible journal and subsequent changes are backed up on a connected cycle, with a six-hour interval during play and a check after clean shutdown. A short session between syncs may first appear at the next connected cycle. The archive is a private SQLite recovery file outside the PostgreSQL import queue.
