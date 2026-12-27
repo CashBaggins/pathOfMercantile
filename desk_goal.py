@@ -1,9 +1,11 @@
 """Optional goal comparison. Only an editable list of markets can leave this view."""
+import re
 import time
 import tkinter as tk
+from importlib.util import find_spec
+from typing import NamedTuple
 
 from PIL import ImageTk
-from importlib.util import find_spec
 
 import desk_poll
 import market_search
@@ -27,7 +29,10 @@ def compare(reader, profile, goal, previous=None):
         result = review(profile, goal, previous=previous) if previous else review(profile, goal)
     except ValueError as exc:
         return None, str(exc)
-    if any(result.get(k) != goal[k] for k in ("currency", "amount", "spend")) or result.get("requires_check") is not True:
+    if (any(result.get(k) != goal[k] for k in ("currency", "amount", "spend"))
+            or result.get("direct_only", False) is not goal["direct_only"]
+            or result.get("gold_floor", 0) != goal["gold_floor"]
+            or result.get("requires_check") is not True):
         return None, "Comparison did not match the goal. Check the target engine."
     return result, ""
 
@@ -48,6 +53,7 @@ class Goal:
     def reset(self):
         self.currency = planner.DIV
         self.amount, self.spend = "", "0"
+        self.direct_only, self.gold_floor = False, "0"
         self.modes, self.floors = {}, {}
         self.staged = None
 
@@ -55,6 +61,9 @@ class Goal:
         target, spend = units(self.amount), units(self.spend)
         if not target or spend > target:
             raise ValueError("Enter a positive balance and spend up to that amount.")
+        reserve = self.gold_floor.strip()
+        if not re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", reserve):
+            raise ValueError("Minimum gold must be a whole number. Enter 0 to keep no minimum.")
         rules = {}
         for name in self.modes.keys() | self.floors.keys():
             mode = self.modes.get(name, "allow")
@@ -62,6 +71,7 @@ class Goal:
             if mode != "allow" or floor:
                 rules[name] = dict(mode=mode, floor=floor)
         return dict(currency=self.currency, amount=target, spend=spend, rules=rules,
+                    direct_only=self.direct_only, gold_floor=int(reserve.replace(",", "")),
                     fallback=any(rule["mode"] == "if_needed" for rule in rules.values()))
 
 
@@ -82,14 +92,25 @@ def document(desk, result, plan):
     return doc, len(chosen | marks)
 
 
+class Snapshot(NamedTuple):
+    previous: int
+    result: tuple | None
+    wallet: dict
+    revision: int
+    goal: dict
+
+
 def snapshot(desk):
-    return desk.previous, desk.result, desk.wallet.copy(), desk.holdings_revision
+    return Snapshot(desk.previous, desk.result, desk.wallet.copy(), desk.holdings_revision, desk.goal.inputs())
 
 
 def changed(desk, result, before):
     import trade_log
-    if snapshot(desk) != before:
-        return True
+    try:
+        if snapshot(desk) != before:
+            return True
+    except ValueError:
+        return True  # An incomplete edit cannot authorize staging earlier markets.
     if result.get("wallet_id") and result["wallet_id"] != trade_log.wallet_id(desk.wallet):
         return True
     if desk.funds_for == desk.wallet and "balances" in result:
@@ -220,6 +241,8 @@ class Review:
             elif key == "edit":
                 self.result = None
                 self.refresh_names()
+            elif key == "direct_only":
+                goal.direct_only = not goal.direct_only
             elif key == "reset":
                 goal.reset()
                 self.refresh_names()
@@ -251,13 +274,15 @@ def form(p, v):
     """Return native input locations, reused by the offline render test."""
     g = v.goal
     p.text(20, 23, "Target balance", 23, GOLD, SERIF)
-    p.text(780, 23, "This goal only   ·   No orders or transfers", 15, MUTED, right=True)
+    p.button(204, 6, 153, "Direct only   " + ("On" if g.direct_only else "Off"), "direct_only", g.direct_only)
+    p.text(620, 22, "Minimum gold to keep after fees", 15, TEXT, BOLD, right=True, limit=251)
     p.rule(45)
     for i, name in enumerate(planner.ANCHORS):
         p.button(20+76*i, 54, 69, planner.label(name), ("currency", name), g.currency == name)
     p.text(279, 70, "Balance before purchase", 15, TEXT)
     p.text(559, 70, "Spend after", 15, TEXT)
-    fields = [("amount", 454, 55, 80, g.amount), ("spend", 660, 55, 95, g.spend)]
+    fields = [("gold_floor", 634, 8, 145, g.gold_floor), ("amount", 454, 55, 80, g.amount),
+              ("spend", 660, 55, 95, g.spend)]
     p.line(107, [(20, 240, "HOLDING"), (-320, 72, "SAVED"), (-389, 60, "FREE"),
                  (418, 234, "USE FOR THIS GOAL"), (-779, 90, "KEEP AT LEAST")])
     p.rule(120)
@@ -271,7 +296,7 @@ def form(p, v):
             p.button(413+90*j, y-16, 84, title, ("mode", name, mode), mode == g.modes.get(name, "allow"))
         fields.append((name, 702, y-14, 76, g.floors.get(name, "")))
     p.rule(300)
-    p.text(20, 311, v.error or "“If needed” shows a separate fallback only when the protected balance falls short.",
+    p.text(20, 311, v.error or "Exclude protects owned units. Direct only blocks intermediate trades. If needed shows a separate fallback.",
            14, AMBER if v.error else MUTED, limit=760)
     p.button(20, 327, 78, "Back", "back")
     p.button(110, 327, 72, "Reset", "reset")
@@ -323,6 +348,8 @@ def summary(p, v):
         else:
             body = next((s for s in r["warnings"] if not s.startswith("Saved evidence")),
                         "Confirm your wallet, gold and order status first.")
+        if r["status"] == "shortfall" and r.get("gold") is not None and r["gold"] <= v.before.goal["gold_floor"]:
+            body = f"{r['gold']:,} gold available. No gold left for fees after protecting the minimum."
         p.text(20, 140, body, 16, TEXT)
         if r["pairs"]:
             p.text(20, 180, "Suggested markets   ·   " + "  /  ".join(map(planner.label, r["pairs"][0])), 15, CYAN)
@@ -384,7 +411,8 @@ def result_view(p, v, now):
            14, MUTED, right=True, limit=406)
     p.text(20, 48, f"{stack(r['currency'],r['free'])} free    ·    Need {quantity(r['need'])} more    ·    Spend {quantity(r['spend'])}",
            15, TEXT, BOLD, limit=410)
-    protected = [planner.label(k) for k, rule in v.goal.inputs()["rules"].items() if rule["mode"] == "exclude"]
+    original = v.before.goal
+    protected = [planner.label(k) for k, rule in original["rules"].items() if rule["mode"] == "exclude"]
     info = "Excluded from wallet inputs   ·   " + ", ".join(protected) if protected else "Goal rules only"
     p.text(780, 48, "Fallback   ·   Uses conditional funds" if v.soft else info, 14, GOLD, BOLD, right=True, limit=338)
     p.rule(64)
@@ -405,11 +433,13 @@ def result_view(p, v, now):
         if v.lines+8 < len(lines):
             p.button(318, 321, 72, "Next", ("line", v.lines+8))
     p.rule(289)
-    note = (v.change or "Saved only   ·   Goal rules apply only here.") + " Recheck all legs."
+    note = (v.change or "Saved only.") + " Recheck all legs."
     title = "Stage markets"
     action = None
     if changed(v.desk, r, v.before):
-        note = "Wallet, reservations or scan changed. Compare again."
+        note = "Goal, balances or scan changed. Compare again."
+    elif r["status"] == "met":
+        note = "Check outstanding orders before spending."
     elif (plan or r)["pairs"] and not r.get("pending_collection"):
         try:
             _, n = v.for_scan()
@@ -420,10 +450,11 @@ def result_view(p, v, now):
     if r.get("limited"):
         note = "Limited search   ·   " + note
     if r["missing"]:
-        note += f"   ·   {len(r['missing'])} missing"
-    if r["status"] == "met":
-        note = "Saved balances only. Confirm outstanding orders before spending."
-    p.text(20, 304, v.error or note, 14, AMBER, BOLD, limit=760)
+        note += f"   ·   {len(r['missing'])} missing books"
+    mode = "Direct only" if original["direct_only"] else "Bridges allowed"
+    reserve = original["gold_floor"]
+    p.text(20, 304, v.error or note, 14, AMBER, BOLD, limit=467)
+    p.text(780, 304, f"{mode}   ·   Gold minimum {reserve:,}", 14, GOLD, BOLD, right=True, limit=284)
     p.button(20, 321, 92, "Edit goal", "edit")
     p.button(120, 321, 98, "Routes" if v.show_details else "Details", "details")
     p.button(486, 321, 112, "Compare", "compare")
@@ -497,7 +528,7 @@ class Editor(tk.Canvas):
             return
         g = self.review.goal
         for name, entry in self.entries.items():
-            if name in ("amount", "spend"):
+            if name in ("amount", "spend", "gold_floor"):
                 setattr(g, name, entry.get())
             elif entry.get().strip():
                 g.floors[name] = entry.get()

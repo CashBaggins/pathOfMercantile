@@ -80,6 +80,73 @@ class Target(unittest.TestCase):
         self.d.goal = None
         self.assertNotIn("target_goal", [k for _, k in scan_desk.render(self.d)[1]])
 
+    def test_editor_click_carries_both_controls_and_bound_entries(self):
+        v, g = self.v, self.v.goal
+        v.action("edit")
+        self.assertFalse(g.inputs()["direct_only"])
+        self.assertEqual(g.inputs()["gold_floor"], 0)
+        image, hits, fields = goal.render(v)
+        self.assertEqual(image.size, (800, 366))
+        buttons = dict((action, box) for box, action in hits)
+        l, t, r, b = buttons["direct_only"]
+        entries = {}
+        for name, x, y, w, value in fields:
+            self.assertTrue(0 <= x < x+w <= 800 and 0 <= y < y+28 <= 366)
+            for (left, top, right, bottom), _ in hits:
+                self.assertTrue(x+w <= left or right <= x or y+28 <= top or bottom <= y, name)
+            entries[name] = Mock(get=Mock(return_value="9,200" if name == "gold_floor" else value))
+        editor = SimpleNamespace(hits=hits, entries=entries, review=v, draw=Mock())
+        goal.Editor.click(editor, SimpleNamespace(x=(l+r)//2, y=(t+b)//2))
+        self.assertTrue(g.inputs()["direct_only"])
+        self.assertEqual(g.inputs()["gold_floor"], 9200)
+        self.assertEqual(g.inputs()["rules"][E]["mode"], "exclude")
+        self.assertFalse(self.d.active)
+        for invalid in ("", "-1", "2.25", "92,00", "+32", "ten"):
+            g.gold_floor = invalid
+            v.action("compare")
+            self.assertFalse(v.busy)
+            self.assertIn("whole", v.error)
+        v.action("reset")
+        self.assertEqual((g.direct_only, g.gold_floor), (False, "0"))
+
+    def test_limits_persist_across_stage_and_invalidate_old_results(self):
+        v, g = self.v, self.v.goal
+        g.direct_only, g.gold_floor = True, "9200"
+        v.before = goal.snapshot(self.d)
+        v.result.update(direct_only=True, gold_floor=9200, plans=v.result["plans"][:1])
+        self.assertIn("stage", actions(v))
+        doc = v.action("stage")
+        self.assertEqual(doc["pairs"], [[D, C]])
+        self.assertNotIn("direct_only", doc)
+        self.assertNotIn("gold_floor", doc)
+        self.assertEqual(g.staged[0], g.inputs())
+        reopened = goal.Review(self.d, v.profile)
+        self.assertEqual(reopened.goal.inputs(), g.staged[0])
+        with patch.object(g, "reader", Mock()) as reader:
+            reopened.action("compare")
+            self.assertEqual(reader.request.call_args.args, (v.profile, g.staged[0], v.result))
+        for floor in ("9201", "-1"):
+            g.gold_floor = floor
+            self.assertNotIn("stage", actions(v))
+            self.assertIsNone(v.action("stage"))
+        g.gold_floor, g.direct_only = "9,200", False
+        self.assertNotIn("stage", actions(v))
+        with patch.object(g, "reader", Mock()) as reader:
+            v.action("compare")
+            self.assertIsNone(reader.request.call_args.args[-1])
+        self.assertIsNone(self.d.request)
+
+    def test_engine_must_honor_requested_goal_controls(self):
+        v = self.v
+        v.goal.gold_floor = "8000"
+        v.goal.direct_only = True
+        for direct, floor in ((False, 8000), (True, 0)):
+            bad = dict(example(), direct_only=direct, gold_floor=floor)
+            with patch.dict("sys.modules", target_snapshot=SimpleNamespace(review=Mock(return_value=bad))):
+                result, reason = goal.compare(Mock(), v.profile, v.goal.inputs())
+                self.assertIsNone(result)
+                self.assertIn("match", reason)
+
     def test_manual_bridge_only_stages_named_markets(self):
         v = self.v
         self.assertIn("stage", actions(v))
