@@ -123,7 +123,7 @@ def _partial_checkpoint(audit, previous, row, currencies):
     return {k: int(row.get(k) or 0) for k in allowed}
 
 
-def _boundaries(report, currencies, *, isolated=None):
+def _boundaries(report, currencies, *, isolated=None, interim=None):
     """Stop at the first independent paired inventory, even if a later one fits better."""
     forecast = report["forecast"]
     start = utc(forecast["timestamp"])
@@ -149,7 +149,8 @@ def _boundaries(report, currencies, *, isolated=None):
     checkpoints = []
     partials = []
     confirmed = {}
-    finish = max(o["last_pickup"] for o in isolated) if isolated else None
+    receipts = isolated or interim
+    finish = max(o["last_pickup"] for o in receipts) if receipts else None
     prior = None
     sparse = {k for k in currencies if k not in baseline}
     for r in rows:
@@ -282,7 +283,7 @@ def _boundaries(report, currencies, *, isolated=None):
         )
         delta = {k: int(row.get(k) or 0) - int(baseline.get(k) or 0) for k in sorted(currencies)}
         if finish and end < finish:
-            expected = _checkpoint(isolated, end)
+            expected = _checkpoint(receipts, end)
             require(
                 all(expected[k] == delta[k] for k in currencies), "unexplained interim wallet change"
             )
@@ -326,7 +327,7 @@ def _terms(c, leg, requested):
     )
 
 
-def _orders(report, cards, debits, end, *, pending=False):
+def _orders(report, cards, debits, end, *, pending=False, matches_terms=_terms):
     legs = report["forecast"]["best_loop"]["orders"]
     orders = []
     for i, debit in enumerate(debits):
@@ -346,7 +347,7 @@ def _orders(report, cards, debits, end, *, pending=False):
                 for c in cards
                 if -1.0 <= elapsed(stamp, c["at"]) <= 3
                 and c["at"] < next_post
-                and _terms(c, leg, wanted)
+                and matches_terms(c, leg, wanted)
             ]
             if nearby:
                 options.append((n, leg, wanted, unit, nearby))
@@ -356,7 +357,7 @@ def _orders(report, cards, debits, end, *, pending=False):
         require(
             n in ((previous["leg"], previous["leg"] + 1) if previous else (1,)), "unexpected route order"
         )
-        matches = [c for c in cards if nearby[0]["at"] <= c["at"] < next_post and _terms(c, leg, wanted)]
+        matches = [c for c in cards if nearby[0]["at"] <= c["at"] < next_post and matches_terms(c, leg, wanted)]
         amounts = {c["facts"]["offered"] for c in matches if c["facts"].get("offered") is not None}
         require(len(amounts) == 1, "missing or conflicting original quantity")
         offered = units(amounts.pop(), 1)
@@ -368,7 +369,7 @@ def _orders(report, cards, debits, end, *, pending=False):
         require(
             not any(
                 c["at"] < nearby[0]["at"]
-                and _terms(c, leg, wanted)
+                and matches_terms(c, leg, wanted)
                 and c["facts"].get("offered") in (None, offered)
                 for c in cards
             ),
@@ -410,7 +411,7 @@ def _orders(report, cards, debits, end, *, pending=False):
             c
             for c in cards
             if c["at"] >= next_post
-            and _terms(c, leg, wanted)
+            and matches_terms(c, leg, wanted)
             and c["facts"].get("offered") == offered
             and c["facts"]["label"] == label
         ]
@@ -721,15 +722,7 @@ def _credits(orders, credits):
         )
 
 
-def _candidate(report):
-    alert = report["forecast"]
-    require("execution_schedule" not in alert, "unsupported posting schedule")
-    currencies = {leg[k] for leg in alert["best_loop"]["orders"] for k in ("give", "take")}
-    bounds = _boundaries(report, currencies)
-    rows = sorted(
-        [r for r in report["evidence"] if bounds["start"] <= r["at"] <= bounds["end"]],
-        key=lambda r: r["at"],
-    )
+def _gold_window(alert, rows, opening, *, idle_area=None):
     gold = [r for r in rows if r["kind"] == "gold"]
     account = alert["gold_read"]
     balance = units(account["balance"])
@@ -737,9 +730,11 @@ def _candidate(report):
     for r in gold:
         f = r["facts"]
         require(f.get("net") is not None, "new gold baseline inside execution window")
+        idle = (idle_area and not f["net"] and f.get("area") == idle_area and f.get("crossed_areas") == []
+                and f["context"] == "mixed" and f.get("visibility") in ("gap", "interrupted"))
         require(
             f["segment"] == account["session"]
-            and f["context"] == "hideout"
+            and (f["context"] == "hideout" or idle)
             and not f.get("crossed_areas")
             and f["balance"] == balance + f["net"],
             "gold continuity broken",
@@ -749,7 +744,7 @@ def _candidate(report):
                 f["visibility"] == "visible"
                 and f.get("crossed_areas") == []
                 and f["previous_utc"]
-                and utc(f["previous_utc"]) >= bounds["start"]
+                and utc(f["previous_utc"]) >= opening
                 and 0 < elapsed(utc(f["previous_utc"]), r["at"]) <= 5,
                 "unobserved gold change",
             )
@@ -757,6 +752,19 @@ def _candidate(report):
     debits = [r for r in gold if r["facts"]["net"] < 0]
     credits = [r for r in gold if r["facts"]["net"] > 0]
     require(debits, "no posting debit")
+    return start, balance, debits, credits
+
+
+def _candidate(report):
+    alert = report["forecast"]
+    require("execution_schedule" not in alert, "unsupported posting schedule")
+    currencies = {leg[k] for leg in alert["best_loop"]["orders"] for k in ("give", "take")}
+    bounds = _boundaries(report, currencies)
+    rows = sorted(
+        [r for r in report["evidence"] if bounds["start"] <= r["at"] <= bounds["end"]],
+        key=lambda r: r["at"],
+    )
+    start, balance, debits, credits = _gold_window(alert, rows, bounds["start"])
     cards = [r for r in rows if r["kind"] == "card" and r["source"] == "order_cards"]
     orders = _orders(report, cards, debits, bounds["end"])
     require(orders[-1]["state"] == "completed", "final order cancelled without a completed replacement")
@@ -785,7 +793,9 @@ def _candidate(report):
         bounds=bounds,
         orders=orders,
         missing_or_incomplete_badges=missing,
-        nonvisible_gold_reads=sum(r["facts"]["visibility"] != "visible" for r in gold),
+        nonvisible_gold_reads=sum(
+            r["facts"]["visibility"] != "visible" for r in rows if r["kind"] == "gold"
+        ),
         totals=dict(
             net=dict(net),
             gross=sum(o["fee"] for o in orders),
