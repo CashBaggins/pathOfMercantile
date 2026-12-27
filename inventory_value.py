@@ -300,6 +300,15 @@ def anchors(db, receipts, start, end, states):
     return initial, sorted(events, key=lambda e: e[0])
 
 
+def repeated_booking(previous, row):
+    """A consecutive copy retains evidence but cannot consume the same credit twice."""
+    t, wallet, audit = row
+    if previous[1] != wallet or previous[2] != audit:
+        return False
+    # At a later write the identical evidence must include a source clock.
+    return t == previous[0] or (isinstance(audit, dict) and _capture_time(audit.get("at")) is not None)
+
+
 def opening_credit(audit, matched):
     """First sight of stored items isn't income. Keep independently seen gains."""
     if not audit or audit.get("warnings") or not audit.get("opening"):
@@ -543,14 +552,16 @@ def for_session(db, receipts, states, start, end, live, *, between=None):
     moves = list(replay(states, base, events, live=live, first=first))
     if between is not None and first:
         matched = matched_units(moves)
-        previous = initial
+        previous, last = initial, None
         for t, wallet, _, _ in events:
             current = previous if wallet is None else wallet
-            if t in first:
+            # First-check credits are keyed by confirmation time. A duplicate
+            # anchor must not turn the same matched units into a session gap.
+            if t in first and (t != last or previous != current):
                 gap = dict(residual(previous, current, audits.get(t), matched[t], first[t]))
                 if gap:
                     between[t] = gap
-            previous = current
+            previous, last = current, t
     return moves
 
 
@@ -604,13 +615,15 @@ def performance(receipts, movements, between, *, start=-float("inf"), end=float(
              and (m["confirmed"] is None or m["confirmed"] <= end)]
     matched = matched_units(moves)
     previous = None
-    for t, wallet, audit in receipts:
-        if start <= t <= end and previous is not None:
-            names = (previous.keys() | wallet.keys()) - between.get(t, {}).keys()
-            for name, n in residual(previous, wallet, audit, matched[t], names):
+    for row in receipts:
+        t, wallet, audit = row
+        if start <= t <= end and previous is not None and not repeated_booking(previous, row):
+            before = previous[1]
+            names = (before.keys() | wallet.keys()) - between.get(t, {}).keys()
+            for name, n in residual(before, wallet, audit, matched[t], names):
                 moves.append(dict(t=t, item=name, delta=n, seen="Wallet check" if audit is not None else "Edit",
                                   area=None, scene=None, confirmed=t))
-        previous = wallet
+        previous = row
     return moves
 
 

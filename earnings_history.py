@@ -75,7 +75,8 @@ def timeline(folder, history, session, review):
         opening = {}
         if len(state.receipts) != last:
             _, counts, audit = state.receipts[-1]
-            opening = inventory_value.opening_credit(audit, evidence[t])
+            if not last or not inventory_value.repeated_booking(state.receipts[last - 1], state.receipts[-1]):
+                opening = inventory_value.opening_credit(audit, evidence[t])
             receipts.append((t, counts, audit, opening, row["Event"]))
         if j < baseline or state.current is None:
             continue

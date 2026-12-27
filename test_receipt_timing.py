@@ -1,14 +1,17 @@
 """Clock mutations on synthetic receipts. Only in-memory wallet and area evidence."""
 from contextlib import closing
 from copy import deepcopy
+import json
 import sqlite3
 import unittest
+from unittest.mock import patch
 
 import area_evidence as ae
 import earnings_history as eh
 import inventory_value as iv
 from test_area_items import NAME, OTHER, gain, journey, point, show, stamp
 from test_area_receipts import check
+from test_inventory_value import E, state
 
 
 def partial(written, captured, amount=10, *, carried=0, name=NAME):
@@ -91,3 +94,43 @@ class ReceiptTiming(unittest.TestCase):
         self.assertEqual([a[0] for a in anchors], [1, 8, 18, 25])
         self.assertEqual([ae.bag_units(a, NAME) for a in anchors], [None, None, 0, 0])
         self.assertEqual([(x["start"], x["t"], x["delta"]) for x in series], [(1, 25, 2)])
+
+    def test_replayed_confirmation_cannot_reverse_a_pickup_or_a_spend(self):
+        for delta in (2, -2):
+            for start in (0, 1):
+                with self.subTest(delta=delta, start=start), closing(sqlite3.connect(":memory:")) as db:
+                    states = [state(1, 3), state(2, 3 + delta)]
+                    first = partial(0, 0, name=E)
+                    close = partial(4, 4, 10 + delta, name=E)
+                    rows = [first, close, deepcopy(close)]
+                    between = {}
+                    moves = iv.for_session(db, rows, states, start, 8, False, between=between)
+                    self.assertEqual(between, {})
+                    self.assertEqual([(m["t"], m["delta"]) for m in iv.performance(rows, moves, between)],
+                                     [(2, delta)])
+
+    def test_repeated_discovery_leaves_original_price_marks_and_opening_intact(self):
+        for repeated in (4, 8):
+            with self.subTest(repeated=repeated):
+                audit = dict(at=stamp(4), opening={E: 5}, stash={E: 5}, bag={})
+
+                def row(t, units, proof):
+                    return dict(Timestamp=stamp(t), Event="Inventory", BalanceRead=json.dumps(proof),
+                                ScanID="", ReferenceUTC="", TotalEx="", **{E: str(units)})
+
+                history = [row(1, 0, {}), row(4, 5, audit), row(repeated, 5, audit),
+                           row(9, 3, dict(at=stamp(9), stash={E: 3}, bag={}))]
+                session = dict(id="sample", start=0, seen=10)
+
+                def prices(*args, prices):
+                    prices[E] = 1
+
+                with patch.object(eh.sr, "fixed_prices", prices):
+                    marks, receipts = eh.timeline(None, history, session, dict(earnings=[]))
+                self.assertEqual([m.get("opening_ex") for m in marks], [None, 5, 0, 0])
+                self.assertEqual([m.get("quantity_ex") for m in marks], [None, 0, 0, -2])
+                self.assertEqual([(m["t"], m["delta"]) for m in iv.performance(
+                    [r[:3] for r in receipts], [], {})], [(9, -2)])
+                # The initial empty legacy row cannot establish a zero.
+                interval, = eh.wallet_intervals({}, session, receipts, [E])
+                self.assertEqual((interval["start"], interval["t"], interval["delta"]), (4, 9, -2))
