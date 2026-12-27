@@ -173,6 +173,16 @@ exposure = resource_history(candidate, rates, free_wallet, free_gold)
 
 Keep strategy and forecast versions, the exact alternatives actually shown and a stable selected-variant ID in the desk result when available. GUI can supply explicit abandon or recovery choices with the alert identity and UTC. Data Capture can improve coverage with a durable editor sequence and independent interaction events. Market Intelligence can join simultaneous depth by directed pair and UTC. Until supplied, intent, active time, queue position and counterfactual outcomes remain unknown. Preserve native success and failure examples before comparing policies.
 
+## Interrupted posting and partial wallet checks
+
+For an interrupted next leg, `orders[].continuation` links an independently seen funding stack or pickup, a fresh empty personal order panel and two matching observations of one slot. This path requires the prior completion, exact next terms and a direct debit in the same hideout session. Existing choice, freshness, identity and dispute rules apply. The stack alone proves neither its origin nor collection. Unlinked later card groups retain their sample counts and observed states after a linked prefix. Count unique orders by order ID.
+
+Only a guarded `currency_partial` receipt can bridge to the first full check. `partial_checks` preserves the confirmed route quantities and source IDs. Carried values cannot close a route. Conflicting updates, edits, intervening gameplay or unexplained changes still require review. A clear opening and complete closing coverage remain necessary, including evidence for sparse zeros.
+
+`support.residual_consistent` describes one observed reduction to zero on a completed selling counter that matches the difference in the paired wallet. Keep the original quote separate. The wallet mark is provisional. Use the existing withdrawal evidence and strict settlement fields for actuals, and exclude pending transfers and returned principal from map income. An order panel gap between posts does not invalidate separate direct gold steps. An outage spanning a debit still prevents fee verification.
+
+Run `python -B -m unittest test_execution_continuation` with a disposable test environment. Normal collection uses the existing session worker and requires no additional launch.
+
 ## Scheduled private snapshot
 
 The existing [desktop bridge](archive_sync.py) runs [execution backup](execution_archive.py) after checking the active league. No extra job, game dependency, database credentials or NAS deployment is required. The first eligible journal and subsequent changes are backed up on a connected cycle, with a six-hour interval during play and a check after clean shutdown. A short session between syncs may first appear at the next connected cycle. The archive is a private SQLite recovery file outside the PostgreSQL import queue.

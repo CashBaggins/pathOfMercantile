@@ -4,6 +4,7 @@ No GUI, official ledger, input or split-order support. The original forecast
 and the observations remain immutable. A decision is never a posting.
 """
 from collections import Counter
+from datetime import datetime, timedelta
 import json
 
 from execution_evidence import elapsed, key, utc
@@ -88,6 +89,156 @@ def _covered_visit(rows, anchor, end, session):
     return through >= end
 
 
+def _continuation(report, debit, previous, actual):
+    """Re-anchor a next leg after a visibility break, never infer a withdrawal.
+
+    Require independent evidence on *both* sides of the break. A positive
+    stack supports continuity of terms, not its origin or a balance delta.
+    """
+    from gold_activities import activity
+
+    alert = report["forecast"]
+    session = (alert.get("gold_read") or {}).get("session")
+    start, at = previous["first_terminal"], debit["at"]
+    f = debit["facts"]
+    since = utc(f["previous_utc"])
+    if (
+        not start
+        or previous["state"] != "completed"
+        or not start < since < at
+        or elapsed(start, at) > IMPLICIT_LINK_SECONDS
+        or not session
+        or f.get("segment") != session
+        or f.get("context") != "hideout"
+        or f.get("visibility") != "visible"
+        or f.get("crossed_areas") != []
+        or elapsed(since, at) > 5
+        or debit["source"] != "wallet"
+        or actual["leg"] != previous["leg"] + 1
+        or previous["take"] != actual["give"]
+        or previous["requested"] != actual["offered"]
+        or any(
+            actual[k] != alert["best_loop"]["orders"][actual["leg"] - 1][k] for k in (*FIELDS, "fee")
+        )
+        or actual["fee"] != -f["net"]
+        or not previous["_cards"]
+        or previous["_cards"][0]["facts"].get("session") != session
+    ):
+        return None
+
+    staged = next(
+        (
+            p["proof"][1]
+            for p in previous["pickups"]
+            if p["role"] == "received" and p["quantity"] == actual["offered"] and p["at"] <= since
+        ),
+        None,
+    )
+    stop = utc((datetime.fromisoformat(at) + timedelta(seconds=3)).isoformat())
+    relevant = [r for r in report["evidence"] if start <= r["at"] <= stop]
+    for r in relevant:
+        when, kind, facts = r["at"], r["kind"], r["facts"]
+        if kind == "gap" and facts.get("reason") == "expired":
+            return None
+        if (
+            kind == "gold"
+            and r["id"] != debit["id"]
+            and facts.get("net")
+            and (when <= at or facts.get("net") == f["net"])
+        ):
+            return None
+        if (
+            kind == "context"
+            and when <= at
+            and (
+                facts.get("session") != session
+                or facts.get("panel") not in (None, "exchange", "stash")
+                or (facts.get("area") and activity(facts["area"]) != "hideout")
+            )
+        ):
+            return None
+        if kind == "ledger" and facts["row"]["Event"] in ("Scan", "Edit") and when <= at:
+            return None
+        if (
+            kind == "editor"
+            and facts.get("ready")
+            and facts.get("state") == "stable"
+            and 0 <= elapsed(when, since) <= 3
+            and any(facts.get("observed", {}).get(k) != actual[k] for k in (*FIELDS, "fee"))
+        ):
+            return None
+        if (
+            kind == "inventory_point"
+            and r["source"] == "bag_cells"
+            and facts.get("session") == session
+            and facts["available"] <= since
+            and facts.get("host_panel") == "exchange"
+            and facts.get("focus") == "foreground"
+            and activity(facts.get("host_area") or "") == "hideout"
+            and not any(facts["point"].get(k) for k in ("cursor_filtered", "gap", "context_gap"))
+            and any(
+                i.get("item") == actual["give"] and i.get("quantity") == actual["offered"]
+                for i in facts["point"].get("items", ())
+            )
+        ):
+            staged = r["id"]
+    if staged:
+        return _fresh_appearance(relevant, previous, actual, session, staged)
+    return None
+
+
+def _fresh_appearance(rows, previous, actual, session, staged):
+    """One empty-to-occupied transition. Repeated readings witness one post."""
+    from execution_support import _readable
+
+    since, at = actual["charge_bounds"]
+    empty, cards, cleared = None, [], False
+    prior_ids = {c["id"] for c in previous["_trail"]}
+    for r in sorted(rows, key=lambda row: row["at"]):
+        when, kind, facts = r["at"], r["kind"], r["facts"]
+        if r["source"] != "order_cards" or kind not in ("panel", "card"):
+            continue
+        if facts.get("session") != session:
+            return None
+        if kind == "panel":
+            if (
+                facts.get("visible_count") == 0
+                and facts.get("empty_counter") is True
+                and facts.get("cards") == []
+            ):
+                if not cards and when < at:
+                    empty = r
+                elif cards:
+                    cleared = True
+                else:
+                    return None
+            elif facts.get("visible_count") != 1 or len(facts.get("cards", [])) != 1:
+                return None
+            continue
+        if r["id"] in prior_ids and not empty:
+            continue
+        if (
+            not empty
+            or cleared
+            or not _readable(facts)
+            or facts.get("occluded")
+            or any(facts.get(k) != actual[k] for k in FIELDS)
+            or facts.get("slot") is None
+            or facts.get("label") not in ("listed", "completed")
+            or when <= since
+            or (not cards and not 0 < elapsed(empty["at"], when) <= 3)
+        ):
+            return None
+        cards.append(r)
+    if (
+        len(cards) < 2
+        or len({r["facts"]["slot"] for r in cards}) != 1
+        or cards[0]["id"] != actual["posting_proofs"][1]
+    ):
+        return None
+    return dict(empty=empty["id"], staged=staged, cards=[r["id"] for r in cards[:2]])
+
+
 def association(report, debit, previous=None, actual=None):
     """Return a review reason when intent cannot safely bridge an evidence gap.
 
@@ -159,6 +310,9 @@ def association(report, debit, previous=None, actual=None):
                 and target["fee"] == -debit["facts"]["net"]
             ):
                 return None
+    if previous and (proof := _continuation(report, debit, previous, actual)):
+        actual["continuation"] = proof
+        return None
     return "unconfirmed continuity before posting"
 
 
@@ -192,6 +346,7 @@ def _sightings(alert, rows, until):
             ),
         )
         group.update(last=r["at"], last_proof=r["id"])
+        group["samples"] = group.get("samples", 0) + 1
         if f.get("ambiguous") or f.get("occluded") or None in terms or not hits:
             group["requires_identity_review"] = True
         state = (f["label"], f.get("buy_badge"), f.get("sell_badge"))
@@ -207,7 +362,17 @@ def attach(view, report, rows):
     choice = next((r for r in actions if r["facts"]["decision"] in ("select", "resume")), None)
     orders = view["orders"]
     last = closed and closed["at"]
-    sightings = [] if orders else _sightings(alert, rows, last)
+    sightings = []
+    if not orders or view.get("unlinked_debits") or orders[-1]["leg"] < len(alert["best_loop"]["orders"]):
+        linked = {tuple(o[k] for k in FIELDS) for o in orders}
+        for group in _sightings(alert, rows, last):
+            if tuple(group["terms"][k] for k in FIELDS) in linked:
+                continue
+            if not orders or (
+                group["first"] > orders[-1]["charge_bounds"][1]
+                and any(n > orders[-1]["leg"] for n in group["possible_legs"])
+            ):
+                sightings.append(group)
     disposition = CLOSE[closed["facts"]["decision"]] if closed else "selected" if choice else "offered"
     if view["status"] in ("reconciled", "route_observed"):
         disposition = "completed"

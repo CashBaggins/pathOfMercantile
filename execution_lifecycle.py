@@ -189,7 +189,8 @@ def _pending(report, rows, result):
             reason = routes.association(report, debits[i], orders[i - 1], orders[i])
             if reason:
                 result.setdefault("unlinked_debits", []).append(
-                    dict(proof=debits[i]["id"], reason=reason)
+                    dict(proof=debits[i]["id"], reason=reason, at=debits[i]["at"],
+                         amount=-debits[i]["facts"]["net"])
                 )
                 del orders[i:]
                 break
@@ -478,6 +479,7 @@ def dispute(item, issue):
             order.update(quantities={}, progress="disputed")
     if support := item.get("support"):
         support["conversions"] = "disputed"
+        support.pop("residual_consistent", None)
         support.update(verified_net_gold=None, fee_receipt=None)
         if issue not in support["issues"]:
             support["issues"].append(issue)
@@ -512,6 +514,10 @@ def conflicts(summaries):
         if s.get("first_debit_id"):
             owners[s["first_debit_id"]].add(aid)
         for order in s["orders"]:
+            if link := order.get("continuation"):
+                for rid in link["cards"]:
+                    owners[rid].add(aid)
+                owners[("staged", link["staged"], order["give"])].add(aid)
             for rid in order["posting_proofs"]:
                 owners[rid].add(aid)
             if order.get("credit_proof"):

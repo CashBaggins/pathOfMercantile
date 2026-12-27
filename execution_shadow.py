@@ -658,6 +658,12 @@ class Shadow:
                 performance = view.get("performance") or {}
                 quote = performance.get("decision", {}).get("quoted_profit_div")
                 estimate = performance.get("supported_result") or {}
+                if supported and (residual := support.get("residual_consistent")):
+                    lines.extend([
+                        f"Leg {residual['leg']} · {residual['quantity']} {residual['currency']} "
+                        "left on the completed card matches the wallet difference. "
+                        "Pickup timing and individual fills still need confirmation.", ""
+                    ])
                 if supported:
                     decision = performance.get("decision", {})
                     if (view.get("route") or {}).get("explicit_close"):

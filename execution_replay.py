@@ -87,6 +87,42 @@ def _covered(audit, currencies):
     return not any(set(currencies).intersection(coverage.get(k) or ()) for k in ("held", "overlap", "deferred"))
 
 
+def _partial_checkpoint(audit, previous, row, currencies):
+    """Validate a guarded partial write. Never use its carried numbers as a close."""
+    import wealth
+
+    scope = audit["coverage"]
+    confirmed = set(scope["confirmed"])
+    before = audit["before"]
+    blocked = set(audit["blocked"]) | set(audit.get("ownership_conflicts", ()))
+    require(
+        scope.get("panel") == "currency_partial"
+        and scope.get("partial_at") == audit["at"]
+        and audit.get("warnings")
+        and not audit.get("partial_edit")
+        and not scope.get("corrections")
+        and confirmed == audit["stash"].keys() == audit["bag"].keys()
+        and _covered(audit, confirmed)
+        and not confirmed.intersection(blocked)
+        and not confirmed.intersection(scope.get("unresolved", {}))
+        and not confirmed.intersection(scope.get("manual", ()))
+        and not (confirmed and audit.get("unidentified")),
+        "uncertain inventory",
+    )
+    keys = (previous.keys() | row.keys() | before.keys() | confirmed) - set(wealth.FIELDS)
+    allowed = confirmed & currencies
+    for k in keys:
+        old, new = int(previous.get(k) or 0), int(row.get(k) or 0)
+        require(old == units(before.get(k, 0)), "wallet changed before comparison")
+        if k in confirmed:
+            require(
+                units(audit["stash"][k]) + units(audit["bag"][k]) == new,
+                "inconsistent partial inventory",
+            )
+        require(old == new or k in allowed, "unexplained partial wallet change")
+    return {k: int(row.get(k) or 0) for k in allowed}
+
+
 def _boundaries(report, currencies, *, isolated=None):
     """Stop at the first independent paired inventory, even if a later one fits better."""
     forecast = report["forecast"]
@@ -111,6 +147,8 @@ def _boundaries(report, currencies, *, isolated=None):
     active_scan = baseline["ScanID"]
     previous = baseline
     checkpoints = []
+    partials = []
+    confirmed = {}
     finish = max(o["last_pickup"] for o in isolated) if isolated else None
     prior = None
     sparse = {k for k in currencies if k not in baseline}
@@ -130,6 +168,23 @@ def _boundaries(report, currencies, *, isolated=None):
             continue
         require(row["Event"] == "Inventory", "intervening scan or edit")
         after = _audit(row)
+        if after.get("source") == "currency_partial":
+            end = utc(after["at"])
+            require(
+                row["ScanID"] == active_scan
+                and start < end <= r["at"]
+                and (not partials or partials[-1]["at"] < end)
+                and (not finish or end >= finish),
+                "unbounded partial inventory",
+            )
+            values = _partial_checkpoint(after, previous, row, currencies)
+            require(
+                all(confirmed.get(k, v) == v for k, v in values.items()), "conflicting partial balances"
+            )
+            confirmed.update(values)
+            partials.append(dict(id=r["id"], at=end, confirmed=values))
+            previous = row
+            continue
         require(after and not after.get("warnings"), "uncertain inventory")
         if after.get("source"):
             require(all(row.get(k) == previous.get(k) for k in currencies), "intervening tab movement")
@@ -140,6 +195,37 @@ def _boundaries(report, currencies, *, isolated=None):
         require(row["ScanID"] == active_scan and r["at"] > start, "inventory belongs to another scan")
         end = utc(after["at"])
         require(end > start, "inventory predates alert")
+        if partials:
+            from gold_activities import activity
+
+            # A context interval is recorded at its end. It can straddle a
+            # later wallet even when the end of that interval falls outside.
+            session = (forecast.get("gold_read") or {}).get("session")
+            for event in report["evidence"]:
+                if event["kind"] != "context":
+                    continue
+                f = event["facts"]
+                if f.get("stop", event["at"]) < partials[0]["at"] or f.get("start", event["at"]) > end:
+                    continue
+                require(
+                    f.get("session") == session
+                    and f.get("panel") in (None, "stash", "exchange")
+                    and (not f.get("area") or activity(f["area"]) in ("hideout", "town")),
+                    "other activity during partial recovery",
+                )
+            require(
+                partials[-1]["at"] < end <= r["at"]
+                and not after.get("partial_edit")
+                and not (after.get("coverage") or {}).get("corrections")
+                and all(int(row.get(k) or 0) == v for k, v in confirmed.items())
+                and not any(
+                    e["kind"] == "gold"
+                    and e["facts"].get("net")
+                    and partials[0]["at"] <= e["at"] <= end
+                    for e in report["evidence"]
+                ),
+                "conflicting partial balances",
+            )
         before = after["before"]
         if sparse:
             require(prior, "missing prior audit for omitted currency")
@@ -154,7 +240,7 @@ def _boundaries(report, currencies, *, isolated=None):
             )
         require(all(k in row or _paired_zero(after, k) for k in currencies), "unproven closing zero")
         if not checkpoints:
-            checked = after.get("beforeAt")
+            checked = None if partials else after.get("beforeAt")
         if not checked:
             require(prior, "missing paired baseline")
             audit = _audit(prior["facts"]["row"])
@@ -205,13 +291,14 @@ def _boundaries(report, currencies, *, isolated=None):
             continue
         return dict(
             **({"interim_ids": checkpoints} if checkpoints else {}),
+            **({"partial_checks": partials} if partials else {}),
             start=start,
             end=end,
             checked=utc(checked),
             delta=delta,
             scan_id=anchor["id"],
             closing_id=r["id"],
-            prior_id=prior["id"] if prior and (sparse or not after.get("beforeAt")) else None,
+            prior_id=prior["id"] if prior and (sparse or partials or not after.get("beforeAt")) else None,
             sparse_paired_zeros=sorted(sparse),
         )
     raise Incomplete("no paired closing inventory")

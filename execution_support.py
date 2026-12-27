@@ -98,10 +98,25 @@ def _card_chain(rows, legs, session, problems):
         lower = anchor and anchor["at"]
         full = None
         previous = None
+        residual = None
+        remaining = None
         for r in terminal:
             f = r["facts"]
             buy, sell = f.get("buy_badge"), f.get("sell_badge")
-            if sell not in (None, 0) or (
+            if sell is not None:
+                if (
+                    not isinstance(sell, int)
+                    or isinstance(sell, bool)
+                    or not 0 <= sell < legs[i]["offered"]
+                    or (remaining is not None and sell > remaining)
+                ):
+                    problems.add("residual or inconsistent terminal counters")
+                elif sell and remaining is None:
+                    residual = dict(quantity=sell, first=r["id"], cleared=None)
+                elif sell == 0 and residual and not residual["cleared"]:
+                    residual["cleared"] = r["id"]
+                remaining = sell
+            if (
                 buy is not None
                 and (
                     buy < 0
@@ -130,6 +145,7 @@ def _card_chain(rows, legs, session, problems):
                 terminal=first and first["at"],
                 terminal_id=first and first["id"],
                 full_badges_id=full,
+                **({"residual_display": residual} if residual else {}),
                 card_ids=[r["id"] for r in group],
             )
         )
@@ -188,11 +204,19 @@ def _fee_receipt(rows, session, chain, charges, unassigned):
     for row in rows:
         kind, f, at = row["kind"], row["facts"], row["at"]
         if kind == "gap":
-            # A covered badge or closing the panel between orders does not
-            # interrupt the independent gold reader.
-            if row["source"] != "order_cards" or (
-                f.get("reason") != "partial_card" and any(c["since"] <= at <= c["at"] for c in charges)
-            ):
+            # Panel outages are independent of the balance reader. A spool
+            # event is stamped at *return*, so check the entire missing span.
+            if row["source"] == "order_cards" and f.get("reason") == "partial_card":
+                continue
+            if row["source"] == "exchange_spool" and f.get("start") and f.get("stop"):
+                lo, hi = utc(f["start"]), utc(f["stop"])
+                if hi != at or lo > hi:
+                    return None
+            elif row["source"] == "order_cards":
+                lo = hi = at
+            else:
+                return None
+            if any(lo <= c["at"] and hi >= c["since"] for c in charges):
                 return None
         if kind == "gold_sighting":
             if row["source"] != "gold_v1" or f.get("session") != session:
@@ -248,6 +272,45 @@ def _fee_receipt(rows, session, chain, charges, unassigned):
     )
 
 
+def _returned_difference(chain, view, bounds, charges):
+    """Compare to a visible principal reduction, never backsolve a hidden badge.
+
+    This explains a wallet difference only. It cannot certify the pickup,
+    fill rate, or any unobserved counter and is not a gold credit.
+    """
+    returns = [c for c in chain if c.get("residual_display")]
+    if not returns:
+        return None
+    orders = view["orders"]
+    if (
+        len(returns) != 1
+        or len(orders) != len(chain)
+        or len(charges) != len(chain)
+        or view.get("unlinked_debits")
+        or view.get("confidence") in ("uncertain", "conflict")
+    ):
+        return None
+    for c, order, fee in zip(chain, orders, charges):
+        if (
+            order["state"] != "completed"
+            or order["leg"] != c["leg"]
+            or order["partials"]
+            or order["posting_proofs"][0] != fee["proof"]
+            or order["posting_proofs"][1] != c["first_id"]
+        ):
+            return None
+    card = returns[0]
+    display = card["residual_display"]
+    if not display["cleared"] or card["terminal_counters"]["sell_badge"] != display["quantity"]:
+        return None
+    name = orders[card["leg"] - 1]["give"]
+    expected = view["prediction"]["net"].copy()
+    expected[name] += display["quantity"]
+    if expected == bounds["delta"]:
+        return dict(currency=name, leg=card["leg"], **display)
+    return None
+
+
 def assess(report, view, bounds, direct_change):
     """Return bounded evidence, never lift the strict replay's accounting gates."""
     forecast = report["forecast"]
@@ -262,8 +325,6 @@ def assess(report, view, bounds, direct_change):
         problems.add("other gameplay in wallet window")
     if not session:
         problems.add("unknown gameplay session")
-    if not exact or sum(bool(n) for n in bounds["delta"].values()) < 2:
-        problems.add("no distinctive wallet match")
     if view["confidence"] == "conflict" or any(
         r["facts"]["decision"] in ("skip", "pass", "abandon") for r in decisions(forecast, rows)
     ):
@@ -348,6 +409,11 @@ def assess(report, view, bounds, direct_change):
     if ordered != sorted(set(ordered)):
         problems.add("duplicate or unordered debit")
     full = len(chain) == len(legs) and all(o["terminal"] for o in chain)
+    adjustment = _returned_difference(chain, view, bounds, charges) if full else None
+    if not adjustment and any(c.get("residual_display") for c in chain):
+        problems.add("residual or inconsistent terminal counters")
+    if (not exact and not adjustment) or sum(bool(n) for n in bounds["delta"].values()) < 2:
+        problems.add("no distinctive wallet match")
     level = "unresolved"
     if not problems and full:
         level = "supported_conversions"
@@ -361,6 +427,7 @@ def assess(report, view, bounds, direct_change):
         schema="execution-support/v1",
         conversions=level,
         wallet_exact=exact,
+        **({"residual_consistent": adjustment} if adjustment and not problems else {}),
         wallet=bounds,
         personal_orders=chain,
         fee_candidates=charges,
