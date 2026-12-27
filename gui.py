@@ -16,6 +16,8 @@ from datetime import datetime
 import pytz
 import win32api
 import win32con
+import win32event
+from uuid import uuid4
 import win32gui
 import win32process
 from queue import SimpleQueue
@@ -227,7 +229,7 @@ class ArbitrageOverlay(tk.Toplevel):
                 0 if self.desk.model else "candidates" if self.desk.offer_refresh() else "discover"))
         self.dismiss_button = action("Skip trade", self.on_dismiss)
 
-        self.scan_process = None
+        self.scan_process = self.cancel_event = None
         self.quit_until = 0
         self.display_trace = None
         self.scan_status = tk.Label(button_frame, text="Ctrl+Shift+F8 to scan", fg=wallet_panel.MUTED,
@@ -290,7 +292,8 @@ class ArbitrageOverlay(tk.Toplevel):
                 feed.note = ""
                 return self.sync_desk()
             if key == "local":
-                if not feed.last or d.request or revision != feed.revision:
+                if (not feed.last or revision != feed.revision or id(report) != report_id
+                        or (d.request and not scan_desk.planner.discovery(d.request))):
                     raise ValueError("Selection changed. Review the current choices.")
                 d.refresh_coverage()
                 d.use_search(desk_sequence.checked(feed.last["draft"], d)[0])
@@ -349,6 +352,8 @@ class ArbitrageOverlay(tk.Toplevel):
         self.update_display()
 
     def desk_action(self, target):
+        if target == "stop_capture":
+            return self.cancel_scan(self.cancel_event)
         self.desk.sequence.touch()
         if isinstance(target, tuple) and target[0] == "sequence":
             return self.choose_search(target)
@@ -417,7 +422,7 @@ class ArbitrageOverlay(tk.Toplevel):
 
     def pick_preview(self, snapshot, index, pressed):
         # The hook captured the old object. A repaint cannot redirect this choice.
-        if self.scan_process is None or self.desk.queued:
+        if self.scan_process is None or self.desk.queued or self.desk.cancelling:
             return
         try:
             pick = early_check.choose(snapshot, index, pressed)
@@ -428,6 +433,21 @@ class ArbitrageOverlay(tk.Toplevel):
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             self.desk.warn("Check not queued · Select a result after discovery")
         self.update_display()
+
+    def cancel_scan(self, event):
+        # A queued key from an earlier child cannot stop a newer scan.
+        if event is None or event is not self.cancel_event or self.scan_process is None:
+            return
+        win32event.SetEvent(event)
+        self.desk.cancelling = True
+        self.preview_keys = None
+        self.update_display()
+
+    def release_cancel(self):
+        if self.cancel_event is not None:
+            self.cancel_event.Close()
+            self.cancel_event = None
+            self.desk.can_cancel = self.desk.cancelling = False
 
     def trigger_scan(self):
         self.quit_until = 0
@@ -469,12 +489,16 @@ class ArbitrageOverlay(tk.Toplevel):
                                             else "Choose a search" if not self.desk.request and not self.desk.progress
                                             else "Waiting for readiness")
                     return
-                options["env"] = dict(os.environ, POM_SCAN_REQUEST=json.dumps(request))
+                name = "Local\\MercantileCancel-" + uuid4().hex
+                self.cancel_event = win32event.CreateEvent(None, True, False, name)
+                self.desk.can_cancel = True
+                options["env"] = dict(os.environ, POM_SCAN_REQUEST=json.dumps(request), POM_SCAN_CANCEL=name)
                 self.update_actions()
                 self.update_display()
             self.scan_process = subprocess.Popen([sys.executable, str(GAME_SCANNER_SCRIPT)], **options)
             self.poller.invalidate()
-        except OSError as error:
+        except (OSError, win32api.error) as error:
+            self.release_cancel()
             self.scan_status.config(text="Launch failed. Check the log.")
             if self.desk:
                 self.desk.warn("Launch failed. Check the desktop log.")
@@ -488,11 +512,13 @@ class ArbitrageOverlay(tk.Toplevel):
         import scan_protocol as protocol
         code = self.scan_process.poll()
         if code is None:
-            self.scan_status.config(text="Paused · Resume or cancel" if self.desk and self.desk.pause
+            self.scan_status.config(text="Stopping at a safe point" if self.desk and self.desk.cancelling
+                                    else "Paused · Resume or cancel" if self.desk and self.desk.pause
                                     else "Scan active. Keep PoE 2 focused.")
             self.after(250, self.poll_capture)
             return
         self.scan_process = None
+        self.release_cancel()
         if code == 0 and self.desk and self.desk.active:
             # A successful child published at least one new scan. A slow
             # mapping cannot bring the previous quote back in the interim.
@@ -1560,6 +1586,25 @@ def preview_handler(overlay, index, pending):
     return handle
 
 
+def cancel_handler(overlay, pending):
+    """Plain Pause, only for the foreground game while a child owns capture."""
+    taken = False
+
+    def handle(released):
+        nonlocal taken
+        if released:
+            allow = not taken
+            taken = False
+            return allow
+        event = overlay.cancel_event
+        if event is not None and preview_foreground():
+            pending.put(("stop_capture", event))
+            taken = True
+        return not taken
+
+    return handle
+
+
 def install_shortcuts(root, actions, overlay=None):
     pending = SimpleQueue()
     for key, (label, action) in actions.items():
@@ -1571,7 +1616,10 @@ def install_shortcuts(root, actions, overlay=None):
         if not pending.empty():
             key = pending.get()
             if isinstance(key, tuple):
-                overlay.pick_preview(*key)
+                if key[0] == "stop_capture":
+                    overlay.cancel_scan(key[1])
+                else:
+                    overlay.pick_preview(*key)
                 return
             label, action = actions[key]
             print(f"Ctrl+Shift+{key.upper()} received: {label}", flush=True)
@@ -1580,6 +1628,7 @@ def install_shortcuts(root, actions, overlay=None):
     root.after(60, dispatch)
     handlers = {key: shortcut_handler(key, pending) for key in actions}
     if overlay and overlay.desk:
+        handlers["pause"] = cancel_handler(overlay, pending)
         handlers.update({f"f{i+1}": preview_handler(overlay, i, pending) for i in range(3)})
     return Shortcuts(handlers)
 

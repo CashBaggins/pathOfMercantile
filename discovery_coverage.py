@@ -119,6 +119,8 @@ def _lot(rows, item, state, shared, check, reader):
                 and [failed.get("currency_have"), failed.get("currency_want")] == item["pair"]):
             item["utc"] = failed.get("timestamp_utc")
             item["reason"] = "No two-sided depth" if failed.get("status") == "no_depth" else "OCR failed"
+            if failed.get("status") == "no_depth" and failed.get("panel") == "competing_only":
+                item["reason"] = "Competing orders only"
         else:
             item["reason"] = "Capture missing"
         return

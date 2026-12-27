@@ -138,6 +138,10 @@ def _heading(gray, filename, offset, top):
             raise Unverified(f"Missing or incomplete {filename.split('.')[0].replace('_', ' ')} header")
 
 
+def _quote_row(fields):
+    return all((part > 210).sum() >= 12 and part.min() < 38 for part in fields)
+
+
 def _depth(gray, start):
     """Check paired fields and continuous paper, without guessing any digits."""
     count = 0
@@ -145,7 +149,7 @@ def _depth(gray, start):
         y = start + round(30.7 * i)
         row = gray[y-10:y+10, 4:246]
         fields = (row[:, :130], row[:, 132:])
-        if all((part > 210).sum() >= 12 and part.min() < 38 for part in fields):
+        if _quote_row(fields):
             if count != i:
                 raise Unverified("Gap in visible depth")
             count += 1
@@ -174,6 +178,30 @@ def verify_pair(frame, have, want, references):
             raise Unverified(f"Cannot verify {side} as {name}")
 
 
+def _competing_only(frame, gray, region):
+    """An upper Competing card is evidence of one side only. Never infer book depth.
+
+    The normal lower card cannot reach this band. Keep just the heading and
+    first paired row for review. The caller requires a second matching view
+    before archiving the lot outside the OCR queue.
+    """
+    ref = _header("competing_trades.png")[7:69, 18:246]
+    scores = cv2.matchTemplate(gray, ref, cv2.TM_CCOEFF_NORMED)
+    _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+    if score < .80:
+        raise Unverified("Cannot locate the expanded Available Trades panel")
+    ys, xs = np.nonzero(scores >= .80)
+    if np.any(abs(xs-dx) > 2) or np.any(abs(ys-dy) > 2):
+        raise Unverified("Ambiguous Competing Trades position")
+    x, y = region[0] + dx - 18, region[1] + dy - 7
+    image = frame.crop((x, y, x+270, y+104))
+    card = np.asarray(image.convert("L"))
+    _heading(card, "competing_trades.png", 0, 7)
+    if not _quote_row((card[75:95, 4:134], card[75:95, 136:250])):
+        raise Unverified("Incomplete leading Competing Trades row")
+    return image, ()
+
+
 def verified(frame, have, want, references):
     verify_pair(frame, have, want, references)
     # The expanded tooltip can move below Market Ratio. Locate it between
@@ -184,7 +212,7 @@ def verified(frame, have, want, references):
     scores = cv2.matchTemplate(gray, ref, cv2.TM_CCOEFF_NORMED)
     _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
     if score < .80:
-        raise Unverified("Cannot locate the expanded Available Trades panel")
+        return _competing_only(frame, gray, region)
     ys, xs = np.nonzero(scores >= .80)
     if np.any(abs(xs-dx) > 2) or np.any(abs(ys-dy) > 2):
         raise Unverified("Ambiguous Available Trades position")

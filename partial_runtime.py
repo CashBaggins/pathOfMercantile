@@ -81,18 +81,67 @@ def plan(league, saved, holds):
     )
 
 
+def _binding(cx, at_ms):
+    """Resolve one capture, never an inferred character or a repaired session."""
+    # A crash leaves an open row forever. Apply the existing five-second
+    # heartbeat test *before* uniqueness, even with many previous crashes.
+    at = at_ms / 1000
+    rows = cx.execute(
+        """SELECT id,start,seen FROM gold_sessions
+           WHERE ended IS NULL AND start <= ? AND seen >= start
+           AND seen BETWEEN ? AND ? LIMIT 2""", (at, at - 5, at + 5)
+    ).fetchall()
+    if not rows:
+        return None, "no current gameplay heartbeat"
+    if len(rows) > 1:
+        return None, "ambiguous gameplay sessions"
+    session, start, seen = rows[0]
+    # Only the latest recorder session can be resumed. A closed successor
+    # or a new run starting while this job waited also fences an orphan.
+    if not isinstance(session, str) or not session.strip() or len(session) > 160:
+        return None, "invalid gameplay session"
+    if cx.execute("SELECT 1 FROM gold_sessions WHERE start >= ? AND id <> ? LIMIT 1",
+                  (start, session)).fetchone():
+        return None, "superseded gameplay session"
+
+    tables = {r[0] for r in cx.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('gold_recorder','gold_states')"
+    )}
+    owner = None
+    if "gold_recorder" in tables:
+        # claim() changes this token even on a same-session resume. The
+        # writer commits seen and its sequence together under this claim.
+        row = cx.execute("SELECT owner,seq FROM gold_recorder WHERE session=?", (session,)).fetchone()
+        if not row or not isinstance(row[0], str) or not row[0].strip():
+            return None, "missing gameplay recorder claim"
+        # On resume the new claim initially inherits the old writer's
+        # heartbeat. Wait for its own first checkpoint. Creation itself
+        # supplies a timestamp for a brand new session.
+        if row[1] == 0 and seen != start:
+            return None, "awaiting resumed recorder heartbeat"
+        owner = row[0]
+    if "gold_states" in tables:
+        span = cx.execute(
+            """SELECT stop,focus FROM gold_states WHERE session=? AND start<=?
+               ORDER BY start DESC LIMIT 1""", (session, at)
+        ).fetchone()
+        if span and span[1] == "unobserved" and at < span[0]:
+            return None, "unobserved recorder interval"
+    return (session, start, owner), ""
+
+
+def _recorder(db, at_ms):
+    # One read snapshot on the worker. Never create, repair or close a row.
+    # A coverage commit can overlap a queued lookup. Allow one worker
+    # idle interval for contention. Never reuse a previous identity.
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as cx:
+        cx.execute("BEGIN")
+        return _binding(cx, at_ms)
+
+
 def _session(db, at_ms):
-    # The configured character watch is a filter, not proof of the current player.
-    # No trace, credentials, chat text or game access. Never create a recorder DB.
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.025)) as cx:
-        rows = cx.execute(
-            "SELECT id,start,seen FROM gold_sessions " "WHERE ended IS NULL ORDER BY start DESC LIMIT 2"
-        ).fetchall()
-    if len(rows) == 1:
-        session, start, seen = rows[0]
-        if session and start <= at_ms / 1000 and abs(seen - at_ms / 1000) <= 5:
-            return session
-    return None
+    binding, _ = _recorder(db, at_ms)
+    return binding[0] if binding else None
 
 
 def _calibration(objects):
@@ -134,6 +183,9 @@ class Worker(Consumer):
         self.producer = None
         self.revision = initial["revision"]
         self.visit = ""
+        self.binding = None
+        self.visit_start = 0
+        self.identity_gaps = 0
         self.last_health = 0
         self.faults = self.pairs = 0
         self.latest = {}
@@ -150,14 +202,17 @@ class Worker(Consumer):
         scope = job.revision
         interrupted = job.interrupted
         try:
-            session = _session(self.db, frame.utc_ms)
-        except (OSError, ValueError, sqlite3.Error):
-            session = None
-        if not session:
-            interrupted = "gameplay session unavailable"
+            binding, issue = _recorder(self.db, frame.utc_ms)
+        except (OSError, TypeError, ValueError, sqlite3.Error) as error:
+            reason = getattr(error, "sqlite_errorname", type(error).__name__)
+            binding, issue = None, f"recorder lookup: {reason}"
+        session = binding[0] if binding else None
+        resumed = self.binding is not None and binding != self.binding
+        self.binding = binding
         # Bind to a single continuous guarded panel visit. No name attribution
         # and no linking character inventories using the configured watch.
-        if not self.visit or lost:
+        if not self.visit or lost or resumed:
+            self.visit_start = job.seq
             self.visit = "visit/" + uuid4().hex
         identity = pc.Scope(
             scope["league"],
@@ -182,15 +237,30 @@ class Worker(Consumer):
         producer.seq = job.seq
         producer.current = frame
         packet = producer.finish(frame.reading, job.state, interrupted=interrupted)
+        if not binding:
+            # Identity is independent of recognition. Retain available cells
+            # for diagnosis, but break the visit and veto every comparison.
+            self.identity_gaps += 1
+            raw = json.loads(packet.data)
+            interrupted = issue
+            raw.update(guarded=False, veto=raw.get("veto") or issue)
+            packet = replace(packet, data=encode(raw))
+            producer.last_pair = None
+            producer.streak = 0
         control = job.control
         # Preserve the guarded stock outcome only when it belongs to this
         # exact packet. Missing facts can never support an official comparator.
         if interrupted or not producer.last_pair:
-            control = Control(
-                packet.capture, "closed" if job.closed and interrupted == "panels closed" else "unknown"
-            )
+            clean = job.closed and interrupted == "panels closed" and not resumed
+            control = Control(packet.capture, "closed" if clean else "unknown")
             self.visit = ""
-        elif control.status == "full" and producer.streak == 0:
+        elif (
+            resumed
+            or (control.status in ("failed", "full") and job.seq - self.visit_start + 1 < job.state.matches)
+            or (control.status == "full" and producer.streak == 0)
+        ):
+            # The official reader can finish its own streak across a
+            # recorder restart. Never compare it to a shorter shadow visit.
             control = Control(packet.capture, "unknown")
         elif control.status == "sampling" and job.state.matches == 1:
             control = replace(control, status="start")
@@ -228,6 +298,7 @@ class Worker(Consumer):
                 account_confirmed=0,
                 pairs=self.pairs,
                 interruptions=self.faults,
+                identity_gaps=self.identity_gaps,
                 **self.latest,
             )
             health["alive"] = not self.stop.is_set()

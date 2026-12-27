@@ -203,9 +203,7 @@ def buyback_matches(changes, annotations):
 
 def statement(changes, annotations, states, exclusions):
     gaps = [s for s in states if s["focus"] == "unobserved" and s["b"] - s["a"] >= 1]
-    output, totals = [], Counter()
-    timed = [0, 0]
-    optional = 0
+    output = []
     reversals = buyback_matches(changes, annotations)
     for c in changes:
         p = annotations.get(c["seq"]) or reversals.get(c["seq"])
@@ -217,18 +215,11 @@ def statement(changes, annotations, states, exclusions):
         measured = not any(c["b"] >= g["a"] and c["a"] < g["b"] for g in gaps)
         comparable = measured and not any(c["b"] >= s["a"] and c["a"] < s["b"] for s in exclusions)
         for label, amount in parts.items():
-            totals[label] += amount
-            if label in RECEIPTS:
-                timed[0] += amount if measured else 0
-                timed[1] += amount if comparable else 0
             # Optional for campaign progression is separate from the cost of doing a trade.
             choice = p.get("campaign_choice", {}).get(label, "Unknown")
             if choice not in ("Optional", "Required", "Unknown"):
                 raise ValueError("Invalid campaign choice")
-            if label in COSTS or label == "Exchange returns":
-                if choice == "Optional":
-                    optional -= amount
-            else:
+            if label not in COSTS and label != "Exchange returns":
                 choice = None
             output.append(
                 dict(
@@ -252,6 +243,22 @@ def statement(changes, annotations, states, exclusions):
                     comparable=comparable,
                 )
             )
+    return totals_for(output, changes)
+
+
+def totals_for(output, changes):
+    """Use identical clocks and reversal rules when a source is resolved later."""
+    totals = Counter()
+    timed = [0, 0]
+    optional = 0
+    for line in output:
+        label, amount = line["category"], line["amount"]
+        totals[label] += amount
+        if label in RECEIPTS:
+            timed[0] += amount if line["measured"] else 0
+            timed[1] += amount if line["comparable"] else 0
+        if line["campaign"] == "Optional":
+            optional -= amount
     receipts = sum(totals[k] for k in RECEIPTS)
     costs = -sum(totals[k] for k in COSTS) - totals["Exchange returns"]
     if receipts - costs != sum(c["net"] for c in changes):
@@ -434,10 +441,7 @@ def project(path, session, raw, states, rows, changes, *, supplement=()):
     ):
         raise ValueError("Broken wallet chain")
     clocks = [focus, max(0, focus - removed)]
-    rates = [
-        round(3600 * gold / secs) if len(rows) > 1 and secs > 0 and (gold or not cash["receipts"]) else None
-        for gold, secs in zip(cash["timed"], clocks)
-    ]
+    rates = receipt_rates(cash, clocks) if len(rows) > 1 else [None, None]
     return dict(
         cash=cash if len(rows) > 1 else None,
         focus=clocks,
@@ -450,3 +454,10 @@ def project(path, session, raw, states, rows, changes, *, supplement=()):
         contexts=[[k, p, v, v - excluded[(k, p)]] for (k, p), v in context.most_common()],
         instances=instances(log, states, changes, start, end, cash["lines"]),
     )
+
+
+def receipt_rates(cash, clocks):
+    return [
+        round(3600 * gold / secs) if secs > 0 and (gold or not cash["receipts"]) else None
+        for gold, secs in zip(cash["timed"], clocks)
+    ]

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from queue import SimpleQueue
 from types import SimpleNamespace
 import unittest
+import time
 from unittest.mock import Mock, patch
 
 import arbitrage_opportunity as engine
@@ -30,6 +31,10 @@ class HandoffTests(unittest.TestCase):
         self.file = planner.path(self.root, SESSION, 0)
         self.device = device = Mock(FocusLost=scan_pause.FocusLost, focus_lost=None)
         self.enterContext(patch.object(scanner, "nav", device))
+        # This fixture calls the single-step preview, outside its retrying
+        # service loop. Schedule the pulse before the read instead of racing
+        # a Windows replace. Busy heartbeat handling has its own queue tests.
+        self.enterContext(patch.object(protocol, "_keep_alive", return_value=None))
         self.enterContext(patch.object(preview_worker, "DigitReader", return_value=self.reader))
         device.capture_market_data.side_effect = self.capture
         device.select_currency.side_effect = self.select
@@ -82,11 +87,20 @@ class HandoffTests(unittest.TestCase):
         protocol.write(self.root/"pending"/(lot+".json"), meta)
         (self.root/"pending"/(lot+".png")).write_bytes(b"mock")
         if scan_id == 0 and screenshot_index == 7:
-            self.queue.poll()
+            protocol.write(self.root / "capture_status.json",
+                           dict(capture_id=self.state["capture_id"], at=time.time()))
+            self.process_ocr()
             worker = preview_worker.Discovery(self.root, self.root, self.state)
             worker.update(lambda v: setattr(self, "value", dict(v, generation=1)))
             self.assertTrue(self.value["items"])
             self.assertEqual(self.state["phase"], "capturing")
+
+    def process_ocr(self):
+        # The isolated queue has no independent laptop heartbeat. Publish
+        # the fixture's real progress even on a busy test volume.
+        self.queue.poll()
+        pulse = self.root / "ocr_status.json"
+        protocol.write(pulse, dict(protocol.read(pulse), at=time.time()))
 
     def drain(self, handoff):
         import win32event
@@ -94,7 +108,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(win32event.WaitForSingleObject(handoff.ready, 0), win32event.WAIT_TIMEOUT)
         if self.lost:
             self.device.focus_lost.set()
-        self.queue.poll()
+        self.process_ocr()
         engine.poll_scan()
         self.assertEqual(win32event.WaitForSingleObject(handoff.ready, 0), win32event.WAIT_OBJECT_0)
         self.wait_for_signal(handoff)  # Real process wake-up, already signalled above.
@@ -118,7 +132,7 @@ class HandoffTests(unittest.TestCase):
                          self.request, self.device, scanner.capture_cycle)
 
     def finish(self):
-        self.queue.poll()
+        self.process_ocr()
         engine.poll_scan()
         return protocol.read(self.alert)
 
@@ -274,20 +288,95 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 9)
         self.assertIn("unavailable", self.file.with_suffix(".choice.jsonl").read_text())
 
-    def test_offline_desk_can_wake_waiter_but_never_supply_missing_receipt(self):
+    def test_transient_desk_error_before_ocr_or_cursor_does_not_spend_the_pin(self):
         import win32event
 
-        def disconnect(gate):
-            # The last state known to the GUI still predates the boundary.
+        def drain(gate):
+            def waiting():
+                self.assertEqual(win32event.WaitForSingleObject(gate.ready, 0), win32event.WAIT_TIMEOUT)
             with patch.object(gui.scan_desk, "read_json", side_effect=OSError):
                 self.desk.poll(self.root, self.root, {}, None, None, True)
+            waiting()
+            self.desk.poll(self.root, self.root, {}, None, None, True, failure="Run changed during read")
+            waiting()
+            self.process_ocr()
+            with patch.object(protocol, "service_id", side_effect=protocol.Offline):
+                self.desk.poll(self.root, self.root, {}, None, None, True)
+            waiting()
+            # Alert publication and cursor commit are separate. Recover without
+            # re-running the analysis or treating its absence as an empty quote.
+            with patch.object(engine, "set_last_processed_scan", return_value=False):
+                engine.poll_scan()
+            waiting()
+            with patch.object(engine, "run_analysis") as rerun:
+                engine.poll_scan()
+                rerun.assert_not_called()
             self.assertEqual(win32event.WaitForSingleObject(gate.ready, 0), win32event.WAIT_OBJECT_0)
             self.wait_for_signal(gate)
 
-        with patch.object(early.Handoff, "wait", disconnect), self.assertRaises(protocol.Pending):
+        with patch.object(early.Handoff, "wait", drain):
             self.run_scan()
+        checked = self.finish()
+        self.assertEqual(checked["plan"]["preview_ref"], early.reference(self.pick))
+        self.assertEqual(self.calls, [(0, i) for i in range(9)] + [(1, i) for i in range(3)])
+
+    def cancellation(self):
+        import win32event
+        event = win32event.CreateEvent(None, True, False, None)
+        self.addCleanup(event.Close)
+        self.enterContext(patch.object(scan_pause, "cancel_handle", event))
+        return lambda: win32event.SetEvent(event)
+
+    def test_cancel_during_lot_write_retains_lot_and_preempts_queued_check(self):
+        cancel = self.cancellation()
+        original = self.issue
+
+        def stop():
+            original()
+            cancel()
+
+        self.issue = stop
+        with self.assertRaises(SystemExit) as exc:
+            self.run_scan()
+        self.assertEqual(exc.exception.code, protocol.EXIT_CANCELLED)
+        self.assertTrue((self.root/"pending"/"scan_000000_008.png").exists())
+        state = protocol.read(self.root/"run_state.json")
+        self.assertEqual((state["phase"], state["last_scan_id"]), ("aborted", 0))
+        self.assertNotIn("handoff", state)
+        self.device.close_for_handoff.assert_not_called()
+
+    def test_cancel_during_drain_retains_history_without_launching_confirmation(self):
+        cancel = self.cancellation()
+
+        def stop(gate):
+            cancel()
+            self.wait_for_signal(gate)
+
+        with patch.object(early.Handoff, "wait", stop), self.assertRaises(SystemExit) as exc:
+            self.run_scan()
+        self.assertEqual(exc.exception.code, protocol.EXIT_CANCELLED)
         self.assertEqual(self.device.open_trade_window.call_count, 1)
-        self.assertEqual(len(self.calls), 9)
+        self.assertIn("cancelled", self.file.with_suffix(".choice.jsonl").read_text())
+        saved = self.finish()
+        self.assertEqual(saved["coverage"]["verified"], 9)
+        self.assertFalse(saved["profitable"])
+        self.assertFalse(planner.path(self.root, SESSION, 1).exists())
+
+    def test_cancel_wins_race_with_ready(self):
+        cancel = self.cancellation()
+        wait = self.wait_for_signal
+
+        def both(gate):
+            cancel()  # drain() has already verified that ready is signalled.
+            wait(gate)
+
+        self.wait_for_signal = both
+        with self.assertRaises(SystemExit) as exc:
+            self.run_scan()
+        self.assertEqual(exc.exception.code, protocol.EXIT_CANCELLED)
+        self.assertEqual(self.device.open_trade_window.call_count, 1)
+        self.assertEqual(protocol.read(self.root/"run_state.json")["last_scan_id"], 0)
+        self.assertFalse(planner.path(self.root, SESSION, 1).exists())
 
     def test_tampered_terms_rejected(self):
         def changed():
@@ -312,6 +401,64 @@ class HandoffTests(unittest.TestCase):
 
 
 class Shortcuts(unittest.TestCase):
+    def test_cancel_is_bound_to_child_not_the_next_manual_launch(self):
+        import win32event
+        old = win32event.CreateEvent(None, True, False, None)
+        new = win32event.CreateEvent(None, True, False, None)
+        self.addCleanup(old.Close)
+        self.addCleanup(new.Close)
+        panel = SimpleNamespace(cancel_event=old, scan_process=object(), desk=Mock(), update_display=Mock())
+        pending = SimpleQueue()
+        key = gui.cancel_handler(panel, pending)
+        with patch.object(gui, "preview_foreground", return_value=False):
+            self.assertTrue(key(False))
+            self.assertTrue(key(True))
+        with patch.object(gui, "preview_foreground", return_value=True):
+            self.assertFalse(key(False))
+            self.assertFalse(key(True))
+        panel.cancel_event = new
+        gui.ArbitrageOverlay.cancel_scan(panel, pending.get_nowait()[1])
+        self.assertEqual(win32event.WaitForSingleObject(new, 0), win32event.WAIT_TIMEOUT)
+        gui.ArbitrageOverlay.cancel_scan(panel, new)
+        self.assertTrue(panel.desk.cancelling)
+        self.assertEqual(win32event.WaitForSingleObject(new, 0), win32event.WAIT_OBJECT_0)
+
+    def test_locked_pause_response_or_cleanup_cannot_trigger_input_or_mask_cancel(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        root = Path(self.enterContext(TemporaryDirectory()))
+        state = dict(session=SESSION, last_scan_id=1)
+        path = scan_pause.marker(root, SESSION, 1)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        device = Mock()
+        decision = dict(token="fixture", cancel=True)
+        with patch.object(scan_pause.uuid, "uuid4", return_value=SimpleNamespace(hex="fixture")), \
+                patch.object(protocol, "read", side_effect=[PermissionError(), decision]), \
+                patch.object(Path, "unlink", side_effect=PermissionError()), \
+                patch.object(scan_pause.time, "sleep") as tick, self.assertRaises(SystemExit) as end:
+            # No actual files are needed to check transition ownership.
+            with patch.object(protocol, "write"):
+                scan_pause.wait_for_request(root, state, 1, device)
+        self.assertEqual(end.exception.code, protocol.EXIT_CANCELLED)
+        tick.assert_called_once_with(0.15)
+
+    def test_unfocused_resume_cannot_survive_a_locked_response_file(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        root = Path(self.enterContext(TemporaryDirectory()))
+        state = dict(session=SESSION, last_scan_id=1)
+        device = Mock()
+        device.game_is_focused.side_effect = [False, True, True]
+        ids = [SimpleNamespace(hex=name) for name in ("old", "new")]
+        stale = dict(token="old")
+        with patch.object(scan_pause.uuid, "uuid4", side_effect=ids), \
+                patch.object(protocol, "read", side_effect=[stale, stale, dict(token="new", cancel=True)]), \
+                patch.object(protocol, "write") as write, patch.object(Path, "unlink", side_effect=PermissionError), \
+                patch.object(scan_pause.time, "sleep"), self.assertRaises(SystemExit) as end:
+            scan_pause.wait_for_request(root, state, 1, device)
+        self.assertEqual(end.exception.code, protocol.EXIT_CANCELLED)
+        self.assertEqual([call.args[1]["token"] for call in write.call_args_list], ["old", "new"])
+
     def test_hook_holds_displayed_snapshot_not_reordered_or_missing_row(self):
         screen = SimpleNamespace(preview_keys={"items": ["first", "second"]})
         original = deepcopy(screen.preview_keys)

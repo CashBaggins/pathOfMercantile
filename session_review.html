@@ -427,6 +427,9 @@
           ≈ indicates inferred location. A dash means insufficient evidence or under one minute for a rate.
           See Timing for individual wallet entries.</p>
       </details>
+      <details class="box" id="economic" hidden>
+        <summary>Exchange and merchant activity</summary>
+      </details>
       <section class="box" id="statement" hidden>
         <div class="bar">
           <h2>Gold before spending</h2>
@@ -565,6 +568,7 @@
     <script>
       "use strict";
       const D = JSON.parse(document.getElementById("data").textContent);
+      const econ = location.search === "?original" ? null : D.economy;
       const $ = (id) => document.getElementById(id),
         num = (n) => (n == null ? "—" : n.toLocaleString("en-US"));
       const signed = (n) => (n > 0 ? "+" + num(n) : n < 0 ? "−" + num(-n) : "0"),
@@ -1094,9 +1098,12 @@
             const grade = parts?.some(p => p.estimate) ? "Estimate · " : "";
             const match = reviewed && D.enrichment.groups.find(g => g.rows.includes(i));
             const offset = D.area_offsets?.[i];
+            const rise = econ?.exchange?.[i], payout = econ?.merchant?.find(p => p.index === i);
             const area = match ? (match.confidence === "estimated" ? "≈ " : "") + match.source :
-              offset ? "Map deposits and outflow" : loc?.non_field ? "Exchange interval" : loc?.basis ? "≈ " + (route || loc.scene) : m.scene;
-            const source = offset ? "Net after " + offset + " out · gross in Areas" : parts ? grade + parts.map(p => p.basis + " · " + time(p.observed_at) + (p.tab_at ? " → tab " + time(p.tab_at) : "")).join(" / ") : loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
+              offset ? "Map deposits and outflow" : payout ? "Merchant collection" + (payout.review ? " · review" : "") :
+              (rise || loc?.non_field) ? "Exchange interval" : loc?.basis ? "≈ " + (route || loc.scene) : m.scene;
+            const source = rise ? rise.basis + " · " + time(rise.seen) :
+              payout ? "Observed " + time(payout.observed) + " · origin unknown" : offset ? "Net after " + offset + " out · gross in Areas" : parts ? grade + parts.map(p => p.basis + " · " + time(p.observed_at) + (p.tab_at ? " → tab " + time(p.tab_at) : "")).join(" / ") : loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
             return {
               t: m.t,
               group: m.confirmed == null ? "Estimated" : m.t === m.confirmed ? "At check" : "Earlier inventory",
@@ -1181,7 +1188,7 @@
         },
       };
       if (D.enrichment && location.search === "?original") D.history = D.enrichment.original;
-      const H = D.history;
+      const H = econ?.cash && D.history ? {...D.history, cash:econ.cash, rates:econ.rates} : D.history;
       const inferredGold = location.search === "?original" ? {} : (D.gold_returns || {});
       const fmt = (n) => n == null ? "—" : n < 0 ? "(" + num(-n) + ")" : num(n);
       const minutes = (n) => (n / 60).toFixed(1);
@@ -1203,6 +1210,28 @@
         for (const [i,values] of [columns,...rows].entries()) {
           const tr = el("tr", null, null, tab);
           values.forEach((v,j)=>el(i ? "td":"th",v,j ? "num" : null,tr));
+        }
+      }
+      if (econ?.windows?.length || econ?.merchant?.length) {
+        const box = $("economic");
+        box.hidden = false;
+        if (econ.windows?.length) {
+          el("p", "Changes seen at the first paired wallet check after a scan, valued at closing prices. Unseen assets are excluded. " +
+            "A window can include other activity. Only the trade log can confirm an outcome.", "note", box);
+          grid(box, ["Scan", "Scan → check", "Wallet change", "Div", "Gold down", "Gold up", "Net spent", "Trade log"],
+            econ.windows.map(w => [w.scan + (w.mixed ? " · mixed" : "") + (w.gap ? " · gold gap" : "") + (w.partial ? " · partial" : ""), time(w.start) + " → " + time(w.observed),
+              w.indices.map(i => fmt(D.earnings[i].delta) + " " + D.earnings[i].item).join(" · "),
+              w.value == null ? "—" : div(w.value), fmt(w.paid), fmt(w.returned), fmt(w.paid - w.returned),
+              w.trade?.split(" · ").at(-1) || "Unmatched"]));
+          el("p", "Parentheses show decreases. Gold columns sum observed movements. Gaps can hide charges and refunds." +
+            (econ.cash ? " The statement estimates exchange costs and returns on previously unexplained lines." : ""), "note", box);
+        }
+        for (const p of econ.merchant || []) {
+          const m = D.earnings[p.index];
+          el("p", (p.review ? "Possible merchant collection" : "Merchant collection") +
+            " · " + num(m.delta) + " " + m.item + " · " + time(p.observed) + " → wallet " + time(m.t), null, box);
+          el("p", (p.notices.length ? "Matching notice first seen " + time(Math.min(...p.notices.map(n => n.t))) + ". " : "") +
+            (p.reason ? p.reason + ". " : "") + "One wallet entry. Item origin and sale time remain unresolved.", "note", box);
         }
       }
       if (measured && windowGold) {
@@ -1273,7 +1302,7 @@
               time(p.observed_at), p.tab_at == null ? "—" : time(p.tab_at), amount(p.div)]));
       }
       function recovered(e) {
-        const box = $("recovered"), p = e.pace, c = D.history.cash, old = e.original.cash;
+        const box = $("recovered"), p = e.pace, c = H.cash, old = e.original.cash;
         box.hidden = false;
         const head = el("div", null, "bar", box);
         el("h2", (e.who.join(", ") || "Character unknown") + "  ·  Level " + e.level +
@@ -1323,7 +1352,7 @@
         const pace = disclosure("Activity, time and experience");
         grid(pace,["Clock","Min","Gold in","Gold / h","XP · M","XP / h · M"],
           [["Elapsed",m(e.period),fmt(c.receipts),fmt(Math.round(c.receipts*3600/e.period)),mil(p.progress),mil(p.progress==null?null:p.progress*3600/e.period)],
-           ["Focused",m(fg),fmt(c.timed[0]),fmt(D.history.rates[0]),"—","—"],
+           ["Focused",m(fg),fmt(c.timed[0]),fmt(H.rates[0]),"—","—"],
            ["Grinding",m(p.grind.seconds),fmt(p.grind.gold),fmt(p.grind.gph==null?null:Math.round(p.grind.gph)),mil(p.grind.xp),mil(p.grind.xph)]]);
         sub(pace,"Elapsed XP includes "+p.elapsed_blocks.length+" complete level intervals and disjoint HUD changes. Focus gaps exclude "+(p.elapsed_blocks.length-p.thresholds.length)+" intervals from the grind calculation. XP rates use covered gains over the full clock. Mixed level windows can span interruptions.");
         grid(pace,["Activity","Min","Share"],Object.entries(p.seconds_by_activity).sort((a,b)=>b[1]-a[1]).map(([k,s])=>[k,m(s),fixed(s/e.period*100)+"%"]));

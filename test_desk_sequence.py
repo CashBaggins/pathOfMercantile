@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import desk_sequence as seq
 import market_search as search
@@ -85,6 +85,80 @@ class Discovery(TestCase):
     def tick(self, n=1):
         for _ in range(n):
             self.feed.poll(self.d)
+
+    def test_staged_uneven_coverage_and_stopped_discovery_are_distinct(self):
+        self.tick(2)
+        doc = search.document("Open catalog", [(D, E), (D, C), (E, C), (C, A), (D, A)])
+        self.d.use_search(doc)
+        self.d.record = dict(scan_id=7, handoff={"boundary": 3}, profitable=False,
+                             plan=dict(mode="early_stop", candidates=[]))
+        self.d.note = "History only"
+        import PIL.ImageDraw
+        draw = PIL.ImageDraw.ImageDraw.text
+        labels = []
+
+        def observe(obj, point, title, *args, **kw):
+            labels.append(title)
+            return draw(obj, point, title, *args, **kw)
+
+        with patch.object(PIL.ImageDraw.ImageDraw, "text", observe):
+            scan_desk.render(self.d)
+            self.assertIn("SELECTED SEARCH", labels)
+            self.assertTrue(any(s.endswith("Div/Chaos") and A in s for s in labels))
+            self.assertTrue(any("No focused result" in s for s in labels))
+            self.assertFalse(any("No positive quote" in s for s in labels))
+            labels.clear()
+            self.d.poll(self.root, self.root, {}, None, None, False, failure="Shared files slow")
+            scan_desk.render(self.d)
+            self.assertIn("Open catalog", labels)
+            self.assertTrue(any(s.endswith("Div/Chaos") for s in labels))
+            self.assertIsNone(self.d.request)
+            self.assertIsNone(self.d.start())
+
+    def test_previous_suggestions_remain_visible_but_not_actionable(self):
+        self.tick(2)
+        review = SimpleNamespace(report=self.feed.report, feed=self.feed, follow=True, editing=False,
+                                 apply=Mock(), edit=Mock(), status=Mock(), tab=Mock(), finish=Mock())
+        self.feed.invalidate()
+        panel.Review.sync(review)
+        self.assertFalse(review.follow)
+        review.tab.assert_not_called()
+        self.assertTrue(review.report)
+        review.apply.config.assert_called_with(state="disabled")
+        panel.Review.accept(review, False)
+        review.finish.assert_not_called()
+
+    def test_refresh_of_loading_research_preserves_the_inflight_request(self):
+        self.tick()
+        original = self.feed.token
+        review = SimpleNamespace(report=None, feed=self.feed, follow=True, sync=Mock())
+        panel.Review.refresh(review)
+        self.assertIs(self.feed.token, original)
+        self.tick()
+        self.assertTrue(self.feed.report)
+        self.assertEqual(self.api.call_count, 1)
+
+    def test_local_previous_search_available_while_advice_loads(self):
+        self.tick()
+        self.feed.last = dict(league="Test", scan=6, draft=self.doc)
+        self.d.use_search(self.doc)
+        _, hits = scan_desk.render(self.d)
+        self.assertIn(panel.action(self.feed, "local"), [action for _, action in hits])
+        self.assertIsNone(self.d.active)
+
+    def test_cancel_visible_while_waiting_between_runs_and_during_capture(self):
+        self.tick(2)
+        self.d.start()
+        self.d.can_cancel = True
+        _, hits = scan_desk.render(self.d)
+        self.assertIn("stop_capture", [action for _, action in hits])
+        self.d.queued = dict(item=dict(index=0, candidate=dict(route=[D, C, E], profit=0.1, gold=500, funding=0)))
+        _, hits = scan_desk.render(self.d)
+        self.assertIn("stop_capture", [action for _, action in hits])
+        self.d.cancelling = True
+        _, hits = scan_desk.render(self.d)
+        self.assertNotIn("stop_capture", [action for _, action in hits])
+        self.assertIsNone(self.d.rendered_preview)
 
     def test_live_contract_and_grouped_timing(self):
         self.tick()

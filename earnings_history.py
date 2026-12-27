@@ -239,7 +239,7 @@ def collect(folder, account, league, events, *, selected=None, measurement=None,
                     obs["vendor"] = vendor
                 observations.append(obs)
             marks.extend(prices)
-            cash = (review["history"] or {}).get("cash") or {}
+            cash = review.get("economy", {}).get("cash") or (review["history"] or {}).get("cash") or {}
             sessions.append(
                 dict(
                     id=sid,

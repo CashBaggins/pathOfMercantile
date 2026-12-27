@@ -3,10 +3,13 @@ import csv
 import json
 import logging
 import math
+import os
 import sqlite3
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 
 import grind
 import gold_returns
@@ -609,6 +612,84 @@ def play_states(source, states, seen):
         yield s
 
 
+@lru_cache(maxsize=512)
+def _capture_pairs(path, mtime_ns, size):
+    """Cache completed local timing files by revision, never an in-flight parse error."""
+    trace = json.loads(path.read_text(encoding="utf-8"))
+    run = trace["run"]
+    scan = run["last_scan_id"]
+    if (trace["role"] != "capture" or type(scan) is not int or scan < 0
+            or not all(isinstance(run[k], str) and run[k]
+                       for k in ("session", "capture_id", "league", "service"))):
+        return None, ()
+    # One file belongs to one capture. A retry, skipped lot or broken
+    # publication severs adjacency. Never join by scan number across files.
+    pairs = []
+    previous = pending = None
+    last_utc = last_mono = None
+    prefix = f"scan_{scan:06d}_"
+    for event in trace["events"]:
+        if not isinstance(event, dict):
+            break
+        name = event.get("event")
+        if name in ("closing_exchange", "early_boundary", "aborted", "finished"):
+            break
+        t, mono = event.get("utc_ns"), event.get("mono_ns")
+        if type(t) is not int or (last_utc is not None and t < last_utc):
+            break  # Keep previously supported pairs on a broken clock.
+        last_utc = t
+        if mono is not None:
+            if type(mono) is not int or (last_mono is not None and mono < last_mono):
+                break
+            last_mono = mono
+        if name == "book_read":
+            if pending:
+                previous = None
+            lot = event.get("lot")
+            if not isinstance(lot, str) or not lot.startswith(prefix) or not lot[len(prefix):].isdecimal():
+                previous = pending = None
+                continue
+            pending = (lot, int(lot[len(prefix):]), t)
+        elif name == "image_published" and pending and pending[0] == event.get("lot"):
+            _, index, read = pending
+            if previous and previous[0] + 1 == index and previous[2] < read:
+                pairs.append((previous[1] / 1e9, read / 1e9, scan, t / 1e9))
+            previous, pending = (index, read, t), None
+        else:
+            previous = pending = None
+    return run["league"], tuple(pairs)
+
+
+def scan_windows(folder, start, seen):
+    """Candidate UTC epoch bounds for replay after capture publishes its trace.
+
+    Each pair needs both book reads and publication by seen. These are
+    scanner observations, never proof of attention, a fill or proceeds.
+    """
+    folder = Path(folder)
+    pairs = set()
+    try:
+        config = folder / "league.json"
+        league = json.loads(config.read_text(encoding="utf-8-sig"))["league"] if config.exists() else None
+        # Windows directory entries include file metadata. Avoid reopening
+        # the full history of immutable traces on each dashboard tick.
+        with os.scandir(folder / "live" / "timing") as entries:
+            for entry in entries:
+                if not entry.name.startswith("capture-") or not entry.name.endswith(".json"):
+                    continue
+                try:
+                    stat = entry.stat()
+                    name, windows = _capture_pairs(Path(entry.path), stat.st_mtime_ns, stat.st_size)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                    continue
+                if league is None or league == name:
+                    pairs.update((a, b, scan) for a, b, scan, published in windows
+                                 if start <= a < b <= published <= seen)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return sorted(pairs)
+
+
 def read_board(path, now, feed, levels, step=10, xp_points=()):
     """One SQLite snapshot. No screenshots, remote fetches, writes or simulated rows."""
     end = now.timestamp()
@@ -727,7 +808,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
     board.pace = grind.measure(
         list(play_states(source, states, seen)), changes, complete, outside_levels(sampled, complete),
         live["last_read"], first_gold=epoch(gold[0]["observed_utc"]) if gold else None,
-        status=status,
+        status=status, scans=scan_windows(path.parent, start, seen),
     )
     board.areas = area_rows(
         states,

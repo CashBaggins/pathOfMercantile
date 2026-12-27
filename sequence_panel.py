@@ -1,5 +1,6 @@
 """Desktop presentation for Market Intelligence's read-only sequence proposals."""
 from datetime import datetime
+import time
 import tkinter as tk
 from tkinter import ttk
 
@@ -82,20 +83,26 @@ def coverage(p, pairs):
     materials = sorted(set().union(*books) - hubs)
     if not materials or any(set(pair).isdisjoint(hubs) for pair in books):
         return False
-    if any(planner.book(h, m) not in books for h in hubs for m in materials):
-        return False
+    complete = all(planner.book(h, m) in books for h in hubs for m in materials)
     if not all(
         planner.book(a, b) in books
         for a, b in ((planner.DIV, planner.EX), (planner.DIV, planner.CHAOS), (planner.CHAOS, planner.EX))
     ):
         return False
-    p.text(26, 113, "DIV / EX / CHAOS   ·   CORE AND EACH MATERIAL AGAINST ALL THREE", 12, MUTED, BOLD)
+    caption = ("DIV / EX / CHAOS   ·   CORE AND EACH MATERIAL AGAINST ALL THREE" if complete else
+               "DIV / EX / CHAOS   ·   ALL THREE UNLESS MARKED")
+    p.text(26, 113, caption, 12, MUTED, BOLD)
     p.text(774, 113, f"{len(materials)} MATERIALS", 12, MUTED, BOLD, right=True)
     p.rule(125)
     cells = (
         materials if len(materials) <= 12 else materials[:11] + [f"{len(materials)-11} more in Edit search"]
     )
     for i, item in enumerate(cells):
+        if not complete and item in materials:
+            sides = [label for h, label in ((planner.DIV, "Div"), (planner.EX, "Ex"), (planner.CHAOS, "Chaos"))
+                     if planner.book(h, item) in books]
+            if len(sides) < 3:
+                item += "  ·  " + "/".join(sides)
         p.text(26 + 252 * (i % 3), 138 + 22 * (i // 3), item, 15, TEXT, BOLD, limit=240)
     return True
 
@@ -139,10 +146,10 @@ def strip(p, d):
             if feed.error
             else "Preparing suggestions…"
         )
+        if feed.running and feed.started is not None and not r:
+            state = f"Preparing suggestions   ·   {duration(max(0, int(time.monotonic() - feed.started)))} elapsed"
         p.text(150, 239, state, 17, GOLD, BOLD, limit=585)
-        p.text(
-            26, 269, "Only Ctrl+Shift+F8 starts a staged search. Manual editing stays available.", 15, TEXT
-        )
+        p.text(26, 269, "Edit search opens saved searches and history. No suggestion starts a scan.", 15, TEXT)
 
     def button(x, w, title, key, available=True, active=False):
         p.button(x, 313, w, title, action(feed, key) if available else None, active)
@@ -155,7 +162,10 @@ def strip(p, d):
             26, 132, "Selected" if same else "Use search", "use", row and not same, bool(row and not same)
         )
     button(166, 95, "Edit", "edit", row)
-    button(269, 143, "Repeat last", "repeat", repeat)
+    if not r and feed.last and d.request and planner.discovery(d.request):
+        button(269, 143, f"Load scan {feed.last['scan']}", "local")
+    else:
+        button(269, 143, "Repeat last", "repeat", repeat)
     button(420, 163, "Add to last" if repeat else "Add markets", "add", r)
     button(591, 183, "Alternatives", "open")
 
@@ -369,7 +379,7 @@ class Review(tk.Frame):
             self.status.config(text=str(e), fg=AMBER)
 
     def refresh(self):
-        if self.follow or not self.feed.report:
+        if (self.follow or not self.feed.report) and not self.feed.running:
             self.feed.invalidate()
         self.report = None
         self.follow = True
@@ -377,11 +387,14 @@ class Review(tk.Frame):
 
     def sync(self):
         if self.report is not None and self.report is not self.feed.report:
+            # Preserve the user's rows and selection as a read-only snapshot.
+            # Never retarget an old action to a newer recommendation.
             self.follow = False
-            self.report = None
-            self.tab(self.group)
         if not self.follow:
-            self.status.config(text="Suggestions changed. Refresh to review the new list.", fg=AMBER)
+            self.apply.config(state="disabled")
+            if not self.editing:
+                self.edit.config(state="disabled")
+            self.status.config(text="Previous suggestions · Review only. Refresh for current choices.", fg=AMBER)
             return
         if self.report is None:
             self.report = self.feed.report
@@ -457,8 +470,11 @@ class Review(tk.Frame):
                     review = self.report.get("review")
                     if review and review["scan"] == self.d.previous and self.d.ideas:
                         note += f"  ·  Back to scan {self.d.previous} candidates."
-                    self.apply.config(state="normal")
-                    if not self.editing:
+                    if self.follow:
+                        self.apply.config(state="normal")
+                    else:
+                        note = "Previous suggestions · Review only. Refresh for current choices."
+                    if self.follow and not self.editing:
                         self.edit.config(state="normal")
                 except (KeyError, ValueError, TypeError, ImportError) as exc:
                     note = str(exc)
@@ -469,6 +485,8 @@ class Review(tk.Frame):
         self.status.config(text=note, fg=AMBER if self.feed.error else MUTED)
 
     def accept(self, edit):
+        if not self.follow:
+            return
         try:
             self.feed.require(self.d, self.report)
             self.d.refresh_coverage()

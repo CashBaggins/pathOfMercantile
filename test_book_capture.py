@@ -180,6 +180,58 @@ class Publisher(TestCase):
         self.device.moveTo.assert_not_called()
         self.assertFalse(list(self.folder.iterdir()))
 
+    def leading_competition(self):
+        # Compact one-sided UI moves the competing card into the upper lane.
+        frame = screen(Image.new("RGB", (270, 520)))
+        frame.paste(fixture().crop((0, 270, 270, 520)), (1163, 217))
+        return frame
+
+    def test_leading_competition_repeated_preserves_lot_outside_queue(self):
+        frame = self.leading_competition()
+        self.send(frame, frame)
+        self.assertEqual(self.device.screenshot.call_count, 2)
+        self.assertFalse((self.folder / "pending").exists())
+        path = next((self.folder / "failed").glob("*.json"))
+        meta = json.loads(path.read_text())
+        self.assertEqual((meta["status"], meta["panel"], meta["visible_levels"]),
+                         ("no_depth", "competing_only", []))
+        with Image.open(path.with_suffix(".png")) as image:
+            self.assertEqual(image.size, (270, 104))
+
+        # The standalone publisher fixture has no league. Supply the paired
+        # desktop identity before exercising the real coverage classifier.
+        import discovery_coverage as coverage
+        state = dict(last_scan_id=meta["scan_id"], session="test", league="Fixture")
+        path.write_text(json.dumps(dict(meta, session=state["session"], league=state["league"])))
+        item = dict(lot_id=meta["lot_id"], pair=[HAVE, WANT], status="excluded")
+        coverage._lot(None, item, state, self.folder, None, None)
+        self.assertEqual((item["status"], item["reason"], item["utc"]),
+                         ("excluded", "Competing orders only", meta["timestamp_utc"]))
+        other = dict(lot_id=meta["lot_id"], pair=[WANT, HAVE])
+        coverage._lot(None, other, state, self.folder, None, None)
+        self.assertEqual(other["reason"], "Capture missing")
+
+    def test_first_competing_card_never_overrules_two_sided_book(self):
+        self.send(self.leading_competition(), self.good)
+        self.assertTrue((self.folder / "pending").is_dir())
+        self.assertFalse((self.folder / "failed").exists())
+
+    def test_obscured_competing_or_ordinary_lower_card_is_inconclusive(self):
+        for box in [(1163, 217, 1433, 250), (1163, 258, 1433, 286),
+                    (1163, 290, 1298, 319), (1299, 290, 1433, 319)]:
+            frame = self.leading_competition()
+            frame.paste("black", box)
+            with self.subTest(box=box), self.assertRaises(books.Unverified):
+                books.verified(frame, HAVE, WANT, REFS)
+        with self.assertRaises(books.Unverified):
+            books.verified(self.leading_competition(), WANT, HAVE, REFS)
+        # A cropped ordinary Available heading must not promote lower competition.
+        frame = self.good.copy()
+        frame.paste("black", (1163, 208, 1433, 282))
+        with self.assertRaises(scan_pause.BookUnverified):
+            self.send(self.leading_competition(), frame, self.leading_competition())
+        self.assertFalse(list(self.folder.iterdir()))
+
     def test_no_depth_is_archival_only_and_requires_confirmation(self):
         from ocr_watchdog import Queue
         import scan_protocol as protocol

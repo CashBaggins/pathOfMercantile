@@ -374,6 +374,65 @@ def exchange_interval(spans, item, target):
     return seen or len({at for key, at in observations.items() if key not in conflicts}) >= 2
 
 
+def _exchange_rise(spans, item, before, after, delta):
+    """An exchange bag change can include returned principal.
+
+    Use the rise only as context for the signed wallet difference. After
+    another location, require an independent baseline on return, before
+    stash access or any other possible source. Never trim an arbitrary
+    suffix around a pickup already visible outside the exchange.
+    """
+    field = [i for i, s in enumerate(spans) if s["kind"] not in HUBS]
+    if not field and after <= before + delta:
+        return  # ordinary hub-only interval handled by exchange_interval
+    if any(not s.get("code") or s.get("login") or s.get("unreliable")
+           or s["focus"] == "unobserved" or s.get("panel") not in (None, "exchange", "stash")
+           or (i and s["a"] > spans[i-1]["b"]) for i, s in enumerate(spans)):
+        return
+    if field:
+        # Only a single interruption of exchange activity. The post-return
+        # bag must account for the entire opening position before it rises.
+        if (len(field) != field[-1] - field[0] + 1
+                or not any(s.get("panel") == "exchange" for s in spans[:field[0]])):
+            return
+        for i in field:
+            s = spans[i]
+            if (s["kind"] != "map" or s.get("panel") or s.get("bag_items", {}).get(item)
+                    or s.get("bag") and json.loads(s["bag"])["counts"].get(item, 0) > before
+                    or any(item in _positive_cells(frame["items"]) for frame in s.get("bag_cells", ()))
+                    or any(cell[1] == item for tag in ("inventory_probe_v1", "inventory_v1")
+                           for row in s.get(tag, ()) for cell in row.get("items", ()))):
+                return
+    baseline = pickup = None
+    for s in spans[field[-1] + 1 if field else 0:]:
+        panel = s.get("panel")
+        if panel == "stash":
+            if pickup is not None:
+                break  # deposit can move the proceeds
+            if field:
+                return
+            baseline = None
+            continue
+        if s["focus"] != "foreground" or not s.get("bag"):
+            continue
+        bag = json.loads(s["bag"])
+        if bag.get("stash") is not False:
+            return
+        n = bag["counts"].get(item, 0)
+        if type(n) is not int or n < 0:
+            return
+        if n == before and panel == "exchange":
+            baseline, pickup = s["a"], None
+        elif n > before and not pickup:
+            if baseline is None or panel != "exchange" or n < max(before + delta, after):
+                return
+            pickup = s["a"]
+        elif pickup is not None and n < max(before + delta, after):
+            return
+    if pickup is not None:
+        return dict(start=baseline, seen=pickup, basis="Bag rose during exchange")
+
+
 def _conflict_after(window, observed, item, target, points, closing_bag):
     """An early match must survive contradictory evidence later in the interval."""
     stash = cleared = False
@@ -923,6 +982,14 @@ def classify(states, moves, anchors, *, recovery=None, diagnostics=None):
             wallet = _wallet_at(anchors, states[0]["a"], t, name)
             if (wallet is None or check[1] is None
                     or check[1].get(name, 0) - wallet.get(name, 0) != m["delta"]):
+                continue
+        if check and receipt and m["t"] == m["confirmed"]:
+            try:
+                rise = _exchange_rise(window, name, before, after, m["delta"])
+            except (TypeError, KeyError, ValueError, IndexError, AttributeError):
+                rise = None  # local optional evidence
+            if rise:
+                m.update(non_field="exchange interval", exchange_observation=rise)
                 continue
         if check and after > before + m["delta"]:
             continue
