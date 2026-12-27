@@ -1645,6 +1645,7 @@ if __name__ == "__main__":
     # --- [ NEW ] ---
     wealth_window = WealthTrackerWindow(root, overlay.check_trade)
     if overlay.desk:
+        overlay.desk.wallet_report = lambda: wealth_window.report
         try:
             from desktop_views import DeskViews
             overlay.views = DeskViews(PROFILE.name, wealth_window)
