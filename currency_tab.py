@@ -1149,6 +1149,22 @@ class Reader:
             return name or fixed, count, reason if name else "icon", score
         return None, None, None, score  # Unnumbered equipment in the inventory.
 
+    @staticmethod
+    def _dimmed_sighting(tile, name, score):
+        # Merchant Earnings can dim the entire inventory. A dim Roman
+        # stem cannot establish an ordinary-tier stack. Never use these
+        # hints as slot quantities or feed them to paired reconciliation.
+        limit = stack_marks.LIMITS.get(name, 0)
+        if not (name in SAMPLE_ICONS and score is not None and score >= .89
+                and 1 < limit < 100 and tile.max() < 183):
+            return None
+        if (name in stack_marks.FAMILIES
+                and (tile[41:63, 45:65].min(2) > 65).sum(0).max() >= 10):
+            return None
+        import stack_stencils
+        hint = stack_stencils.dimmed_hint(tile)
+        return hint if hint and hint <= limit else None
+
     def _scan(self, pack, tab=None, *, evidence=None, at=None, paired=False, hints=None, tab_layout=1,
               screened=False):
         if not self.matches(crop(pack, ANCHORS[4], PACK), 4):
@@ -1183,6 +1199,10 @@ class Reader:
             elif issue:
                 if issue == "highlighted" and totals is bag and hints is not None:
                     hints[name] += count
+                elif issue == "digits" and hints is not None and totals is bag:
+                    hint = self._dimmed_sighting(tile, name, score)
+                    if hint:
+                        hints[name] += hint
                 digest = blake2b(tile[20:67, 2:67].tobytes(), digest_size=16).hexdigest()
                 detail = f" · {issue}" if issue not in ("digits", "icon") else ""
                 if fixed and issue in ("digits", "icon"):

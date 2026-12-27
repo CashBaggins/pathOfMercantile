@@ -56,11 +56,29 @@ def key(row):
     return row["ScanID"], row.get("Session"), row.get("AlertUTC")
 
 
+def _receipts(row):
+    """Paired wallet capture and signed movements are exclusive across alerts."""
+    evidence = json.loads(row.get("Evidence") or "{}")
+    if not isinstance(evidence, dict):
+        return set()
+    keys = {(e["segment"], e["observed_utc"]) for e in evidence.get("gold", ())
+            if e.get("net") and e.get("segment") and e.get("observed_utc")}
+    if evidence.get("at"):
+        keys.add(("wallet", evidence["at"]))
+    return keys
+
+
 def store(folder, row, previous=None):
     """Serialize writers and reject stale edits. Preserve legacy rows and extra columns."""
     path = ledger(folder)
     with wealth._writer(path):
         rows = history(folder)
+        if row.get("Status") in ("Review", "Matched"):
+            proofs = _receipts(row)
+            for other in rows:
+                if key(other) != key(row) and proofs.intersection(_receipts(other)):
+                    # Recheck under the writer lock. Keep any concurrent edit.
+                    return next((r for r in rows if key(r) == key(row)), None)
         for i, old in enumerate(rows):
             if key(old) == key(row):
                 if previous is None:
@@ -182,6 +200,8 @@ def verify(folder, row, orders, notes="", *, evidence=None):
 def confirm_totals(folder, row):
     """Accept a reviewed interval without assuming which orders filled or were cancelled."""
     observed = json.loads(row["Evidence"] or "{}")
+    if observed.get("unobserved"):
+        raise ValueError("A route balance was not observed. Verify the individual orders.")
     if row["Status"] != "Review" or not observed.get("clean") or not observed.get("fees"):
         raise ValueError("Missing continuous fee evidence. Please enter orders instead.")
     fees = observed["fees"]
@@ -228,6 +248,33 @@ def reliable_event(event, stamp, *, allow_resume):
     return timedelta(0) < elapsed <= MAX_FOCUS_GAP
 
 
+def neutral_intermediates(plan):
+    """Transit bought before sale, never requiring an opening holding."""
+    balance, funded = {}, set()
+    for order in plan:
+        give, take = order["give"], order["take"]
+        balance[give] = balance.get(give, 0) - order["offered"]
+        if balance[give] < 0:
+            funded.add(give)
+        balance[take] = balance.get(take, 0) + order["requested"]
+    return {k for k, n in balance.items() if not n and k not in funded}
+
+
+def _review_sequence(expected, fees):
+    # Every planned debit in order, with at most a returned portion reposted
+    # immediately at the same cost. This is evidence for review, never a fill.
+    i = 0
+    for debit in expected:
+        if i >= len(fees) or fees[i] != debit:
+            return False
+        i += 1
+        if i < len(fees) and fees[i] > 0:
+            if fees[i] >= -debit or fees[i+1:i+2] != [-fees[i]]:
+                return False
+            i += 2
+    return i == len(fees)
+
+
 def observation(folder, row):
     """Use only the first clean inventory change after this exact live scan."""
     stamp = row["AlertUTC"]
@@ -264,16 +311,35 @@ def observation(folder, row):
     if end <= start or any(delta(audit["before"], baseline).values()):
         return
     predicted = json.loads(row["PredictedNet"])
-    if not predicted.keys() <= (audit["stash"].keys() & audit["bag"].keys()):
+    plan = alert["best_loop"]["orders"]
+    paired = audit["stash"].keys() & audit["bag"].keys()
+    missing = predicted.keys() - paired
+    coverage = audit.get("coverage") or {}
+    if any(set(predicted).intersection(coverage.get(k) or ())
+           for k in ("held", "overlap", "deferred", "unresolved", "manual")):
+        return
+    if missing and (
+        coverage.get("panel") != "currency"
+        or not missing <= neutral_intermediates(plan)
+        or any(k in audit["stash"] or k in audit["bag"] or baseline.get(k)
+               or k in audit["before"] or k in (audit.get("carried") or ()) for k in missing)
+    ):
         return
     after = {k: int(v or 0) for k, v in entry.items() if k not in wealth.FIELDS}
     changes = delta(after, baseline)
-    if any(v for k, v in changes.items() if k not in predicted):
+    if any(v for k, v in changes.items() if k not in predicted or k in missing):
         return
-    net = {k: changes.get(k, 0) for k in predicted}
+    net = {k: changes.get(k, 0) for k in predicted if k in paired}
     if not any(net.values()) or any(
-            after.get(k, 0) != audit["bag"][k] + audit["stash"][k] for k in predicted):
+            after.get(k, 0) != audit["bag"][k] + audit["stash"][k] for k in net):
         return
+    # A CSV header can be extended later. Its backfilled zero is not a
+    # measurement. Require the opening audit or an independent paired read.
+    for k in net.keys() - audit["before"].keys():
+        if not (prior and not prior.get("warnings") and not prior.get("source")
+                and prior.get("at") == audit.get("beforeAt") and prior.get("at")
+                and prior.get("bag", {}).get(k) == prior.get("stash", {}).get(k) == 0):
+            return
     events = gold_events(folder, scan_stamp, audit["at"])
     if scan_stamp != stamp:
         if any(e["net"] for e in events if e["observed_utc"] < stamp):
@@ -281,7 +347,6 @@ def observation(folder, row):
         events = [e for e in events if e["observed_utc"] >= stamp]
     changes_in_gold = [e for e in events if e["net"]]
     fees = [e["net"] for e in changes_in_gold]
-    plan = alert["best_loop"]["orders"]
     expected = [-o["fee"] for o in plan]
     # Bound the start, not the wait for another player to fill the order.
     # A stale alert must not claim an unrelated later transaction.
@@ -305,8 +370,19 @@ def observation(folder, row):
     clean = (bool(fees) and len({(e["segment"], e["area"]) for e in events}) == 1 and
              all(reliable_event(e, stamp, allow_resume=allow_resume) for e in events) and
              all(e["balance"] - p["balance"] == e["net"] for p, e in zip(events, events[1:])))
-    return dict(at=audit["at"], net=net, fees=fees, gold=events, clean=clean, fresh=fresh,
-                exact=exact, started_at=first["observed_utc"] if started else None)
+    observed = dict(at=audit["at"], net=net, fees=fees, gold=events, clean=clean, fresh=fresh,
+                    exact=exact, started_at=first["observed_utc"] if started else None)
+    if missing:
+        opening = alert.get("gold_read") or {}
+        if not (fresh and started and clean and _review_sequence(expected, fees)
+                and opening.get("session") and events[0]["balance"] - events[0]["net"] == opening.get("balance")
+                and all(k in audit["before"] and k in baseline for k in net)
+                and all(predicted[k] == v for k, v in net.items())
+                and all(e["segment"] == opening["session"] for e in events)):
+            return
+        # A clean gold sequence cannot authorize confirming an incomplete wallet.
+        observed.update(unobserved=sorted(missing), gold_clean=clean, clean=False, exact=False)
+    return observed
 
 
 def resume_pending(folder, selected=None):
@@ -324,7 +400,8 @@ def resume_pending(folder, selected=None):
 
 def classify(row, observed):
     """Classify the evidence independently of any prior click on Log Trade."""
-    observed = dict(observed, automatic_eligible=bool(observed["clean"] and observed["started_at"]))
+    observed = dict(observed, automatic_eligible=bool(
+        observed["started_at"] and (observed["clean"] or observed.get("unobserved"))))
     fees = observed["fees"]
     if observed["clean"] and observed["exact"]:
         # Even a perfect net match cannot establish individual fill quantities.
@@ -339,7 +416,7 @@ def automatic_candidate(folder, alert):
     """Read only the alert, wallet and gold history. Never consult the trade log."""
     row = prediction(alert)
     evidence = observation(folder, row)
-    if evidence and evidence["clean"] and evidence["started_at"]:
+    if evidence and (evidence["clean"] or evidence.get("unobserved")) and evidence["started_at"]:
         return classify(row, evidence)
 
 
@@ -355,6 +432,9 @@ def reconcile(folder, alert, *, requested=False):
         candidate = automatic_candidate(folder, alert)
         return store(folder, candidate) if candidate else None
     observed = observation(folder, saved)
+    if observed and (observed.get("unobserved") or
+                     (not requested and not (observed["clean"] and observed["started_at"]))):
+        return saved  # A wallet coincidence cannot release a pending funding hold.
     return store(folder, classify(saved, observed), previous=saved) if observed else saved
 
 
@@ -410,7 +490,10 @@ def details(row):
         lines.append("Waiting for wallet and gold evidence. You can enter the actual orders below.")
     if row["Status"] == "Review":
         obs = json.loads(row["Evidence"])
-        if not obs["clean"]:
+        if obs.get("unobserved"):
+            lines.append("Missing paired balances for " + ", ".join(obs["unobserved"])
+                         + ". Only observed changes shown. Verify orders before booking.")
+        elif not obs["clean"]:
             lines.append("Gold readings were missing or interrupted. Enter orders to confirm the outcome.")
         elif not obs["fresh"]:
             lines.append("No recent starting wallet read. Check for other balance changes.")

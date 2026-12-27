@@ -7,6 +7,7 @@ import execution_routes as routes
 import execution_support
 import execution_collection
 import execution_receipts
+import execution_window
 from execution_replay import (
     _orders,
     _pickups,
@@ -470,6 +471,15 @@ def interpret(report, now):
             pass  # No usable paired boundary.
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             result["issues"].append(f"incomplete supporting evidence: {exc}")
+    if (
+        result["status"] in ("review", "awaiting_collection", "awaiting_wallet")
+        and result["confidence"] not in ("conflict", "uncertain")
+        and not result.get("interim_wallet")
+    ):
+        try:
+            result["review_window"] = execution_window.review(report, result, _direct_change)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
+            pass  # Missing corroboration cannot invalidate independently linked orders.
     try:
         execution_collection.attach(result, report, rows)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
@@ -482,6 +492,8 @@ def dispute(item, issue):
     """Remove economic attribution without discarding independent observations."""
     item.update(status="review", confidence="conflict", totals=None)
     item.pop("exchange_only", None)
+    if window := item.get("review_window"):
+        window["disputed"] = True
     if evidence := item.get("competition"):
         evidence.update(disputed=True, posts=[])
     if collection := item.get("collection"):
@@ -547,4 +559,19 @@ def conflicts(summaries):
         item = summaries[aid]
         item["competing_attempts"] = sorted(others)
         dispute(item, "shared execution evidence")
+    # Proposed review links must yield to stronger evidence, never revoke it.
+    proposals = defaultdict(set)
+    for aid, item in summaries.items():
+        if window := item.get("review_window"):
+            proposals[("inventory", window["wallet"]["end"])].add(aid)
+            for event in window["gold"]:
+                proposals[event["id"]].add(aid)
+            for card in window["cards"]:
+                proposals[card["first_id"]].add(aid)
+    for ref, group in proposals.items():
+        for aid in group:
+            others = (group | owners.get(ref, set())) - {aid}
+            if others:
+                summaries[aid]["review_window"]["disputed"] = True
+                collisions[aid].update(others)
     return collisions

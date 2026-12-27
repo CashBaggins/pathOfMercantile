@@ -134,6 +134,76 @@ class TestCards(unittest.TestCase):
                 self.assertNotIn("order_id", c)
                 self.assertEqual(c["xywh"], [263, 377, 330, 102])
 
+    def test_missing_buy_counter_preserves_terms_and_remainder_only(self):
+        for rest in ("1", "10", "11", "12"):
+            with self.subTest(rest=rest):
+                card = render(badges=("", rest))
+                packet = self.read((19, 221, card))
+                (c,) = packet["cards"]
+                self.assertEqual((c["label"], c["status"]), ("listed", "listed"))
+                self.assertEqual((c["take"], c["give"], c["requested"], c["offered"]),
+                                 ("A", "B", 24, 12))
+                self.assertEqual((c["sell_badge"], c["remaining"]), (int(rest), int(rest)))
+                self.assertIsNone(c["buy_badge"])
+                self.assertIsNone(c["collectible"])
+                self.assertEqual(c["reasons"], ["buy_badge"])
+                self.assertEqual(packet["gaps"][0]["fields"], c["reasons"])
+                self.assertEqual(c["field_visibility"]["buy_badge"], "unreadable")
+                self.assertEqual(c["field_confidence"]["buy_badge"], 0)
+                self.assertGreater(c["field_confidence"]["sell_badge"], 0)
+                self.assertTrue(c["ambiguous"])
+                self.assertFalse(c["occluded"])
+                self.assertEqual((c["visibility"], c["confidence"]), ("partial", 0))
+
+    def test_listing_zero_and_conflicting_counters_still_need_review(self):
+        for buy, sell in [("0", "1"), ("0", "11"), ("1", "12"),
+                          ("", "0"), ("1", "0"), ("", "21"), ("1", "21")]:
+            with self.subTest(buy=buy, sell=sell):
+                (c,) = self.read((19, 221, render(badges=(buy, sell))))["cards"]
+                self.assertIn("inconsistent_listing", c["reasons"])
+                self.assertEqual(c["status"], "listed")
+                self.assertTrue(c["ambiguous"])
+                self.assertEqual(c["collectible"], int(buy) if buy else None)
+                self.assertEqual(c["remaining"], int(sell))
+                self.assertEqual(c["field_visibility"]["buy_badge"],
+                                 "visible" if buy else "unreadable")
+
+    def test_counter_occlusion_cannot_inherit_a_fill(self):
+        a = render(badges=("4", "10"))
+        (clear,) = self.read((19, 221, a))["cards"]
+        self.assertEqual(clear["status"], "partial")
+        for x, hidden, remaining, collectible in [
+            (11, "buy_badge", 10, None), (268, "sell_badge", None, 4),
+            (194, "offered", None, 4),
+        ]:
+            with self.subTest(hidden=hidden):
+                blocked = a.copy()
+                blocked[29:34, x:x+5] = (190, 0, 170)
+                (c,) = self.read((19, 221, blocked), sec=1)["cards"]
+                self.assertEqual(c["reasons"], [hidden, "incomplete_view"])
+                self.assertEqual(c["field_visibility"][hidden], "covered")
+                self.assertIsNone(c[hidden])
+                self.assertEqual(c["field_confidence"][hidden], 0)
+                self.assertTrue(c["occluded"])
+                self.assertTrue(c["ambiguous"])
+                self.assertEqual(c["status"], "listed")
+                self.assertEqual((c["remaining"], c["collectible"]), (remaining, collectible))
+                self.assertEqual(c["sell_badge"], None if hidden == "sell_badge" else 10)
+                (again,) = self.read((19, 221, a), sec=2)["cards"]
+                self.assertEqual(again["status"], "partial")
+                self.assertFalse(again["ambiguous"])
+
+    def test_partial_information_does_not_erase_a_currency_conflict(self):
+        card = render(badges=("", "11"))
+        card[42:69, 273:314] = card[42:69, 16:57]
+        (c,) = self.read((19, 221, card))["cards"]
+        self.assertIn("same_currency", c["reasons"])
+        self.assertIn("buy_badge", c["reasons"])
+        self.assertNotIn("inconsistent_listing", c["reasons"])
+        self.assertIsNone(c["take"])
+        self.assertIsNone(c["give"])
+        self.assertEqual(c["remaining"], 11)
+
     def test_terminal_with_residual_requires_review(self):
         (c,) = self.read((19, 221, render("completed", ("20", "2"))))["cards"]
         self.assertTrue(c["ambiguous"])

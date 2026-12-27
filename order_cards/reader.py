@@ -152,6 +152,7 @@ class Icons:
 
     def __init__(self, sprites):
         self.names = list(sprites)
+        self.crystals = {k: v for k, v in sprites.items() if "Essence of " in k}
         self.sprites = {
             k: cv.cvtColor(v, cv.COLOR_RGB2GRAY)
             for k, v in sprites.items()
@@ -186,6 +187,49 @@ class Icons:
         )
         scores = np.einsum("ij,kj->ik", self.core, views).max(axis=1)
         return best(dict(zip(self.names, map(float, scores))), 0.80, 0.12)
+
+    def native_crystal(self, tile, left):
+        """Resolve colour variants only on a fully coloured native face.
+
+        A grey zero-count face cannot distinguish crystals sharing a shape.
+        Keep one registration below the badge for structure and all hues.
+        """
+        patch = tile[58:93, left+8:left+61]
+        if not self.crystals or patch.shape != (35, 53, 3):
+            return None, 0.0
+        shape = normalize(gray(patch)[None, :, :39])[0]
+        scores = np.einsum("ij,j->i", self.core, shape)
+        i = int(scores.argmax())
+        name = self.names[i]
+        if name not in self.crystals or scores[i] < .89 or any(
+            scores[i] - s < .12 and k not in self.crystals
+            for s, k in zip(scores, self.names)
+        ):
+            return None, 0.0
+
+        def hue(rgb):
+            smooth = cv.GaussianBlur(rgb, (5, 5), 1).astype(np.float32)
+            return smooth - smooth.mean(axis=2, keepdims=True)
+
+        rgb = cv.cvtColor(patch, cv.COLOR_BGR2RGB)
+        col = hue(rgb)
+        ref = self.crystals[name]
+        if (cv.norm(col) < .7 * cv.norm(hue(ref))
+                or cv.matchTemplate(rgb, ref, cv.TM_CCOEFF_NORMED)[0, 0] < .80):
+            return None, 0.0
+        hues = {
+            k: float(cv.matchTemplate(col, hue(v), cv.TM_CCORR_NORMED)[0, 0])
+            for k, v in self.crystals.items()
+        }
+        leader, fit = best(hues, .90, .05)
+        if leader != name:
+            return None, 0.0
+        # Do not let a strong region compensate for a covered or mismatched half.
+        for axis in (0, 1):
+            for p, q in zip(np.array_split(rgb, 2, axis), np.array_split(ref, 2, axis)):
+                if cv.matchTemplate(hue(p), hue(q), cv.TM_CCORR_NORMED)[0, 0] < .89:
+                    return None, 0.0
+        return name, min(fit, float(scores[i]))
 
     def read(self, card, left):
         # Below the badge, independent of numeric recognition. Small
@@ -391,6 +435,8 @@ class Reader:
                     base, score = core, fit
                 elif base and core and core != base:
                     base, score = None, 0.0
+                elif not base and not core:
+                    base, score = self.icons.native_crystal(tile, origin)
             currency = base
             count = self.term(g, cx)
             counter = self.badge(card, left, base)
@@ -398,9 +444,7 @@ class Reader:
                 currency, score = native.currency(
                     base, score, tile, origin, self.icons.sprites.get(base)
                 )
-                exact = native.term(tile, round(cx * 4 / 3))
-                if exact is not None:
-                    count = (exact, 1.0) if count[0] in (None, exact) else (None, 0.0)
+                count = native.resolve_term(tile, round(cx * 4 / 3), count)
                 if base:
                     alt = native.badge(
                         tile,
@@ -439,9 +483,14 @@ class Reader:
         status = label = values["label"]
         remaining = None
         if label == "listed" and offered and held is not None:
-            if 0 < held < offered and received:
-                status = "partial"
-            elif held != offered or received:
+            if 0 < held < offered:
+                # A missing buy badge already has its own reason. Keep the
+                # literal listing and remainder without inferring a fill.
+                if received == 0:
+                    missing.append("inconsistent_listing")
+                elif received is not None and received > 0:
+                    status = "partial"
+            elif held != offered or (received is not None and received > 0):
                 missing.append("inconsistent_listing")
             remaining = held
         if label == "completed":

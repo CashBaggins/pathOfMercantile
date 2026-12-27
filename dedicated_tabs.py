@@ -258,7 +258,7 @@ def _crystal_count(reader, name, tile):
 
     ref = LAYOUT["essence"]["count_art"].get(name)
     if not ref:
-        return None, "digits"
+        return _crystal_print(tile)
     right, stamp = ref["right"]
     bare_tail = _stamp(tile[:28, right:65]) == stamp
     clean = tile.copy()
@@ -277,6 +277,77 @@ def _crystal_count(reader, name, tile):
         if not any(x + glyph.shape[1] > right for x, _, glyph in ink_regions(clean)):
             return None, "digits"
     return reader.read_count(clean, name, panel="essence", exact=True, raw=tile)
+
+
+def _crystal_print(tile):
+    """One outlined numeral touching a bright crystal, after fixed art proof.
+
+    Connected components merge white reflections with ink. Instead require
+    a complete native stencil, including its shaded and black pixels, then
+    check the exposed next-character space independently. Never remove ink
+    to create a match or use this to override an existing art mismatch.
+    """
+    from currency_tab import covered_suffix, trailing_outline
+
+    hold = None, "digits"
+    # A compact label begins near the upper left. A second numeral cannot
+    # qualify as the first. Match all ten, including zero as a veto.
+    hits = []
+    for digit, stencil in stack_stencils.STENCILS.items():
+        dy = 2 if digit in "68" else 0
+        for y in (9 - dy, 10 - dy):
+            for x in (9, 10):
+                if stack_stencils.proven(tile, digit, x, y):
+                    hits.append((digit, x + stencil.shape[1] - 2))
+    if len(hits) != 1 or hits[0][0] == "0":
+        return hold
+    digit, end = hits[0]
+    if covered_suffix(tile, end) or trailing_outline(tile, end):
+        return hold
+    # Cover a full possible suffix including the gap. Saturated crystal
+    # pixels may be white but never explain neutral antialiasing or black
+    # type outlines. A flat fill or a darkened tail is not positive proof.
+    tail = tile[4:27, end+1:end+17]
+    levels = tail[np.ptp(tail, axis=2) == 0, 0]
+    if (not np.any(levels == 255) or np.isin(levels, (0, 183, 216, 243)).any()
+            or np.any(np.ptp(tail, axis=0).max(axis=1) < 6)):
+        return hold
+    return int(digit), None
+
+
+def _ritual_palette(reader, tile, ranks):
+    """Account for a glowing socket without choosing a different RGB winner."""
+    from currency_tab import _shared_palette
+
+    name, best, other = ranks
+    siblings = reader.index.palettes.get(name)
+    # Omen artwork can itself cross the Roman-numeral region. Omens
+    # have no tiered badge, and this path never accepts a tiered family.
+    if (name not in GROUPS["ritual"] or not siblings or best < .95 or best-other < .018
+            or stack_marks.badge(tile) in (2, 3)):
+        return None
+    region = tile[20:67, 2:67]
+    ref = reader.icons[name]
+    x, y = cv2.minMaxLoc(cv2.matchTemplate(region, ref, cv2.TM_CCOEFF_NORMED))[3]
+    patch = region[y:y+35, x:x+53]
+    if reader.index.contradicts(name, patch):
+        return None
+
+    def subtract_floor(image):
+        # Estimate the blue socket floor once per channel over the entire
+        # patch. No independent translation or hue fitting of subregions.
+        flat = image.reshape(-1, 3)
+        i = len(flat) // 20
+        return image.astype(np.float32) - np.partition(flat, i, axis=0)[i]
+
+    view, leader = subtract_floor(patch), subtract_floor(ref)
+    if not 0 < leader.mean() < view.mean():
+        return None
+    view *= leader.mean() / view.mean()
+    rivals = [subtract_floor(reader.icons[k]) for k in siblings]
+    if _shared_palette(view, leader, rivals, retry=False):
+        return name
+    return None
 
 
 def _clear_arc(tile, end, y, ink):
@@ -426,7 +497,10 @@ def read_slot(reader, panel, pos, tile, *, layout=1):
         # Only check for artwork inside the socket, below the printed label.
         if tile[20:61, 13:61].max() < 140:
             return None, None, None, None  # no positive evidence, never a zero
-        name, score = reader.identify(tile, None)
+        ranks = []
+        name, score = reader.identify(tile, None, competition=ranks)
+        if panel == "ritual" and not name and ranks:
+            name = _ritual_palette(reader, tile, ranks)
     if not name or (not misc and name not in GROUPS[panel]):
         return fixed, None, "icon", score
     if panel == "runes" and pos in RUNE_TRIPLETS and name != RUNE_TRIPLETS[pos]:
