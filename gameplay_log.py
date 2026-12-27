@@ -18,8 +18,11 @@ MILESTONE = re.compile(
 )
 
 
+DEFAULT_CHARACTER = "FlashBaggins"
+
+
 def character():
-    return os.environ.get("POM_CHARACTER") or "FlashBaggins"
+    return os.environ.get("POM_CHARACTER") or DEFAULT_CHARACTER
 
 
 def parse(line, watch, pid=None):

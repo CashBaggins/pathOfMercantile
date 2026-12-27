@@ -314,12 +314,17 @@ def inventory_hint(expected_pid, extra):
 
 
 @contextmanager
-def final_points(session, inventory, extra):
+def final_points(session, inventory, extra, device=None):
     """Drain completed work only. No new capture, sleep or location inference."""
     try:
         yield
     finally:
         cutoff = time.time()
+        if device is not None:
+            try:
+                session.retain_arrivals("device_v1", device.drain(final=True), cutoff=cutoff)
+            except Exception as exc:
+                print(f"Final device evidence unavailable ({type(exc).__name__}).", flush=True)
         if extra is not None:
             try:
                 session.retain_arrivals("inventory_probe_v1", extra.finish_points(), cutoff=cutoff)
@@ -376,6 +381,12 @@ def observe(db, session, stop=None, merchant=None):
 
     desktop = desktop_stop()
     expected_pid = int(os.environ.get("POM_DESKTOP_GAME", "0"))
+    device = None
+    try:
+        from device_capture import optional
+        device = optional(session.id, expected_pid)
+    except Exception as exc:
+        print(f"Device copies unavailable ({type(exc).__name__}).", flush=True)
     config = read_json(PROFILE / "league.json")
     league_clock(config, datetime.now(timezone.utc))
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -390,7 +401,7 @@ def observe(db, session, stop=None, merchant=None):
     with (mss.mss() as grabber, Evidence(PROFILE, "gold", session.id) as evidence,
           inventory_points(session.id) as extra,
           inventory_hint(expected_pid, extra) as pilot,
-          final_points(session, inventory, extra)):
+          final_points(session, inventory, extra, device)):
         if probe:
             probe.evidence = evidence
 
@@ -622,8 +633,17 @@ def observe(db, session, stop=None, merchant=None):
                     # Optional evidence must never take down gold or bag observation.
                     trace["xp_bar"] = None
                     print(f"XP strip unavailable: {exc}", flush=True)
-                if session.update(time.time(), focus, visibility, context, confirmed,
-                                  panel=panel, map_gold=map_gold, bag=bag, trace=trace, sampled=sampled):
+                if device is not None:
+                    try:
+                        copies = device.drain()
+                        if copies:
+                            trace["device_v1"] = copies
+                    except Exception as exc:
+                        print(f"Device evidence paused ({type(exc).__name__}).", flush=True)
+                        device = None
+                saved = session.update(time.time(), focus, visibility, context, confirmed,
+                                       panel=panel, map_gold=map_gold, bag=bag, trace=trace, sampled=sampled)
+                if saved:
                     if confirmed:
                         context.crossings.clear()
                 else:
@@ -648,6 +668,16 @@ def observe(db, session, stop=None, merchant=None):
                     panel == "exchange" or getattr(probe, "candidate", None) == "exchange"
                 )
                 delay = wallet_delay(visibility, sighting, exchange, delay)
+                if device is not None:
+                    ready = (saved and key is not None and not interrupted and trace["log"]
+                             and panel in (None, "inventory")
+                             and visibility in ("hidden", "visible", "unreadable"))
+                    try:
+                        if not saved:
+                            device.retry = trace.get("device_v1", [])
+                        device.sample(context, hwnd if ready else None, session.last)
+                    except Exception as exc:
+                        print(f"Device copy skipped ({type(exc).__name__}).", flush=True)
                 if pilot is None:
                     time.sleep(delay)
                 else:
