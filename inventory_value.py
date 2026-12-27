@@ -263,6 +263,39 @@ def _attach_visible(scope, audit, bag, written, after):
         }
 
 
+def _rechecked(totals, check, receipt):
+    """Recover the per-item total of a quantity-neutral visit for location only.
+
+    A later receipt links its saved BEFORE amounts to the last confirmation
+    of the same visit. The split belongs to its first capture. Neither the
+    preceding ledger alone nor a later balance minus a gain proves a split.
+    """
+    at, _, bag, scope, visit = check
+    written, _, _, closing, audit = receipt
+    if (totals is None or bag is None or not visit or not scope or not closing
+            or not isinstance(audit.get("before"), dict)):
+        return {}
+    # One bad item can narrow a whole receipt to a scoped split. Its
+    # original producer still determines which confirmation clock it used.
+    page = audit.get("coverage")
+    if not isinstance(page, dict):
+        return {}
+    partial = _partial(audit, page)
+    confirmed = visit["confirmed"]
+    captured = _capture_time(audit.get("at"))
+    link = _capture_time(audit.get("last_clear" if partial else "beforeAt"))
+    if (link != confirmed or captured is None or not at <= confirmed < captured <= written
+            or scope.get("panel") != ("currency" if partial else page.get("panel"))):
+        return {}
+    before = audit["before"]
+    # A whole currency page can cover names outside the receipt's actual
+    # comparison. Require an explicit comparison for this particular name.
+    names = set(before).intersection(_names(audit.get("stash")))
+    names = covered(covered(names, scope), closing)
+    return {k: before[k] for k in names if _quantity(before[k])
+            and before[k] == totals.get(k, 0) and bag.get(k, 0) <= before[k]}
+
+
 def anchors(db, receipts, start, end, states):
     """Join even unchanged checks to the last ledger quantities. Old checks have no split."""
     events = []
@@ -341,14 +374,26 @@ def anchors(db, receipts, start, end, states):
             record = {}
             checked = _capture_time(confirmed)
             if scope and raw and checked is not None and checked >= t:
-                record = dict(at=at, source=scope["panel"], coverage=scope)
+                record = dict(at=at, source=scope["panel"], coverage=scope, confirmed=checked)
             events.append((t, None, bag, scope, record))
 
     # Repeated checks keep their original capture time. Apply the visit fence
     # across both streams (including edits), without changing exact coverage.
     result = []
     after = start
-    for t, wallet, bag, scope, record in sorted(events, key=lambda e: e[0]):
+    prior = initial
+    previous = None
+    for event in sorted(events, key=lambda e: e[0]):
+        t, wallet, bag, scope, record = event
+        if scope:
+            scope.pop("rechecked", None)  # Derived proof is never a persisted input.
+        if wallet is not None:
+            if previous and previous[1] is None:
+                proof = _rechecked(prior, previous, event)
+                if proof:
+                    previous[3]["rechecked"] = proof
+            prior = wallet
+        previous = event
         if scope:
             _attach_visible(scope, record, bag, t, after)
         captured = _capture_time(record.get("at", t))

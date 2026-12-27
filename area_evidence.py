@@ -864,6 +864,8 @@ def _wallet_at(anchors, since, at, item):
             return None
         if wallet is not None and covered({item}, scope):
             return wallet
+        if wallet is None and scope and item in scope.get("rechecked", {}):
+            return scope["rechecked"]
     return None
 
 

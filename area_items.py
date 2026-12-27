@@ -353,11 +353,16 @@ def _signals(states, starts, exposure=None, tab_masks=None):
             or (s["kind"] != "map" and s.get("code"))
         ):
             episode = None
+        # A stack seen repeatedly after leaving an economic panel could
+        # already have been acquired there. As with a competing map, a new
+        # cell, an independent bag absence or a settled step can separate it.
+        if s.get("panel") in TRADE:
+            competitor = s["b"]
         if s["kind"] != "map":
             continue
         key = (s["code"], s.get("seed"))
         if previous and key != previous[0]:
-            competitor = previous[1]
+            competitor = max(previous[1], competitor) if competitor is not None else previous[1]
         if not episode or episode[0] != key:
             episode = key, s["a"]
         episodes[i] = episode[1]
@@ -876,6 +881,8 @@ def _windows(name, anchors, end):
         after = wallet.get(name, 0) if wallet is not None else balance
         if wallet is None and holds:
             after = None
+        elif wallet is None and after is None and scope:
+            after = scope.get("rechecked", {}).get(name)
         if start is not None and at > start and after is not None and remaining is not None:
             yield start, at, balance, after, carried, remaining, holds
         holds = []
