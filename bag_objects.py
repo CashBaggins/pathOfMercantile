@@ -19,7 +19,13 @@ import numpy as np
 # The private pack contains only reviewed object tiles, no screen coordinates.
 # No download, network dependency or automatic learning from ignored objects.
 PACK_SHA256 = "76bf920ce1493c43478ea56be29e7256e2623050fa890e6327eb5a1ef8c1b4bb"
-CATALOG_SHA256 = "fa905a8bc0da4e41b60b7f442c71fb43ff0096a0ca2515d36f5eba484efe5cec"
+# Reviewed through the Expedition Logbook correction. Before changing this pin,
+# challenge the private pack with new artwork and real controls (test_bag_exclusions).
+CATALOG_SHA256 = "2d7333853a01584381a4a7c0de7df0a0596e859886005c32974e25a79ace3b11"
+
+
+class CatalogReviewRequired(ValueError):
+    """The reviewed exclusions predate this wallet catalog."""
 
 
 def _current_catalog():
@@ -78,7 +84,7 @@ class Objects:
     @classmethod
     def load(cls, path):
         if _current_catalog() != CATALOG_SHA256:
-            raise ValueError("review exclusions against changed currency catalog")
+            raise CatalogReviewRequired("review exclusions against changed currency catalog")
         with Path(path).open("rb") as stream:
             raw = stream.read(1024 * 1024 + 1)
         if sha256(raw).hexdigest() != PACK_SHA256:

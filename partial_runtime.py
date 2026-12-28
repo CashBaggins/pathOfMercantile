@@ -14,7 +14,7 @@ from uuid import uuid4
 import currency_tab as ct
 import inventory_evidence
 import paired_cells as pc
-from bag_objects import Objects
+from bag_objects import CatalogReviewRequired, Objects
 from partial_consumer import Consumer
 from partial_evaluation import Control, whole_check
 from partial_journal import encode, _local
@@ -441,6 +441,13 @@ def create_source(profile, scanner, sync, evidence):
     try:
         objects = Objects.load(root / PACK)
     except Exception as exc:
-        print(f"Partial wallet running without object exclusions ({type(exc).__name__})", flush=True)
+        # Never include private paths or arbitrary exception messages.
+        if isinstance(exc, CatalogReviewRequired):
+            reason = "currency catalog changed, review bag references"
+        elif isinstance(exc, FileNotFoundError):
+            reason = "bag reference pack missing"
+        else:
+            reason = f"bag references unavailable or unverified, {type(exc).__name__}"
+        print(f"Partial wallet shadow running without object exclusions ({reason})", flush=True)
         objects = None
     return Source(profile, scanner, sync, evidence, objects)
