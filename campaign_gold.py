@@ -388,6 +388,7 @@ def observe(db, session, stop=None, merchant=None):
     desktop = desktop_stop()
     expected_pid = int(os.environ.get("POM_DESKTOP_GAME", "0"))
     device = None
+    device_counts = {}
     try:
         from device_capture import optional
         device = optional(session.id, expected_pid)
@@ -656,6 +657,10 @@ def observe(db, session, stop=None, merchant=None):
                         copies = device.drain()
                         if copies:
                             trace["device_v1"] = copies
+                        # Sparse recorder-run counters. Diagnostics alone never
+                        # create an item receipt or invalidate a prior selection.
+                        if device.counts != device_counts:
+                            trace["device_probe_v1"] = dict(device.counts)
                     except Exception as exc:
                         print(f"Device evidence paused ({type(exc).__name__}).", flush=True)
                         device = None
@@ -708,6 +713,8 @@ def observe(db, session, stop=None, merchant=None):
                     try:
                         if not saved:
                             device.retry = trace.get("device_v1", [])
+                        elif "device_probe_v1" in trace:
+                            device_counts = trace["device_probe_v1"]
                         device.sample(context, hwnd if ready else None, session.last)
                     except Exception as exc:
                         print(f"Device copy skipped ({type(exc).__name__}).", flush=True)
