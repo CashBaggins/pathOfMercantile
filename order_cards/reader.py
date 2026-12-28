@@ -445,20 +445,21 @@ class Reader:
                     base, score, tile, origin, self.icons.sprites.get(base)
                 )
                 count = native.resolve_term(tile, round(cx * 4 / 3), count)
-                if base:
-                    strip = card[25:42, left : left + 50]
-                    tails = self.tails.get(base, ())
-                    alt = native.badge(tile, origin, strip, tails, counter)
-                    if not alt and currency and counter[0] is None:
-                        alt = native.outlined_badge(tile, origin, strip, tails)
-                    if alt:
-                        counter = alt if counter[0] in (None, alt[0]) else (None, 0.0)
-                    elif (
-                        base in native.FAMILIES
-                        and counter[0] is not None
-                        and all(d in native.PROVEN for d in str(counter[0]))
-                    ):
-                        counter = None, 0.0
+                strip = card[25:42, left : left + 50]
+                tails = self.tails.get(base, ())
+                alt = native.badge(tile, origin, strip, tails, counter) if base else None
+                # A complete native print is independent of the item face,
+                # Roman mark and status. Keep any known art checks in force.
+                if not alt and counter[0] is None:
+                    alt = native.outlined_badge(tile, origin, strip, tails)
+                if alt:
+                    counter = alt if counter[0] in (None, alt[0]) else (None, 0.0)
+                elif (
+                    base in native.FAMILIES
+                    and counter[0] is not None
+                    and all(d in native.PROVEN for d in str(counter[0]))
+                ):
+                    counter = None, 0.0
             elif base in native.FAMILIES and native.reduced_tier_suspect(card, left):
                 currency, score = None, 0.0
             field(key, currency, score, covered(left, 41, 50, 32))

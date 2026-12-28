@@ -368,8 +368,25 @@ def outlined_badge(tile, left, strip, tails):
     flat = np.ptp(tail[line-2:line+13], axis=0).max(axis=1) < 6
     if (flat[:-1] & flat[1:]).any():
         return None
-    levels = tail[np.ptp(tail, axis=2) == 0, 0]
-    if not np.any(levels == 255) or np.isin(levels, (0, 183, 216, 243)).any():
+    # Only a verified antialias pixel on the last glyph can extend
+    # its black rim into column 0. Keep the rest of this column.
+    neutral = np.ptp(tail, axis=2) == 0
+    edge = ink[:, -1] & np.isin(area[:, -1, 0], (183, 216, 243))
+    if edge.any():
+        # Glyph patch starts at y-1 in band, tail at row 2.
+        rows = np.flatnonzero(edge) + (y - 1) - 2
+        neutral[rows, 0] &= tail[rows, 0, 0] != 0
+    levels = tail[neutral, 0]
+    # Bright art may expose white glints. Fully chromatic, textured
+    # art exposes the same space without a single neutral print pixel.
+    if not np.any(levels == 255) and (word == "0" or levels.size):
+        return None
+    if np.any(levels == 0):
+        return None
+    shades = np.count_nonzero(np.isin(levels, (183, 216, 243)))
+    # A printed zero cannot prefix another digit. A lone grey art
+    # pixel still needs independent, calibrated tail agreement below.
+    if shades and not (word == "0" and tails and shades == 1):
         return None
     saturation = np.ptp(tile[58:91, left+7:left+61], axis=2).mean()
     if (word == "0") != (saturation <= 16):
@@ -381,6 +398,28 @@ def outlined_badge(tile, left, strip, tails):
         available = 50 - round(.75 * (end - 1))
         return _tail_match(strip, tails, available, 6, word)
     return int(word), 1.0
+
+
+def _aligned_stems(bars, ink, suspect):
+    """Require exact pitch and baseline. Only the antialiased cap may vary."""
+    x0, y0, _, h0 = bars[0]
+    bottom = y0 + h0
+    for i, (x, y, _, h) in enumerate(bars):
+        if x != x0 + 6 * i or y + h != bottom:
+            return False
+    if all(y == y0 for _, y, _, _ in bars):
+        return True
+    # The threshold may include one pixel of a two-pixel cap or
+    # neither. Require the whole cap at the existing bright threshold
+    # and at least 13 uninterrupted white rows below on every stem.
+    top = min(y for _, y, _, _ in bars)
+    for x, y, w, _ in bars:
+        if (w != 2 or y > top + 1
+                or not suspect[top, x:x+w].all()
+                or ink[top, x:x+w].all()
+                or not ink[top+1:bottom, x:x+w].all()):
+            return False
+    return True
 
 
 def currency(name, score, tile, left, sprite):
@@ -401,12 +440,12 @@ def currency(name, score, tile, left, sprite):
             continue
         if not (2 <= w <= 3 and 13 <= h <= 15 and 1 <= y <= 5 and n >= 0.88 * w * h):
             return None, 0.0
-        bars.append((int(x), int(y), int(h)))
+        bars.append((int(x), int(y), int(w), int(h)))
     bars.sort()
     if bars and (
         len(bars) not in (2, 3)
         or not 14 <= bars[-1][0] <= 16
-        or any((x - 6 * i, y, h) != bars[0] for i, (x, y, h) in enumerate(bars))
+        or not _aligned_stems(bars, ink, suspect)
     ):
         return None, 0.0
     # Verify exposed base art where a hidden higher tier could have been.
