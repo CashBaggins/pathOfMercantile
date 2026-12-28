@@ -520,21 +520,12 @@ def trading_summary(entries):
 
 def cohort(views, *, withheld=()):
     """All opportunities, including censored cases. No rate averaging or hypothetical proceeds."""
-    counts = Counter()
     rows = []
-    gold = 0
-    marked = 0.0
-    priced = 0
     timeline = sorted(views.values(), key=lambda v: v["alert_utc"])
     for i, v in enumerate(timeline):
         p = v.get("performance")
         category = p["category"] if p else "unmeasured"
-        counts[category] += 1
         a = p.get("actual") if p else None
-        if a and a["marked_div"] is not None:
-            priced += 1
-            marked += a["marked_div"]
-            gold += a["net_gold"]
         overlaps = []
         for c in p["commitments"] if p else []:
             for later in timeline[i + 1 :]:
@@ -576,6 +567,16 @@ def cohort(views, *, withheld=()):
                 overlaps=overlaps,
             )
         )
+    return aggregate(rows)
+
+
+def aggregate(rows):
+    """Derive both rollups from the same published opportunities."""
+    counts = Counter(r["category"] for r in rows)
+    settled = [r for r in rows if r["marked_div"] is not None]
+    priced = len(settled)
+    marked = sum((r["marked_div"] for r in settled), 0.0)
+    gold = sum(r["net_gold"] for r in settled)
     return dict(
         schema="execution-cohort/v1",
         opportunities=rows,

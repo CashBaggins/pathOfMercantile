@@ -50,7 +50,33 @@ def in_window(panels, view, end):
     return {p for p in panels if view["alert_utc"] <= p[1] <= end}
 
 
-def check(panels, prior, view, end, alert, cache):
+def linked_sessions(view, alert, cache):
+    """A visit to the exchange isn't an order link. Follow the accepted proof IDs."""
+    ids = set((view.get("support") or {}).get("claims", ()))
+    sessions = set()
+    if origin := _mapping(alert.get("gold_read")).get("session"):
+        sessions.add(origin)
+    for order in view.get("orders", ()):
+        ids.update(order.get("posting_proofs", ()))
+        ids.update((order.get("continuation") or {}).get("cards", ()))
+        for pickup in order.get("pickups", ()):
+            ids.update(pickup["proof"])
+    for movement in (view.get("collection") or {}).get("withdrawals", ()):
+        if sid := movement.get("session"):
+            sessions.add(sid)
+    for key in ("review_window", "review_fragments", "observed_sequence"):
+        if sid := ((view.get(key) or {}).get("progress") or {}).get("session"):
+            sessions.add(sid)
+    if ids and cache:
+        for row in cache[2]:
+            if row["id"] in ids:
+                f = row["facts"]
+                if sid := f.get("session") or f.get("segment"):
+                    sessions.add(sid)
+    return sessions
+
+
+def check(panels, prior, view, end, sessions, cache):
     """Resolve only against evidence actually linked to this consumer.
 
     A witnessed admission is saved with the private projection. A blank health
@@ -59,7 +85,9 @@ def check(panels, prior, view, end, alert, cache):
     """
     previous = prior.get("order_receipts", {})
     possible = in_window(panels, view, end)
-    possible.update(tuple(p) for p in previous.get("unconfirmed", ()))
+    accepted = {tuple(p) for p in previous.get("unconfirmed", ())}
+    possible.update(accepted)
+    possible.update(tuple(p) for p in previous.get("candidates", ()))
     # Do not create a second claim from the coarser heartbeat, or
     # accidentally let that witness replace an exact identity.
     for sid, at, digest in tuple(possible):
@@ -67,22 +95,13 @@ def check(panels, prior, view, end, alert, cache):
             possible.discard((sid, at, ""))
     losses = previous.get("gaps", {}).copy()
     if possible and cache:
-        start = view["alert_utc"]
-        sessions = set(view.get("sessions", ()))
-        if sid := _mapping(alert.get("gold_read")).get("session"):
-            sessions.add(sid)
-        _, intervals, readings = cache
-        for (sid, begin), row in intervals.items():
-            if begin <= end and row["at"] >= start:
-                sessions.add(sid)
+        readings = cache[2]
         # Resolve exact identities before considering any later break. A late
         # recovery may have imported a panel and the restart in one batch.
         breaks = []
         for row in readings:
             if row["kind"] == "panel":
                 sid = row["facts"]["session"]
-                if start <= row["at"] <= end:
-                    sessions.add(sid)
                 possible.discard((sid, row["at"], ""))
                 possible.discard((sid, row["at"], row["ref"].rsplit("/", 1)[-1]))
             elif row["kind"] == "gap" and row["source"] == "exchange_spool":
@@ -90,9 +109,6 @@ def check(panels, prior, view, end, alert, cache):
                 if reason in ("recognition_failed", "observer_start", "observer_stop", "expired"):
                     breaks.append((reason, row))
         for sid, at, digest in sorted(possible):
-            if sessions and sid not in sessions:
-                possible.discard((sid, at, digest))
-                continue
             for reason, gap in breaks:
                 owner = gap["ref"].rsplit("/", 1)[0]
                 if reason == "recognition_failed":
@@ -106,6 +122,18 @@ def check(panels, prior, view, end, alert, cache):
                 losses[reason] = dict(session=sid, at=at, proof=gap["id"])
                 possible.discard((sid, at, digest))
                 break
-    if possible or losses:
-        view["order_receipts"] = dict(unconfirmed=[list(p) for p in sorted(possible)], gaps=losses)
-    return any(view["alert_utc"] <= at <= end for _, at, _ in possible)
+    # A new recorder can become relevant later, e.g. a pickup after login.
+    # Save its identity for an open order, without borrowing the new session
+    # just because it supplied an empty grid or a bag sample.
+    candidates = {p for p in possible if sessions and p[0] not in sessions and p not in accepted}
+    possible -= candidates
+    route = view.get("route") or {}
+    if not (route.get("outstanding") or (route.get("selection") and route.get("open"))
+            or (view.get("orders") and not (view.get("collection") or {}).get("complete"))):
+        candidates.clear()
+    if possible or losses or candidates:
+        receipt = dict(unconfirmed=[list(p) for p in sorted(possible)], gaps=losses)
+        if candidates:
+            receipt["candidates"] = [list(p) for p in sorted(candidates)]
+        view["order_receipts"] = receipt
+    return bool(in_window(possible, view, end))
