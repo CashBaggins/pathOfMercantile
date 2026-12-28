@@ -12,7 +12,7 @@ import time
 from execution_evidence import Journal, elapsed, key, pack, utc
 from execution_lifecycle import interpret, conflicts, dispute, review_evidence
 from execution_routes import import_decisions
-from execution_sources import import_panel, import_telemetry, import_wallet, wallet_tip
+from execution_sources import import_panel, import_starting_checks, import_telemetry, import_wallet, wallet_tip
 import execution_inputs as inputs
 import execution_performance as measured
 import execution_competition
@@ -212,6 +212,7 @@ class Shadow:
         self.ledger_version = None
         self.wallet_version = None
         self.cache = {}
+        self.starting_checks = set()
         self.written = {}
         self.editor = inputs.EditorSamples(self.profile, db)
         self.book_version = None
@@ -371,6 +372,18 @@ class Shadow:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self.errors.append(f"Wallet {alert['scan_id']}: {exc}")
         snapshot = self.profile / "observations.sqlite3"
+        # A busy recorder must not roll back independently saved wallet rows.
+        # Retry the small lookback separately and keep the forward cursor intact.
+        if aid not in self.starting_checks or aid not in self.cache:
+            try:
+                with _receipt(db):
+                    import_starting_checks(self.j, aid, snapshot, start)
+                self.starting_checks.add(aid)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                if not db.in_transaction:
+                    raise
+                self.starting_checks.discard(aid)
+                self.errors.append(f"Starting wallet {alert['scan_id']}: {exc}")
         # 'through' is a polling clock. Resume at the recorder checkpoint
         # even after a long stall, crash, or upgrade from a wall-clock cursor.
         lower = max(start, shifted(committed, -30)) if committed else start
@@ -391,6 +404,8 @@ class Shadow:
     def _project(self, aid, now):
         # An in-progress gold interval can be extended by the next recorder
         # commit. Keep all raw versions and reduce only the longest revision.
+        alert = self.j._attempt(aid)[1]
+        scan = utc(alert.get("scan_timestamp", alert["timestamp"]))
         position, context, readings = self.cache.get(aid, (0, {}, []))
         for rowid, body in self.j.db.execute(
             "SELECT links.rowid,body FROM links JOIN readings ON id=reading "
@@ -420,6 +435,9 @@ class Shadow:
                         ),
                     )
                 )
+            elif r["kind"] == "currency_check":
+                if r["at"] <= scan:
+                    readings.append(r)
             elif r["kind"] in (
                 "card",
                 "inventory",
@@ -434,7 +452,6 @@ class Shadow:
             ):
                 readings.append(r)
         self.cache[aid] = (position, context, readings)
-        alert = self.j._attempt(aid)[1]
         view = interpret(
             dict(
                 attempt_id=aid,
@@ -890,6 +907,9 @@ class Shadow:
                 lines.append("")
             supported = False
             if support := view.get("support"):
+                opening = (support.get("wallet") or {}).get("opening") or {}
+                if opening.get("rechecked"):
+                    lines.extend([f"Starting balances corroborated by Currency recheck · {opening['checked']}", ""])
                 supported = support["conversions"] == "supported_conversions"
                 fee = support.get("verified_net_gold")
                 terminal = sum(bool(c["terminal"]) for c in support["personal_orders"])
