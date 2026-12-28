@@ -1,4 +1,6 @@
 """Navigation and local history views on the existing 800 × 366 desk."""
+from collections import Counter
+
 from desk_catalog import HISTORY, LOCAL, TABS
 from desk_pages import duration, quantity, PINK
 from wallet_panel import AMBER, BOLD, GOLD, HEADER, MUTED, SERIF, TEAL, TEXT
@@ -91,46 +93,66 @@ def _opportunities(p, shelf, picks):
 
 
 def _winners(p, shelf, picks):
-    p.line(106, [(56, 221, "ROUTE · ALERT TIME"), (-378, 94, "QUOTE (DIV)"), (-486, 100, "MARK (DIV)"),
-                 (509, 125, "ACTUAL NET"), (-768, 121, "GOLD SPENT")])
+    p.line(106, [(56, 221, "ROUTE · ALERT TIME"), (-378, 94, "QUOTE (DIV)"), (-486, 100, "GAIN (DIV)"),
+                 (509, 125, "NET UNITS"), (-768, 121, "GOLD SPENT")])
     for i, row in enumerate(shelf.visible()):
-        y = 145 + 55*i
-        _check(p, row, shelf, picks, i, y, 55)
+        y = 143 + 51*i
+        _check(p, row, shelf, picks, i, y, 51)
+        gain = _div(row.mark) if row.mark is not None else "—"
+        if row.basis == "Reported" and row.mark is not None:
+            gain = f"est. {row.mark:g}"
+        cost = f"{row.gold:,}" if row.gold is not None else "—"
         p.line(y-10, [(56, 235, _route(row), TEXT), (-378, 78, _div(row.quote), TEXT, 16),
-                      (-486, 92, _div(row.mark), CYAN, 16), (-768, 115, f"{row.gold:,}", GOLD, 16)])
+                      (-486, 92, gain, CYAN, 16), (-768, 115, cost, GOLD, 16)])
         p.text(56, y+11, f"Scan {row.scan}   ·   {row.at.astimezone():%b %d  %H:%M}", 13, MUTED, limit=201)
-        p.text(486, y+11, row.fills, 13, MUTED, right=True, limit=221)
+        source = {"Verified": "Verified", "Reported": "Reported win", "Reconstructed": "Reconstructed gain",
+                  "Completed": "Completed · profit unknown"}[row.basis]
+        p.text(486, y+11, source, 14, TEAL if row.basis == "Verified" else MUTED, BOLD, right=True, limit=220)
         if row.refunded:
-            p.text(768, y+11, f"{row.refunded:,} refunded", 12, MUTED, right=True, limit=110)
+            detail = "Partial · " if row.fills.startswith("Partial") else ""
+            p.text(768, y+11, f"{detail}{row.refunded:,} back", 12, MUTED, right=True, limit=121)
+        elif row.fills:
+            p.text(768, y+11, row.fills, 12, MUTED, right=True, limit=121)
         changes = sorted(row.net, key=lambda pair: pair[1] < 0)
+        if not changes:
+            p.text(509, y-10, "—", 15, MUTED)
         for j, (name, qty) in enumerate(changes[:3]):
             yy = y-10+21*j if len(changes) <= 2 else y-17+16*j
-            label = f"{quantity(qty)} {planner.label(name)}"
+            label = f"{quantity(qty)} {_short(name)}"
             if j == 2 and len(changes) > 3:
                 label = f"{len(changes)-2} more in history"
             p.text(509, yy, label, 15 if len(changes) <= 2 else 13, TEAL if qty > 0 else PINK, BOLD, limit=135)
-    if len(shelf.visible()) < 3 and not shelf.error and not shelf.loading:
-        p.text(26, 250, "Mark uses alert rates. Gold spent is net of refunds.", 14, MUTED)
-    if shelf.summary is not None:
-        info = shelf.summary
-        p.text(26, 282, f"{len(shelf.rows)} verified gains   ·   {info['Matched']} matched only   ·   "
-               f"{info['Review']} in review   ·   Coverage incomplete", 13, MUTED, BOLD)
+    info = shelf.summary
+    if info is not None:
+        coverage = ("Ledger unavailable" if info["Ledger unavailable"] else
+                    "Some history unavailable" if info["Missing"] else "Coverage incomplete")
+        p.text(26, 282, f"{info['Verified']} verified   ·   {info['Reported']} reported   ·   "
+               f"{info['Reconstructed']} reconstructed   ·   {coverage}", 13, MUTED, BOLD)
 
 
 def _searches(p, shelf):
     if shelf.tab in LOCAL:
         recent = shelf.tab == "Recent"
-        p.line(106, [(28, 76, "SCAN" if recent else ""), (104, 217, "SEARCH"), (-412, 80, "MARKETS"),
-                     (-499, 79, "EST. TIME"), (530, 165, "HISTORY" if recent else "PINS")])
-        for i, row in enumerate(shelf.visible()):
+        p.line(106, [(28, 57, "SCAN" if recent else ""), (88, 126, "SEARCH"), (225, 179, "INCLUDES"),
+                     (-539, 123, "LAST RESULT" if recent else "PINS"),
+                     (-618, 74, "MARKETS"), (-706, 78, "EST. TIME")])
+        visible = shelf.visible()
+        scopes = [set().union(*row.doc["pairs"]).difference(planner.ANCHORS) for row in visible]
+        # Repeated Open catalog titles are common. Show examples that set these drafts apart.
+        frequency = Counter(name for scope in scopes for name in scope)
+        for i, (row, names) in enumerate(zip(visible, scopes)):
             y = 137 + i*34
             p.row(y, i, ("library", "stage", shelf, row), h=34)
-            coverage = row.coverage if recent else str(len(row.doc["pinned"]))
-            status = AMBER if recent and not coverage[0].isdigit() else TEAL if recent else TEXT
-            p.line(y, [(28, 64, str(row.scan) if recent else "Saved", MUTED, 14),
-                       (104, 213, desk_sequence.selected_title(row.doc), TEXT, 16),
-                       (-412, 71, str(row.count), TEXT), (-499, 76, duration(row.seconds), TEXT),
-                       (530, 161, coverage, status, 14), (-768, 66, "Use", GOLD)])
+            status = AMBER if recent and not row.coverage[0].isdigit() else TEAL if recent else TEXT
+            coverage = (row.coverage.removeprefix("Partial · ").replace("Stopped at", "Stopped")
+                        if recent else str(len(row.doc["pinned"])))
+            samples = sorted(names, key=lambda n: (frequency[n], len(_short(n)), n))[:2]
+            sample = ", ".join(map(_short, samples)) or "Core markets"
+            p.text(225, y, sample, 14, MUTED, limit=177)
+            p.line(y, [(28, 52, str(row.scan) if recent else "Saved", MUTED, 14),
+                       (88, 130, desk_sequence.selected_title(row.doc), TEXT, 15),
+                       (-539, 127, coverage, status, 14), (-618, 65, str(row.count), TEXT),
+                       (-706, 78, duration(row.seconds), TEXT), (-768, 54, "Use", GOLD)])
         return
     themed = shelf.tab == "Themes"
     p.line(106, [(28, 170, "THEME" if themed else "FIXED BASKET"),
@@ -160,7 +182,12 @@ def library(p, d):
     p.draw.rectangle((0, 0, 799, 46), fill=HEADER)
     p.text(25, 22, "Discovery", 23, GOLD, SERIF)
     detail = {"Opportunities": "SAVED QUOTES", "Winners": "VERIFIED TRADES"}.get(tab, "LOCAL SEARCHES")
-    p.text(155, 24, detail, 12, MUTED, BOLD)
+    if tab == "Winners" and shelf.summary is not None:
+        for x, width, mode in ((148, 72, "Gains"), (226, 77, "Verified"), (309, 118, "Completed")):
+            label = mode if mode != "Completed" else f"Completed ({shelf.summary['Completed']})"
+            p.button(x, 7, width, label, ("library", "outcome", shelf, mode), shelf.outcomes == mode)
+    else:
+        p.text(155, 24, detail, 12, MUTED, BOLD)
     items = shelf.items()
     start = shelf.offset
     size = shelf.size
@@ -184,7 +211,7 @@ def library(p, d):
         message = {"Favorites": "Save a search in Edit search to see it here.",
                    "Recent": "No local discovery plans yet.",
                    "Opportunities": "No supported quotes in this view.",
-                   "Winners": "No verified gains in the available records."}
+                   "Winners": "No matching outcomes in this view."}
         p.text(26, 166, "Could not read this view." if shelf.error else message.get(tab, "No searches here."), 17, TEXT)
     if tab == "Opportunities":
         _opportunities(p, shelf, picks)
@@ -207,10 +234,13 @@ def library(p, d):
         text = {"Recent": "Reopen the full request, including missed markets.",
                 "Favorites": "Reuse saved markets, pins and exclusions. Save or rename in Edit search.",
                 "Opportunities": "Select routes to combine. Choose a scan number to see all its quotes.",
-                "Winners": "Select a route to scan its markets again. See Trade history for orders.",
+                "Winners": ("Completed trades with profit unknown. Select to scan these markets again."
+                            if shelf.outcomes == "Completed" else
+                            "Reported gains are estimates. Other gains use the original alert rates."),
                 "Fixed baskets": "Use a fixed set of markets with your current pins and exclusions.",
                 "Themes": "Full themes use installed coverage, current pins and exclusions."}
         p.text(26, 314, text[tab], 15, TEXT, BOLD)
         gaps = tab == "Opportunities" and shelf.summary
-        p.text(26, 340, "Incomplete history. Only supported quotes are shown." if gaps else
-               "Use the selected markets in a fresh scan. Trading stays manual.", 14, MUTED)
+        note = ("Gold is net of known refunds. A dash means unknown. View orders in Trade history."
+                if tab == "Winners" else "Use the selected markets in a fresh scan. Trading stays manual.")
+        p.text(26, 340, "Incomplete history. Only supported quotes are shown." if gaps else note, 14, MUTED)

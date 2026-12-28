@@ -30,7 +30,7 @@ class Idea:
     route: tuple
     markets: frozenset
     quote: float
-    gold: int
+    gold: int | None
     size: int | None = None
     verified: int = 0
     requested: int = 0
@@ -39,6 +39,7 @@ class Idea:
     net: tuple = ()
     refunded: int = 0
     fills: str = ""
+    basis: str = "Verified"
 
 
 def _time(stamp):
@@ -215,7 +216,7 @@ def _winner(row):
     pairs |= {(planner.DIV, n) for n in net if n != planner.DIV}
     label = "All orders filled"
     if any(o["status"] == "Partial" for o in orders):
-        label = "Partial fill and a replacement" if len(orders) > len(plan) else "Partial fill accounted"
+        label = "Partial · replaced" if len(orders) > len(plan) else "Partial fill accounted"
     elif any(o["status"] == "Cancelled" for o in orders):
         label = "Includes cancellation"
     return Idea(key + (row.get("UpdatedUTC"),), int(row["ScanID"]), when, route, frozenset(pairs),
@@ -223,12 +224,91 @@ def _winner(row):
                 refunded=credits, fills=label)
 
 
+def _reviewed(profile, row):
+    """Private discovery annotations never certify settlement or supply executable terms."""
+    scan, session, stamp = row["scan"], row["session"], row["alert_utc"]
+    if not row["source"].strip() or row["basis"] not in ("Reported", "Reconstructed", "Completed"):
+        raise ValueError("Unknown source")
+    saved = files.read(planner.path(profile, session, scan).with_suffix(".result.json"))
+    if ((saved["session"], saved["scan_id"], saved["timestamp"]) != (session, scan, stamp)
+            or saved.get("replay") or saved.get("problem") or saved["plan"]["mode"] != "refresh"):
+        raise ValueError("Mismatched historical alert")
+    # The reviewed record gives the observed circuit. Link only to its actual historical search.
+    # A price or quantity from this quote never substitutes for the player's result.
+    route = tuple(row["route"])
+    item, = [i for i in saved["plan"]["candidates"] if tuple(i["route"]) == route]
+    req = planner.snapshot(profile, session, scan)
+    if req["mode"] != "refresh" or req.get("target") or saved["plan"]["selected"] != req["selected"]:
+        raise ValueError("Unrelated focused search")
+    books = _supported(item, planner.normalize(req["pairs"]))
+    changes = row.get("net", {})
+    currencies = set().union(*books)
+    if any(not _integer(qty) or name not in currencies for name, qty in changes.items()):
+        raise ValueError("Invalid historical movement")
+    gold = row.get("gold")
+    if gold is not None and (not _integer(gold) or gold < 0):
+        raise ValueError("Invalid historical cost")
+    if row["basis"] == "Reconstructed":
+        if not changes or not all(_positive(saved["rates"][name]) for name in changes):
+            raise ValueError("Missing rates or signed quantities")
+        mark = math.fsum(saved["rates"][name]*qty for name, qty in changes.items())
+        if not _positive(mark):
+            raise ValueError("No reconstructed gain")
+    elif row["basis"] == "Reported":
+        mark = row.get("estimate_div")
+        if mark is not None and not _positive(mark):
+            raise ValueError("Invalid reported estimate")
+    else:
+        mark = None
+    key = str(scan), session, stamp, row["source"]
+    return Idea(key, scan, _time(stamp), route, books, item["profit"], gold, mark=mark, basis=row["basis"],
+                net=tuple((n, v) for n, v in changes.items() if v))
+
+
+def _additional(profile, ledger, counts):
+    """One current statement per attempt. Ledger verification supersedes a historical statement."""
+    data = files.read(profile / "live" / "discovery-outcomes.json", {})
+    if not data:
+        return []
+    meta = files.read(profile / "league.json")
+    if (data["version"] != 1 or data["league"] != meta["league"] or data["start_utc"] != meta["start_utc"]
+            or not isinstance(data["rows"], list)):
+        raise ValueError("Wrong discovery history")
+    unique = {}
+    conflicts = set()
+    for entry in data["rows"]:
+        try:
+            key = str(entry["scan"]), entry["session"], entry["alert_utc"]
+            if unique.setdefault(key, entry) != entry:
+                conflicts.add(key)
+        except INVALID:
+            counts["Missing"] += 1
+    rows = []
+    for key, row in unique.items():
+        if key in conflicts:
+            counts["Missing"] += 1
+            continue
+        if ledger.get(key, {}).get("Status") == "Verified":
+            continue
+        try:
+            rows.append(_reviewed(profile, row))
+        except INVALID:
+            counts["Missing"] += 1
+    return rows
+
+
 def winners(profile):
     """The local ledger is one reviewed source. Missing history is never a loss."""
     attempts = {}
     disputed = set()
     receipts = defaultdict(set)
-    for row in trade_log.history(profile):
+    counts = Counter()
+    try:
+        records = trade_log.history(profile)
+    except INVALID:
+        counts["Ledger unavailable"] += 1
+        records = []
+    for row in records:
         key = trade_log.key(row)
         if attempts.setdefault(key, row) != row:
             disputed.add(key)
@@ -240,7 +320,6 @@ def winners(profile):
     for owners in receipts.values():
         if len(owners) > 1:
             disputed.update(owners)
-    counts = Counter()
     rows = []
     for key, row in attempts.items():
         if key in disputed:
@@ -254,4 +333,9 @@ def winners(profile):
                     rows.append(item)
             except INVALID:
                 counts["Review"] += 1
+    try:
+        rows.extend(_additional(profile, attempts, counts))
+    except INVALID:
+        counts["Missing"] += 1
+    counts.update(row.basis for row in rows)
     return sorted(rows, key=lambda row: row.at, reverse=True), counts

@@ -80,6 +80,7 @@ class Shelf:
     loading: bool = False
     summary: object = None
     checked_only: bool = False
+    outcomes: str = "Gains"
     inside: tuple | None = None
     return_offset: int = 0
 
@@ -88,6 +89,10 @@ class Shelf:
         return {"Opportunities": 4, "Winners": 3}.get(self.tab, PAGE)
 
     def items(self):
+        if self.tab == "Winners":
+            if self.outcomes == "Gains":
+                return [r for r in self.rows if r.basis != "Completed"]
+            return [r for r in self.rows if r.basis == self.outcomes]
         if self.inside:
             return [r for r in self.rows if r.identity[:3] == self.inside]
         return [r for r in self.rows if r.check] if self.checked_only else self.rows

@@ -168,6 +168,10 @@ class Browser:
             if 0 <= target[3] < len(shelf.items()):
                 shelf.page(target[3])
             return
+        if key == "outcome":
+            shelf.outcomes = target[3]
+            shelf.page(0)
+            return
         if key == "filter":
             if shelf.inside:
                 shelf.inside = None

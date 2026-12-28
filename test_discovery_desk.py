@@ -246,6 +246,75 @@ class Discovery(TestCase):
         self.assertFalse(self.d.sequence.path.exists())
         self.assertIsNone(self.d.active)
 
+    def evidence(self, scan, basis, **kw):
+        idea = bid([C, E, D])
+        _, result = self.save(scan, [idea], selected=idea,
+                              result=dict(profitable=True, rates={C: .2, E: .02, D: 1}))
+        return dict(scan=scan, session=SESSION, alert_utc=result["timestamp"],
+                    source="review", route=idea["route"], basis=basis, **kw)
+
+    def annotate(self, rows):
+        meta = dict(league="test", start_utc="2025-12-24T00:00:00+00:00")
+        files.write(self.root / "league.json", meta)
+        files.write(self.root / "live" / "discovery-outcomes.json", dict(**meta, version=1, rows=rows))
+
+    def test_reports_and_independent_reconstructions_are_never_booked(self):
+        spoken = self.evidence(1, "Reported", estimate_div=.11)
+        incomplete = self.evidence(2, "Completed")
+        reconstructed = self.evidence(3, "Reconstructed", net={C: 2, E: -15}, gold=340)
+        self.annotate([spoken, dict(spoken), incomplete, reconstructed, self.evidence(4, "Reported")])
+        with patch.object(trade_log, "store", side_effect=AssertionError("unexpected write")):
+            self.click("Winners")
+            self.assertEqual(self.d.shelf.summary["Reported"], 2)
+            self.assertEqual(self.d.shelf.summary["Verified"], 0)
+            rows = self.d.shelf.visible()
+            self.assertEqual([i.scan for i in rows], [4, 3, 1])
+            self.assertIsNone(rows[0].mark)
+            self.assertIsNone(rows[0].gold)
+            self.assertAlmostEqual(rows[1].mark, .1)
+            self.assertEqual(rows[2].mark, .11)
+            self.click("outcome", 1)
+            self.assertEqual(self.d.shelf.visible(), [])
+            self.click("outcome", 2)
+            self.assertEqual([i.scan for i in self.d.shelf.visible()], [2])
+            self.assertIsNone(self.d.shelf.visible()[0].mark)
+            self.click("toggle")
+            self.click("combine")
+        self.assertEqual(self.d.request["mode"], "discovery")
+        self.assertIsNone(self.d.request["selected"])
+        self.assertIsNone(self.d.active)
+        self.assertFalse(trade_log.ledger(self.root).exists())
+
+    def test_cross_league_mismatch_conflicting_reports_and_source_isolation(self):
+        clean = self.evidence(1, "Reported")
+        wrong = self.evidence(2, "Completed")
+        conflicting = self.evidence(3, "Reported")
+        self.annotate([clean, dict(wrong, session="desk-wrong"), conflicting,
+                       dict(conflicting, basis="Completed"), self.evidence(4, "Reconstructed", net={D: -1}),
+                       dict(self.evidence(5, "Reported"), route=[C, D, E]),
+                       dict(self.evidence(6, "Reported"), alert_utc=clean["alert_utc"])])
+        with patch.object(trade_log, "history", side_effect=OSError):
+            rows, counts = history.winners(self.root)
+            self.assertEqual([r.scan for r in rows], [1])
+            self.assertEqual(counts["Missing"], 5)
+        files.write(self.root / "league.json", dict(league="test", start_utc="other"))
+        with patch.object(trade_log, "history", return_value=[receipt()]):
+            rows, counts = history.winners(self.root)
+            self.assertEqual([r.scan for r in rows], [7])
+            self.assertEqual(counts["Missing"], 1)
+
+    def test_ledger_supersedes_statement_with_exact_attempt_key(self):
+        statement = self.evidence(7, "Reported")
+        self.annotate([statement])
+        row = receipt()
+        prediction = json.loads(row["Prediction"])
+        row["AlertUTC"] = prediction["timestamp"] = statement["alert_utc"]
+        row["Prediction"] = json.dumps(prediction)
+        with patch.object(trade_log, "history", return_value=[row]):
+            rows, counts = history.winners(self.root)
+            self.assertEqual([r.basis for r in rows], ["Verified"])
+            self.assertEqual(counts["Reported"], 0)
+
     def test_history_in_flight_does_not_hold_editor_or_retarget_a_click(self):
         release, started = Event(), Event()
         self.addCleanup(release.set)
