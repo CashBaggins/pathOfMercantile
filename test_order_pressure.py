@@ -44,10 +44,14 @@ class PressureTests(unittest.TestCase):
     def consume(self, store, frame):
         store.pressure = self.obs.pressure
         self.obs.accepted += 1
-        self.obs._consume(store, self.reader, frame)
+        job = self.obs.pending.begin(frame, self.reader.calibration)
+        self.obs._prepare(job, self.reader, frame)
+        self.obs._commit(store, job)
 
     def test_full_before_grab_busy_shutdown_fifo_and_grouped_gap(self):
         obs = self.obs
+        # Force one in-flight item to exercise the original full-FIFO boundary.
+        obs.pending.records = 1
         entered, release = threading.Event(), threading.Event()
         grab = Mock(return_value=region())
 
@@ -97,6 +101,8 @@ class PressureTests(unittest.TestCase):
             self.assertEqual(store.db.execute("PRAGMA synchronous").fetchone()[0], 2)
             other.execute("BEGIN IMMEDIATE")
             store.db.execute("PRAGMA busy_timeout=10")
+            # Inspect the first failed transaction. Concurrent retry is tested separately.
+            self.obs._retry = lambda fn, *args: fn(*args)
             with self.assertRaises(sqlite3.OperationalError):
                 self.consume(store, sample(sec=1))
             p = self.obs.health()["pressure"]
@@ -111,6 +117,7 @@ class PressureTests(unittest.TestCase):
     def test_commit_interruption_does_not_advance_proof_or_skip_recovery(self):
         for fail in (1, 2):
             with self.subTest(transaction=fail):
+                self.obs = Observer(self.profile, "study", Timings())
                 commits = 0
 
                 def authorize(action, name, *_):
@@ -183,7 +190,7 @@ class PressureTests(unittest.TestCase):
     def test_retired_editor_skips_only_dead_work_not_partial_terminal_or_pickup(self):
         obs = self.obs
         feed = obs.editor = Feed(self.profile, "study")
-        feed.pressure = obs.pressure
+
         feed.reader = Mock()
         frames = [
             self.frame,
@@ -208,7 +215,7 @@ class PressureTests(unittest.TestCase):
                     self.consume(store, sample(sec=3))
                 self.assertEqual(feed.health()["publish_failures"], 1)
                 self.assertEqual(feed.state, "write_failed")
-                self.assertIn("editor_publish", obs.pressure.last["wall_ms"])
+                self.assertNotIn("editor_publish", obs.pressure.last["wall_ms"])
         packets = [e["packet"] for e in read_events(self.path)]
         self.assertEqual(
             [p["cards"][0]["status"] for p in packets[:2]], ["partial", "completed"]

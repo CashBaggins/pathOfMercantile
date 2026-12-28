@@ -158,6 +158,12 @@ class Feed:
                 ),
                 encoding="utf-8",
             )
+            # A gap or later observation can arrive during a slow file write.
+            if data.get("ready"):
+                with self.lock:
+                    if self.invalid_before and age(data["at"], self.invalid_before) > 0:
+                        self.invalidated += 1
+                        return
             os.replace(tmp, path)
         except Exception as exc:
             self.previous = None
@@ -265,3 +271,56 @@ class Feed:
         except Exception as exc:
             self.error(exc)
             self.clear("error")
+
+
+class Latest(Feed):
+    """One replaceable, time-limited comparison. Never block card work on its file."""
+
+    def __init__(self, profile, session):
+        super().__init__(profile, session)
+        self.condition = threading.Condition()
+        self.waiting = None
+        self.closed = False
+        self.replaced = 0
+        self.publisher = threading.Thread(
+            target=self._publish, daemon=True, name="order-editor-latest"
+        )
+        self.publisher.start()
+
+    def _write(self, data):
+        with self.condition:
+            if self.waiting is not None:
+                self.replaced += 1
+            self.waiting = data
+            self.condition.notify()
+
+    def _publish(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.waiting is not None or self.closed)
+                view, self.waiting = self.waiting, None
+                if view is None:
+                    return
+            with self.lock:
+                if (
+                    view.get("visible")
+                    and self.invalid_before
+                    and age(view["at"], self.invalid_before) > 0
+                ):
+                    continue
+            super()._write(view)
+
+    def health(self):
+        return dict(
+            super().health(),
+            replaced=self.replaced,
+            pending=self.waiting is not None,
+            publisher_alive=self.publisher.is_alive(),
+        )
+
+    def close(self):
+        self.clear("stopped")
+        with self.condition:
+            self.closed = True
+            self.condition.notify()
+        self.publisher.join(0.05)

@@ -7,7 +7,7 @@ order identity, financial claims or wallet authority.
 ## GUI handoff for the order editor
 
 The same guarded sample feeds the [editor reader](editor.py) in the session
-worker before the disk archive. Install the private `editor.npz` alongside
+worker. A separate publisher keeps only the latest pending editor view. Install the private `editor.npz` alongside
 `controls.npz`. The reader only sees the visible pixels. Opportunity selection,
 manual edits, comparison and presentation remain with the GUI.
 
@@ -93,7 +93,7 @@ expired coverage. Reading stops at a pending decode until it is recovered.
 Keep pending attempts across sessions. A new observer run breaks continuity.
 
 `read_pixels(path, digest)` returns verified native BGR pixels or None
-after expiry. Use packet `digest` for a panel or `card_digest` for a
+after expiry or omission. Use packet `digest` for a panel or `card_digest` for a
 changed card. Archive proofs needed for longer investigations independently.
 There is no implied lifecycle event on a missing image, gap or empty panel.
 
@@ -115,12 +115,32 @@ recorder ticks and capture latency. A fast fill may first appear as completed.
 No exchange pixels are requested during ordinary play. Unavailable views,
 missed intervals, queue pressure and recognition failures are gaps.
 
-One background consumer takes at most three queued panels in FIFO order.
-It commits native pixels before decoding, preserves the original readings
-and records the final pending gap on shutdown. A later launch recovers
-committed pending frames before appending the new session. Changed calibration
-or damaged pixels cause an explicit gap. An abrupt exit can lose uncommitted
-work. Every restart marks discontinuity even for a resumed gold session.
+The recognizer drains the three-slot sampler independently of one ordered
+SQLite writer. Recognition can overlap the writer's full-panel checkpoint.
+Only the writer assigns a durable sequence and publishes a committed packet.
+A pending database row always has a committed panel for recovery. A later
+launch recovers these rows before appending events. Changed calibration or
+damaged pixels produce an explicit gap. Every restart marks discontinuity.
+
+The volatile FIFO holds up to 128 records, 2 MiB of encoded packet bodies
+and 8 MiB of images. The sampler, active processing, metadata, delta base
+and codec buffers use additional memory. When a full panel cannot fit, the
+recognizer keeps individual tiles where possible. The writer commits the
+reading and any retained proofs together without an intermediate pending
+row. Check `image_omissions(path, seq)` for at-write exceptions. Later
+retention expiry is separate. If the packet budget fills, backpressure
+returns to the sampler and missed checks are marked as gaps.
+
+In exchange health, `persistence.recognized` includes processed failures.
+`pending` includes the active writer head. `volatile` counts accepted
+samples with neither a raw checkpoint nor a committed result. A hard exit
+can lose these, including work still queued after a shutdown timeout.
+`committed_through` dates the latest committed result by original capture
+time, including explicit recognition gaps. `oldest_ms` and `max_lag_ms`
+measure time from admission to the writer FIFO. They exclude earlier sampler
+delay. Consumers must still read the committed sequence through `read_events`
+and preserve any unresolved boundary. A database reader alone cannot see
+outstanding RAM work during a blocked first commit.
 
 The private database keeps the most recent 60,000 events. Compressed image
 budgets are 512 MiB for panels and 128 MiB for changed card proofs. SQLite
