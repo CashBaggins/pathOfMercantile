@@ -170,9 +170,9 @@ class DeskIntegration(unittest.TestCase):
         for name in ("main", "depth", "journal", "sizes", "model"):
             d.view = name
             im, hits = scan_desk.render(d, T)
-            self.assertEqual(im.size, (800, 366))
+            self.assertEqual(im.size, (800, 440 if name == "main" else 366))
             for j, ((l, t, r, b), target) in enumerate(hits):
-                self.assertTrue(0 <= l < r < 800 and 0 <= t < b < 366, target)
+                self.assertTrue(0 <= l < r < 800 and 0 <= t < b < im.height, target)
                 for (x, y, x1, y1), other in hits[:j]:
                     self.assertTrue(x1 < l or y1 < t or x > r or y > b, (target, other))
         d.pause = True

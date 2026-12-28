@@ -160,60 +160,110 @@ def cells(orders, prior):
         yield row
 
 
-def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=False):
-    """Reserve four lines. Long names get two lines per step, never lose a tier or quantity."""
+def previous(d, record):
+    if record == d.record and d.evidence.get("change"):
+        return d.evidence["change"]
+    plan = record.get("plan") or {}
+    source = ((plan.get("option") or {}).get("source") or plan.get("recheck")
+              or plan.get("discovery_ref") or plan.get("preview_ref") or {})
+    if record.get("execution_model") == 2 and plan.get("selected"):
+        return dict(plan["selected"], scan=source.get("scan_id", plan.get("previous", "")), prior=[])
+    return {}
+
+
+def mark_line(p, marks):
+    at = marks.next_step
+    action = f"Next   {at+1}" if at is not None else "All marked"
+    note = "Your marks only    ·    Fills and settlement tracked separately"
+    if marks.active:
+        last = next(reversed(marks.active.values()))
+        seconds = last.get("elapsed_seconds")
+        note = f"Last mark    Step {last['step']}"
+        if seconds is not None and any(m["id"] == last["previous_mark"] for m in marks.active.values()):
+            note += "    ·    " + duration(seconds) + " since prior mark"
+        note += "    ·    Fills tracked separately"
+    if marks.saving:
+        note = "Saving your marks    ·    Fills tracked separately"
+    if not marks.folder:
+        note = "No linked plan identity. Progress unavailable."
+    p.line(333, [(26, 110, f"Marked   {len(marks.active)}/{marks.count}", TEAL if marks.active else MUTED),
+                 (148, 106, action, GOLD, 16), (-774, 510, marks.error or note, AMBER if marks.error else MUTED, 14)])
+
+
+def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=False, saved=None):
+    """Shared rows for actionable and archived terms. Only actual plans get user marks."""
     values = list(cells(orders, prior))
-    size = 2 if any(not decision.fits(s, 202) for row in values for s in row) else 4
+    if model:
+        width, columns = 202, (87, 298)
+        size = 2 if any(not decision.fits(s, width) for row in values for s in row) else 4
+        height = 100 // size
+    else:
+        record, attempt = saved[:2] if saved else (d.record, d.attempt_key)
+        marks = d.marks
+        if marks.bind(d.plans.profile, attempt, record) and marks.active:
+            d.offset = marks.next_step if marks.next_step is not None else len(orders) - 1
+            if not saved:
+                d.leg = d.offset
+        width, columns = 174, (85, 268)
+        lines = max(len(list(decision.split_lines(v, width))) for pair in values for v in pair)
+        size = 4 if lines == 1 else 3 if lines == 2 else 2
+        height = 152 // min(size, max(3, len(orders)))
     start = (d.offset // size) * size if d.offset < len(orders) else 0
-    if not model and 0 <= d.leg < len(orders):
+    if not (model or saved) and 0 <= d.leg < len(orders):
         start = (d.leg // size) * size
     d.offset = start
-    p.line(
-        135,
-        [
-            (26, 55, "STEP"),
-            (87, 202, "GIVE"),
-            (298, 202, "REQUEST"),
-            (-600, 94, "GOLD FEE"),
-            (-705, 99, "AT PRICE"),
-            (-774, 62, "AGE"),
-        ],
-    )
+    fee, stock_x, clock_x = (600, 705, 774) if model else (520, 611, 692)
+    end = [(535, 157, "LAST OBSERVED")] if saved else [
+        (-stock_x, 84, "AT PRICE"), (-clock_x, clock_x-stock_x-5, "AGE")]
+    if not model:
+        end.append((710, 66, "MY STEP"))
+    p.line(135, [(26, 55, "STEP"), (columns[0], width, "ORIGINAL GIVE" if saved else "GIVE"),
+                 (columns[1], width, "ORIGINAL ASK" if saved else "REQUEST"),
+                 (-fee, 74, "GOLD FEE"), *end])
     for i in range(start, min(start + size, len(orders))):
         o = orders[i]
-        height = 100 // size
         y = 147 + (i - start) * height + height // 2
-        p.row(y, i, None if model else ("leg", i), h=height)
+        p.row(y, i, h=height)
         if i == mismatch or (report and report["depth"][i]["margin"] < 0):
-            p.draw.rectangle((21, y - height // 2, 779, y - height // 2 + height - 1), fill="#392629")
-        if not model and d.leg == i:
-            p.draw.rectangle((21, y - height // 2, 23, y - height // 2 + height - 1), fill=GOLD)
-        stock, clock, color = "—", "—", MUTED
-        if report and (report["at"][i] is None or report["at"][i] <= now):
-            if report["at"][i] is not None:
-                clock = duration(now - report["at"][i])
-            if not report["legs"][i].get("unknown"):
-                depth = report["depth"][i]
-                stock = quantity(depth["stock"])
-                color = PINK if depth["margin"] < 0 else TEXT
+            p.draw.rectangle((21, y - height // 2, 779, y + height // 2 - 1), fill="#392629")
+        if not (model or saved):
+            p.hits.append(((21, y-height//2, 698, y+height//2-1), ("leg", i)))
+        if not model:
+            done = i in marks.active
+            upcoming = i == marks.next_step
+            if upcoming or not saved and d.leg == i:
+                p.draw.rectangle((21, y-height//2, 24, y+height//2-1), fill=GOLD if upcoming else BLUE)
+            p.button(704, y-16, 70, "Undo" if done else "Done", marks.target(i), upcoming and bool(marks.folder))
         lead = f"{i+1}" + (" prep" if i < funding else "")
-        p.line(
-            y,
-            [
-                (28, 55, lead, PINK if i == mismatch else MUTED),
-                (-600, 94, quantity(o["fee"]), GOLD, 15),
-                (-705, 99, stock, color),
-                (-774, 62, clock, MUTED, 14),
-            ],
-        )
-        for x, value in zip((87, 298), values[i]):
-            if decision.fits(value, 202):
-                p.text(x, y, value, 16, TEXT, BOLD, limit=202)
-            else:
-                top, *rest = decision.split_lines(value, 202)
-                p.text(x, y - 10, top, 15, TEXT, BOLD, limit=202)
-                p.text(x, y + 10, " ".join(rest), 15, TEXT, BOLD, limit=202)
-    p.page(len(orders), start, size)
+        ink = MUTED if model else TEAL if done else GOLD if upcoming else MUTED
+        p.line(y, [(28, 52, lead, PINK if i == mismatch else ink),
+                   (-fee, 74 if not model else 94, quantity(o["fee"]), GOLD, 15)])
+        if saved:
+            status, ink = desk_route_panel.progress(saved[2], i, saved[3])
+            p.line(y, [(530, 164, status, ink)])
+        else:
+            stock, clock, color = "—", "—", MUTED
+            if report and (report["at"][i] is None or report["at"][i] <= now):
+                if report["at"][i] is not None:
+                    clock = duration(now - report["at"][i])
+                if not report["legs"][i].get("unknown"):
+                    depth = report["depth"][i]
+                    stock = quantity(depth["stock"])
+                    color = PINK if depth["margin"] < 0 else TEXT
+            p.line(y, [(-stock_x, 84, stock, color), (-clock_x, clock_x-stock_x-5, clock, MUTED, 14)])
+        for x, value in zip(columns, values[i]):
+            parts = list(decision.split_lines(value, width))
+            if height >= 50 and not decision.fits(value, width, 15):
+                larger = list(decision.split_lines(value, int(width * 12 / 15)))
+                if len(larger) <= height // 19:
+                    parts = larger
+            count = min(len(parts), max(1, height // 19))
+            for j in range(count):
+                line = parts[j] if j < count-1 else " ".join(parts[j:])
+                p.text(x, y + (2*j-count+1)*10, line, 16, TEXT if x == columns[0] else BLUE, BOLD, limit=width)
+    p.page(len(orders), start, size, 320 if model else 396)
+    if not model:
+        mark_line(p, d.marks)
 
 
 def changes(p, d):
@@ -245,16 +295,12 @@ def draw(p, d, now, age, expired, warning):
     w = r["best_loop"]
     orders = w["orders"]
     report = (evidence.get("reports") or [{}])[0]
-    before = evidence.get("change") or {}
+    before = previous(d, r)
     assessment = desk_assessment.read(r)
     if assessment:
         if assessment["status"] != "manual_review":
             return
         item = assessment["candidates"][0]
-        if not before:
-            previous = r["plan"]["selected"]
-            source = r["plan"].get("recheck") or r["plan"].get("discovery_ref", {})
-            before = dict(previous, scan=source.get("scan_id", r["plan"]["previous"]), prior=[])
         if expired or not age or not desk_assessment.fresh(r, now) or d.plans.reference_only(d.attempt_key):
             d.rendered_check = None
             desk_route_panel.draw(p, d, now, archive=True)
@@ -319,8 +365,8 @@ def draw(p, d, now, age, expired, warning):
     net = desk_review.net(item) if assessment else "     ·     ".join(decision.net_lines(w.get("surplus"), orders))
     if not decision.fits(net, 617, 13):
         net = f"{len(w['surplus'])} currencies    ·    See Changes for all amounts"
-    p.line(260, [(26, 118, "FORECAST" if settled else "NET IF FILLED"), (153, 617, net, TEXT, 16)])
-    p.rule(273)
+    p.line(311, [(26, 118, "FORECAST" if settled else "NET IF FILLED"), (153, 617, net, TEXT, 16)])
+    p.rule(347)
 
     models = evidence.get("models")
     if state == "covered":
@@ -355,6 +401,8 @@ def draw(p, d, now, age, expired, warning):
         )
         if not decision.fits(action, 742):
             action = "Check the latest posting and collections in Order activity before continuing."
+    if d.marks.next_step is None and not (activity or assessment) and state == "covered":
+        action = "All steps marked. Check collections in game. Marks alone cannot verify fills."
     if warning:
         action = d.notice
     elif d.block and not activity:
@@ -375,11 +423,11 @@ def draw(p, d, now, age, expired, warning):
         if not decision.fits(hint, 742):
             hint = f"STOP   {mismatch+1}    Entered {terms(check['actual'])}    ·    {check['actual']['fee']:,} gold"
         # Both sides of an actual mismatch take precedence over the normal prompts.
-        p.text(26, 286, hint, 16, ink, BOLD)
-        p.text(26, 306, detail, 15, TEXT, BOLD)
+        p.text(26, 360, hint, 16, ink, BOLD)
+        p.text(26, 380, detail, 15, TEXT, BOLD)
     else:
-        p.text(26, 286, action, 16, AMBER if warning or d.block or feedback else color, BOLD)
-        p.text(26, 306, hint, 14, ink, BOLD)
+        p.text(26, 360, action, 16, AMBER if warning or d.block or feedback else color, BOLD)
+        p.text(26, 380, hint, 14, ink, BOLD)
 
     step = check.get("step", d.leg) if check else d.leg
     x = 26
@@ -395,16 +443,16 @@ def draw(p, d, now, age, expired, warning):
         controls.insert(position, (f"Check {step+1} by hand", ("check_entry", step), 124 if assessment else 130))
     controls.append(("Order activity", ("page", "journal"), 113 if assessment else 126))
     for name, target, width in controls:
-        p.button(x, 322, width, name, target, target == ("page", "journal") and bool(activity))
+        p.button(x, 396, width, name, target, target == ("page", "journal") and bool(activity))
         x += width + 8
     if (state == "short" and d.shortlist and d.shortlist.key and x + 92 <= 606
             and not (d.saved or activity or settled or check)):
-        p.button(x, 322, 92, "Shortlist", ("shortlist", d.shortlist.key))
+        p.button(x, 396, 92, "Shortlist", ("shortlist", d.shortlist.key))
         x += 100
     if (getattr(d, "extras", {}) and not (d.saved or activity or settled or check)
             and x + 116 <= (606 if any(box[0] >= 606 and box[1] >= 320 for box, _ in p.hits) else 774)):
         import desk_choice_panel
         key = desk_choice_panel.target(d)
         if key:
-            p.button(x, 322, 116, "Size / Backup" if len(d.extras) > 1 else
+            p.button(x, 396, 116, "Size / Backup" if len(d.extras) > 1 else
                      "Same route" if key[2] != "backup" else "Backup route", key)

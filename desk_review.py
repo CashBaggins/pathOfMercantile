@@ -195,7 +195,8 @@ def empty(p, d, a, age):
     if d.record.get("over_budget"):
         hint = "Some sizes exceeded available gold. The engine found no eligible plan."
     elif d.record.get("reserved"):
-        hint = "Pending orders reserve some holdings. Check free balances before rechecking."
+        reason = d.evidence.get("reservation") or "Some balances unavailable for sizing"
+        hint = reason + ". Check free balances before rechecking."
     elif d.partial:
         hint = "Some markets are missing. Review gaps to stage a repair."
     elif split_for(d, a):

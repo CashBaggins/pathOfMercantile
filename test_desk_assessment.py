@@ -67,9 +67,9 @@ class SupportedDesk(TestCase):
 
         with patch.object(ImageDraw.ImageDraw, "text", capture):
             image, hits = scan_desk.render(self.d, now)
-        self.assertEqual(image.size, (800, 366))
+        self.assertEqual(image.size, (800, 440 if desk_observer.showing_orders(self.d) or self.d.view in ("route", "prices", "marks") else 366))
         for i, ((x, y, r, b), key) in enumerate(hits):
-            self.assertTrue(0 <= x < r < 800 and 0 <= y < b < 366, key)
+            self.assertTrue(0 <= x < r < 800 and 0 <= y < b < image.height, key)
             for (u, v, w, h), other in hits[:i]:
                 self.assertTrue(r < u or w < x or b < v or h < y, (key, other))
         self.actions = [key for _, key in hits]
@@ -198,7 +198,7 @@ class SupportedDesk(TestCase):
     def test_wrapped_order_pagination_leaves_all_controls_available(self):
         self.poll(self.refresh, 2)
         self.d.evidence["models"] = self.refresh["execution_review"]["alternatives"]
-        # Long previous values wrap the order grid to two postings per page.
+        # Wrapped orders now fit three per page, with room for the pager.
         prior = deepcopy(self.refresh["best_loop"]["orders"])
         prior[1]["requested"] = 123456789
         self.d.evidence["change"] = {"prior": prior}
@@ -208,7 +208,7 @@ class SupportedDesk(TestCase):
 
         with patch("desk_orders.label", long_name):
             self.paint()
-        self.assertIn(("offset", 2), self.actions)
+        self.assertIn(("offset", 3), self.actions)
         self.assertIn(("page", "sizes"), self.actions)
         self.assertIn(("page", "journal"), self.actions)
 

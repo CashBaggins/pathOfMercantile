@@ -31,7 +31,7 @@ def _reason(view, window):
     if "other activity" in issues or "travel" in issues:
         return "Other activity overlaps these orders. The wallet change cannot isolate this trade."
     if issues.intersection(("gold continuity broken", "unobserved gold change", "first movement spans gap")):
-        return "A gap in gold readings prevents matching fees to orders."
+        return "A gap in gold readings prevents matching fees. Check your charges and returns in game."
     if "matching card predates alert" in issues:
         return "A matching card was visible before the quote. Check existing listings."
     if "capture coverage expired" in issues:
@@ -136,6 +136,22 @@ def describe(desk, view, now, original=None):
             cards = _displays(view, window, sequence, sources.pop(), now)
         except (KeyError, IndexError, ValueError, TypeError, AttributeError, OSError, OverflowError):
             return _unavailable("Order display history incomplete. Check the exchange for changes.")
+        check = window.get("route_check") or {}
+        if isinstance(check, dict) and check.get("settled") is False:
+            if check.get("status") == "historical_comparison":
+                return Feedback("Historical comparison only   ·   Settlement and profit unverified",
+                                _reason(view, window), cards, sequence)
+            if check.get("status") == "wallet_corroborated" and window is view.get("review_window"):
+                from desk_pages import amounts, quantity
+                gold, delta = check.get("net_gold_spent"), check.get("wallet_delta")
+                retries = check.get("replacements")
+                if (type(gold) is int and isinstance(delta, dict) and delta
+                        and all(isinstance(k, str) and type(n) is int for k, n in delta.items())
+                        and isinstance(retries, list)):
+                    detail = f"Wallet change    {amounts(delta)}    ·    {quantity(gold)} gold spent"
+                    relists = f"   ·   {len(retries)} relist" + ("s" if len(retries) != 1 else "") if retries else ""
+                    return Feedback("Route corroborated" + relists + "   ·   Individual fills unverified",
+                                    detail + "    ·    Settlement unverified", cards)
         count = len(cards)
         if sequence:
             shown = "1 card shown complete" if count == 1 else f"{count} cards shown complete"

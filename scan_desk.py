@@ -1,5 +1,5 @@
 """Display and select one manual request in the existing desktop alert."""
-from datetime import datetime
+from datetime import datetime, timezone
 import time
 import sqlite3
 import csv
@@ -17,6 +17,7 @@ import desk_feedback
 import desk_journal
 import desk_holdings
 import desk_observer
+import desk_progress
 import desk_orders
 import desk_routes
 import desk_poll
@@ -36,6 +37,7 @@ from wallet_panel import WIDTH, BG, HEADER, TEXT, MUTED, RULE, TEAL, AMBER, GOLD
 
 
 HEIGHT = 366
+EXEC_HEIGHT = 440
 
 
 def names(items):
@@ -148,6 +150,10 @@ class Desk:
         self.rendered_check = None
         self.attempt_key = None
         self.plans = desk_routes.Plans()
+        self.marks = desk_progress.Marks()
+        self.marked = None
+        self.mark_problem = ""
+        self.mark_history = []
         self.journal = []
         self.attempt = None
         self.health = {}
@@ -166,7 +172,7 @@ class Desk:
     @property
     def review_only(self):
         return self.shelf is not None or self.view in (
-            "route", "journal", "posting", "exits", "model", "sizes", "coverage", "changes", "review")
+            "route", "marks", "journal", "posting", "exits", "model", "sizes", "coverage", "changes", "review")
 
     @property
     def waiting_recheck(self):
@@ -181,6 +187,7 @@ class Desk:
         self.notice, self.notice_until = message, time.monotonic() + 10
 
     def observations(self, profile, changed):
+        self.plans.profile = profile
         if changed:
             self.option_source = {}
             self.extras = desk_choices.options(profile, self.record, restore=self.option_source)
@@ -266,10 +273,11 @@ class Desk:
         elif not record and self.ideas:
             self.interrupted_choice = InterruptedChoice(self.record.get("session"), self.result, self.ideas,
                                                         self.choice, self.awaiting_choice)
+        prior_session = self.record.get("session")
         self.saved = None if dismissed else saved
         self.record = {} if dismissed else record
         key = (self.record.get("scan_id"), self.record.get("timestamp"))
-        changed = key != self.result
+        changed = key != self.result or prior_session != self.record.get("session")
         self.result = key
         self.observations(profile, changed)
         assessment = desk_assessment.read(self.record) or {}
@@ -285,7 +293,7 @@ class Desk:
                 not self.record or self.variant and self.variant[1] == key)
             if not keep_option:
                 self.variant, self.staged = None, False
-            if not keep_option and not keep_shortlist and self.view not in ("journal","posting","exits","route","prices"):
+            if not keep_option and not keep_shortlist and self.view not in ("journal","posting","exits","route","prices","marks"):
                 self.view,self.offset,self.leg="main",0,0
             self.tested = ""
             if self.model and key[0] is not None and self.model[0] != key and not self.record.get("waiting_balance"):
@@ -425,9 +433,9 @@ class Desk:
                 self.record, self.ideas, self.choice = {}, [], None
                 self.block = "Updating scan result"
             if saved and saved.get("Status") == "Pending" and not dismissed:
-                self.block = "Review the pending trade or press Done"
+                self.block = "Review the pending trade or close the quote"
             if self.record.get("reserved"):
-                self.gold = "Pending trade inputs reserved"
+                self.gold = self.evidence.get("reservation") or "Some balances unavailable for sizing"
             elif self.record.get("search") and self.record["plan"]["mode"] != "consolidate":
                 stats = self.record["search"]
                 self.gold = f"{stats['routes']} routes   ·   {stats['sizes']:,} sizes   ·   {stats['funded']:,} prep plans"
@@ -452,6 +460,8 @@ class Desk:
 
     def prepare(self):
         self.request = self.search_view = None
+        if self.view == "marks":
+            return
         if self.view == "options":
             desk_choice_panel.prepare(self)
             return
@@ -527,6 +537,40 @@ class Desk:
     def offer_refresh(self):
         return self.ideas and self.choice is None and not self.target
 
+    def open_marks(self, index):
+        profile = self.plans.profile
+        try:
+            if self.view == "journal":
+                self.mark_history = desk_progress.history(profile)
+            if not self.mark_history:
+                self.warn("No steps marked yet")
+                return
+            self.marked = desk_progress.reopen(profile, self.mark_history[index])
+        except (OSError, TypeError, KeyError, IndexError, ValueError, AttributeError):
+            self.mark_problem = "Marked quote unavailable. Check the saved plan."
+            self.warn(self.mark_problem)
+            return
+        self.mark_problem = ""
+        self.mark_index, self.offset, self.view = index, 0, "marks"
+        self.prepare()
+
+    def mark_step(self, target):
+        if self.view == "marks":
+            attempt, record = self.marked
+        elif self.view in ("route", "prices") and self.plans.key in self.plans.rows:
+            attempt = self.plans.key
+            record = self.plans.rows[attempt][0]
+        elif desk_observer.showing_orders(self):
+            attempt, record = self.attempt_key, self.record
+        else:
+            return
+        self.marks.bind(self.plans.profile, attempt, record)
+        if self.marks.save(target, datetime.now(timezone.utc)):
+            focus = self.marks.next_step
+            self.offset = target[2] if focus is None else focus
+            if self.view == "main":
+                self.leg = self.offset
+
     def action(self, target):
         if self.progress:
             if self.pause and target == "cancel_capture":
@@ -534,6 +578,12 @@ class Desk:
                     scan_pause.request_resume(*self.pause, cancel=True)
                 except (OSError, ValueError):
                     self.warn("Could not cancel. Check capture status.")
+            return
+        if isinstance(target, tuple) and target[0] == "marked" and self.view in ("marks", "journal"):
+            self.open_marks(target[1])
+            return
+        if isinstance(target, tuple) and target[0] == "mark":
+            self.mark_step(target)
             return
         if isinstance(target, tuple) and target[0] == "library":
             self.catalog.action(self, target)
@@ -757,9 +807,9 @@ class Desk:
         return self.active
 
 
-def panel():
+def panel(height=HEIGHT):
     """Shared native-size canvas, fonts and hit regions for desk views."""
-    image = Image.new("RGB", (WIDTH, HEIGHT), BG)
+    image = Image.new("RGB", (WIDTH, height), BG)
     draw = ImageDraw.Draw(image)
     hits = []
 
@@ -793,7 +843,10 @@ def panel():
 def render(desk, now=None):
     """Return the panel and its actual hit regions in unscaled design coordinates."""
     desk.rendered_preview = None
-    image, paint = panel()
+    expanded = (not desk.progress and desk.edit is None and desk.picker is None and not desk.shelf
+                and (desk_observer.showing_orders(desk) or desk.view == "marks"
+                     or desk.view in ("route", "prices") and desk.plans.key in desk.plans.rows))
+    image, paint = panel(EXEC_HEIGHT) if expanded else panel()
     text, button, rule, draw, hits = paint
 
     def market_label(groups):
@@ -849,7 +902,7 @@ def render(desk, now=None):
     if desk.view == "shortlist" and desk.shortlist and desk.shortlist.key and not desk.progress and not desk.saved:
         desk_shortlist.draw(paint, desk, current)
         return image, hits
-    if desk.view in ("route", "prices") and desk.plans.key in desk.plans.rows and not desk.progress:
+    if expanded and desk.view in ("route", "prices", "marks"):
         desk_route_panel.draw(paint,desk,current)
         return image,hits
     assessment = desk_assessment.read(record)

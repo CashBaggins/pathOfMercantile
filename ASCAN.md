@@ -258,7 +258,7 @@ For hands-off logging, run [both desktop trackers](#desktop-sessions) and stay i
 
 A focus return can be bridged when the balance is unchanged, the gap is at most five minutes, and the log explicitly shows no travel. This requires either an exact match or fresh evidence of all predicted charges plus a credit. The latter goes to **Review**. A fee missed during the interruption prevents automatic matching.
 
-**Skip trade** opts out before trading. **Log Trade** pins a forecast for manual entry or a pending attempt. A pin can retain ambiguous evidence for review. A follow-up later than five minutes still needs a qualifying start. **Done** closes the summary and keeps the record, including a pending attempt. On restart the latest scan's saved record can reopen and a pending attempt can be checked again. An unpinned quote is not restored.
+**Skip trade** opts out before trading. **Log Trade** pins a forecast for manual entry or a pending attempt. A pin can retain ambiguous evidence for review. A follow-up later than five minutes still needs a qualifying start. **Close quote** closes the summary and keeps the record, including a pending attempt. On restart the latest scan's saved record can reopen and a pending attempt can be checked again. Use **My steps** for a marked quote that was never logged.
 
 After a match, **Trade logged automatically** replaces the forecast with the saved result. **View trade** or **Review trade** opens the record. To establish individual fills, use **Enter actual orders**, check the amounts, then choose **Confirm actual orders**.
 
@@ -306,7 +306,7 @@ The optional private desktop file `live/discovery-outcomes.json` under the leagu
 
 Check boxes to select routes across tabs and pages. The displayed example supplies the markets, including funding, comparisons and Divine valuations. The same directed loop shares one selection. **Covered** means the draft already includes that route’s markets. **Review** lists required markets and shared pairs. Optional crosses between selected routes start unchecked and show the estimated extra time. **Stage** validates current availability, pins and exclusions, and prepares one editable discovery. Only markets carry over. **Back** from the library leaves the original plan intact and clears the selection. Use a fresh focused check before manual execution.
 
-You can select a search while research is delayed or the laptop share is unavailable. If the share is slow, check the desktop connection to the laptop. If OCR is offline, check the laptop watchdog. Once the header shows **Start discovery**, use the normal shortcut. Trade history remains available for review. A pending trade still requires review or **Done**.
+You can select a search while research is delayed or the laptop share is unavailable. If the share is slow, check the desktop connection to the laptop. If OCR is offline, check the laptop watchdog. Once the header shows **Start discovery**, use the normal shortcut. Trade history remains available for review. A pending trade still requires review or **Close quote**.
 
 **Use search** stages a suggestion. **Edit** opens a copy. **Repeat last** stages the latest compatible discovery with the current filters. Check the resulting count if you changed pins. **View Broad** opens a cross-theme comparison when supplied. Use **Alternatives / revisit** to review all choices.
 
@@ -341,6 +341,16 @@ After discovery, the candidates stay in front for focused verification. **Next**
 4. While the focused quote is visible, the combined session can compare the exchange editor against a unique directed step. Leave the populated fields in view. Matching readings must span at least 0.4 seconds and the latest must be within 0.85 seconds. A disagreement shows entered and planned amounts and fees before posting if the reader has time to verify them. A field match cannot confirm market support or a fill. Gaps, ambiguous steps, unsupported fields and stale readings require a manual check. Select a step and **Check by hand** to enter the quantities and gold fee, optionally with the displayed rate in requested units per unit given. Nothing blocks or submits an order.
 5. **Order activity** reads the [shadow observations](EXECUTION_EVIDENCE.md) from the combined session. The main view follows postings, partial fills, collections and corroborated wallet changes for the same attempt and recorder. Readings can lag the exchange. Check the game before reposting. Partial quantities overlap with later collections. **Trade history** remains the official record. Wallet changes can include edits and fees and cannot establish how another quote would have performed.
 6. Wait or cancel manually. After collection, show the currency tab and inventory together and verify gold. **Compare exits → Stage sale check** prepares a new manual quote. Return to the journal after scanning. Scenarios require observed returns, available units, later book and gold evidence and a current journal. They compare independent choices against keeping the units. New gold is incremental. Total gold includes fees already paid less observed credits. A resting limit lacks visible coverage. All order entry, collection and relisting remain manual.
+
+### Marking steps while trading
+
+Press **Done** beside the step you finished, even if you changed the amounts, used a different exchange or had to relist. The desk highlights the first unmarked step. **Undo** reverses a mark. The quoted plan stays intact. **Saving** means a local write is pending. On failure the desk shows the last saved progress and an explanation.
+
+Use **Order activity → My steps** to reopen a marked plan from this desktop's local scan archive, even without a matching post. **Older plan** and **Newer plan** switch between recorded plans. This view cannot launch a scan. Use **Plans → New prices** for an independent recheck of an eligible open plan. For a logged attempt, **Trade history → Enter actual orders** starts with a draft. Check every amount, fee, return and relist before confirming.
+
+**Route corroborated** means the tracker found independent wallet evidence supporting a route outcome. Individual fills and settlement can still be uncertain. **Historical comparison only** leaves attribution unresolved. A manual mark never changes funding, orders, ledger entries or earnings.
+
+Each click appends a private event under `live/step-marks/<plan_id>/` with a UTC user timestamp, attempt, quoted plan, leg, planned pair and one-based step. Fold in filename order. Undo points to the mark it reverses. A new mark links to the previous still-active mark when present. The interval includes waits and relists. It measures time between user actions. Fill times remain separate.
 
 ### Keeping an ordinary focused plan
 

@@ -75,10 +75,10 @@ class Paint(namedtuple("Paint", "text button rule draw hits")):
         if action is not None:
             self.hits.append((box, action))
 
-    def page(self, total, at, limit):
+    def page(self, total, at, limit, y=320):
         if total > limit:
-            self.button(606, 320, 78, "Previous", ("offset", at - limit) if at else None)
-            self.button(692, 320, 82, "More", ("offset", at + limit) if at + limit < total else None)
+            self.button(606, y, 78, "Previous", ("offset", at - limit) if at else None)
+            self.button(692, y, 82, "More", ("offset", at + limit) if at + limit < total else None)
 
 
 def nav(p, d, age, expired):
@@ -341,6 +341,8 @@ def display_history(p, d, feedback):
 
 
 def journal(p, d, now, age, expired):
+    if d.view == "journal" and d.plans.profile:
+        p.button(353, 80, 108, "My steps", ("marked", 0))
     p.button(675, 80, 99, "Back", ("page", "journal" if d.view in ("exits", "posting") else "main"))
     if not d.journal:
         p.text(26, 105, "Order activity    /    Observations", 19, GOLD, BOLD)
@@ -380,7 +382,7 @@ def journal(p, d, now, age, expired):
         17,
         AMBER if stale else BLUE,
         BOLD,
-        limit=429,
+        limit=318,
     )
     status = v["status"]
     feedback = desk_feedback.describe(d, v, now)

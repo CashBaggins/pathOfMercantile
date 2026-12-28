@@ -209,8 +209,23 @@ def next_price(market, winner, index):
             )
 
 
+def reservation_reason(result, inputs, exchange):
+    """Describe only deductions supported by this scan's sizing snapshot."""
+    wallet, free = inputs["wallet"], exchange.wallet
+    reserved = {k: n-free.get(k, 0) for k, n in wallet.items() if n > free.get(k, 0)}
+    if not reserved or reserved != result.get("reserved"):
+        return ""
+    eligible = stash_coverage.funding_counts(wallet, inputs)
+    held = any(k not in eligible for k in reserved)
+    pending = any(k in eligible for k in reserved)
+    if held and pending:
+        return "Wallet holds and pending trade reserves"
+    return "Wallet holds excluded from sizing" if held else "Pending trade inputs reserved"
+
+
 def analyze(result, evidence, inputs, prior=None):
     exchange, clocks = market(result, evidence, inputs)
+    reservation = reservation_reason(result, inputs, exchange)
     review = result.get("execution_review") or {}
     if review.get("version") != 1 or review.get("modeled_only") is not True:
         review = {}
@@ -223,7 +238,7 @@ def analyze(result, evidence, inputs, prior=None):
             reports=desk_assessment.reports(assessment, clocks),
             models=list(review.get("alternatives", [])) if winner else [],
             shocks=[], wallet=inputs["wallet"], change=comparison(result, prior, exchange, clocks),
-            market=exchange, clocks=clocks,
+            market=exchange, clocks=clocks, reservation=reservation,
         )
     groups = [winner["orders"]] if winner else result["plan"].get("previews", [])
     reports = []
@@ -247,6 +262,7 @@ def analyze(result, evidence, inputs, prior=None):
         wallet=inputs["wallet"],
         change=comparison(result, prior, exchange, clocks),
         market=exchange,
+        reservation=reservation,
         clocks=clocks,
     )
 

@@ -38,10 +38,10 @@ class Decision(TestCase):
 
         with patch.object(ImageDraw.ImageDraw, "text", capture):
             img, hits = scan_desk.render(self.d, now)
-        self.assertEqual(img.size, (800, 366))
+        self.assertEqual(img.size, (800, 440 if desk_observer.showing_orders(self.d) else 366))
         self.assertFalse([s for s in seen if "…" in s], seen)
         for i, ((x, y, r, b), key) in enumerate(hits):
-            self.assertTrue(0 <= x < r < 800 and 0 <= y < b < 366, key)
+            self.assertTrue(0 <= x < r < 800 and 0 <= y < b < img.height, key)
             for (u, v, w, h), other in hits[:i]:
                 self.assertTrue(r < u or w < x or b < v or h < y, (key, other))
         self.actions = [k for _, k in hits]
@@ -142,7 +142,7 @@ class Decision(TestCase):
             "See Changes",
         ):
             self.assertIn(value, text)
-        for i in (2, 4, 6):
+        for i in (3, 6):
             self.assertIn(("offset", i), self.actions)
             d.action(("offset", i))
             self.assertIn(b, self.paint())
@@ -195,6 +195,7 @@ class Decision(TestCase):
         self.assertIn(("model", 5), self.actions)
         d.action(("model", 5))
         self.assertIn("Model only", self.paint())
+        self.assertFalse(any(isinstance(a, tuple) and a[0] == "mark" for a in self.actions))
         self.assertIsNone(d.start())
         d.action("recheck")
         self.assertEqual(d.request, request)

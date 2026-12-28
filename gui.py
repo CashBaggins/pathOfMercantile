@@ -104,21 +104,62 @@ def visible_frame(hwnd, outer):
     return outer
 
 
+class DeskStack:
+    """Expand a still-docked desk. Leave manually moved or resized windows alone."""
+    def __init__(self, frames, bottom, wallet_min):
+        self.frames = frames
+        self.bottom, self.wallet_min = bottom, wallet_min
+        self.extra = 0
+        self.requested = scan_desk.HEIGHT
+
+    def fit(self, height):
+        if height == self.requested or not self.frames:
+            return
+        self.requested = height
+        (desk, x, y, w, h), (wallet, u, v, a, b) = self.frames
+        extra = min(height - scan_desk.HEIGHT, max(0, self.bottom - v - self.wallet_min))
+        if extra == self.extra:
+            return
+        # Match the last placements, including invisible resize borders.
+        def placement(d):
+            return ((desk, x, y, w, h+d), (wallet, u, v+d, a, min(b, self.bottom-v-d)))
+
+        try:
+            for hwnd, l, t, width, size in placement(self.extra):
+                if win32gui.GetWindowRect(hwnd) != (l, t, l+width, t+size):
+                    self.frames = None
+                    return
+            self.extra = extra
+            for hwnd, l, t, width, size in placement(extra):
+                win32gui.SetWindowPos(hwnd, 0, l, t, width, size, win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER)
+        except win32gui.error:
+            self.frames = None  # The canvas can still fit the current client area.
+
+
 def stack_windows(overlay, wallet, work):
     """Place only our two mapped windows, once. Include native captions, skip shadows."""
     x, y, right, bottom = work
+    frames = []
     for window in (overlay, wallet):
         hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
         outer = win32gui.GetWindowRect(hwnd)
         left, top, r, b = visible_frame(hwnd, outer)
         width = min(r - left, right - x)
         height = min(b - top, bottom - y)
-        win32gui.SetWindowPos(
-            hwnd, 0, x - (left - outer[0]), y - (top - outer[1]),
-            width + (outer[2] - outer[0]) - (r - left),
-            height + (outer[3] - outer[1]) - (b - top),
-            win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER)
+        if window is overlay and getattr(overlay, "desk", None):
+            # On short displays share the available height with the scalable wallet.
+            total = height + wallet_panel.MIN_HEIGHT + (b - top - WINDOW_HEIGHT)
+            if total > bottom - y:
+                height = int(height * (bottom - y) / total)
+        frame = (x - (left - outer[0]), y - (top - outer[1]),
+                 width + (outer[2] - outer[0]) - (r - left),
+                 height + (outer[3] - outer[1]) - (b - top))
+        frames.append((hwnd, *frame))
+        win32gui.SetWindowPos(hwnd, 0, *frame, win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER)
         y += height
+    # Convert the work edge and minimum wallet client height to native outer bounds.
+    return DeskStack(frames, bottom + outer[3] - b,
+                     wallet_panel.MIN_HEIGHT + max(0, outer[3] - outer[1] - wallet_panel.HEIGHT))
 
 
 def open_stack(root, overlay, wallet):
@@ -130,7 +171,9 @@ def open_stack(root, overlay, wallet):
         overlay.geometry(f"+{x}+{y}")
         wallet.geometry(f"+{x}+{y + WINDOW_HEIGHT}")
     root.update_idletasks()
-    stack_windows(overlay, wallet, work)
+    overlay.dock = stack_windows(overlay, wallet, work)
+    if overlay.desk:
+        overlay.update_display()
 
 
 # --- Helper Function for CSV Logging (Unchanged) ---
@@ -178,6 +221,8 @@ class ArbitrageOverlay(tk.Toplevel):
         self.alert_record = {}
         self.desk = scan_desk.Desk() if scan_planner.planned(SETTINGS.session) else None
         self.preview_keys = None
+        self.dock = None
+        self.desk_scale = 1
         self.desk_hits = []
         self.editor = None
 
@@ -203,6 +248,7 @@ class ArbitrageOverlay(tk.Toplevel):
         if self.desk:
             self.resizable(False, False)
             self.canvas.bind("<Button-1>", self.choose_market)
+            self.canvas.bind("<Double-Button-1>", lambda e: self.choose_market(e, repeat=True))
             self.canvas.bind("<KeyPress>", self.filter_routes)
             self.canvas.bind("<Motion>", lambda e: self.canvas.configure(
                 cursor="hand2" if self.desk_target(e) is not None else ""))
@@ -246,6 +292,7 @@ class ArbitrageOverlay(tk.Toplevel):
             import desk_goal
             if desk_goal.available():
                 self.desk.goal = desk_goal.Goal()
+            self.desk.marks.start()
             self.desk.start_journal()
             self.desk.editor_feed = desk_observer.EditorPoll(PROFILE)
             self.desk.sequence = desk_sequence.Feed(PROFILE, SETTINGS)
@@ -256,6 +303,7 @@ class ArbitrageOverlay(tk.Toplevel):
 
     def stop_editor_poll(self, event):
         if event.widget is self:
+            self.desk.marks.close()
             self.desk.editor_feed.stop.set()
             if self.desk.goal:
                 self.desk.goal.reader.close()
@@ -266,7 +314,8 @@ class ArbitrageOverlay(tk.Toplevel):
         """Retire comparisons on their capture clock even between regular GUI polls."""
         try:
             library_changed = self.desk.catalog.pending and self.desk.catalog.poll(self.desk)
-            if self.desk.receive_journal() or library_changed:
+            marks_changed = self.desk.marks.collect()
+            if self.desk.receive_journal() or library_changed or marks_changed:
                 self.update_actions()
                 self.update_display()
             key = desk_observer.editor_key(self.desk)
@@ -278,8 +327,9 @@ class ArbitrageOverlay(tk.Toplevel):
             self.after(100, self.poll_editor)
 
     def desk_target(self, event):
+        x, y = int(event.x / self.desk_scale), int(event.y / self.desk_scale)
         for (l, t, r, b), target in self.desk_hits:
-            if l <= event.x <= r and t <= event.y <= b:
+            if l <= x <= r and t <= y <= b:
                 return target
 
     def filter_routes(self, event):
@@ -290,8 +340,14 @@ class ArbitrageOverlay(tk.Toplevel):
             self.update_display()
             return "break"
 
-    def choose_market(self, event):
+    def choose_market(self, event, repeat=False):
         target = self.desk_target(event)
+        if isinstance(target, tuple) and target[0] == "mark":
+            # Tk's native double-click recognition also covers a page advancing under the pointer.
+            if not repeat:
+                self.desk.action(target)
+                self.update_display()
+            return "break"
         if target is not None:
             self.desk_action(target)
             if isinstance(target, tuple) and target[:2] == ("library", "find"):
@@ -660,7 +716,7 @@ class ArbitrageOverlay(tk.Toplevel):
         if self.dismissed_timestamp:
             return
         if saved:
-            self.dismiss_button.config(text="Done", bg=wallet_panel.GOLD, fg=BACKGROUND_COLOR)
+            self.dismiss_button.config(text="Close quote" if self.desk else "Done", bg=wallet_panel.GOLD, fg=BACKGROUND_COLOR)
         elif self.current_alert_data and (not self.desk or self.desk.choice is not None):
             if not self.desk or (desk_assessment.fresh(self.desk.record) and not plans.reference_only(key)):
                 self.log_trade_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
@@ -805,6 +861,11 @@ class ArbitrageOverlay(tk.Toplevel):
         self.canvas.delete("all")
         if self.desk:
             panel, self.desk_hits = scan_desk.render(self.desk)
+            if self.dock:
+                self.dock.fit(panel.height)
+            self.desk_scale = min(1, self.canvas.winfo_width()/panel.width, self.canvas.winfo_height()/panel.height)
+            if 0 < self.desk_scale < 1:
+                panel.thumbnail((self.canvas.winfo_width(), self.canvas.winfo_height()), Image.Resampling.LANCZOS)
             self.alert_photo = ImageTk.PhotoImage(panel, master=self.canvas)
             self.canvas.create_image(0, 0, image=self.alert_photo, anchor="nw")
             if (self.scan_process and self.desk.rendered_preview and self.winfo_viewable()):
@@ -891,7 +952,7 @@ class ArbitrageOverlay(tk.Toplevel):
 
     # --- Button Commands (MODIFIED for new data structure) ---
     def on_dismiss(self):
-        """Done only closes the receipt. Skip opts out of an unsaved opportunity."""
+        """Close quote only closes the receipt. Skip opts out of an unsaved opportunity."""
         self.log_request = None
         if self.saved_trade:
             print(f"Closed trade summary for Scan {self.saved_trade['ScanID']}.", flush=True)
@@ -930,7 +991,7 @@ class ArbitrageOverlay(tk.Toplevel):
     def finish_log(self, displayed):
         self.log_trade_button.config(state=tk.NORMAL if self.current_alert_data else tk.DISABLED)
         if (self.alert_record != displayed or not self.current_alert_data or not desk_assessment.fresh(displayed)
-                or self.desk and (self.desk.view in ("route", "prices") or self.desk.plans.reference_only(self.desk.attempt_key))):
+                or self.desk and (self.desk.view in ("route", "prices", "marks") or self.desk.plans.reference_only(self.desk.attempt_key))):
             self.scan_status.config(text="Scan changed · Review the result")
             return
         if SETTINGS.profile:

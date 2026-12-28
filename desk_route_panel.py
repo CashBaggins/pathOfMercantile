@@ -88,44 +88,6 @@ def progress(view, i, feedback=None):
     return "Check order evidence", AMBER
 
 
-def rows(p, d, orders, view, feedback):
-    cells = [
-        (f"{o['offered']:,} {label(o['give'])}", f"{o['requested']:,} {label(o['take'])}") for o in orders
-    ]
-    wide = any(not desk_decision.fits(value, 195) for pair in cells for value in pair)
-    size = 2 if wide else 4
-    at = d.offset = (d.offset // size) * size if 0 <= d.offset < len(orders) else 0
-    p.line(
-        105,
-        [
-            (26, 30, "#"),
-            (62, 180, "ORIGINAL GIVE"),
-            (266, 200, "ORIGINAL ASK"),
-            (-557, 83, "GOLD"),
-            (580, 194, "LAST OBSERVED"),
-        ],
-    )
-    for i in range(at, min(at + size, len(orders))):
-        y = 137 + (i - at) * (66 if wide else 33) + (16 if wide else 0)
-        p.row(y, i, h=66 if wide else 33)
-        status, ink = progress(view, i, feedback)
-        p.line(
-            y,
-            [
-                (26, 30, str(i + 1), MUTED),
-                (-557, 83, quantity(orders[i]["fee"]), GOLD),
-                (580, 194, status, ink),
-            ],
-        )
-        give, take = cells[i]
-        if wide:
-            p.line(y - 11, [(62, 400, give, TEXT, 16)])
-            p.line(y + 11, [(62, 400, "→  " + take, BLUE, 16)])
-        else:
-            p.line(y, [(62, 195, give, TEXT, 16), (266, 200, take, BLUE, 16)])
-    p.page(len(orders), at, size)
-
-
 def draw(p, d, now, *, archive=False):
     """An aged forecast is still legible. No live depth, active checks or inventory claims."""
     plans = d.plans
@@ -134,6 +96,11 @@ def draw(p, d, now, *, archive=False):
     original, view = saved or (d.record, None)
     if archive and original != d.record:
         original, view = d.record, None
+    history = d.view == "marks"
+    if history:
+        key, original = d.marked
+        saved = plans.rows.get(key)
+        view = saved[1] if saved and saved[0] == original else None
     route = view["route"] if view else {}
     disposition = route.get("disposition", "offered")
     title = {
@@ -145,73 +112,78 @@ def draw(p, d, now, *, archive=False):
     }[disposition]
     if disposition == "completed" and view["status"] != "reconciled":
         title = "Route observed · review"
-    p.draw.rectangle((0, 0, 799, 89), fill=HEADER)
-    p.text(26, 22, f"{title}    /    Scan {original['scan_id']}", 22, GOLD, SERIF, limit=258)
-    profit = original["plan"]["candidates"][0]["profit"]
-    p.text(446, 22, f"{profit:.6f} Div", 16, BLUE, BOLD, right=True, limit=154)
-    old = not desk_assessment.fresh(original, now)
-    p.text(
-        774,
-        22,
-        ("Past estimate   ·   " if old else "Recorded   ·   ") + age(original, now),
-        15,
-        AMBER if old else MUTED,
-        BOLD,
-        right=True,
-        limit=303,
-    )
+    if history:
+        title = "My steps"
+    from desk_orders import grid, previous
+
+    p.draw.rectangle((0, 0, 799, 100), fill=HEADER)
+    p.text(26, 18, f"{title}    /    Scan {original['scan_id']}", 21, GOLD, SERIF, limit=384)
+    old = history or not desk_assessment.fresh(original, now)
+    p.text(774, 18, ("Past estimate   ·   " if old else "Recorded   ·   ") + age(original, now),
+           15, AMBER if old else MUTED, BOLD, right=True, limit=356)
+    desk_decision.ledger(p, original, previous(d, original))
+    winner = original["best_loop"]
     try:
         issued = datetime.fromtimestamp(stamp(original["timestamp"])).strftime("%b %d   %H:%M:%S")
     except (TypeError, ValueError, KeyError, OverflowError, OSError):
         issued = "Time unknown"
-    winner = original["best_loop"]
-    p.line(
-        62,
-        [
-            (26, 136, issued, MUTED),
-            (172, 107, "QUOTED NET"),
-            (276, 360, amounts(winner["surplus"]), TEXT, 16),
-            (-774, 128, f"{winner['gold_cost']:,} gold", GOLD),
-        ],
-    )
+    hint = "Reference only    ·    Recheck prices before posting"
+    if (d.saved or {}).get("Status") in ("Review", "Pending") and desk_feedback.saved_for(d.saved, original):
+        hint = "Reference only    ·    Trade history has a draft for corrections"
+    p.line(114, [(26, 163, issued, MUTED), (210, 551, hint, AMBER)])
+    p.line(311, [(26, 118, "QUOTED NET"), (153, 617, amounts(winner["surplus"]), TEXT, 16)])
+    p.rule(347)
     feedback = desk_feedback.describe(d, view, now, original)
-    rows(p, d, winner["orders"], view, feedback)
+    grid(p, d, winner["orders"], winner.get("funding_orders", 0), {}, now,
+         saved=(original, key, view, feedback))
     keys = plans.available()
     pending = plans.queued.get(key)
     outstanding = len(route.get("outstanding", []))
-    note = "Reference only. Use a separate focused scan for new prices."
+    note = "No linked evidence. You can still mark your progress here and check collections in game."
     if route and not view["orders"]:
         note = "No matched posting evidence. Check in game before placing any order."
     if route and not desk_journal.current(d.health, now):
         note = "Journal snapshot only. Check the exchange for changes."
     if disposition == "selected" and not outstanding and (key != d.attempt_key or old):
         note = "Resume plan records renewed interest only. Check current prices and orders separately."
-    if outstanding:
-        note = f"{outstanding} outstanding at last read. Collection tracking continues even after a pass."
+    if outstanding and desk_journal.current(d.health, now):
+        note = f"Collection unconfirmed on {outstanding} at last read. Check the exchange before reposting."
+    if view and view.get("status") == "reconciled" and view.get("confidence") == "corroborated" and view.get("totals"):
+        note = "Wallet matched   ·   " + amounts(view["totals"]["net"]) + "   ·   Check Trade history for saved totals."
     if feedback:
         note = feedback.summary
         if d.view != "prices" and not pending:
-            p.text(26, 303, feedback.reason, 15, MUTED, limit=742)
+            p.text(26, 380, feedback.reason, 15, MUTED, limit=742)
+    if history and d.mark_problem:
+        note = d.mark_problem
     if pending:
         note = f"{pending.capitalize()} saved   ·   Waiting for the order journal."
     p.text(
-        26, 277, plans.problem or note, 15, AMBER if plans.problem or outstanding or feedback else MUTED, BOLD, limit=742
+        26, 360, plans.problem or note, 15, AMBER if plans.problem or outstanding or feedback else MUTED, BOLD, limit=742
     )
+    if history:
+        p.button(26, 396, 127, "Order activity", ("page", "journal"))
+        n = d.mark_index
+        if n + 1 < len(d.mark_history):
+            p.button(164, 396, 126, "Older plan", ("marked", n+1))
+        if n:
+            p.button(301, 396, 126, "Newer plan", ("marked", n-1))
+        return
     if d.view == "prices":
         hint = d.block or (
             f"{len(d.request['pairs'])} markets   ·   Ctrl+Shift+F8 for new prices"
             if d.request
             else "Recheck unavailable"
         )
-        p.text(26, 304, hint, 15, GOLD, BOLD, limit=556)
-        p.button(26, 322, 120, "Back to plan", ("route", key))
+        p.text(26, 380, hint, 15, GOLD, BOLD, limit=556)
+        p.button(26, 396, 120, "Back to plan", ("route", key))
         return
     # Controls are bound to the full attempt that was painted, never a mutable row number.
     x = 26
 
     def button(title, target, width, active=False):
         nonlocal x
-        p.button(x, 322, width, title, target, active)
+        p.button(x, 396, width, title, target, active)
         x += width + 7
 
     if archive:
@@ -227,7 +199,7 @@ def draw(p, d, now, *, archive=False):
         button(f"Next · {len(keys)}", ("route", keys[nxt]), 74)
     if route.get("open") and not pending and not plans.problem:
         if disposition == "offered":
-            button("Keep plan", ("choice", key, "select"), 89, True)
+            button("Keep plan", ("choice", key, "select"), 89, not d.marks.active)
         button("Pass", ("choice", key, "pass"), 55)
         if disposition == "selected":
             button("Abandon", ("choice", key, "abandon"), 84)

@@ -43,7 +43,7 @@ class TradeFeedback(TestCase):
 
         with patch.object(ImageDraw.ImageDraw, "text", draw):
             image, hits = scan_desk.render(self.desk, now)
-        self.assertEqual(image.size, (800, 366))
+        self.assertEqual(image.size, (800, 440 if page == "route" else 366))
         return " ".join(labels), [action for _, action in hits]
 
     def test_more_displays_than_steps_keeps_the_quote_and_never_adds_a_pickup(self):
