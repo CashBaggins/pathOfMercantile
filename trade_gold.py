@@ -48,6 +48,14 @@ def confirmed(folder, scan_started, *, now=None, manual_age=False):
             states = db.execute("""SELECT start,stop,focus,wallet_state,area FROM gold_states
                                    WHERE session=? AND (stop>? OR start>=?) ORDER BY start""",
                                 (session, read, read)).fetchall()
+            # An unchanged confirmation can extend the existing visible span
+            # exactly to the checkpoint. A transition starting there wins.
+            if not states and seen == read:
+                states = db.execute("""SELECT start,stop,focus,wallet_state,area FROM gold_states
+                                       WHERE session=? AND stop=?""",
+                                    (session, read)).fetchall()
+                if len(states) != 1:
+                    raise ValueError(REFRESH)
             if not states or states[0][3] != "visible":
                 raise ValueError(REFRESH)
             through = read

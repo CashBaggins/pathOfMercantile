@@ -78,6 +78,56 @@ class GoldTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory"):
             trade_gold.confirmed(self.root, 260, now=380)
 
+    def continuous_read(self):
+        ledger = campaign_gold.Ledger(self.db, self.session.id, recorder=self.session)
+        sightings = campaign_gold.WalletSightings()
+        for t in (100.8, 100.9, 101, 102):
+            stamp = gold_sessions.iso(t)
+            ok = ledger.sample(45, (self.context.code, self.context.scene, 1), stamp)
+            point = sightings.observe("visible", stamp, 45, None, 1, ok, False)
+            self.session.update(t, "foreground", "visible", self.context, ok,
+                                trace={"gold_v1": point}, sampled=stamp)
+        latest = self.db.execute("SELECT start,stop FROM gold_states ORDER BY start DESC LIMIT 1")
+        self.assertEqual(latest.fetchone(), (101, 102))
+
+    def test_confirmation_at_end_of_continuous_visible_span(self):
+        self.continuous_read()
+        self.assertEqual(trade_gold.confirmed(self.root, 100, now=102),
+                         dict(session=self.session.id, balance=45, confirmed_utc=gold_sessions.iso(102)))
+        self.tick(103, 222)
+        self.assertEqual(trade_gold.confirmed(self.root, 100, now=222)["balance"], 45)
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            trade_gold.confirmed(self.root, 100, now=223)
+        self.assertEqual(trade_gold.confirmed(self.root, 100, now=223, manual_age=True)["age_seconds"], 121)
+
+    def test_endpoint_still_requires_visible_foreground_and_no_later_interruption(self):
+        self.continuous_read()
+        for focus, state in [("background", "visible"), ("foreground", "hidden"),
+                             ("unobserved", "unknown"), ("foreground", "unreadable")]:
+            with self.subTest(focus=focus, state=state):
+                with self.db:
+                    self.db.execute("UPDATE gold_states SET focus=?, wallet_state=? WHERE start=101",
+                                    (focus, state))
+                with self.assertRaisesRegex(ValueError, "inventory"):
+                    trade_gold.confirmed(self.root, 100, now=102)
+        self.tick(103, 103, "obscured")
+        self.tick(104, 104)
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            trade_gold.confirmed(self.root, 100, now=104)
+        self.assertEqual(trade_gold.confirmed(self.root, 100, now=104, manual_age=True)["balance"], 45)
+
+    def test_endpoint_must_be_unique_and_cannot_override_a_transition(self):
+        self.continuous_read()
+        with self.db:
+            self.db.execute("UPDATE gold_states SET stop=102 WHERE start=100.9")
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            trade_gold.confirmed(self.root, 100, now=102)
+        with self.db:
+            self.db.execute("UPDATE gold_states SET stop=101 WHERE start=100.9")
+        self.tick(102, 102, "hidden")
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            trade_gold.confirmed(self.root, 100, now=102)
+
     def test_interruptions_require_confirmation_afterwards(self):
         self.observe(101, 137)
         for t, focus, state in [(102, "background", "unknown"), (105, "foreground", "unreadable"),
