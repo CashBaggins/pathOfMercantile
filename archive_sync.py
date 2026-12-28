@@ -33,6 +33,28 @@ def initialize(db):
     """)
 
 
+def _packets(fresh):
+    # Session.finish can append final observations or close a gold sample
+    # without advancing the interval endpoints. V1 rejects a changed body for
+    # that key. Keep its exact bytes pending independently of unrelated rows.
+    regular = []
+    for row in fresh:
+        # A false positive here only costs a separate packet. No new parsing
+        # requirement on evidence or changes to its identity and timestamps.
+        if row[1] == "state" and ('"shutdown"' in row[4] or '"queue overflow"' in row[4]):
+            if regular:
+                yield regular
+                regular = []
+            yield [row]
+            continue
+        regular.append(row)
+        if len(regular) == 4000:
+            yield regular
+            regular = []
+    if regular:
+        yield regular
+
+
 def enqueue(db, rows, reconcile=False):
     """The seen index and the only unsent copy always commit or roll back together."""
     fresh = []
@@ -45,8 +67,7 @@ def enqueue(db, rows, reconcile=False):
                 fresh.append(row)
         # Chunk large initial loads. PostgreSQL retries any wallet that arrives
         # ahead of its exact reference rather than substituting the latest price.
-        for i in range(0, len(fresh), 4000):
-            chunk = fresh[i:i+4000]
+        for chunk in _packets(fresh):
             data = pack(chunk)
             db.execute("INSERT OR IGNORE INTO pending VALUES (?,?,?,?)",
                        (digest(data), data, now().isoformat(), len(chunk)))
