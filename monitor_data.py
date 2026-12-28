@@ -692,7 +692,7 @@ def scan_windows(folder, start, seen):
     return sorted(pairs)
 
 
-def read_board(path, now, feed, levels, step=10, xp_points=()):
+def read_board(path, now, feed, levels, step=10, xp_points=(), *, atlas=None):
     """One SQLite snapshot. No screenshots, remote fetches, writes or simulated rows."""
     end = now.timestamp()
     board = Board()
@@ -727,6 +727,14 @@ def read_board(path, now, feed, levels, step=10, xp_points=()):
         ]
         if sid == newest:
             board.receipts = saved_copies(source, live, end)
+            scope, copies = board.receipts
+            if copies and atlas is not None:
+                try:
+                    setup = atlas.setup(db, source, live, scope[1], end)
+                    board.receipts = scope, copies, setup
+                except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError) as exc:
+                    # Never let an older damaged record hide a valid fresh receipt.
+                    logging.warning("Tablet history unavailable (%s)", type(exc).__name__)
         live.update(focus=None, wallet_state=None)
         if source:
             live.update({k: source[-1][k] for k in ("focus", "wallet_state", "area", "scene")})

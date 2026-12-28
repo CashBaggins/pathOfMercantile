@@ -3,79 +3,16 @@ import json
 import logging
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass
-from datetime import datetime
 from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
-from map_device import waystone_stats
+from atlas_setup import AtlasHistory, Copy as Copy, Setup, parsed_copy
 
 
 # Allow two normal board refreshes for delayed commits. Never replay a backlog.
 FRESH = 6
 HOLD, FADE = 2.4, 0.6
-PAGE = 4
-
-
-@dataclass(frozen=True)
-class Copy:
-    key: tuple
-    when: float
-    kind: str
-    name: str
-    tier: int | None
-    rarity: str = ""
-    stats: tuple = ()
-    remaining: int | None = None
-
-
-def _copy(event, scope, start, now):
-    if not isinstance(event, dict) or event.get("kind") != "device_copy":
-        return
-    if (event.get("session"), event.get("player")) != scope:
-        return
-    item, uid = event.get("item"), event.get("id")
-    if not isinstance(uid, str) or not uid.strip() or not isinstance(item, dict):
-        return
-    kind = item.get("kind")
-    if kind not in ("waystone", "tablet"):
-        return
-    try:
-        stamp = datetime.fromisoformat(event.get("utc") or event.get("at"))
-        if stamp.tzinfo is None:
-            return
-        when = stamp.timestamp()
-    except (ValueError, TypeError, OverflowError, OSError):
-        return
-    if when < start or not 0 <= now - when <= FRESH:
-        return
-    name, tier = item.get("name"), item.get("tier")
-    if not isinstance(name, str) or not name.isprintable() or len(name) > 200:
-        name = ""
-    if kind != "waystone" or not isinstance(tier, int) or isinstance(tier, bool) or not 1 <= tier <= 99:
-        tier = None
-    rarity = item.get("rarity")
-    if rarity not in ("Normal", "Magic", "Rare", "Unique"):
-        rarity = ""
-    remaining = event.get("remaining")
-    if (
-        kind != "tablet"
-        or not isinstance(remaining, int)
-        or isinstance(remaining, bool)
-        or not 0 <= remaining <= 99999
-    ):
-        remaining = None
-    return Copy(
-        (*scope, uid),
-        when,
-        kind,
-        name.strip(),
-        tier,
-        rarity,
-        tuple(waystone_stats(item).items()),
-        remaining,
-    )
 
 
 def saved_copies(source, live, now):
@@ -101,8 +38,8 @@ def saved_copies(source, live, now):
         events = trace.get("device_v1") if watch == scope[1] else None
         if isinstance(events, list):
             for event in events:
-                row = _copy(event, scope, live["start"], now)
-                if row:
+                row = parsed_copy(event, scope, live["start"], now)
+                if row and now - row.when <= FRESH:
                     found.append(row)
     return scope, sorted(found, key=lambda row: row.when)
 
@@ -137,72 +74,62 @@ def _details(row, stats):
     return "   ·   ".join(facts)
 
 
-def render(rows):
-    """Physical pixels. Keep up to four complete receipts inside one work area."""
+def count_source(tablet, fresh):
+    if tablet.left is None:
+        return "Unknown"
+    if tablet.left == 0:
+        return "Expired"
+    if tablet.maps:
+        return f"Estimated · {tablet.maps} {'map' if tablet.maps == 1 else 'maps'}"
+    if tablet.carried:
+        return "Prior session"
+    return "Just read" if tablet.copy.key in fresh else "Last read"
+
+
+def render(setup, fresh=()):
+    """One selected Waystone and its declared tablets, in physical prompter pixels."""
     width = 824
-    compact = len(rows) >= 3
-    header, body, band = (35, 41, 52) if compact else (57, 76, 88)
+    header, body, band = 57, 76, 88
     ink, paper, muted = "#132127", "#fff8e7", "#485450"
-    cards = []
-    for row in rows:
-        stats = dict(row.stats)
-        bonuses = [
-            (label, stats[key])
-            for key, label in (
-                ("Waystone Drop Chance", "Drop chance"),
-                ("Pack Size", "Pack size"),
-                ("Item Rarity", "Item rarity"),
-                ("Monster Rarity", "Monster rarity"),
-                ("Monster Effectiveness", "Monster effectiveness"),
-            )
-            if key in stats
-        ]
-        cards.append((row, stats, bonuses))
-    height = sum(header + body + (band if bonuses else 0) for _, _, bonuses in cards)
-    image = Image.new("RGB", (width, height + 6 * (len(rows) - 1)), ink)
+    row, tablets = setup.stone, setup.tablets
+    stats = dict(row.stats) if row else {}
+    bonuses = [
+        (label, stats[key])
+        for key, label in (
+            ("Waystone Drop Chance", "Drop chance"),
+            ("Pack Size", "Pack size"),
+            ("Item Rarity", "Item rarity"),
+            ("Monster Rarity", "Monster rarity"),
+            ("Monster Effectiveness", "Monster effectiveness"),
+        )
+        if key in stats
+    ]
+    foot = 47 + 45 * len(tablets) if tablets else 0
+    height = header + (body if row else 0) + (band if bonuses else 0) + foot
+    image = Image.new("RGB", (width, height), paper)
     draw = ImageDraw.Draw(image)
-    y = 0
-    for row, stats, bonuses in cards:
-        accent = "#ffce59" if row.kind == "waystone" else "#95e4ca"
-        draw.rectangle((0, y, width - 1, y + header - 1), fill=accent)
-        mid = y + header // 2
-        x, radius = (28, 12) if compact else (38, 18)
-        draw.ellipse((x - radius, mid - radius, x + radius, mid + radius), fill=ink)
-        dx = radius // 2
-        draw.line(
-            [(x - dx, mid), (x - dx // 3, mid + dx // 2), (x + dx, mid - dx // 2 - 1)],
-            fill=accent,
-            width=3 if compact else 4,
-            joint="curve",
-        )
-        draw.text(
-            (x + radius + 12, mid - 1),
-            row.kind.capitalize() + " recorded",
-            ink,
-            _font(21 if compact else 29, True),
-            anchor="lm",
-        )
-        draw.text((width - 24, mid), _details(row, stats), ink, _font(17 if compact else 21), anchor="rm")
-        y += header
-        draw.rectangle((0, y, width - 1, y + body - 1), fill=paper)
-        mid = y + body // 2 - 2
-        side = ""
-        if row.tier:
-            side = f"Tier {row.tier}"
-        elif row.remaining is not None:
-            side = f"{row.remaining} use left" if row.remaining == 1 else f"{row.remaining} uses left"
-        name = row.name or row.kind.capitalize()
-        if row.tier:
-            name = name.replace(f"(Tier {row.tier})", "").strip()
-        f = _font(24 if compact else 35, True)
-        label, font = _fit(name, 26 if compact else 40, width - 76 - f.getlength(side))
-        draw.text((23, mid), label, ink, font, anchor="lm")
-        draw.text((width - 23, mid), side, ink, f, anchor="rm")
+    accent = "#ffce59" if row else "#95e4ca"
+    draw.rectangle((0, 0, width - 1, header - 1), fill=accent)
+    draw.ellipse((20, 10, 56, 46), fill=ink)
+    draw.line([(29, 28), (35, 33), (47, 23)], fill=accent, width=4, joint="curve")
+    new_tablet = any(t.copy.key in fresh for t in tablets)
+    title = "Waystone recorded" if row else "Tablet recorded"
+    if row and row.key not in fresh and new_tablet:
+        title = "Next Waystone"
+    draw.text((68, 27), title, ink, _font(29, True), anchor="lm")
+    y = header
+    if row:
+        draw.text((width - 24, 28), _details(row, stats), ink, _font(21), anchor="rm")
+        side = f"Tier {row.tier}" if row.tier else ""
+        name = row.name.replace(f"(Tier {row.tier})", "").strip() or "Waystone"
+        f = _font(35, True)
+        label, font = _fit(name, 40, width - 76 - f.getlength(side))
+        draw.text((23, y + 36), label, ink, font, anchor="lm")
+        draw.text((width - 23, y + 36), side, ink, f, anchor="rm")
         y += body
         if bonuses:
-            draw.rectangle((0, y, width - 1, y + band - 1), fill=paper)
-            draw.line((22, y, width - 23, y), "#c3b998", width=1)
-            heading = _font(15 if compact else 17)
+            draw.line((22, y, width - 23, y), "#c3b998")
+            heading = _font(17)
             widths = [max(120, heading.getlength(label) + 20) for label, _ in bonuses]
             extra = (width - 24 - sum(widths)) / len(widths)
             x = 12
@@ -212,16 +139,39 @@ def render(rows):
                 center = round((left + x) / 2)
                 if i:
                     draw.line((left, y + 9, left, y + band - 10), "#d5cdb5")
-                draw.text((center, y + (13 if compact else 23)), label, muted, heading, anchor="mm")
+                draw.text((center, y + 23), label, muted, heading, anchor="mm")
                 draw.text(
-                    (center, y + (35 if compact else 55)),
-                    f"{value:+d}%" if value else "0%",
-                    ink,
-                    _font(23 if compact else 34, True),
-                    anchor="mm",
+                    (center, y + 55), f"{value:+d}%" if value else "0%", ink, _font(34, True), anchor="mm"
                 )
             y += band
-        y += 6
+    if tablets:
+        draw.rectangle((0, y, width - 1, height - 1), fill="#eef7f1")
+        draw.rectangle((0, y, width - 1, y + 40), fill="#98dfc7")
+        label = "TABLET RECORDED" if row and new_tablet and row.key not in fresh else "ACTIVE TABLETS"
+        if any(t.left == 0 for t in tablets):
+            label = "TABLETS"
+        for x, text, a in [
+            (24, label, "lm"),
+            (width - 183, "COUNT SOURCE", "rm"),
+            (width - 25, "USES LEFT", "rm"),
+        ]:
+            draw.text((x, y + 20), text, ink, _font(16, True), anchor=a)
+        for i, t in enumerate(tablets):
+            line = y + 41 + i * 45
+            if i:
+                draw.line((23, line + 2, width - 23, line + 2), "#bacec6")
+            name, font = _fit(t.copy.name or "Tablet", 23, 396)
+            draw.text((24, line + 22), name, ink, font, anchor="lm")
+            basis = count_source(t, fresh)
+            color = "#8b3d27" if t.left == 0 else "#885412" if t.maps or t.carried else muted
+            draw.text((width - 183, line + 23), basis, color, _font(19), anchor="rm")
+            draw.text(
+                (width - 25, line + 22),
+                str(t.left) if t.left is not None else "—",
+                color if t.left == 0 else ink,
+                _font(27, True),
+                anchor="rm",
+            )
     return image
 
 
@@ -321,7 +271,10 @@ class Receipts:
         self.opened = time.time()
         self.scope = self.layer = self.timer = None
         self.seen = {}
-        self.rows, self.pending = [], []
+        self.rows = []
+        self.setup = Setup()
+        self.history = AtlasHistory()
+        self.latest = None
         root.bind("<Destroy>", self._destroy, add="+")
 
     def _destroy(self, event):
@@ -336,48 +289,64 @@ class Receipts:
             layer, self.layer = self.layer, None
             layer.close()
         self.rows.clear()
-        self.pending.clear()
+        self.setup = Setup()
 
-    def accept(self, scope, copies):
+    def accept(self, scope, copies, setup=None):
         if self.scope != scope:
             self.close()
             self.scope = scope
+            self.latest = None
         now = time.time()
         self.seen = {k: t for k, t in self.seen.items() if now - t <= FRESH}
-        for row in copies:
+        fresh = set()
+        for row in sorted(copies, key=lambda c: c.order):
             if (
-                row.key[:2] == scope
-                and row.key not in self.seen
-                and row.when > self.opened
-                and 0 <= now - row.when <= FRESH
+                row.key[:2] != scope
+                or row.key in self.seen
+                or row.when <= self.opened
+                or not 0 <= now - row.when <= FRESH
             ):
-                self.seen[row.key] = row.when
-                self.pending.append(row)
-        if self.pending and len(self.rows) < PAGE:
-            if self.timer is not None:
-                self.root.after_cancel(self.timer)
-            self._frame(rebuild=True)
+                continue
+            self.seen[row.key] = row.when
+            if row.kind == "waystone":
+                if self.latest and row.order < self.latest:
+                    continue
+                self.latest = row.order
+            fresh.add(row.key)
+            if setup is None:
+                self.setup = self.setup.declare(row)
+        if not fresh:
+            return
+        if setup is not None:
+            self.setup = setup
+        rows = [self.setup.stone] if self.setup.stone else []
+        rows.extend(t.copy for t in self.setup.tablets)
+        if not any(r.key in fresh for r in rows):
+            return
+        self.rows = rows
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        if self.layer:
+            self.layer.close()
+            self.layer = None
+        try:
+            self.layer = Layer(render(self.setup, fresh))
+            self.start = time.monotonic()
+            self.hold = 4.0 if self.setup.tablets or any(r.stats for r in rows) else HOLD
+            self._frame()
+        except Exception as exc:
+            logging.warning("Copy display unavailable (%s)", type(exc).__name__)
+            self.close()
 
-    def _frame(self, rebuild=False):
+    def _frame(self):
         self.timer = None
         try:
-            if self.layer and (rebuild or time.monotonic() - self.start >= self.hold + FADE):
-                self.layer.close()
-                self.layer = None
-                if not rebuild:
-                    self.rows.clear()
-            if self.layer is None:
-                now = time.time()
-                self.pending = [r for r in self.pending if 0 <= now - r.when <= FRESH]
-                n = PAGE - len(self.rows)
-                self.rows.extend(self.pending[:n])
-                del self.pending[:n]
-                if not self.rows:
-                    return
-                self.layer = Layer(render(self.rows))
-                self.hold = 4.0 if any(r.stats for r in self.rows) else HOLD
-                self.start = time.monotonic()
             elapsed = time.monotonic() - self.start
+            if elapsed >= self.hold + FADE:
+                self.close()
+                return
+
             alpha = round(255 * min(1, max(0, (self.hold + FADE - elapsed) / FADE)))
             if not self.layer.show(self.work, alpha):
                 self.close()

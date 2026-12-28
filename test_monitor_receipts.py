@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import campaign_gold
 from monitor_data import read_board
 import monitor_receipts as ui
+from map_device import waystone_stats
 
 
 def event(uid="a", when=102, **changes):
@@ -150,7 +151,7 @@ class Projection(unittest.TestCase):
         )
         self.assertIsNone(row.remaining)
         self.assertNotIn("private", repr(row))
-        self.assertEqual(ui.render(rows).size, (824, 221))
+        self.assertEqual(ui.render(ui.Setup().declare(rows[0])).size, (824, 221))
         self.assertIn("0 revives", ui._details(row, dict(row.stats)))
 
     def test_unavailable_malformed_and_conflicting_rolls(self):
@@ -164,8 +165,8 @@ class Projection(unittest.TestCase):
         (row,) = rows
         self.assertEqual(row.stats, (("Revives Available", 1),))
         self.assertEqual(ui._details(row, dict(row.stats)), "1 revive")
-        self.assertEqual(ui.render(rows).size, (824, 133))
-        self.assertFalse(ui.waystone_stats(dict(item, text=None)))
+        self.assertEqual(ui.render(ui.Setup().declare(rows[0])).size, (824, 133))
+        self.assertFalse(waystone_stats(dict(item, text=None)))
 
     def test_tablet_uses_are_independent_of_waystone_bonuses(self):
         tablet = dict(
@@ -178,13 +179,16 @@ class Projection(unittest.TestCase):
             _, rows = ui.saved_copies([state(event(item=tablet, remaining=value))], LIVE, 104)
             self.assertEqual(rows[0].remaining, expected)
             self.assertFalse(rows[0].stats)
-            self.assertEqual(ui.render(rows).size, (824, 133))
+            self.assertEqual(ui.render(ui.Setup().declare(rows[0])).size, (824, 149))
 
     def test_negative_origin_physical_pixels_and_fallback(self):
         row = ui.Copy((), 0, "waystone", "W" * 200, 15, "Rare", (("Pack Size", 22),))
-        image = ui.render([row] * ui.PAGE)
-        self.assertEqual(image.size, (824, 530))
-        self.assertEqual(ui.position(SCREEN, WORK, image.size), (-924, -185))
+        setup = ui.Setup(row)
+        for i in range(3):
+            setup = setup.declare(ui.Copy((i,), 0, "tablet", "W" * 200, None, remaining=10))
+        image = ui.render(setup)
+        self.assertEqual(image.size, (824, 403))
+        self.assertEqual(ui.position(SCREEN, WORK, image.size), (-924, -122))
         for invalid in [dict(Flags=1), dict(Work=(1, 0, 1024, 560)), dict(Monitor=(0, 0, 2560, 1440))]:
             self.assertIsNone(ui.position(dict(SCREEN, **invalid), WORK, image.size))
         self.assertIsNone(ui.position(SCREEN, WORK, (824, 570)))
@@ -213,7 +217,8 @@ class Burst(unittest.TestCase):
         self.feed(event())
         self.layer.assert_called_once()
         self.feed(event("late", 101.5))
-        self.assertEqual([r.key[-1] for r in self.popup.rows], ["a", "late"])
+        self.assertEqual([r.key[-1] for r in self.popup.rows], ["a"])
+        self.layer.assert_called_once()
         self.frame(106.7)
         self.assertAlmostEqual(self.layer.return_value.show.call_args.args[1], 128, delta=1)
         self.frame(107.1)
@@ -237,23 +242,20 @@ class Burst(unittest.TestCase):
         self.frame(108.7)
         self.assertIsNone(self.popup.layer)
 
-    def test_rapid_pages_and_root_exit(self):
-        self.feed(*(event(str(i), 103.9) for i in range(ui.PAGE + 1)))
-        self.assertEqual(len(self.popup.rows), ui.PAGE)
-        self.frame(107.1)
-        self.assertEqual([r.key[-1] for r in self.popup.rows], [str(ui.PAGE)])
+    def test_rapid_waystones_replace_each_other_and_exit(self):
+        self.feed(*(event(str(i), 103 + i / 10) for i in range(5)))
+        self.assertEqual([r.key[-1] for r in self.popup.rows], ["4"])
+        self.feed(event("tablet", 103.7, item=dict(kind="tablet", name="Example")))
+        self.assertEqual([r.key[-1] for r in self.popup.rows], ["4", "tablet"])
         self.popup._destroy(SimpleNamespace(widget=object()))
         self.assertIsNotNone(self.popup.layer)
         self.popup._destroy(SimpleNamespace(widget=self.root))
-        self.root.after_cancel.assert_called_once()
+        self.assertEqual(self.root.after_cancel.call_count, 2)
         self.assertEqual(self.layer.return_value.close.call_count, 2)
-        self.assertFalse(self.popup.rows or self.popup.pending or self.popup.layer or self.popup.timer)
+        self.assertFalse(self.popup.rows or self.popup.layer or self.popup.timer)
 
-    def test_stale_queue_expires_and_session_switch_dismisses(self):
-        self.feed(*(event(str(i), 101.1) for i in range(ui.PAGE + 1)))
-        self.frame(107.3)
-        self.assertFalse(self.popup.pending or self.popup.rows or self.popup.layer)
-        self.feed(event("new", 107))
+    def test_session_switch_dismisses(self):
+        self.feed(event("new", 103))
         self.assertIsNotNone(self.popup.layer)
         self.popup.accept(("next", "P"), [])
         self.assertIsNone(self.popup.layer)
@@ -286,7 +288,7 @@ class Window(unittest.TestCase):
         api.GetMonitorInfo.return_value = SCREEN
         gui.CreateCompatibleDC.return_value = 1234
         with patch.dict(sys.modules, win32gui=gui, win32api=api), patch("PIL.ImageWin.Dib"):
-            layer = ui.Layer(ui.render([ui.Copy((), 0, "tablet", "Tablet", None)]))
+            layer = ui.Layer(ui.render(ui.Setup().declare(ui.Copy((), 0, "tablet", "Tablet", None))))
             self.assertTrue(layer.show(WORK, 220))
             self.assertTrue(layer.show(WORK, 220))
             gui.UpdateLayeredWindow.assert_called_once()

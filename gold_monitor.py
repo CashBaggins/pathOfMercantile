@@ -913,7 +913,8 @@ class Monitor:
         if t >= self.next_read or self.feed_key != feed_key:
             self.feed_key = feed_key
             try:
-                self.data = read_board(self.path, now, feed, self.levels.read(), self.step, self.xp_points)
+                self.data = read_board(self.path, now, feed, self.levels.read(), self.step,
+                                       self.xp_points, atlas=self.receipts.history)
                 self.error = False
             except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
                 if not self.error:

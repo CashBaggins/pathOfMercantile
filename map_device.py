@@ -98,14 +98,49 @@ def _special(e):
             or area.endswith("_Quest") or area.startswith("MapUberBoss"))
 
 
+class MapVisits:
+    """Shared map identity. A conflicting instance is distinct from a known return."""
+
+    def __init__(self):
+        self.instances = {}
+        self.layouts = set()
+        self.areas = set()
+
+    def copy(self):
+        visits = MapVisits()
+        visits.areas = self.areas.copy()
+        visits.layouts = self.layouts.copy()
+        visits.instances = self.instances.copy()
+        return visits
+
+    def new_regular_map(self, event):
+        return not _special(event) and self.record(event) is True
+
+    def record(self, e):
+        area = e["area"]
+        # A changed instance after death is not another expenditure. Keep
+        # previous layouts across hideout and side visits, including long delays.
+        iid, seed = e.get("client_instance_id"), e.get("seed")
+        layout = (area, seed)
+        seen = iid and iid in self.instances
+        repeated = seed and layout in self.layouts
+        if seen and self.instances[iid] != layout:
+            return None
+        incomplete = area in self.areas and not seed and not seen
+        self.areas.add(area)
+        if iid:
+            self.instances[iid] = layout
+        if seed:
+            self.layouts.add(layout)
+        return not (seen or repeated or incomplete)
+
+
 class _Device:
     def __init__(self):
         self.pending = self.opening = self.pid = None
         self.copy_ids = set()
         self.slots = {}
-        self.instances = {}
-        self.layouts = set()
-        self.areas = set()
+        self.visits = MapVisits()
         self.runs = set()
         self.rows = []
 
@@ -195,31 +230,20 @@ class _Device:
         if not area.startswith("Map"):
             self.release("uncertain")
             return
-        # A changed instance after death is not another expenditure. Keep
-        # previous layouts across hideout and side visits, including long delays.
-        iid, seed = e.get("client_instance_id"), e.get("seed")
-        layout = (area, seed)
-        seen = iid and iid in self.instances
-        repeated = seed and layout in self.layouts
-        if seen and self.instances[iid] != layout:
+        fresh = self.visits.record(e)
+        if fresh is None:
             self.release("uncertain")
             return
-        incomplete = area in self.areas and not seed and not seen
-        self.areas.add(area)
-        if iid:
-            self.instances[iid] = layout
-        if seed:
-            self.layouts.add(layout)
         if self.opening:
             opened = self.opening
             if (opened["area"] in (None, area)
                     and (e.get("run_id") == opened["run_id"] or
-                         (not e.get("run_id") and not (seen or repeated or incomplete)))):
+                         (not e.get("run_id") and fresh))):
                 self.opening = None
                 opened["area"] = area
                 opened["entry_id"] = e["id"]
                 return
-        if seen or repeated or incomplete or e.get("run_id") in self.runs:
+        if not fresh or e.get("run_id") in self.runs:
             self.release("uncertain")
             return
         self.opening = None
@@ -234,9 +258,7 @@ class _Device:
             self.slots.clear()
             self.opening = None
             if changed or kind in ("login", "end"):
-                self.layouts.clear()
-                self.instances.clear()
-                self.areas.clear()
+                self.visits = MapVisits()
         if pid:
             self.pid = pid
         if kind == "device_copy":
