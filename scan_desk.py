@@ -22,6 +22,8 @@ import desk_routes
 import desk_poll
 import desk_route_panel
 import sequence_panel
+import desk_searches
+import desk_sequence
 import desk_quotes
 import desk_pages
 import desk_shortlist
@@ -96,6 +98,9 @@ class Desk:
         # on the laptop is a capture baseline, never a desktop discovery choice.
         self.crosses = set()
         self.draft = self.search_view = None
+        self.shelf = None
+        self.recalled = None
+        self.discovery_selected = False
         self.sequence = None
         self.shortlist = None
         self.extras = {}
@@ -159,7 +164,12 @@ class Desk:
 
     @property
     def review_only(self):
-        return self.view in ("route", "journal", "posting", "exits", "model", "sizes", "coverage", "changes", "review")
+        return self.shelf is not None or self.view in (
+            "route", "journal", "posting", "exits", "model", "sizes", "coverage", "changes", "review")
+
+    @property
+    def waiting_recheck(self):
+        return self.interrupted_choice is not None and self.interrupted_choice.choice is not None
 
     @property
     def partial(self):
@@ -292,7 +302,12 @@ class Desk:
                 if (self.record.get("session"), key, self.ideas) == (session, prior, ideas):
                     self.choice, self.awaiting_choice = choice, awaiting
                 self.interrupted_choice = None
-            if self.partial and not self.ideas and self.view == "main" and not self.record.get("waiting_balance"):
+            # A delayed alert is still available for review. It must not turn an
+            # explicit new search back into a recheck when the share reconnects.
+            if self.discovery_selected:
+                self.choice = None
+                self.awaiting_choice = self.show_outcome = False
+            elif self.partial and not self.ideas and self.view == "main" and not self.record.get("waiting_balance"):
                 self.view = "coverage"
         if not self.ideas:
             self.awaiting_choice = False
@@ -370,6 +385,7 @@ class Desk:
                 import early_check
                 early_check.notify(state)
             if capturing or not complete or last != self.previous:
+                self.shelf = None
                 self.progress = "Preparing capture"
                 if state.get("handoff") and complete:
                     self.progress = f"Scan {self.previous}    ·    Saving history" if last != self.previous else "Preparing focused check"
@@ -453,7 +469,7 @@ class Desk:
             return
         if self.progress or not self.baseline or self.edit is not None or self.awaiting_choice:
             return
-        if self.interrupted_choice and self.interrupted_choice.choice is not None:
+        if self.waiting_recheck:
             return
         if self.show_outcome and (desk_assessment.read(self.record) or {}).get("status") == "invalid":
             return
@@ -479,11 +495,15 @@ class Desk:
         if self.interrupted_choice:
             self.interrupted_choice = self.interrupted_choice._replace(choice=None, awaiting=False)
 
-    def use_search(self, doc):
+    def use_search(self, doc, *, manual=True):
         """Stage discovery. A draft never carries live eligibility, a quote or a trigger."""
         planner.draft_pairs(doc)
+        self.discovery_selected = manual
+        self.recalled = None
         self._override_recheck()
         if self.sequence:
+            if manual:
+                self.sequence.touch()
             self.sequence.automatic = None
         self.crosses.clear()
         self.awaiting_choice = False
@@ -513,6 +533,30 @@ class Desk:
                     scan_pause.request_resume(*self.pause, cancel=True)
                 except (OSError, ValueError):
                     self.warn("Could not cancel. Check capture status.")
+            return
+        if isinstance(target, tuple) and target[0] == "library":
+            if not self.sequence or self.edit is not None or self.picker is not None:
+                return
+            self.sequence.touch()
+            key = target[1]
+            if key in ("Recent", "Favorites"):
+                self.shelf = desk_searches.Shelf.open(self.sequence.profile, key)
+            elif key == "back":
+                self.shelf = None
+            elif self.shelf and self.shelf is target[2]:
+                if key == "page":
+                    self.shelf.page(target[3])
+                elif key == "stage":
+                    try:
+                        self.refresh_coverage()
+                        doc = desk_sequence.checked(target[3].doc, self)[0]
+                        self.use_search(doc)
+                        self.recalled = target[3]
+                        self.shelf = None
+                        self.sequence.note = ""
+                        self.sequence.invalidate()
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        self.shelf.error = str(exc)
             return
         if desk_choice_panel.action(self, target):
             return
@@ -667,6 +711,8 @@ class Desk:
             self.awaiting_choice = False
             self._override_recheck()
             self.source, self.target = self.picker, target[1]
+            self.recalled = None
+            self.discovery_selected = not self.target
             self.edit = self.picker = self.choice = None
             self.detail = False
         elif isinstance(target, tuple) and target[0] == "sale":
@@ -686,9 +732,11 @@ class Desk:
             self.target = self.source = None
             self.detail = False
         elif target == "candidates" and self.ideas:
+            self.discovery_selected = False
             self.choice = 0
             self.awaiting_choice = (desk_assessment.read(self.record) or {}).get("status") == "selection_unavailable"
         elif target == "discover":
+            self.discovery_selected = bool(self.draft or self.crosses)
             self._override_recheck()
             self.show_outcome = False
             self.awaiting_choice = False
@@ -701,6 +749,7 @@ class Desk:
         elif isinstance(target, tuple) and self.edit is not None:
             self.edit.symmetric_difference_update([target])
         elif type(target) is int and 0 <= target < len(self.ideas):
+            self.discovery_selected = False
             self.awaiting_choice = False
             self.choice = target
             self.target = None
@@ -717,6 +766,8 @@ class Desk:
             return None
         self.notice_until = 0
         self.active = self.request
+        self.discovery_selected = False
+        self.recalled = None
         if self.view in ("prices", "shortlist", "options"):
             self.view = "main"
             self.model = None
@@ -769,6 +820,9 @@ def render(desk, now=None):
         n = len(protocol.pairs(dict(trade_sessions=groups)))
         return f"{n} markets   ·   ~{desk_pages.duration(planner.estimate(groups))}"
 
+    if desk.shelf and not desk.progress:
+        sequence_panel.library(paint, desk)
+        return image, hits
     if desk.picker is not None:
         desk_holdings.render(paint, desk, image, time.time() if now is None else now)
         return image, hits
@@ -836,7 +890,8 @@ def render(desk, now=None):
 
     plan = desk.active if desk.progress else desk.request
     if (not plan and desk.block and not desk.progress and desk.search_view
-            and desk.view == "main" and desk.draft and not desk.interrupted_choice
+            and desk.view == "main" and desk.draft
+            and not desk.waiting_recheck
             and desk.choice is None and not desk.target and not desk.show_outcome):
         # Presentation only during an unavailable read. Desk.start still
         # requires a new request from a coherent snapshot.
@@ -846,7 +901,7 @@ def render(desk, now=None):
     title = ("Selection lost" if reviewing and assessment["status"] == "selection_unavailable" else
              "Consolidation" if plan and plan.get("target") else
              "Discovery results" if desk.choice is not None and not desk.progress and desk.view == "main" else
-             "Focused recheck" if plan and plan["selected"] else
+             "Focused recheck" if desk.waiting_recheck or (plan and plan["selected"]) else
              sequence_panel.selected_title(desk.draft) if desk.draft else
              scope(desk.crosses)+" discovery" if desk.crosses else "Discovery")
     draw.rectangle((0, 0, WIDTH, 72), fill=HEADER)
@@ -859,7 +914,7 @@ def render(desk, now=None):
             text(320, 25, markets, 16, TEXT, BOLD, limit=173)
     action = "Recheck route" if plan and plan.get("selected") else "Scan sale" if desk.target else "Start discovery"
     status = desk.block or ("Stopping" if desk.cancelling else
-                           "Waiting for scan result" if desk.interrupted_choice and desk.interrupted_choice.choice is not None else
+                           "Waiting for scan result" if desk.waiting_recheck else
                            "Select a row to stage recheck" if desk.awaiting_choice and reviewing else
                            "Input paused" if desk.pause else "Scanning" if desk.progress else
                            "Review only" if desk.review_only else
@@ -982,13 +1037,18 @@ def render(desk, now=None):
             and (desk.choice is not None or (desk.saved or {}).get("Status") == "Pending")):
         desk_pages.forecast(paint,desk,now if now is not None else time.time(),age,expired)
         return image,hits
-    if desk.saved:
+    if desk.saved and (not desk.discovery_selected or desk.saved.get("Status") == "Pending"):
         feedback = None
         if desk.saved.get("Status") == "Pending" and desk_feedback.saved_for(desk.saved, record):
             feedback = desk_feedback.current(desk, current)
         image.paste(alert_panel.render(record, desk.saved, now=datetime.fromtimestamp(now).astimezone()
                                        if now is not None else None, feedback=feedback), (0, 76))
-        text(26, 343, "Trade history keeps the forecast and observed changes.", 15, MUTED)
+        if desk.sequence and desk.saved.get("Status") != "Pending":
+            text(26, 337, "Trade history keeps this review. New discovery", 15, MUTED)
+            button(488, 321, 130, "Recent", ("library", "Recent"))
+            button(626, 321, 148, "Favorites", ("library", "Favorites"))
+        else:
+            text(26, 343, "Trade history keeps the forecast and observed changes.", 15, MUTED)
         return image, hits
 
     if desk.target:
@@ -1123,7 +1183,7 @@ def render(desk, now=None):
         groups = planner.effective(plan, desk.baseline)["trade_sessions"]
         if desk.sequence:
             feed = desk.sequence
-            hint = feed.note
+            hint = sequence_panel.recall_label(desk) or feed.note
             if (
                 not hint
                 and not record.get("problem")
@@ -1172,7 +1232,7 @@ def render(desk, now=None):
         text(26, 319, f"{len(groups)-4} more groups · Edit search shows the full order" if len(groups)>4
              else "Each market covers both directions. Ranking uses quoted Div per million gold.", 15, MUTED)
         text(26, 345, "Stand by Ange with panels closed. Discovery finds candidates. Recheck one to see orders.", 15, TEAL)
-    elif desk.sequence and desk.baseline:
+    elif desk.sequence:
         sequence_panel.unstaged(paint, desk)
     else:
         text(26, 123, "No scan prepared. Check the desktop and laptop connection.", 18, MUTED)

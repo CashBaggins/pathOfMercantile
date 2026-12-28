@@ -146,6 +146,24 @@ class Discovery(TestCase):
         self.assertIn(panel.action(self.feed, "local"), [action for _, action in hits])
         self.assertIsNone(self.d.active)
 
+    def test_real_late_recommendation_cannot_override_a_local_favorite(self):
+        search.Library(self.root).save(self.doc)
+        self.tick()
+        queued = self.feed.jobs.get_nowait()
+        self.assertTrue(self.feed.valid(self.d, queued[2], self.clock.return_value))
+        self.d.action(("library", "Favorites"))
+        self.d.action(("library", "stage", self.d.shelf, self.d.shelf.rows[0]))
+        staged = deepcopy(self.d.request)
+        self.feed.jobs.put(queued)
+        self.tick()
+        self.assertIsNone(self.feed.report)
+        self.tick()
+        self.assertTrue(self.feed.report)
+        self.assertEqual(self.feed.report["editor"], self.doc)
+        self.assertEqual(self.d.draft, self.doc)
+        self.assertEqual(self.d.request, staged)
+        self.assertIsNone(self.d.active)
+
     def test_cancel_visible_while_waiting_between_runs_and_during_capture(self):
         self.tick(2)
         self.d.start()

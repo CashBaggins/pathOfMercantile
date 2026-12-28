@@ -241,6 +241,7 @@ class Feed:
         self.report = None
         self.revision = 0
         self.error = self.note = ""
+        self.link = ""
         self.until = self.probe = 0
         self.resources = None
         self.boot = True
@@ -307,7 +308,7 @@ class Feed:
             else:
                 self.waiting = (d.previous, now)
                 return
-            d.use_search(checked(doc, d)[0])
+            d.use_search(checked(doc, d)[0], manual=False)
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             self.note = "Startup choice unavailable. Choose a search or check the saved preset."
 
@@ -351,7 +352,7 @@ class Feed:
             self.note = f"No {self.mode} search available. Choose another search."
             return
         doc = checked(row["draft"], d)[0]
-        d.use_search(doc)
+        d.use_search(doc, manual=False)
         # Staging the initial proposal isn't an edit. Keep its original comparison
         # and avoid a second full history read until the selection or scan changes.
         self.automatic = (index, deepcopy(doc), self.context.base)
@@ -504,8 +505,16 @@ class Feed:
             self.error = "Research changed during calculation."
             self.until = now + 10
 
-    def poll(self, d):
+    def poll(self, d, *, link=""):
         now = time.time()
+        self.link = link
+        if link:
+            # Keep the existing single worker slot until its reply arrives. Neither
+            # that reply nor a previous proposal is valid across a lost snapshot.
+            if self.context is not None or self.token is not None or self.report:
+                self.invalidate()
+            self.receive(d, now)
+            return
         try:
             if not self.loaded and d.baseline and not d.progress:
                 self.league_name = self.league()

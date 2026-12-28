@@ -1,0 +1,101 @@
+"""Local discovery drafts. Only plans and library entries, never old quotes or scan authority."""
+from dataclasses import dataclass
+from itertools import islice
+from typing import Iterator, NamedTuple
+
+import market_search as search
+import scan_planner as planner
+import scan_protocol as files
+
+PAGE = 5
+_INVALID = (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError)
+
+
+class Choice(NamedTuple):
+    doc: dict
+    count: int
+    scan: int | None
+    coverage: str
+
+
+def _coverage(path, session, scan, pairs):
+    """A request alone says nothing about whether its markets were captured."""
+    try:
+        report = files.read(path.with_suffix(".coverage.json"))
+        n = len(pairs)
+        if (report["session"] == session and report["scan_id"] == scan
+                and report["requested"] == n and [m["pair"] for m in report["markets"]] == pairs):
+            if report["status"] == "early_stop":
+                at = report["handoff"]["boundary"]
+                if type(at) is int and 0 <= at <= n:
+                    return f"Stopped at {at}/{n}"
+            verified = report["verified"]
+            if type(verified) is int and 0 <= verified <= n:
+                if report["status"] == "partial":
+                    return f"Partial · {verified}/{n} verified"
+                if report["status"] == "complete" and verified == n:
+                    return f"{n}/{n} verified"
+    except _INVALID:
+        pass
+    return "Plan only"
+
+
+def recent(profile):
+    folder = profile / "live" / "plans"
+    plans = []
+    for path in folder.glob("desk-*-*.json"):
+        session, _, number = path.stem.rpartition("-")
+        if number.isdecimal() and planner.planned(session):
+            plans.append((int(number), session, path))
+    for scan, session, path in sorted(plans, reverse=True):
+        try:
+            request = planner.snapshot(profile, session, scan)
+            if not planner.discovery(request) or request.get("target"):
+                continue
+            pairs = request["pairs"]
+            draft = request.get("draft") or {}
+            doc = search.document(
+                draft.get("title") or f"Discovery {scan}",
+                pairs if request.get("source") else draft.get("pairs", pairs),
+                draft.get("pinned", ()),
+            )
+            chosen, marks, _ = planner.draft_pairs(doc)
+            if chosen | marks != planner.normalize(pairs) or len(chosen | marks) != len(pairs):
+                continue
+            yield Choice(doc, len(pairs), scan, _coverage(path, session, scan, pairs))
+        except _INVALID:
+            continue  # One unreadable request must not hide its neighbors.
+
+
+@dataclass
+class Shelf:
+    tab: str
+    rows: list[Choice]
+    offset: int = 0
+    error: str = ""
+    remaining: Iterator[Choice] | None = None
+
+    def page(self, at):
+        # Read only through the next page boundary. A long history is never
+        # walked again on a repaint, and existing rows cannot move mid-click.
+        if self.remaining is not None:
+            self.rows.extend(islice(self.remaining, max(0, at + PAGE + 1 - len(self.rows))))
+        self.offset = at
+        self.error = ""
+
+    @classmethod
+    def open(cls, profile, tab):
+        shelf = cls(tab, [])
+        try:
+            if tab == "Recent":
+                shelf.remaining = recent(profile)
+                shelf.page(0)
+            else:
+                saved = search.Library(profile).load()
+                for key in sorted(saved, key=str.casefold):
+                    doc = saved[key]
+                    pairs, marks, _ = planner.draft_pairs(doc)
+                    shelf.rows.append(Choice(doc, len(pairs | marks), None, "Saved search"))
+        except _INVALID:
+            shelf.error = f"Could not read {tab}. Check the local search files."
+        return shelf
