@@ -10,6 +10,7 @@ from math import gcd
 
 from execution_evidence import elapsed, key, units, utc
 from execution_routes import association
+import trade_wallet
 
 
 def integer_limits(offered, requested, spent, received):
@@ -163,10 +164,16 @@ def _read_accounts(report, currencies, *, snapshots_only, isolated=None, interim
     receipts = isolated or interim
     finish = max(o["last_pickup"] for o in receipts) if receipts else None
     prior = None
+    history = []
+    visits = [
+        dict(r["facts"], observed_at=r["at"]) for r in report["evidence"]
+        if r["kind"] == "currency_check" and r["source"] == "currency_checks" and r["at"] <= scan
+    ]
     sparse = {k for k in currencies if k not in baseline}
     for r in rows:
         row = r["facts"]["row"]
         if r["at"] < scan:
+            trade_wallet.retain(history, row)
             if row["Event"] == "Inventory" and not _audit(row).get("source"):
                 prior = r
             continue
@@ -254,27 +261,34 @@ def _read_accounts(report, currencies, *, snapshots_only, isolated=None, interim
                 ),
                 "unproven opening zero",
             )
-            age = elapsed(utc(opening["at"]), start)
-            require(age >= 0 and (age <= 900 or compare_aged), "stale sizing wallet")
         require(all(k in row or _paired_zero(after, k) for k in currencies), "unproven closing zero")
         if not checkpoints:
-            checked = None if partials else after.get("beforeAt")
-        if not checked:
-            require(prior, "missing paired baseline")
-            audit = _audit(prior["facts"]["row"])
-            require(
-                not audit.get("warnings")
-                and all(
-                    audit["stash"].get(k, -1) >= 0
-                    and audit["bag"].get(k, -1) >= 0
-                    and audit["stash"][k] + audit["bag"][k] == int(baseline.get(k) or 0)
-                    for k in currencies
-                ),
-                "incomplete prior currency reading",
+            basis = trade_wallet.opening(
+                history, visits, baseline, currencies, before,
+                None if partials else after.get("beforeAt"), scan, start,
             )
-            checked = audit["at"]
-        age = elapsed(utc(checked), start)
-        require(age >= 0 and (age <= 900 or compare_aged), "stale sizing wallet")
+            # In interrupted, exchange-only review, a currency first used
+            # after an interim pickup check can start from its explicit zero
+            # there. Do not backdate that observation or use it for settlement.
+            if isolated and end < finish and basis["status"] == "missing" and after.get("beforeAt"):
+                later = set(basis["missing"])
+                untouched = all(
+                    not any(o["give"] == k and o["charge_bounds"][0] <= end for o in isolated)
+                    and not any(o["take"] == k and any(p["at"] <= end for p in o["pickups"])
+                                for o in isolated)
+                    and k not in sparse and k not in before and int(baseline[k] or 0) == 0
+                    and after["bag"].get(k) == after["stash"].get(k) == 0
+                    for k in later
+                )
+                if untouched and not partials:
+                    basis = trade_wallet.opening(
+                        history, visits, baseline, currencies - later, before, after["beforeAt"], scan, start
+                    )
+                    basis["interim_zeros"] = dict.fromkeys(sorted(later), r["id"])
+            require(basis["status"] != "conflict", "conflicting starting wallet evidence")
+            require(basis["checked"], "missing paired baseline")
+            require(compare_aged or basis["status"] == "fresh", "stale sizing wallet")
+            checked = basis["checked"]
         import wealth
 
         fields = (set(row) | set(baseline)) - set(wealth.FIELDS)
@@ -315,10 +329,11 @@ def _read_accounts(report, currencies, *, snapshots_only, isolated=None, interim
             start=start,
             end=end,
             checked=utc(checked),
+            opening=basis,
             delta=delta,
             scan_id=anchor["id"],
             closing_id=r["id"],
-            prior_id=prior["id"] if prior and (sparse or partials or not after.get("beforeAt")) else None,
+            prior_id=prior["id"] if prior and (sparse or partials or basis["rechecked"] or not after.get("beforeAt")) else None,
             sparse_paired_zeros=sorted(sparse),
         )
     raise Incomplete("no paired closing inventory")

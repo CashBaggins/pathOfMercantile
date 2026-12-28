@@ -273,14 +273,24 @@ def _ledger_rows(ledger):
         return list(csv.DictReader(stream))
 
 
+def import_starting_checks(journal, aid, snapshot, scan):
+    """Import only the pre-scan currency visits. Never rewind the recorder cursor."""
+    import trade_wallet
+
+    for row in trade_wallet.starting_checks(snapshot, scan):
+        at = row["confirmed_utc"]
+        journal.observe(aid, "currency_check", at, "currency_checks", at, row)
+
+
 def import_wallet(journal, aid, ledger, stop, batch=None):
     """Keep the exact sizing join separate from later balance reads and repricing."""
     import trade_log
+    import trade_wallet
 
     scope, alert = journal._attempt(aid)
     baseline = alert.get("scan_timestamp", alert["timestamp"])
     currencies = {leg[k] for leg in alert["best_loop"]["orders"] for k in ("give", "take")}
-    prior = None
+    history = []
     # Each attempt builds its own sparse rows and validates its exact join.
     # Never cache rows, including an incomplete last row, into the next tick.
     if batch is None:
@@ -302,7 +312,7 @@ def import_wallet(journal, aid, ledger, stop, batch=None):
         # Header expansion can also add a route currency. Preserve the
         # original absence. A nonzero change still fails the ID guard.
         extra = [k for k in currencies if row.get(k) in ("", "0")]
-        if extra and (utc(at) >= utc(baseline) or row["Event"] == "Inventory"):
+        if extra and (utc(at) >= utc(baseline) or row["Event"] in ("Inventory", "Edit")):
             rid = key(scope, "wealth_log", key(aid, at, row["Event"], row["ScanID"]))
             saved = journal.db.execute("SELECT body FROM readings WHERE id=?", (rid,)).fetchone()
             if saved:
@@ -311,31 +321,30 @@ def import_wallet(journal, aid, ledger, stop, batch=None):
                     if k not in original:
                         del row[k]
         if utc(at) < utc(baseline):
-            if row["Event"] == "Edit":
-                prior = None
-            if row["Event"] == "Inventory":
-                audit = json.loads(row.get("BalanceRead") or "null")
-                # A specialty tab can carry forward a currency reading but
-                # must never refresh its age or mask a change to the route.
-                if not audit or audit.get("warnings"):
-                    prior = None
-                elif not audit.get("source"):
-                    prior = row
-                elif prior and any(prior.get(k) != row.get(k) for k in currencies):
-                    prior = None
+            trade_wallet.retain(history, row)
             continue
         if utc(at) > utc(stop):
             continue
         exact = row["Event"] == "Scan" and row["ScanID"] == str(alert["scan_id"]) and at == baseline
-        if exact and prior:
-            journal.observe(
-                aid,
-                "inventory",
-                prior["Timestamp"],
-                "wealth_log",
-                key(aid, prior["Timestamp"], "Inventory", prior["ScanID"]),
-                dict(row=prior, baseline_join=False, sizing_matches=None, price_only=False),
+        if exact:
+            # Only a whole Currency reading with continuous amounts is a
+            # prior inventory. Intervening scopes remain ledger evidence.
+            continuous = all(
+                int(h.get(k) or 0) == int(row.get(k) or 0) for h in history for k in currencies
             )
+            for prior in history:
+                event = prior["Event"]
+                whole = event == "Inventory" and not (
+                    json.loads(prior.get("BalanceRead") or "null") or {}
+                ).get("source")
+                journal.observe(
+                    aid,
+                    "inventory" if whole and continuous else "ledger",
+                    prior["Timestamp"],
+                    "wealth_log",
+                    key(aid, prior["Timestamp"], event, prior["ScanID"]),
+                    dict(row=prior, baseline_join=False, sizing_matches=None, price_only=False),
+                )
         sizing = None
         if exact and "sizing_wallet_id" in alert:
             wallet = {k: int(v or 0) for k, v in row.items() if k not in trade_log.wealth.FIELDS}

@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import wealth
+import trade_wallet
 
 # Existing nine columns are predictions, including ProfitBenchmark and GoldCost.
 LEGACY = "Timestamp ScanID Path StartCurrency InvestmentRaw InvestmentBenchmark ProfitBenchmark GoldCost Efficiency".split()
@@ -286,13 +287,13 @@ def observation(folder, row):
     path = wealth.ledger(folder)
     if not path.exists():
         return
-    baseline = prior = None
+    baseline = None
+    history = []
     with path.open(encoding="utf-8-sig", newline="") as stream:
         for entry in csv.DictReader(stream):
             event = entry["Event"]
             if baseline is None:
-                if event in ("Inventory", "Edit"):
-                    prior = json.loads(entry["BalanceRead"] or "null")
+                trade_wallet.retain(history, entry)
                 if event == "Scan" and entry["ScanID"] == row["ScanID"] and entry["Timestamp"] == scan_stamp:
                     baseline = {k: int(v or 0) for k, v in entry.items() if k not in wealth.FIELDS}
                     if "scan_timestamp" in alert and alert.get("sizing_wallet_id") != wallet_id(baseline):
@@ -335,11 +336,27 @@ def observation(folder, row):
         return
     # A CSV header can be extended later. Its backfilled zero is not a
     # measurement. Require the opening audit or an independent paired read.
-    for k in net.keys() - audit["before"].keys():
+    prior = json.loads(history[0].get("BalanceRead") or "null") if history else None
+    omitted = net.keys() - audit["before"].keys()
+    for k in omitted:
         if not (prior and not prior.get("warnings") and not prior.get("source")
-                and prior.get("at") == audit.get("beforeAt") and prior.get("at")
+                and prior.get("at") and not baseline.get(k)
                 and prior.get("bag", {}).get(k) == prior.get("stash", {}).get(k) == 0):
             return
+    try:
+        checks = trade_wallet.starting_checks(folder / "observations.sqlite3", scan_stamp)
+    except sqlite3.Error:
+        checks = []  # A busy or older recorder cannot supply an unchanged visit.
+    opening = trade_wallet.opening(history, checks, baseline, net, audit["before"],
+                                   audit.get("beforeAt"), scan_stamp, stamp)
+    fresh = opening["status"] == "fresh"
+    # Keep the existing settlement gate. A carried zero, a lookback across
+    # other tabs or a visit alone may support review but cannot grant credit.
+    direct = opening["direct_fresh"] and (bool(audit.get("beforeAt")) or len(history) == 1)
+    if omitted and prior["at"] != audit.get("beforeAt"):
+        if not (fresh and opening["rechecked"]):
+            return
+        direct = False
     events = gold_events(folder, scan_stamp, audit["at"])
     if scan_stamp != stamp:
         if any(e["net"] for e in events if e["observed_utc"] < stamp):
@@ -356,21 +373,15 @@ def observation(folder, row):
                    and start <= datetime.fromisoformat(first["observed_utc"]) <= start + START_WINDOW)
     if end > start + START_WINDOW and not started:
         return
-    checked = audit.get("beforeAt")
-    if not checked and prior and not prior["warnings"] and all(
-            k in prior["bag"] and k in prior["stash"]
-            and prior["bag"][k] + prior["stash"][k] == baseline.get(k, 0) for k in predicted):
-        checked = prior["at"]
-    fresh = bool(checked and start - timedelta(minutes=15) <= datetime.fromisoformat(checked) <= start)
-    exact = fresh and net == predicted and fees == expected
+    exact = direct and net == predicted and fees == expected
     # A credit between individually visible planned charges can justify a
     # review after a focus change. It can never count as an exact match.
-    charges_match = fresh and started and [v for v in fees if v < 0] == expected
+    charges_match = direct and started and [v for v in fees if v < 0] == expected
     allow_resume = exact or (charges_match and any(v > 0 for v in fees))
     clean = (bool(fees) and len({(e["segment"], e["area"]) for e in events}) == 1 and
              all(reliable_event(e, stamp, allow_resume=allow_resume) for e in events) and
              all(e["balance"] - p["balance"] == e["net"] for p, e in zip(events, events[1:])))
-    observed = dict(at=audit["at"], net=net, fees=fees, gold=events, clean=clean, fresh=fresh,
+    observed = dict(at=audit["at"], net=net, fees=fees, gold=events, clean=clean, fresh=fresh, opening=opening,
                     exact=exact, started_at=first["observed_utc"] if started else None)
     if missing:
         opening = alert.get("gold_read") or {}
@@ -496,12 +507,31 @@ def details(row):
         elif not obs["clean"]:
             lines.append("Gold readings were missing or interrupted. Enter orders to confirm the outcome.")
         elif not obs["fresh"]:
-            lines.append("No recent starting wallet read. Check for other balance changes.")
+            opening = obs.get("opening") or {}
+            lines.append({
+                "stale": "The starting balance was checked over 15 minutes before the alert.",
+                "conflict": "Starting balances conflict or have unresolved coverage. Check the affected currencies.",
+                "missing": "Missing a paired starting balance for one or more route currencies.",
+            }.get(opening.get("status"), "Starting wallet freshness was not verified."))
         elif any(v > 0 for v in obs["fees"]):
             credit = sum(v for v in obs["fees"] if v > 0)
             lines.append(f"Observed {credit:,} gold back. Check the credit and wallet changes before confirming.")
         else:
-            lines.append("Wallet changes or fees differed from the plan. Check for other activity.")
+            expected = json.loads(row["PredictedNet"])
+            planned = [-leg["fee"] for leg in json.loads(row["Prediction"])["best_loop"]["orders"]]
+            if obs.get("opening", {}).get("rechecked"):
+                lines.append("A Currency recheck corroborates the starting balances.")
+            for name, change in obs["net"].items():
+                if name in expected and change != expected[name]:
+                    lines.append(f"{name} change {change:+,} vs {expected[name]:+,} planned.")
+            if obs["fees"] != planned:
+                lines.append(f"Gold debits {sum(-v for v in obs['fees']):,} vs {-sum(planned):,} planned.")
+                if len(obs["fees"]) == len(planned):
+                    for i, (fee, plan) in enumerate(zip(obs["fees"], planned), 1):
+                        if fee != plan:
+                            lines.append(f"Debit {i} was {-fee:,} vs {-plan:,} planned.")
+            if obs["net"] == expected and obs["fees"] == planned:
+                lines.append("The comparison agrees, but individual orders still need verification.")
     if row["ActualNet"] and any(n < 0 for n in json.loads(row["ActualNet"]).values()):
         lines.append("Principal shortfall. The estimate uses scan prices and excludes gold.")
     else:
