@@ -1,8 +1,12 @@
 """Read-only scan evidence for market selection. Never publish a trade or an alert."""
 import csv
 import math
+import os
+from copy import deepcopy
 from datetime import datetime
-from functools import lru_cache
+from functools import cache, lru_cache
+from hashlib import sha256
+from typing import NamedTuple
 
 import portfolio
 import stash_coverage
@@ -152,7 +156,7 @@ def confirmation(result):
     return None
 
 
-def evidence(share, plan, frame, league, legacy, fees):
+def evidence(share, plan, frame, league, legacy, fees, *, reader_factory=None):
     """Require an accepted desktop observation, exact planned coverage and original pixels."""
     import arbitrage_opportunity as engine
     import discovery_coverage as coverage
@@ -209,7 +213,8 @@ def evidence(share, plan, frame, league, legacy, fees):
         or started < timestamp(league["start_utc"])
     ):
         raise ValueError("Delayed legacy or inconsistent observation")
-    engine.check_captures(rows, scan, share, league["league"], session=session)
+    reader = reader_factory() if reader_factory else None
+    engine.check_captures(rows, scan, share, league["league"], session=session, reader=reader)
     graph, captured, _ = engine.build_market_and_graph(rows)
     depth = portfolio.levels(captured)
     quotes = [{"pair": pair, "rate": top[0] / top[1], "stock": top[2]} for pair, (top, *_) in depth.items()]
@@ -235,79 +240,139 @@ def evidence(share, plan, frame, league, legacy, fees):
     return sample, inputs, graph, captured
 
 
+def _version(stat):
+    return stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns, stat.st_ino
+
+
 @lru_cache(maxsize=1)
-def _observations(path, modified, size):
-    """Read the same CSV snapshot only once across a historical planning pass."""
+def _observations(path, version):
+    """One CSV read per generation. An append leaves older scan identities intact."""
     import pandas as pd
 
-    return pd.read_csv(path)
+    frame = pd.read_csv(path)
+    if "scan_id" not in frame:
+        raise ValueError("Missing scan_id in market data")
+    versions = {
+        scan: sha256(group.to_csv(index=False).encode()).digest()
+        for scan, group in frame.groupby("scan_id", sort=False)
+    }
+    return frame, versions
 
 
-@lru_cache(maxsize=12)
-def _verified(plan, share, identity):
-    # Evidence is immutable per desk session. Cache only research summaries,
-    # never live books or orders. The prospective study revalidates separately.
-    from ascan_settings import ROOT
+def _captures(folder):
+    """One directory enumeration. Windows returns size and times with the listing."""
+    versions = {}
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            name = entry.name.lower()
+            if name.startswith("scan_") and name.endswith((".png", ".json")):
+                prefix = name.rsplit("_", 1)[0]
+                try:
+                    version = _version(entry.stat())
+                except OSError:
+                    # A single inaccessible entry forces that scan through normal
+                    # validation without discarding unrelated books or caching the error.
+                    version = object()
+                versions.setdefault(prefix, {})[entry.name] = version
+    return versions
 
-    league, start, legacy_stamp, *_ = identity
-    scan = int(plan.stem.split("-")[-1])
-    legacy = {scan: dict(Timestamp=legacy_stamp)} if legacy_stamp else {}
-    path = share / "market_data.csv"
-    stat = path.stat()
-    frame = _observations(path, stat.st_mtime_ns, stat.st_size)
-    sample, *_ = evidence(
-        share,
-        plan,
-        frame,
-        dict(league=league, start_utc=start),
-        legacy,
-        read_json(ROOT / "currency_gold_lookup.json"),
-    )
-    return sample
+
+def _local_version(path):
+    try:
+        return _version(path.stat())
+    except FileNotFoundError:
+        return None
+
+
+class _Accepted(NamedTuple):
+    version: tuple
+    sample: dict
+    legacy_fees: dict | None
+
+
+# One bounded, process-local working set. Replace it as a unit after a pass.
+# Admit the newest successes first so a long sequential walk cannot evict
+# everything needed at the start of the next walk. Always evaluate the tail.
+_CACHE_SIZE = 128
+_verified = {}
 
 
 def history(profile, share, through, notices, count=4):
     """Latest accepted evidence. A rejected or incomplete capture never becomes a negative label."""
+    global _verified
     from ascan_settings import ROOT, verify_league
 
     plans = plan_files(profile, through)
+    if count is not None:
+        plans = plans[: count * 2]
     if not plans:
         return []
-    league = verify_league(profile, share)
+    try:
+        league = verify_league(profile, share)
+        path = share / "market_data.csv"
+        frame, rows = _observations(path, _version(path.stat()))
+        captures = _captures(share / "completed")
+    except (OSError, ValueError, KeyError, TypeError):
+        # A disconnected or mismatched share cannot vouch for a cached scan.
+        _observations.cache_clear()
+        _verified = {}
+        raise
     legacy = {}
     path = profile / "live" / "wealth_log.csv"
     if path.is_file():
         with path.open(encoding="utf-8-sig", newline="") as src:
             legacy = {int(r["ScanID"]): r for r in csv.DictReader(src) if r["Event"] == "Scan"}
+    fees = read_json(ROOT / "currency_gold_lookup.json")
+    scope = (share, league["league"], league["start_utc"], league.get("end_utc"))
+    previous, current = _verified, {}
+    visited = set()
+
+    @cache
+    def reader():
+        # Load the local digit templates once, only if a book needs pixel verification.
+        from exchange_digits import DigitReader
+
+        return DigitReader()
+
     found = []
-    for plan in plans[: count * 2]:
+    for plan in plans:
+        visited.add(plan)
         try:
             scan = int(plan.stem.split("-")[-1])
             stamp = legacy.get(scan, {}).get("Timestamp")
-            result = plan.with_suffix(".result.json")
-            if not result.exists() and not stamp:
+            result = _local_version(plan.with_suffix(".result.json"))
+            if not result and not stamp:
                 if scan == through:
                     notices.append(f"Scan {scan} has no accepted result")
                 continue
-            files = (plan, result, plan.with_suffix(".input.json"), plan.with_suffix(".coverage.json"),
-                     ROOT / "currency_gold_lookup.json")
-            sample = _verified(
-                plan,
-                share,
-                (
-                    league["league"],
-                    league["start_utc"],
-                    stamp,
-                    *(p.stat().st_mtime_ns if p.exists() else None for p in files),
-                ),
+            version = (
+                scope, stamp, result, _local_version(plan),
+                _local_version(plan.with_suffix(".input.json")),
+                _local_version(plan.with_suffix(".coverage.json")),
+                rows.get(scan), captures.get(f"scan_{scan:06d}"),
             )
+            accepted = previous.get(plan)
+            if not accepted or accepted.version != version or accepted.legacy_fees not in (None, fees):
+                sample, inputs = evidence(share, plan, frame, league, legacy, fees, reader_factory=reader)[:2]
+                # Only legacy observations use today's fees. Newer plans have frozen inputs.
+                accepted = _Accepted(version, sample, fees if inputs is None else None)
+            if len(current) < _CACHE_SIZE:
+                current[plan] = accepted
         except (OSError, ValueError, KeyError, TypeError) as exc:
             notices.append(f"Skipped {plan.stem.split('-')[-1]} · {exc}")
             continue
-        if sample["mode"] in ("discovery", "refresh"):
-            found.append(sample)
+        if accepted.sample["mode"] in ("discovery", "refresh"):
+            found.append(deepcopy(accepted.sample))
         if len(found) == count:
             break
+    if count is not None:
+        # A short theme query should not flush the next full comparison.
+        for plan, accepted in previous.items():
+            if len(current) >= _CACHE_SIZE:
+                break
+            if plan not in visited:
+                current[plan] = accepted
+    _verified = current
     return found
 
 

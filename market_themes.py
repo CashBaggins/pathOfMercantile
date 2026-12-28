@@ -465,7 +465,7 @@ def context(profile, settings, *, full_history=False):
     wallet, marks, balances = attempt("Wallet", lambda: discovery.resources(profile), ({}, {}, {}))
 
     def accepted():
-        count = len(evidence.plan_files(profile, through)) if full_history else 4
+        count = None if full_history else 4
         return evidence.history(profile, settings.league_share, through, notices, count=count)
 
     history = attempt("Books", accepted, [])
