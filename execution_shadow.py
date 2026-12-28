@@ -157,13 +157,47 @@ def _official_amounts(row):
     return net, gross, credit
 
 
-def _comparable_owner(rows):
+def _complete_gold(row, gross, credit):
+    """Can this owner's new evidence rule out a previously shared movement?"""
+    evidence = json.loads(row["Evidence"])
+    amounts, seen = [], set()
+    for movement in evidence["gold"]:
+        amount = movement["net"]
+        if not isinstance(amount, int) or isinstance(amount, bool):
+            return False
+        if not amount:
+            continue
+        segment = movement["segment"]
+        if not isinstance(segment, str) or not segment.strip() or segment == "wallet":
+            return False
+        receipt = segment, utc(movement["observed_utc"])
+        if receipt in seen:
+            return False
+        seen.add(receipt)
+        amounts.append(amount)
+
+    # A surviving refund cannot stand in for a missing debit (or vice versa).
+    # Legacy rows may lack a fee list. Keep both sides of the total distinct.
+    if "fees" in evidence:
+        fees = evidence["fees"]
+        if (
+            not isinstance(fees, list)
+            or any(not isinstance(n, int) or isinstance(n, bool) for n in fees)
+            or sorted(fees) != sorted(amounts)
+        ):
+            return False
+    return (-sum(n for n in amounts if n < 0), sum(n for n in amounts if n > 0)) == (gross, credit)
+
+
+def _comparable_owner(rows, needs):
     """A partial or malformed competing row cannot retract its previous claim."""
     if len(rows) != 1 or rows[0].get("Status") not in FINAL_STATUSES:
         return False
     try:
         row = rows[0]
-        _official_amounts(row)
+        _, gross, credit = _official_amounts(row)
+        if "gold" in needs and not _complete_gold(row, gross, credit):
+            return False
         alert = json.loads(row["Prediction"])
         return (str(alert["scan_id"]), alert["session"], alert["timestamp"]) == (
             row["ScanID"], row["Session"], row["AlertUTC"]
@@ -203,7 +237,9 @@ def _shared_receipts(disputes, identity, receipts, index, claims, coverage, comp
             if owner == "own":
                 continue
             needs = {k.split("/", 1)[0] for k in keys}
-            corrected = _comparable_owner(index.get(owner, ())) and needs <= coverage.get(owner, set())
+            corrected = needs <= coverage.get(owner, set()) and _comparable_owner(
+                index.get(owner, ()), needs
+            )
             if corrected or (agrees and set(keys) <= assigned):
                 disputes.pop(owner)
 
