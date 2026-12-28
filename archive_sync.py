@@ -10,6 +10,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime
 
+from archive_progress import Progress
 import archive_export
 import price_history
 import review_archive
@@ -237,10 +238,13 @@ def sync(profile=PROFILE, local=LOCAL, remote=None, shared=None, reconcile=False
     status = dict(started=now().isoformat(), league=config["league"], errors=errors)
     def attempt(name, action):
         try:
-            return action()
+            with progress.stage(name):
+                return action()
         except Exception as error:
             errors[name] = f"{type(error).__name__}: {error}"
     with wealth._writer(local / "sync"), closing(sqlite3.connect(local / "queue.sqlite3")) as db:
+        progress = Progress(local, status)
+        progress.checkpoint("initialize")
         initialize(db)
         with closing(sqlite3.connect(profile / "history.sqlite3", timeout=10)) as cache:
             price_history.initialize(cache, config["league"])
@@ -267,7 +271,7 @@ def sync(profile=PROFILE, local=LOCAL, remote=None, shared=None, reconcile=False
             if connected:
                 attempt("reference", pull)
                 attempt("daily", lambda: history(cache, results, config))
-        rows = archive_export.combined(profile, shared, local.parent / "observations.csv")
+        rows = archive_export.combined(profile, shared, local.parent / "observations.csv", progress=progress)
         status["new"] = attempt("capture", lambda: enqueue(db, rows, reconcile))
         revisions = status["reviews"] = {}
         revisions["new"] = attempt("reviews", lambda: review_archive.capture(
@@ -278,12 +282,6 @@ def sync(profile=PROFILE, local=LOCAL, remote=None, shared=None, reconcile=False
             if status["recovery"]:
                 revisions["backup"] = attempt("review_backup", lambda: review_archive.verify_backup(
                     db, local / "recovery", config["league"]))
-            def execution_backup():
-                import execution_archive
-                attempt("execution_books", lambda: execution_archive.cache_books(
-                    profile, shared, status.get("book")))
-                return execution_archive.backup(profile, remote, local)
-            status["execution"] = attempt("execution", execution_backup)
         attempt("review_audit", lambda: review_audit.refresh(db, local / "audit.md"))
         if connected:
             def character_backup():
@@ -299,6 +297,17 @@ def sync(profile=PROFILE, local=LOCAL, remote=None, shared=None, reconcile=False
             """SELECT coalesce(sum(rows),0), min(CASE WHEN NOT ? OR r.packet IS NULL THEN p.created END)
                FROM pending p LEFT JOIN review_revisions r ON r.packet=p.digest""",
             (revisions["staged"],)).fetchone()
+        # Finish independent delivery, review and character work before the
+        # potentially slow WAL copy. Preserve the last completed status until exit.
+        if connected:
+            def execution_backup():
+                import execution_archive
+                attempt("execution_books", lambda: execution_archive.cache_books(
+                    profile, shared, status.get("book")))
+                progress.checkpoint("execution_preflight")
+                return execution_archive.backup(profile, remote, local, progress=progress)
+            status["execution"] = attempt("execution", execution_backup)
         status["finished"] = now().isoformat()
         save(local / "status.json", status)
+        progress.checkpoint("finished")
     return status

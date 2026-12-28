@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import wealth
+from archive_progress import CopyProgress
 from archive_wire import record
 from ascan_settings import PROFILE, ROOT, read_json, get_settings, verify_league
 
@@ -29,7 +30,7 @@ def utc(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
 
 
-def records(folder, league):
+def records(folder, league, *, progress=None):
     for filename, tables in [
         ("history.sqlite3", [("daily","daily","fetched_utc"), ("scans","ocr","captured_utc"),
                              ("logged","log","logged_utc")]),
@@ -41,7 +42,10 @@ def records(folder, league):
         # Release the live writer before serializing any data or accessing SMB.
         with closing(sqlite3.connect(":memory:")) as db:
             with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as src:
-                src.backup(db, pages=128, sleep=0.05)
+                # Never pin a read transaction on the recorder. Record actual
+                # BUSY/LOCKED callbacks independently of rewound page progress.
+                monitor = CopyProgress(f"{league}/{filename}", progress) if progress else None
+                src.backup(db, pages=128, sleep=0.05, progress=monitor)
             if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise ValueError(f"SQLite check failed for {path}")
             db.row_factory = sqlite3.Row
@@ -181,7 +185,7 @@ def activity_records(folder, league, shared):
             yield record(league, "book", key, stamp.isoformat(), dict(row, origin=origin))
 
 
-def combined(folder, shared, original):
+def combined(folder, shared, original, *, progress=None):
     league = read_json(folder / "league.json")["league"]
     for required in (folder / "history.sqlite3", folder / "observations.sqlite3", wealth.ledger(folder)):
         if not required.is_file():
@@ -197,7 +201,8 @@ def combined(folder, shared, original):
                 if key in prior:
                     raise ValueError(f"Duplicate key in {original}")
                 prior[key] = tuple(row)
-    for source in (records(folder, league), records(folder.with_name("legacy-2025"), "Legacy 2025"),
+    for source in (records(folder, league, progress=progress),
+                   records(folder.with_name("legacy-2025"), "Legacy 2025", progress=progress),
                    wallet_records(folder, league), activity_records(folder, league, shared)):
         for row in source:
             old = prior.pop(row[:3], None)
