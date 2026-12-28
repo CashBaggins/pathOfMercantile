@@ -31,7 +31,7 @@ def activity(desk, now):
     gold = (desk.record.get("gold_read") or {}).get("session")
     if (
         len(matches) != 1
-        or not desk_journal.current(desk.health, now)
+        or not desk_journal.current(desk.health, now, gold)
         or v.get("scan") != desk.record.get("scan_id")
         or not gold
         or v.get("sessions") != [gold]

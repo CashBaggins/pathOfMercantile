@@ -171,9 +171,10 @@ def previous(d, record):
     return {}
 
 
-def mark_line(p, marks):
+def mark_line(p, marks, reference):
     at = marks.next_step
-    action = f"Next   {at+1}" if at is not None else "All marked"
+    label = "Unmarked" if reference else "Next"
+    action = f"{label}   {at+1}" if at is not None else "All marked"
     note = "Your marks only    ·    Fills and settlement tracked separately"
     if marks.active:
         last = next(reversed(marks.active.values()))
@@ -190,7 +191,7 @@ def mark_line(p, marks):
                  (148, 106, action, GOLD, 16), (-774, 510, marks.error or note, AMBER if marks.error else MUTED, 14)])
 
 
-def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=False, saved=None):
+def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=False, saved=None, reference=False):
     """Shared rows for actionable and archived terms. Only actual plans get user marks."""
     values = list(cells(orders, prior))
     if model:
@@ -230,7 +231,7 @@ def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=F
             p.hits.append(((21, y-height//2, 698, y+height//2-1), ("leg", i)))
         if not model:
             done = i in marks.active
-            upcoming = i == marks.next_step
+            upcoming = not reference and i == marks.next_step
             if upcoming or not saved and d.leg == i:
                 p.draw.rectangle((21, y-height//2, 24, y+height//2-1), fill=GOLD if upcoming else BLUE)
             p.button(704, y-16, 70, "Undo" if done else "Done", marks.target(i), upcoming and bool(marks.folder))
@@ -263,7 +264,7 @@ def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=F
                 p.text(x, y + (2*j-count+1)*10, line, 16, TEXT if x == columns[0] else BLUE, BOLD, limit=width)
     p.page(len(orders), start, size, 320 if model else 396)
     if not model:
-        mark_line(p, d.marks)
+        mark_line(p, d.marks, reference)
 
 
 def changes(p, d):
@@ -315,16 +316,18 @@ def draw(p, d, now, age, expired, warning):
         title = "Focused check    ·    Review before posting"
     view = desk_observer.activity(d, now)
     activity = observed(view, orders)
-    settled = view and view["status"] == "reconciled"
-    feedback = desk_feedback.current(d, now) if activity and not settled else None
+    feedback = desk_feedback.current(d, now) if activity else None
+    settled = view and view["status"] == "reconciled" and not feedback
     if feedback:
         activity = feedback.summary, AMBER
+    elif not activity and desk_feedback.saved_pending(d, r):
+        activity = "Trade saved   ·   Check existing orders before repeating a step.", AMBER
     check = d.rendered_check = desk_observer.compare(d, now)
     mismatch = check["step"] if check and check.get("changed") else None
     if settled:
         title, color = "Wallet matched", TEAL
     elif activity:
-        title = "Order activity   ·   " + title
+        title = "Order activity   ·   Original quote" if assessment else "Order activity   ·   " + title
     if mismatch is not None:
         title, color = "Check editor    ·    " + title, PINK
     p.draw.rectangle((0, 0, 799, 100), fill=HEADER)
@@ -360,6 +363,7 @@ def draw(p, d, now, age, expired, warning):
         now,
         prior=before.get("prior", ()),
         mismatch=mismatch,
+        reference=settled or (feedback and feedback.withheld) or desk_feedback.saved_pending(d, r),
     )
 
     net = desk_review.net(item) if assessment else "     ·     ".join(decision.net_lines(w.get("surplus"), orders))

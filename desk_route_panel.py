@@ -101,6 +101,11 @@ def draw(p, d, now, *, archive=False):
         key, original = d.marked
         saved = plans.rows.get(key)
         view = saved[1] if saved and saved[0] == original else None
+    # Plan and journal are separate reads. A later hold for this same
+    # attempt invalidates the older completion label, not the saved terms.
+    newer_hold = view and not desk_feedback.pending(view) and any(
+        v.get("attempt_id") == key and desk_feedback.pending(v) for v in d.journal
+    )
     route = view["route"] if view else {}
     disposition = route.get("disposition", "offered")
     title = {
@@ -110,7 +115,7 @@ def draw(p, d, now, *, archive=False):
         "abandoned": "Abandoned",
         "completed": "Route complete",
     }[disposition]
-    if disposition == "completed" and view["status"] != "reconciled":
+    if disposition == "completed" and (view["status"] != "reconciled" or newer_hold):
         title = "Route observed · review"
     if history:
         title = "My steps"
@@ -128,14 +133,20 @@ def draw(p, d, now, *, archive=False):
     except (TypeError, ValueError, KeyError, OverflowError, OSError):
         issued = "Time unknown"
     hint = "Reference only    ·    Recheck prices before posting"
-    if (d.saved or {}).get("Status") in ("Review", "Pending") and desk_feedback.saved_for(d.saved, original):
+    unresolved = newer_hold or desk_feedback.pending(view) or desk_feedback.saved_pending(d, original)
+    if unresolved:
+        hint = "Original terms only    ·    Check existing orders before repeating a step"
+    elif (d.saved or {}).get("Status") == "Review" and desk_feedback.saved_for(d.saved, original):
         hint = "Reference only    ·    Trade history has a draft for corrections"
     p.line(114, [(26, 163, issued, MUTED), (210, 551, hint, AMBER)])
     p.line(311, [(26, 118, "QUOTED NET"), (153, 617, amounts(winner["surplus"]), TEXT, 16)])
     p.rule(347)
     feedback = desk_feedback.describe(d, view, now, original)
+    if newer_hold and not feedback:
+        feedback = desk_feedback.Feedback("Order evidence pending   ·   Settlement and profit unverified",
+                                         "See Order activity for the later reading.", withheld=True)
     grid(p, d, winner["orders"], winner.get("funding_orders", 0), {}, now,
-         saved=(original, key, view, feedback))
+         saved=(original, key, view, feedback), reference=unresolved or (feedback and feedback.withheld))
     keys = plans.available()
     pending = plans.queued.get(key)
     outstanding = len(route.get("outstanding", []))
@@ -145,7 +156,8 @@ def draw(p, d, now, *, archive=False):
     if route and not desk_journal.current(d.health, now):
         note = "Journal snapshot only. Check the exchange for changes."
     if disposition == "selected" and not outstanding and (key != d.attempt_key or old):
-        note = "Resume plan records renewed interest only. Check current prices and orders separately."
+        note = ("Check the trade in Order activity before continuing." if unresolved else
+                "Resume plan records renewed interest only. Check current prices and orders separately.")
     if outstanding and desk_journal.current(d.health, now):
         note = f"Collection unconfirmed on {outstanding} at last read. Check the exchange before reposting."
     if view and view.get("status") == "reconciled" and view.get("confidence") == "corroborated" and view.get("totals"):
@@ -203,7 +215,7 @@ def draw(p, d, now, *, archive=False):
         button("Pass", ("choice", key, "pass"), 55)
         if disposition == "selected":
             button("Abandon", ("choice", key, "abandon"), 84)
-            if not outstanding and (key != d.attempt_key or old):
+            if not outstanding and not unresolved and (key != d.attempt_key or old):
                 button("Resume plan", ("choice", key, "resume"), 98)
     if route.get("open") and not plans.reference_only(key) and not plans.problem:
         button("New prices", ("prices", key), 97)
