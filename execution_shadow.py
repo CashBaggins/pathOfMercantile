@@ -17,6 +17,8 @@ import execution_inputs as inputs
 import execution_performance as measured
 import execution_competition
 import execution_health
+import execution_pending
+import order_notice as notice
 
 
 def clock():
@@ -141,6 +143,16 @@ def _evidence_cutoff(view, now):
     return now
 
 
+def _has_claims(view):
+    return bool(
+        view.get("totals")
+        or view.get("exchange_only")
+        or review_evidence(view)
+        or (view.get("support") or {}).get("claims")
+        or (view.get("collection") or {}).get("claims")
+    )
+
+
 def digest(view):
     # Keep the transitions and the latest observations, without storing identical reports every poll.
     return key(
@@ -225,12 +237,19 @@ class Shadow:
         self.book_version = None
         self.book_index = {}
         self.refresh = set()
+        self.channel = notice.channel(profile)
+        self.admissions = set()
+        self.last_admissions = set()
+        saved = db.execute("SELECT value FROM settings WHERE k='pending_intake'").fetchone()
+        self.interrupted = {tuple(item) for item in json.loads(saved[0])} if saved else set()
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
         self.j.db.close()
+        if self.channel is not None:
+            self.channel.close()
 
     def _discover(self, now):
         cache = self.root / "books.csv"
@@ -306,13 +325,20 @@ class Shadow:
             report = self.health
         stream = self.stream or spool_path(self.profile)
         status = self.live / "merchant" / "health.json"
+        recorder = None
         if status.is_file():
             try:
                 source = json.loads(status.read_text(encoding="utf-8-sig"))
+                if not isinstance(source, dict):
+                    raise ValueError("Invalid recorder health")
+                recorder = source.get("gold")
                 report.update(observer=source.get("exchange"), observer_reported=source.get("t"))
             except (OSError, ValueError):
                 report["observer"] = "health unreadable"
         db = self.j.db
+        # Snapshot admissions before reading SQLite. An ack can only remove
+        # an item after durable publication. Neither signal advances a cursor.
+        self.admissions.update(execution_pending.witnesses(self.channel, report.get("observer"), recorder))
         position = db.execute("SELECT value FROM settings WHERE k='sequence'").fetchone()
         cursor = int(position[0]) if position else 0
         report.update(last_sequence=cursor, capture="no capture database")
@@ -540,6 +566,7 @@ class Shadow:
         started = time.perf_counter()
         cpu = time.thread_time()
         now = utc(now or clock())
+        last_pending = self.health.get("decode_pending_utc")
         self.errors = []
         self.health = dict(
             **execution_health.heartbeat(now, self.start, "active"),
@@ -547,6 +574,7 @@ class Shadow:
             backlog=False,
         )
         db = self.j.db
+        self.admissions = self.interrupted.copy()
         self._discover(now)
         discovered = time.perf_counter()
         try:
@@ -572,6 +600,10 @@ class Shadow:
         # read next time. The recorder checkpoint remains the sole resume clock.
         tip = wallet_tip(self.profile / "observations.sqlite3") if consumers else None
         scheduled = []
+        at_intake = self.admissions.copy()
+        additions = at_intake - self.last_admissions
+        pending = self.health.get("decode_pending_utc")
+        new_head = pending and pending != last_pending
         for aid, cursor, through, dirty, committed in consumers:
             if self.startup:
                 self.startup("projecting")
@@ -588,6 +620,11 @@ class Shadow:
                 invalid_choices.add(aid)
                 retry.add(aid)
                 dirty = True
+            if (additions or new_head) and _has_claims(previous):
+                # Do not wake old unselected offers on every queue change.
+                end = _evidence_cutoff(previous, now)
+                if (new_head and pending <= end) or execution_pending.in_window(additions, previous, end):
+                    dirty = True
             route = previous.get("route")
             if not route:  # Migrate old projections, including previously hidden timeouts.
                 dirty = True
@@ -641,6 +678,13 @@ class Shadow:
         if scheduled:
             with db:
                 db.execute("BEGIN")
+                # Ride the normal intake transaction. A crash between import
+                # and publication must not erase a positive admission.
+                if additions:
+                    db.execute(
+                        "INSERT OR REPLACE INTO settings VALUES('pending_intake',?)",
+                        (pack(sorted(self.admissions)),),
+                    )
                 for index, (aid, alert, cursor, committed) in enumerate(scheduled):
                     if self.cooperative and index and time.monotonic() >= self._next_stage:
                         # A long catch-up may span several feed polls. Keep each
@@ -696,35 +740,41 @@ class Shadow:
         )
         # Never publish interim economic attribution as final while draining.
         # Keep independently supported personal order observations available.
+        active = execution_pending.witnesses(self.channel, None, None)
+        self.admissions.update(active)
+        # A durable undecoded head still blocks publication. A change to it
+        # or a committed sequence wakes the attempt, even during quiet polls.
+        blocked = set()
+        if pending:
+            for aid, view in combined.items():
+                if (aid in updates or _has_claims(view)) and pending <= _evidence_cutoff(view, now):
+                    blocked.add(aid)
         for aid, view in updates.items():
             cutoff = _evidence_cutoff(view, now)
-            pending = self.health.get("decode_pending_utc")
+            waiting = bool((old.get(aid) or {}).get("order_receipts") or self.admissions) and (
+                execution_pending.check(
+                    self.admissions, old.get(aid, {}), view, cutoff, self.j._attempt(aid)[1], self.cache.get(aid)
+                )
+            )
             # A pending recorder transition only matters to this observation
             # window if it is the same recorder and we have not passed it.
             if behind and transition.get("session") and progress.get(aid, "") < cutoff:
                 producer = self.j._attempt(aid)[1].get("gold_read") or {}
                 if producer.get("session") == transition["session"]:
                     retry.add(aid)
-            if (
-                aid in retry
-                or self.health["backlog"]
-                or self.health["capture"] == "unavailable"
-                or (pending and pending <= cutoff)
-            ):
+            if self.health["backlog"] or self.health["capture"] == "unavailable":
                 retry.add(aid)
-                if (
-                    view.get("totals")
-                    or view.get("exchange_only")
-                    or review_evidence(view)
-                    or (view.get("support") or {}).get("claims")
-                    or (view.get("collection") or {}).get("claims")
-                ):
-                    dispute(view, "source catch-up pending")
+            # A missing producer is not a reason to spin, prevent pruning or
+            # delay shutdown. A later durable sequence wakes this consumer.
+            if (aid in retry or waiting or aid in blocked) and _has_claims(view):
+                dispute(view, "order receipt unconfirmed" if waiting else "source catch-up pending")
         for aid in invalid_choices & combined.keys():
             dispute(combined[aid], "invalid or conflicting desk decision")
             updates[aid] = combined[aid]
         collisions = conflicts(combined)
         with db:
+            if not (retry - updates.keys()) and ((scheduled and additions) or self.interrupted):
+                db.execute("DELETE FROM settings WHERE k='pending_intake'")
             for aid in retry:
                 db.execute("UPDATE consumer SET dirty=1 WHERE attempt=?", (aid,))
             if final:
@@ -746,6 +796,8 @@ class Shadow:
                 # The producer owns crop retention. Keep only a short late-alert buffer here.
                 db.execute("DELETE FROM queue WHERE at<?", (shifted(now, -900),))
                 db.execute("DELETE FROM stable_edits WHERE at<?", (shifted(now, -900),))
+        self.interrupted = self.admissions.copy() if retry - updates.keys() else set()
+        self.last_admissions = at_intake - self.interrupted
         self.refresh.difference_update(updates)
         self.health.update(
             state="draining"
@@ -753,10 +805,14 @@ class Shadow:
             else "stopped"
             if final
             else "degraded"
-            if self.errors or self.health["backlog"] or self.health["capture"] != "available" or retry
+            if self.errors or self.health["backlog"] or self.health["capture"] != "available" or retry or blocked
             else "active",
             stopped=final and not self.health["backlog"],
-            retry_attempts=sorted(retry),
+            retry_attempts=sorted(retry | blocked),
+            volatile_panel_utc=min((at for _, at, _ in active), default=None),
+            unconfirmed_orders=[
+                aid for aid, v in combined.items() if v.get("order_receipts", {}).get("unconfirmed")
+            ],
             telemetry_committed=progress,
             measurement_errors={
                 aid: v["measurement_error"] for aid, v in combined.items() if "measurement_error" in v
@@ -1174,6 +1230,7 @@ class Supervisor:
                 with Shadow(self.profile, now=start) as shadow:
                     shadow.startup = progress
                     shadow.cooperative = True
+                    wake = notice.Wake()
                     while True:
                         final = self.stop.is_set()
                         shadow.tick(final=final)
@@ -1185,11 +1242,11 @@ class Supervisor:
                         # producer snapshots once, without a permanent busy loop.
                         if final or (first and elapsed(shadow.health["at"], clock()) >= 5):
                             continue
-                        deadline = time.monotonic() + (0.25 if shadow.health["backlog"] else 5)
+                        deadline = wake.deadline(time.monotonic(), shadow.health["backlog"])
                         while not self.stop.is_set():
                             shadow.editor.poll(datetime.now(timezone.utc))
                             remaining = deadline - time.monotonic()
-                            if remaining <= 0:
+                            if remaining <= 0 or wake.advance(shadow.channel, shadow.health):
                                 break
                             self.stop.wait(min(0.15, remaining))
             except Exception as exc:
