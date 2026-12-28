@@ -175,8 +175,85 @@ class Ownership(TestCase):
             self.verify(worker, 33, withheld=True)
             self.save(charge(6), same=True)
             self.verify(worker, 34, withheld=True)
+            # A different debit alone cannot account for the still-reported refund.
             self.save(charge(20))
-            self.verify(worker, 35, withheld=False)
+            self.verify(worker, 35, withheld=True)
+            self.save(charge(20), Charged=42, Refunded=0)
+            self.verify(worker, 36, withheld=False)
+
+    def test_missing_charge_or_refund_is_not_a_replacement_after_reopen(self):
+        def save(movements, fees=(-33, 16)):
+            self.save(
+                dict(gold=movements, fees=fees), Status="Confirmed", Charged=33, Refunded=16
+            )
+
+        for at, shared, other, replaced in (
+            (25, charge(18, net=-33), charge(27, net=16), charge(25, net=-33)),
+            (40, charge(9, net=16), charge(25, net=-33), charge(27, net=16)),
+        ):
+            contested, unrelated = shared["gold"][0], other["gold"][0]
+            with self.worker() as worker:
+                save([contested, unrelated])
+                self.verify(worker, at, withheld=True)
+                for i, field in enumerate(("observed_utc", "segment", "net"), 1):
+                    partial = contested.copy()
+                    partial.pop(field)
+                    save([partial, unrelated])
+                    self.verify(worker, at + i, withheld=True)
+                save([unrelated])
+                self.verify(worker, at + 4, withheld=True)
+                one(worker, at + 5, final=True)
+            with self.worker() as worker:
+                self.verify(worker, at + 6, withheld=True)
+                save([unrelated], fees=[unrelated["net"]])
+                self.verify(worker, at + 7, withheld=True)
+                save([unrelated, dict(net=0), *replaced["gold"]])
+                self.verify(worker, at + 8, withheld=False)
+                self.verify(worker, at + 9, withheld=False)
+
+    def test_repeated_fees_need_distinct_receipts_and_signed_amounts(self):
+        def save(a, b, fees=(-33, -33, 16)):
+            self.save(
+                dict(gold=[a, b, *charge(29, net=16)["gold"]], fees=fees),
+                Charged=66, Refunded=16,
+            )
+
+        first, new, other = [charge(at, net=-33)["gold"][0] for at in (18, 25, 26)]
+        with self.worker() as worker:
+            save(first, other)
+            self.verify(worker, 25, withheld=True)
+            save(new, dict(new, observed_utc=t(25).replace("+00:00", "Z")))
+            self.verify(worker, 26, withheld=True)
+            save(new, other, fees=[-30, -36, 16])
+            self.verify(worker, 27, withheld=True)
+            save(new, other, fees=[16, -33, -33])
+            self.verify(worker, 28, withheld=False)
+
+    def test_partial_gold_does_not_block_unrelated_or_wallet_only_correction(self):
+        partial = dict(charge(27, net=16), fees=[-33, 16])
+        with self.worker() as worker:
+            self.save(partial)
+            self.verify(worker, 25, withheld=False)
+            self.save(dict(partial, at=t(23)))
+            self.verify(worker, 26, withheld=True)
+            self.save(dict(partial, at=t(28)))
+            self.verify(worker, 27, withheld=False)
+
+    def test_reassignment_must_cover_all_previously_shared_receipts(self):
+        debit = charge(18, net=-33)["gold"][0]
+        refund = charge(9, net=16)["gold"][0]
+        self.save(dict(gold=[debit, refund], fees=[-33, 16]), Charged=33, Refunded=16)
+        with self.worker() as worker:
+            self.verify(worker, 25, withheld=True)
+            self.save(dict(gold=[refund], fees=[-33, 16]), Charged=33, Refunded=16)
+            self.verify(worker, 26, withheld=True)
+            self.save(dict(gold=[refund]), same=True)
+            self.verify(worker, 27, withheld=True)
+        with self.worker() as worker:
+            self.save(dict(gold=[debit]), same=True)
+            self.verify(worker, 28, withheld=True)
+            self.save(dict(gold=[debit, refund]), same=True)
+            self.assertIn("count once", self.verify(worker, 29, withheld=False))
 
     def test_own_disagreement_not_cleared_by_incomplete_or_different_entry(self):
         self.save(charge(6), same=True, Status="Confirmed", ActualGold=500)
