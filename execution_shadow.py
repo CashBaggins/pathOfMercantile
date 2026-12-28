@@ -1230,6 +1230,7 @@ class Supervisor:
                 with Shadow(self.profile, now=start) as shadow:
                     shadow.startup = progress
                     shadow.cooperative = True
+                    wake = notice.Wake()
                     while True:
                         final = self.stop.is_set()
                         shadow.tick(final=final)
@@ -1241,11 +1242,11 @@ class Supervisor:
                         # producer snapshots once, without a permanent busy loop.
                         if final or (first and elapsed(shadow.health["at"], clock()) >= 5):
                             continue
-                        deadline = time.monotonic() + (0.25 if shadow.health["backlog"] else 5)
+                        deadline = wake.deadline(time.monotonic(), shadow.health["backlog"])
                         while not self.stop.is_set():
                             shadow.editor.poll(datetime.now(timezone.utc))
                             remaining = deadline - time.monotonic()
-                            if remaining <= 0:
+                            if remaining <= 0 or wake.advance(shadow.channel, shadow.health):
                                 break
                             self.stop.wait(min(0.15, remaining))
             except Exception as exc:

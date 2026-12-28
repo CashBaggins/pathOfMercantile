@@ -2,12 +2,16 @@
 from contextlib import closing
 import json
 from threading import Event
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 import os
 
 import execution_pending
-from execution_shadow import Shadow
+from execution_shadow import Shadow, Supervisor
 import order_notice as notice
 from order_cards.archive import Store, spool_path
 from order_cards.capture import Observer
@@ -287,10 +291,135 @@ class LivePair(TestCase):
                     self.assertIsNone(s.health["decode_pending_utc"])
                     self.assertIsNone(before["totals"])
                     self.assertEqual(before["order_receipts"]["unconfirmed"], [["g", t(22), frame["digest"]]])
+                    self.assertEqual(notice.committed(s.channel, waiting=True), 0)
                     release.set()
                     eventually(lambda: observer.decoded == 1)
+                    self.assertEqual(notice.committed(s.channel, waiting=True), 10)
                     self.assertEqual(one(s, 26)["status"], "reconciled")
                     self.assertEqual(s.health["last_sequence"], 10)
             finally:
                 release.set()
                 observer.close(5)
+
+
+class Notifications(TestCase):
+    def setUp(self):
+        self.buffer = bytearray(2 * notice._SLOT)
+        with patch.object(notice, "channel", return_value=self.buffer):
+            self.writer = notice.Admissions(3, "profile", "test")
+        self.card = dict(cards=[{}])
+
+    def commit(self, n, packet):
+        self.writer.put_nowait(dict(at=t(n), digest=str(n)))
+        self.writer.get_nowait()
+        self.writer.published(n, packet)
+
+    def test_burst_loss_and_unchanged_hint_are_bounded(self):
+        wake = notice.Wake()
+        self.assertEqual(wake.deadline(10, False), 15)
+        self.commit(1, dict(cards=[]))
+        self.assertFalse(wake.advance(self.buffer, {}))
+        self.assertEqual(notice.committed(self.buffer, waiting=True), 1)
+        for n in range(2, 6):
+            self.commit(n, self.card)
+        self.assertTrue(wake.advance(self.buffer, {}))
+        self.assertEqual(wake.deadline(11, False), 15)
+        self.commit(6, dict(cards=[]))
+        self.assertFalse(wake.advance(self.buffer, {}))
+        self.assertEqual(wake.deadline(15, False), 20)
+        self.assertTrue(wake.advance(self.buffer, {"last_sequence": 5}))
+        self.assertEqual(wake.deadline(20, False), 25)
+        # A retrying or interrupted reader must not spin on the same hint.
+        self.assertFalse(wake.advance(self.buffer, {"last_sequence": 5}))
+        self.commit(7, None)
+        self.assertTrue(wake.advance(self.buffer, {}))
+        self.assertEqual(wake.deadline(21, True), 21.25)
+        self.commit(8, self.card)
+        self.assertFalse(wake.advance(self.buffer, {}))
+        self.assertEqual(wake.deadline(21.25, False), 26.25)
+        self.assertFalse(wake.advance(self.buffer, {"last_sequence": 8}))
+        self.buffer[notice._SLOT + 9] ^= 1
+        self.assertFalse(wake.advance(self.buffer, {}))
+        self.assertFalse(wake.advance(None, {}))
+
+    def test_old_ack_does_not_clear_reconnected_writer_or_create_commit(self):
+        self.commit(3, self.card)
+        with patch.object(notice, "channel", return_value=self.buffer):
+            writer = notice.Admissions(2, "profile", "next")
+        writer.published(4, self.card)  # no queue admission
+        writer.put_nowait(dict(at=t(5), digest="new"))
+        self.assertEqual(notice.outstanding(self.buffer), [("next", t(5), "new")])
+        self.assertEqual(notice.committed(self.buffer, waiting=True), 3)
+        writer.published(7, dict(cards=[]))
+        self.assertFalse(notice.outstanding(self.buffer))
+        wake = notice.Wake()
+        wake.deadline(1, False)
+        self.assertTrue(wake.advance(self.buffer, {"volatile_panel_utc": t(5)}))
+
+    def test_orphan_warning_does_not_wake_on_unrelated_empty_panels(self):
+        mem = bytearray(2 * notice._SLOT)
+        with patch.object(notice, "channel", return_value=mem):
+            q = notice.Admissions(3, "profile", "new")
+        q.put_nowait(dict(at=t(9), digest="later"))
+        q.published(5, dict(cards=[]))
+        wake = notice.Wake()
+        wake.deadline(1, False)
+        self.assertFalse(wake.advance(mem, {"unconfirmed_orders": ["old"]}))
+        self.assertTrue(wake.advance(mem, {"volatile_panel_utc": t(9)}))
+
+    def test_hint_failure_does_not_block_the_real_queue(self):
+        sample = dict(at=t(8), digest="source")
+        with patch.object(notice, "_write", side_effect=OSError):
+            self.writer.put_nowait(sample)
+            self.assertIs(self.writer.get_nowait(), sample)
+            self.writer.published(3, self.card)
+        self.assertIsNone(self.writer.buffer)
+        self.assertEqual(notice.committed(self.buffer, waiting=True), 0)
+
+    @skipUnless(os.name == "nt", "Windows anonymous mapping")
+    def test_process_boundary_and_abrupt_exit(self):
+        with tempfile.TemporaryDirectory() as folder, closing(notice.channel(folder)) as shared:
+            script = """
+import order_notice as notice
+import sys
+q = notice.Admissions(3, sys.argv[1], 'recorder')
+q.put_nowait(dict(at='first', digest='one'))
+q.get_nowait()
+q.published(4, dict(cards=[{}]))
+q.put_nowait(dict(at='second', digest='two'))
+"""
+            subprocess.run([sys.executable, "-B", "-c", script, folder],
+                           cwd=Path(__file__).resolve().parent, check=True, timeout=20)
+            self.assertEqual(notice.committed(shared), 4)
+            self.assertEqual(notice.outstanding(shared), [("recorder", "second", "two")])
+
+    def test_real_supervisor_wait_loop_falls_back_and_coalesces(self):
+        with patch("execution_shadow.threading.Thread"), patch("execution_shadow._startup"), patch(
+            "execution_shadow.Shadow"
+        ) as shadow, patch("execution_shadow.clock", return_value=t(8)):
+            runner = Supervisor("isolated")
+            reader = shadow.return_value.__enter__.return_value
+            reader.health = {"at": t(8), "last_sequence": 0, "backlog": False}
+            reader.channel = self.buffer
+            calls = []
+            now = [1.0]
+
+            def wait(delay):
+                now[0] += delay
+                if len(calls) == 1 and now[0] < 1.2:
+                    self.commit(1, self.card)
+                if len(calls) == 2 and now[0] < 1.4:
+                    self.commit(2, self.card)
+                    self.buffer[notice._SLOT + 9] ^= 1
+
+            def tick(*, final):
+                calls.append((round(now[0], 2), final))
+                if len(calls) >= 3:
+                    runner.stop.set()
+
+            reader.tick.side_effect = tick
+            with patch("execution_shadow.time.monotonic", side_effect=lambda: now[0]), patch.object(
+                runner.stop, "wait", side_effect=wait
+            ):
+                runner._observe(None)
+            self.assertEqual(calls, [(1, False), (1.15, False), (6, False), (6, True)])

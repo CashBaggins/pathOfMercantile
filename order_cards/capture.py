@@ -356,7 +356,7 @@ class Observer:
             self.saved += 1
         self.pending.ack(job, retention)
         if isinstance(self.sampler.out, Admissions):
-            self.sampler.out.published()
+            self.sampler.out.published(seq, packet)
         self.pressure.mark("finish")
         self.retained = store.used.copy()
         self.evicted = store.expired.copy()

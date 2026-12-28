@@ -60,7 +60,8 @@ class Admissions(queue.Queue):
         self.buffer = channel(profile)
         self.session = session
         self.run = uuid.uuid4().hex
-        self.issued = self.done = 0
+        self.issued = self.done = self.change = 0
+        self.visible = False
         self.recent = deque()
 
     def _put(self, item):
@@ -77,11 +78,17 @@ class Admissions(queue.Queue):
                 self.buffer = None  # Optional IPC must never discard the actual panel.
         super()._put(item)
 
-    def published(self):
+    def published(self, seq, packet):
         if self.buffer is not None and self.done < self.issued:
             try:
                 self.done += 1
-                _write(self.buffer, _SLOT, [self.run, self.done])
+                visible = bool(packet and packet.get("cards"))
+                # Do not spend a leading wake on a stream of empty panels.
+                # Also notify on a transition to empty or a durable failure.
+                if visible or self.visible or packet is None:
+                    self.change = seq
+                self.visible = visible
+                _write(self.buffer, _SLOT, [self.run, self.done, seq, self.change])
             except Exception:
                 self.buffer = None
 
@@ -96,10 +103,53 @@ def outstanding(buffer):
         return ()
     ack = _read(buffer, _SLOT)
     done = 0
-    if isinstance(ack, list) and len(ack) == 2 and ack[0] == run and isinstance(ack[1], int):
+    if isinstance(ack, list) and len(ack) in (2, 4) and ack[0] == run and isinstance(ack[1], int):
         done = ack[1]
     return [
         (session, row[1], row[2])
         for row in rows
         if isinstance(row, list) and len(row) == 3 and isinstance(row[0], int) and row[0] > done
     ]
+
+
+def committed(buffer, waiting=False):
+    """A lossy bell, never a checkpoint. The consumer still reads the spool."""
+    ack = _read(buffer, _SLOT)
+    if isinstance(ack, list) and len(ack) == 4:
+        seq = ack[2] if waiting else ack[3]
+        if isinstance(seq, int) and seq > 0:
+            return seq
+    return 0
+
+
+class Wake:
+    """Advance one poll per normal interval, retaining the regular trailing poll.
+
+    Inspect only the small ack slot on an existing editor pulse. A busy or
+    disconnected reader retries on its existing schedule, even if a hint sticks.
+    """
+
+    def __init__(self):
+        self.seen = 0
+        self.due = 0
+        self.armed = False
+
+    def deadline(self, now, backlog):
+        if backlog:
+            self.armed = False
+            self.due = now + 0.25
+        elif now >= self.due:
+            self.armed = True
+            self.due = now + 5
+        return self.due
+
+    def advance(self, buffer, health):
+        if not self.armed:
+            return False
+        waiting = health.get("volatile_panel_utc") or health.get("decode_pending_utc")
+        seq = committed(buffer, waiting)
+        if seq <= max(self.seen, health.get("last_sequence", 0)):
+            return False
+        self.seen = seq
+        self.armed = False
+        return True
