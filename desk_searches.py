@@ -16,6 +16,7 @@ class Choice(NamedTuple):
     count: int
     scan: int | None
     coverage: str
+    seconds: int
 
 
 def _coverage(path, session, scan, pairs):
@@ -58,11 +59,13 @@ def recent(profile):
                 draft.get("title") or f"Discovery {scan}",
                 pairs if request.get("source") else draft.get("pairs", pairs),
                 draft.get("pinned", ()),
+                excluded=draft.get("excluded", ()), exclude_pairs=draft.get("exclude_pairs", ()),
             )
-            chosen, marks, _ = planner.draft_pairs(doc)
+            chosen, marks, pins = planner.draft_pairs(doc)
             if chosen | marks != planner.normalize(pairs) or len(chosen | marks) != len(pairs):
                 continue
-            yield Choice(doc, len(pairs), scan, _coverage(path, session, scan, pairs))
+            yield Choice(doc, len(pairs), scan, _coverage(path, session, scan, pairs),
+                         planner.estimate(planner.ordered_groups(chosen | marks, pins)))
         except _INVALID:
             continue  # One unreadable request must not hide its neighbors.
 
@@ -70,10 +73,22 @@ def recent(profile):
 @dataclass
 class Shelf:
     tab: str
-    rows: list[Choice]
+    rows: list
     offset: int = 0
     error: str = ""
     remaining: Iterator[Choice] | None = None
+    loading: bool = False
+    summary: object = None
+
+    @property
+    def size(self):
+        return PAGE
+
+    def items(self):
+        return self.rows
+
+    def visible(self):
+        return self.items()[self.offset:self.offset+self.size]
 
     def page(self, at):
         # Read only through the next page boundary. A long history is never
@@ -94,8 +109,9 @@ class Shelf:
                 saved = search.Library(profile).load()
                 for key in sorted(saved, key=str.casefold):
                     doc = saved[key]
-                    pairs, marks, _ = planner.draft_pairs(doc)
-                    shelf.rows.append(Choice(doc, len(pairs | marks), None, "Saved search"))
+                    pairs, marks, pins = planner.draft_pairs(doc)
+                    shelf.rows.append(Choice(doc, len(pairs | marks), None, "Saved search",
+                                             planner.estimate(planner.ordered_groups(pairs | marks, pins))))
         except _INVALID:
             shelf.error = f"Could not read {tab}. Check the local search files."
         return shelf
