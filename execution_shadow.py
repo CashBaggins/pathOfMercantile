@@ -129,6 +129,18 @@ def _import_events(j, aid, start, events, cursor):
     return cursor
 
 
+def _evidence_cutoff(view, now):
+    bounds = view.get("bounds") or (view.get("support") or {}).get("wallet")
+    if bounds:
+        return bounds.get("end", now)
+    # A later decode cannot change an earlier display-only comparison.
+    # Keep the open horizon for outstanding orders and explicit selections.
+    window = view.get("observed_sequence")
+    if window and window.get("route_check") and not view["orders"] and not view["route"]["selection"]:
+        return window["wallet"]["end"]
+    return now
+
+
 def digest(view):
     # Keep the transitions and the latest observations, without storing identical reports every poll.
     return key(
@@ -139,6 +151,7 @@ def digest(view):
         view.get("route"),
         view.get("unlinked_debits"),
         view.get("unassigned_cards"),
+        view.get("later_sightings"),
         view.get("unassigned_wallet"),
         view.get("interim_wallet"),
         view.get("support"),
@@ -593,8 +606,7 @@ class Shadow:
         # Never publish interim economic attribution as final while draining.
         # Keep independently supported personal order observations available.
         for aid, view in updates.items():
-            support = view.get("support") or {}
-            cutoff = (view.get("bounds") or support.get("wallet") or {}).get("end", now)
+            cutoff = _evidence_cutoff(view, now)
             pending = self.health.get("decode_pending_utc")
             # A pending recorder transition only matters to this observation
             # window if it is the same recorder and we have not passed it.
@@ -777,6 +789,13 @@ class Shadow:
                 write(self.root / f"{aid}.json", json.dumps(view, ensure_ascii=False, indent=2))
                 self.written[aid] = revision
             title = view["status"].replace("_", " ")
+            check = (review_evidence(view) or {}).get("route_check")
+            if check:
+                title += (
+                    " · route corroborated"
+                    if check["status"] == "wallet_corroborated"
+                    else " · historical comparison only"
+                )
             lines.extend(
                 [
                     f"## [Scan {view['scan']}](./{aid}.json) · {title} · {view['confidence']}",
@@ -838,10 +857,14 @@ class Shadow:
                 debits = support["candidate_debits"]
                 amount = f"{debits:,}" if debits is not None else "ambiguous"
                 missing = ", ".join(str(n) for n in support["missing_fees"]) or "none"
+                if check:
+                    lines.append("Comparison with original plan only · excludes replacement orders and credits")
                 lines.extend(
                     [
                         f"Wallet movement · {amounts(support['wallet']['delta'])}",
-                        f"Personal cards · {terminal} completed displays · both counters readable on {badges}",
+                        f"Planned legs with terminal displays · {terminal} · both counters readable on {badges}"
+                        if check
+                        else f"Personal cards · {terminal} completed displays · both counters readable on {badges}",
                         f"Verified posting debits · {fee:,} gold · {support['forecast_gold']:,} forecast"
                         if fee is not None
                         else f"Candidate debits · {amount} gold · {support['forecast_gold']:,} forecast",
@@ -898,15 +921,15 @@ class Shadow:
                 if support["issues"]:
                     lines.extend(["Evidence to review · " + " · ".join(support["issues"]), ""])
             if (route := view.get("route")) and not supported:
-                lines.extend(
-                    [
-                        f"Route {route['disposition']} · {len(route['outstanding'])} outstanding orders",
-                        "",
-                    ]
-                )
+                outstanding = f"{len(route['outstanding'])} outstanding orders"
+                if check and route["outstanding"] and all(o.get("first_terminal") for o in view["orders"]):
+                    outstanding = "terminal displays · pickup links unresolved"
+                lines.extend([f"Route {route['disposition']} · {outstanding}", ""])
             performance = view.get("performance") or {}
             if performance and not supported:
                 effort = performance["effort"]
+                if check:
+                    lines.append("Strict order links only · pickup evidence incomplete")
                 lines.extend(
                     [
                         f"{performance['category'].replace('_',' ').capitalize()} · "

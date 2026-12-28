@@ -443,6 +443,28 @@ def attach(view, report, rows):
         view["unassigned_cards"] = sightings
 
 
+def partition_sightings(view, alert, rows, end):
+    """Don't merge a later trade into an earlier, bounded implicit comparison.
+
+    Keep later candidates separately. Never stop observing, close an explicit
+    choice or limit the matching of pending orders to this review interval.
+    """
+    route = view["route"]
+    if route["selection"] or route["outstanding"] or route["closed_at"]:
+        return
+    groups = view.get("unassigned_cards", ())
+    if not any(g["last"] > end for g in groups):
+        return
+    terms = {tuple(g["terms"][k] for k in FIELDS) for g in groups}
+
+    def candidates(later):
+        subset = (r for r in rows if (r["at"] > end) == later)
+        return [g for g in _sightings(alert, subset, None)
+                if tuple(g["terms"][k] for k in FIELDS) in terms]
+
+    view.update(unassigned_cards=candidates(False), later_sightings=candidates(True))
+
+
 def sum_pickups(pickups):
     counts = Counter()
     for p in pickups:
