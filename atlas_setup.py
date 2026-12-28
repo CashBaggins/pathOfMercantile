@@ -111,6 +111,10 @@ def parsed_copy(event, scope, start, now):
     capacity = None
     if kind == "waystone" and isinstance(item.get("text"), str):
         n = len(re.findall(r"(?m)^\{ (?:Prefix|Suffix) Modifier\b", item["text"]))
+        if item.get("profile_redacted"):
+            n = item.get("affixes", 0)
+            if not isinstance(n, int) or isinstance(n, bool):
+                n = 0
         if 1 <= n <= 6:
             capacity = 1 + (n >= 3) + (n >= 6)
         elif n == 0 and rarity == "Normal":
@@ -325,7 +329,7 @@ def observations(states, player, now):
                     add(None, e, 1, row.source_tick, row)
                 elif (
                     isinstance(e, dict)
-                    and e.get("kind") == "gap"
+                    and e.get("kind") in ("gap", "device_unresolved")
                     and e.get("session") == sid
                     and e.get("player") == player
                     and isinstance(e.get("source_tick"), (int, float))
@@ -359,7 +363,7 @@ def replay(
             device.pid and e.get("pid") and str(e["pid"]) != device.pid
         ):
             setup = setup.carry()
-        if kind == "gap":
+        if kind == "gap" and e.get("scope") != "copy":
             setup = replace(setup, stone=None)
         if row:
             # Display fields can outlive partial or older item records.

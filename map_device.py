@@ -12,39 +12,135 @@ import re
 from gold_activities import activity
 
 
-def _item(text):
-    if not isinstance(text, str) or len(text) > 16000:
+_CLASS = re.compile(r"Item Class:\s*(Waystones?|(?:Precursor )?Tablets?)", re.I)
+_USAGE = re.compile(
+    r"(?:(\d+)\s+uses?\s+(?:remaining|left)|"
+    r"(?:remaining uses?|uses? (?:remaining|left))\s*:\s*(\d+))", re.I | re.ASCII)
+_LEVEL = re.compile(r"(?:Monster|Item) Level: [0-9]{1,3}")
+_MOD = re.compile(r"\{ (?:Prefix|Suffix|Implicit) Modifier(?: [^{}]+)? \}")
+
+
+def _uses(lines):
+    """Only unambiguous remaining counts. Capacity or a range isn't a count."""
+    profile, values = [], []
+    for line in lines:
+        text = line.strip()
+        match = _USAGE.fullmatch(text)
+        if match:
+            values.append(match[1] or match[2])
+        elif re.search(r"\buses?\s+(?:remaining|left)\b|\bremaining uses?\b", text, re.I):
+            values.append(None)
+        else:
+            profile.append(line)
+    value = values[0] if len(values) == 1 else None
+    return profile, int(value) if value and len(value) <= 5 else None
+
+
+def _complete_profile(body, way):
+    """Bound optional verbatim stock matching. Unknown sections stay out of storage."""
+    footer = ("Can be used in a Map Device, allowing you to enter a Map. Waystones can only be used once."
+              if way else "Can be used in a personal Map Device to add modifiers to a Map.")
+    if body[-2:] != ["--------", footer] or body.count(footer) != 1:
+        return False
+    in_mod = False
+    for line in body[:-2]:
+        if not line.isprintable() or len(line) > 240 or "@" in line or "://" in line:
+            return False
+        if line == "--------":
+            in_mod = False
+        elif _MOD.fullmatch(line):
+            in_mod = True
+        elif in_mod or _LEVEL.fullmatch(line) or line == "Unidentified":
+            continue
+        elif not (way and re.fullmatch(r"[A-Za-z ]+: [+-]?[0-9]+%?(?: \(augmented\))?", line)):
+            return False
+    return True
+
+
+def _item(text, *, ownerless=False):
+    if not isinstance(text, str) or len(text) > 16000 or "\x00" in text:
         return
     lines = text.strip().lstrip("\ufeff").splitlines()
     if "--------" not in lines or lines.index("--------") not in (3, 4) or lines[-1] == "--------":
         return
-    category = re.fullmatch(r"Item Class: (Waystones?|(?:Precursor )?Tablets?)", lines[0])
-    rarity = re.fullmatch(r"Rarity: (Normal|Magic|Rare|Unique)", lines[1])
-    if not category or not rarity or any(s.startswith("Item Class:") for s in lines[2:]):
+    category = _CLASS.fullmatch(lines[0])
+    rarity = re.fullmatch(r"Rarity:\s*(Normal|Magic|Rare|Unique)", lines[1], re.I)
+    if not category or not rarity or any(re.match(r"(?:Item Class|Item Type|Rarity)\s*:", s.strip(), re.I) for s in lines[2:]):
         return
-    title = lines[2:lines.index("--------")]
-    if not all(t.strip() and len(t) <= 200 for t in title):
+    split = lines.index("--------")
+    title = lines[2:split]
+    if not all(t.strip() and t.isprintable() and len(t) <= 200 for t in title):
         return
-    way = category[1].startswith("Waystone")
-    tier = re.search(r"\(Tier (\d{1,2})\)", title[-1]) if way else None
+    way = category[1].lower().startswith("waystone")
+    tiers = re.findall(r"\(Tier ([0-9]{1,2})\)", title[-1]) if way else []
+    tier = int(tiers[0]) if len(tiers) == 1 else None
     count = None
     if not way:
-        counts = [s for s in lines if re.fullmatch(r"\s*\d+ uses? remaining\s*", s, re.I)]
-        if len(counts) == 1 and len(counts[0].split()[0]) <= 5:
-            count = int(counts[0].split()[0])
-        lines = [s for s in lines if s not in counts]
+        lines, count = _uses(lines)
     normalized = "\n".join(lines)
-    return dict(kind="waystone" if way else "tablet", name=title[0], base=title[-1],
-                rarity=rarity[1], tier=int(tier[1]) if tier else None, text=normalized,
-                key=sha256(normalized.encode()).hexdigest()), count
+    item = dict(kind="waystone" if way else "tablet", name=title[0], base=title[-1],
+                rarity=rarity[1].title(), tier=tier, text=normalized,
+                key=sha256(normalized.encode()).hexdigest())
+    if ownerless:
+        # The window alone cannot attribute an ownerless change. Require an
+        # item header, matching base and independent game properties. Avoid
+        # retaining free-form body lines outside a complete game envelope.
+        body = lines[split+1:]
+        base = "Waystone" if way else "Tablet"
+        if not all(re.fullmatch(r"[\w '’().,\-]{1,100}", t) for t in title):
+            return
+        if not re.search(rf"\b{base}\b", title[-1], re.I) or not (
+                count is not None or any(_LEVEL.fullmatch(s) or _MOD.fullmatch(s) for s in body)):
+            return
+        if not _complete_profile(body, way):
+            # Keep only typed evidence. Never manufacture a stock-matchable
+            # copy of a profile whose original text was not retained.
+            if way:
+                item["stats"] = waystone_stats(item)
+                item["affixes"] = len(re.findall(r"(?m)^\{ (?:Prefix|Suffix) Modifier\b", normalized))
+            item["text"] = ""
+            item["profile_redacted"] = True
+    return item, count
 
 
-def device_copy(ctx, *, id, at, session, player, foreground_pid, text, slot=None, batch=False):
+def partial_item(text):
+    """Recognizable device item with uncertain interpretation. Never a selection."""
+    if not isinstance(text, str) or len(text) > 16000 or "\x00" in text:
+        return
+    lines = text.strip().lstrip("\ufeff").splitlines()
+    if not lines or not re.match(r"Item (?:Class|Type):", lines[0], re.I):
+        return
+    if any(re.match(r"Item (?:Class|Type):", s.strip(), re.I) for s in lines[1:]):
+        return
+    split = next((i for i,s in enumerate(lines[:6]) if re.fullmatch(r"-{6,}",s)), None)
+    if not split or split < 2:
+        return
+    base = lines[split-1]
+    what = re.search(r"\b(Waystone|Tablet)\b", base, re.I)
+    if not what:
+        return
+    kind = what[1].lower()
+    if kind not in lines[0].lower():
+        return
+    body, count = _uses(lines[split+1:])
+    if not (count is not None or any(_LEVEL.fullmatch(s) or _MOD.fullmatch(s) for s in body)):
+        return
+    facts = dict(kind=kind)
+    if kind == "tablet":
+        facts["remaining"] = count
+    else:
+        tiers = re.findall(r"\(Tier ([0-9]{1,2})\)", base)
+        facts["tier"] = int(tiers[0]) if len(tiers) == 1 else None
+    return facts
+
+
+def device_copy(ctx, *, id, at, session, player, foreground_pid, text, slot=None, batch=False,
+                ownerless=False):
     """Only call for an explicit item copy. Caller supplies verified foreground game PID."""
     if (batch or not foreground_pid or foreground_pid != ctx.pid or ctx.scene != "Atlas"
             or not player or player != ctx.watch):
         return None
-    parsed = _item(text)
+    parsed = _item(text, ownerless=ownerless)
     if not parsed:
         return None
     item, count = parsed
@@ -61,6 +157,11 @@ def _row(e, kind, status, **data):
 def waystone_stats(item):
     """Only numeric summary properties from the saved item, never modifier lines."""
     profile = item.get("text")
+    if item.get("profile_redacted") and item.get("kind") == "waystone":
+        stats = item.get("stats")
+        if not isinstance(stats, dict):
+            return {}
+        return {k: v for k, v in stats.items() if isinstance(v, int) and not isinstance(v, bool)}
     if item.get("kind") != "waystone" or not isinstance(profile, str):
         return {}
     sections = profile.split("--------", 2)
@@ -89,6 +190,8 @@ def waystone_stats(item):
 def _capacity(item):
     # Advanced copies give a lower bound. Ordinary copy text may omit affix labels.
     mods = len(re.findall(r"(?m)^\{ (?:Prefix|Suffix) Modifier\b", item["text"]))
+    if item.get("profile_redacted"):
+        mods = item.get("affixes", 0)
     return 1 + (mods >= 3) + (mods >= 6)
 
 
@@ -171,6 +274,7 @@ class DeviceReplay:
     def __init__(self, visits=None):
         self.pending = self.opening = self.pid = None
         self.copy_ids = set()
+        self.selection_uncertain = False
         self.slots = {}
         self.visits = visits or MapVisits()
         self.runs = set()
@@ -185,6 +289,7 @@ class DeviceReplay:
     def copy(self, e):
         item = e["item"]
         if item["kind"] == "waystone":
+            self.selection_uncertain = False
             if self.pending and self.pending["item"]["key"] == item["key"]:
                 self.copy_ids.add(e["id"])
                 return
@@ -240,6 +345,8 @@ class DeviceReplay:
         reason = "opening" if e["kind"] == "opening" else "new_entry"
         if not selected:
             reason = "missing_copy"
+        elif self.selection_uncertain and not direct:
+            reason, selected = "unresolved_copy", None
         elif (e.get("conflict") or (direct and direct not in self.copy_ids)
               or (e.get("item_key") and e["item_key"] != selected["item"]["key"])):
             reason, selected = "conflict", None
@@ -292,6 +399,12 @@ class DeviceReplay:
 
     def consume(self, e):
         kind = e["kind"]
+        if kind == "device_unresolved" or (kind == "gap" and e.get("scope") == "copy"):
+            # A failed read is not a logout. Keep the declaration, but a
+            # competing stone prevents later automatic assignment to it.
+            if self.pending and (kind == "gap" or e.get("facts", {}).get("kind") == "waystone"):
+                self.selection_uncertain = True
+            return
         pid = str(e["pid"]) if e.get("pid") else None
         changed = self.pid and pid and self.pid != pid
         if changed or kind in ("login", "gap", "end"):

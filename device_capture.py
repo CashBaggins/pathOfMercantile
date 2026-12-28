@@ -1,6 +1,6 @@
 """Fresh game item copies only. No keystrokes, clipboard writes or separate polling.
 
-The recorder supplies a successful tick. Only a changed sequence in one
+The recorder supplies the foreground scope. Only a changed sequence in one
 continuous foreground Atlas view can schedule a read. One worker, no backlog.
 """
 from collections import Counter
@@ -14,7 +14,7 @@ from time import sleep
 from types import SimpleNamespace
 from uuid import uuid4
 
-from map_device import device_copy, project
+from map_device import device_copy, partial_item, project
 
 
 # Off the recorder thread only. One immediate attempt, then 100 ms total
@@ -24,6 +24,10 @@ _RETRY_DELAYS = (0, .01, .03, .06)
 
 class _Transient(Exception):
     """Only fixed, non-content reason codes cross the worker boundary."""
+
+
+class _LockedText(str):
+    """The revision and foreground were verified after reading under the lock."""
 
 
 class Windows:
@@ -44,10 +48,11 @@ class Windows:
             owner = self.clip.GetClipboardOwner()
         except self.clip.error as exc:
             if exc.winerror == 0:  # NULL with no Windows error
-                return None
-            raise
+                owner = None
+            else:
+                raise
         if not owner:
-            return None
+            return None if win32gui.GetForegroundWindow() == hwnd else False
         return (win32process.GetWindowThreadProcessId(owner)[1] == pid
                 and win32gui.GetForegroundWindow() == hwnd)
 
@@ -108,7 +113,9 @@ class Windows:
                 size = ct.WinDLL("kernel32").GlobalSize
                 size.restype = ct.c_size_t
                 if 0 < size(ct.c_void_p(int(handle))) <= 65536 and valid():
-                    return self.clip.GetClipboardData(13)
+                    value = self.clip.GetClipboardData(13)
+                    if isinstance(value, str) and valid():
+                        return _LockedText(value)
         except WinError as exc:
             if exc.winerror in (0, 5):
                 raise _Transient("render_unavailable") from None
@@ -131,47 +138,71 @@ class Copies:
         self.ready = Queue(1)
         self.closed = False
         self.retry = []
-        self.deferred = False
+        self.deferred = None
         self.counts = Counter()
+        self.state = None
+
+    def observe(self, trace, ctx, hwnd, tick, focus, panel, interrupted):
+        """Collect finished observations independently of the next foreground check."""
+        rows = self.drain()
+        if rows:
+            trace["device_v1"] = rows
+        # No wallet pixels, cursor, resolution or disk acknowledgement
+        # required. Never arm across a missing interval or another panel.
+        if interrupted:
+            self.sample(ctx, None, tick)
+        ready = focus == "foreground" and trace.get("log") and panel in (None, "inventory", "map")
+        try:
+            self.sample(ctx, hwnd if ready else None, tick)
+        except Exception:
+            self.state = "unavailable"
+        if self.state:
+            trace["device_state_v1"] = self.state
 
     def sample(self, ctx, hwnd, tick):
         previous = self.armed
         if (self.closed or not hwnd or ctx.scene != "Atlas" or ctx.pid != self.pid
                 or not ctx.watch or ctx.offset is None):
-            self.armed = None
+            self.armed = self.deferred = self.state = None
             return
         scope = hwnd, ctx.watch, ctx.revision
         try:
             seq = self.source.sequence()
         except Exception:
-            self.armed = None
+            self.armed = self.deferred = self.state = None
             self.counts["sequence_error"] += 1
             raise
         if not seq:
             if self.armed or not self.counts["no_sequence"]:
                 self.counts["no_sequence"] += 1
-            self.armed = None
+            self.armed = self.deferred = None
+            self.state = "no_sequence"
             return
         if not previous or previous[0] != scope:
             self.armed = scope, seq
-            self.deferred = False
+            self.deferred = None
+            self.state = "armed"
             self.counts["armed"] += 1
             return
         if previous[1] != seq:
             # Invalidate a slow worker immediately. Never re-use an arm across
             # a focus break, even if the same window and sequence return.
+            if self.deferred:
+                self.counts["replaced_while_deferred"] += 1
             self.armed = scope, seq
-            self.deferred = False
+            self.deferred = None
         elif not self.deferred:
             return
+        self.state = "checking"
         try:
             owned = self.source.owns(hwnd, self.pid)
         except Exception:
             self.counts["owner_error"] += 1
-            self.deferred = False
+            self.deferred = None
             raise
         if owned is False:
-            self.deferred = False
+            self.deferred = None
+            self.state = "unverified"
             self.counts["other_owner_or_focus"] += 1
             return
         # The next ordinary log poll must validate the same scope. Never
@@ -182,38 +213,44 @@ class Copies:
             self.counts["log_unavailable"] += 1
             self.armed = None
             raise
-        if (self.pending or self.retry or ctx.partial or ctx.identity != stat.st_ino
+        meta = self.deferred
+        if meta is None:
+            at = datetime.now(timezone.utc).isoformat()
+            meta = dict(id=uuid4().hex, session=self.session, player=ctx.watch,
+                        pid=str(self.pid), at=at, utc=at, source_tick=tick)
+        if (self.pending or self.retry or ctx.partial != b"" or ctx.identity != stat.st_ino
                 or ctx.offset != stat.st_size):
             if not self.deferred:
                 self.counts["deferred_worker" if self.pending or self.retry else "deferred_log"] += 1
-            self.deferred = True
+            self.deferred = meta
             return
-        self.deferred = False
-        at = datetime.now(timezone.utc).isoformat()
-        meta = dict(id=uuid4().hex, session=self.session, player=ctx.watch,
-                    pid=str(self.pid), at=at, utc=at, source_tick=tick)
+        self.deferred = None
         self.pending = meta
         self.pending_owned = bool(owned)
         try:
             Thread(target=self._read, args=(self.armed, meta), daemon=True,
                    name="device-copy").start()
         except Exception:
-            row = dict(meta, kind="gap", reason="worker unavailable") if owned else None
+            row = dict(meta, kind="gap", scope="copy", reason="worker unavailable") if owned else None
             self.ready.put_nowait((row, "worker_unavailable", 0))
 
     def _read(self, arm, meta):
         scope, seq = arm
         hwnd = scope[0]
 
+        verified = False
+
         def valid():
+            nonlocal verified
             if self.closed or self.armed is not arm or self.source.sequence() != seq:
                 return False
             owner = self.source.owns(hwnd, self.pid)
-            if owner is None:
-                raise _Transient("owner_unverified")
-            if owner:
+            if owner is False:
+                return False
+            verified = bool(owner)
+            if verified:
                 self.pending_owned = True
-            return bool(owner)
+            return True
 
         row = None
         for retries, delay in enumerate(_RETRY_DELAYS):
@@ -227,15 +264,23 @@ class Copies:
                     status = "excluded_source"
                     break
                 text = self.source.read(valid)
-                if not valid():
+                # A replacement after CloseClipboard cannot change the
+                # already verified bytes. Test adapters may lack this seal.
+                if not isinstance(text, _LockedText) and not valid():
                     status = "superseded"
+                elif not self.source.eligible(self.pid, meta["player"]):
+                    status = "excluded_source"
                 elif isinstance(text, str) and len(text) <= 16000:
                     ctx = SimpleNamespace(scene="Atlas", pid=self.pid, watch=meta["player"])
                     row = device_copy(ctx, id=meta["id"], at=meta["at"], session=self.session,
-                                      player=ctx.watch, foreground_pid=self.pid, text=text)
+                                      player=ctx.watch, foreground_pid=self.pid, text=text,
+                                      ownerless=not verified)
                     status = "parsed" if row else "not_device"
+                    if not row and (facts := partial_item(text)):
+                        row = dict(kind="device_unresolved", facts=facts)
+                        status = "partial"
                     if row:
-                        row.update(meta)
+                        row.update(meta, ownership="game" if verified else "ownerless")
                 else:
                     status = "no_bounded_text"
                 break
@@ -248,32 +293,45 @@ class Copies:
         # An unowned change is not evidence of a game action. In particular
         # it must not reset an existing selection in the device projection.
         if self.pending_owned and status in (
-                "busy", "owner_unverified", "render_unavailable", "unavailable", "superseded"):
+                "busy", "render_unavailable", "unavailable", "superseded"):
             reason = "copy superseded" if status == "superseded" else "copy unavailable"
-            row = dict(meta, kind="gap", reason=reason)
+            row = dict(meta, kind="gap", scope="copy", reason=reason)
         self.ready.put_nowait((row, status, retries))
+
+    def delivery(self, writer, rows, accepted):
+        if not accepted:
+            self.retry = rows
+        elif rows and writer.queue:
+            for row in rows:
+                if row["kind"] == "device_copy":
+                    # Ephemeral only. A committed receipt must come from SQLite.
+                    writer.atlas_pending = dict(seq=writer.seq, player=row["player"], id=row["id"])
 
     def drain(self, *, final=False):
         if final:
             self.closed = True
             self.armed = None
-        if self.retry:
-            rows, self.retry = self.retry, []
-            return rows
+        rows, self.retry = self.retry, []
         if not self.pending:
-            return []
+            return rows
         try:
             row, status, retries = self.ready.get_nowait()
             self.counts[status] += 1
+            if row and row.get("ownership") == "ownerless":
+                self.counts["ownerless_item"] += 1
+            if self.armed and not self.deferred:
+                self.state = "armed" if status == "parsed" else status
             if retries:
                 self.counts["retries"] += retries
         except Empty:
             if not final:
-                return []
-            row = (dict(self.pending, kind="gap", reason="unfinished at shutdown")
+                return rows
+            row = (dict(self.pending, kind="gap", scope="copy", reason="unfinished at shutdown")
                    if self.pending_owned else None)
         self.pending = None
-        return [row] if row else []
+        if row:
+            rows.append(row)
+        return rows
 
 
 def project_session(db, session, player):
@@ -311,7 +369,7 @@ def project_session(db, session, player):
                     add(start, f"log/{start}/{i}", **e)
         for e in trace.get("device_v1", ()):
             if (e.get("session") == session and e.get("player") == player
-                    and e.get("kind") in ("device_copy", "gap")):
+                    and e.get("kind") in ("device_copy", "gap", "device_unresolved")):
                 order.append((e["source_tick"], 1, e))
     events = [e for _, _, e in sorted(order, key=lambda r: r[:2])]
     if head[0] is not None:

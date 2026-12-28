@@ -17,6 +17,7 @@ from currency_status import CurrencyFeed
 from gold_sessions import add_lifetime, periods
 from monitor_data import LONG, SHORT, Board, Row, minutes, read_board, total
 from monitor_receipts import Receipts
+from atlas_feedback import Feedback
 from tablet_choices import Choices, choices_file
 from monitor_xp import XP, BarSampler, Milestones, sample
 
@@ -514,13 +515,17 @@ def draw_xp(p, board, pct, *, error=False, now=None):
     p.text(445, 16, eta, 16, LIGHT, "e", DEMI, fit=50)
 
 
-def draw_activity(p, board, elapsed):
+def draw_activity(p, board, elapsed, atlas=None):
     p.clear()
     s = board.periods.get("Session", Row(""))
     t = minutes(s)
     live = board.live
-    p.text(13, 19, "ZONE", 13, HRS, font=STRONG)
-    p.text(54, 19, board.place or "Waiting for area", 18, LIGHT, font=STRONG, limit=289)
+    if atlas:
+        p.text(13, 19, "ATLAS", 13, HRS, font=STRONG)
+        p.text(66, 19, atlas, 16, MINT if "saved" in atlas else LIGHT, font=STRONG, fit=278)
+    else:
+        p.text(13, 19, "ZONE", 13, HRS, font=STRONG)
+        p.text(54, 19, board.place or "Waiting for area", 18, LIGHT, font=STRONG, limit=289)
     if live:
         a, b = (datetime.fromtimestamp(live[k]) for k in ("start", "seen"))
         p.text(487, 19, f"{a:%H:%M}   →   {b:%H:%M}", 16, LIGHT, "e", DEMI)
@@ -782,6 +787,7 @@ class Monitor:
         profile = Path(path).parent
         self.receipts = Receipts(root, target, league=profile.name,
                                  choices=Choices(choices_file(profile)))
+        self.atlas_feedback = Feedback(Path(path), self.receipts.opened)
         x, y, right, bottom = target
         x += (right - x - 1008) // 2
         y += (bottom - y - 548) // 2
@@ -928,9 +934,9 @@ class Monitor:
             self.next_read = t + 2.5
             session = self.data.periods.get("Session", Row(""))
             draw_statement(self.statement, session, self.data.pace, error=self.error)
-            draw_activity(self.activity, self.data, self.elapsed)
             draw_detail(self.detail, self.data, self.intervals, self.elapsed)
             draw_periods(self.performance, self.data, self.elapsed, self.view)
+        draw_activity(self.activity, self.data, self.elapsed, self.atlas_feedback.poll(datetime.now().timestamp()))
         live = self.data.live or {}
         exits = {}
         if self.stop:
