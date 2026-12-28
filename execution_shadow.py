@@ -143,6 +143,75 @@ def _evidence_cutoff(view, now):
     return now
 
 
+FINAL_STATUSES = {"Verified", "Matched", "Confirmed"}
+
+
+def _official_amounts(row):
+    net = json.loads(row["ActualNet"])
+    if not isinstance(net, dict) or any(not isinstance(n, int) or isinstance(n, bool) for n in net.values()):
+        raise ValueError("Invalid official quantities")
+    gross, credit = int(row["Charged"]), int(row["Refunded"])
+    if gross < 0 or credit < 0 or (row.get("ActualGold") not in (None, "")
+                                   and int(row["ActualGold"]) != gross - credit):
+        raise ValueError("Inconsistent official fees")
+    return net, gross, credit
+
+
+def _comparable_owner(rows):
+    """A partial or malformed competing row cannot retract its previous claim."""
+    if len(rows) != 1 or rows[0].get("Status") not in FINAL_STATUSES:
+        return False
+    try:
+        row = rows[0]
+        _official_amounts(row)
+        alert = json.loads(row["Prediction"])
+        return (str(alert["scan_id"]), alert["session"], alert["timestamp"]) == (
+            row["ScanID"], row["Session"], row["AlertUTC"]
+        )
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def _compare_official(rows, alert, receipt):
+    """True agrees, False conflicts or invalid official data, None cannot compare yet."""
+    try:
+        row = rows[0]
+        if len(rows) != 1 or json.loads(row["Prediction"]) != alert:
+            return "Conflicting Log Trade identity · review", False
+        status = row["Status"]
+        if status not in FINAL_STATUSES or not receipt:
+            return status, None
+        net, gross, credit = _official_amounts(row)
+        if (any(net.get(k, 0) != receipt["net"].get(k, 0) for k in net.keys() | receipt["net"].keys())
+                or gross != receipt["gross"] or credit != receipt["credits"]):
+            return status + " · amounts disagree", False
+        return status, True
+    except (KeyError, ValueError, TypeError):
+        return "Log Trade totals unavailable · review", False
+
+
+def _shared_receipts(disputes, identity, receipts, index, claims, coverage, comparable, agrees):
+    """Retain each adverse owner until correction, or reassignment of those exact receipts."""
+    current = {}
+    for origin, at in receipts:
+        kind = "wallet" if origin == "wallet" else "gold"
+        for owner in claims.get((origin, at), ()):
+            current.setdefault(owner, set()).add(kind + "/" + key(origin, at))
+    assigned = current.pop(identity, set())
+    if comparable:
+        for owner, keys in list(disputes.items()):
+            if owner == "own":
+                continue
+            needs = {k.split("/", 1)[0] for k in keys}
+            corrected = _comparable_owner(index.get(owner, ())) and needs <= coverage.get(owner, set())
+            if corrected or (agrees and set(keys) <= assigned):
+                disputes.pop(owner)
+
+    for owner, keys in current.items():
+        disputes[owner] = sorted(set(disputes.get(owner, ())) | keys)
+    return bool(current)
+
+
 def _has_claims(view):
     return bool(
         view.get("totals")
@@ -966,81 +1035,112 @@ class Shadow:
                     "SELECT body FROM links JOIN readings ON id=reading WHERE attempt=? AND reading=?",
                     (aid, proof),
                 ).fetchone()
-                if row:
-                    movement = json.loads(row[0])
-                    facts = movement["facts"]
-                    if movement["kind"] == "gold" and facts.get("net") and facts.get("segment"):
-                        yield facts["segment"], utc(movement["at"])
+                if not row:
+                    raise ValueError("Missing linked movement")
+                movement = json.loads(row[0])
+                facts = movement["facts"]
+                if movement["kind"] != "gold" or not facts.get("net") or not facts.get("segment"):
+                    raise ValueError("Incomplete linked movement")
+                yield facts["segment"], utc(movement["at"])
 
-    def _log_links(self, views, withheld=None, *, unavailable=None):
-        """Presentation only. An official row can never supply a missing fill."""
+    def _log_links(self, views, withheld=None, *, holds=None, unavailable=None):
+        """Compare with the ledger. Only a comparable read can release a known hold."""
         import trade_log
 
-        index = {}
-        claims = {}
+        index, claims, coverage = {}, {}, {}
         if withheld is None:
             withheld = set()
+        if holds is None:
+            holds = {}
         for row in trade_log.history(self.profile):
-            identity = trade_log.key(row)
-            index.setdefault(identity, []).append(row)
+            owner = key(trade_log.key(row))
+            index.setdefault(owner, []).append(row)
             for origin, at in trade_log._receipts(row):
-                claims.setdefault((origin, utc(at)), set()).add(identity)
-        if not index:
-            return {}
+                claims.setdefault((origin, utc(at)), set()).add(owner)
+                coverage.setdefault(owner, set()).add("wallet" if origin == "wallet" else "gold")
         links = {}
         gold_times = {at for origin, at in claims if origin != "wallet"}
         for aid, view in views.items():
+            if not index and aid not in holds:
+                continue
             alert = self.j._attempt(aid)[1]
-            identity = (str(alert["scan_id"]), alert["session"], alert["timestamp"])
+            identity = key((str(alert["scan_id"]), alert["session"], alert["timestamp"]))
             window = review_evidence(view) or {}
             check = window.get("route_check") or {}
-            corroborated = check.get("status") == "wallet_corroborated"
             receipt = view["totals"] or view.get("exchange_only")
-            strict_proofs = bool(view.get("bounds") and view.get("orders"))
-            if claims and (strict_proofs or corroborated):
-                receipts = []
-                if corroborated:
-                    receipts.append(("wallet", utc(window["wallet"]["end"])))
-                    receipts.extend((window["progress"]["session"], utc(e["at"])) for e in window["gold"])
-                if strict_proofs:
-                    try:
-                        receipts.extend(self._settlement_keys(aid, view, gold_times))
-                    except (sqlite3.Error, KeyError, TypeError, ValueError, IndexError):
-                        if unavailable is not None:
-                            unavailable.add(aid)
-                        withheld.add(aid)
-                        links[aid] = "Log Trade receipt comparison unavailable · review"
-                        continue
-                if any(claims.get(key, set()) - {identity} for key in receipts):
+            receipts = []
+            if check.get("status") == "wallet_corroborated":
+                receipts.append(("wallet", utc(window["wallet"]["end"])))
+                receipts.extend((window["progress"]["session"], utc(e["at"])) for e in window["gold"])
+                if not receipt:
+                    receipt = dict(net=check["wallet_delta"], gross=-sum(min(e["net"], 0) for e in window["gold"]),
+                                   credits=sum(max(e["net"], 0) for e in window["gold"]))
+            if claims and view.get("bounds") and view.get("orders"):
+                try:
+                    receipts.extend(self._settlement_keys(aid, view, gold_times))
+                except (sqlite3.Error, KeyError, TypeError, ValueError, IndexError):
+                    if unavailable is not None:
+                        unavailable.add(aid)
                     withheld.add(aid)
-                    links[aid] = "Evidence also claimed by another Log Trade entry · review"
+                    links[aid] = "Log Trade receipt comparison unavailable · review"
                     continue
-            matches = index.get(identity)
-            if not matches:
-                continue
-            row = matches[0]
-            if len(matches) != 1 or json.loads(row["Prediction"]) != alert:
+
+            # Track whose conflicting receipts actually need to be compared.
+            # Absence of a row, a partial file or an interim journal view that
+            # has no totals yet is not a correction to an earlier observation.
+            disputes = holds.get(aid, {}).copy()
+            matches = index.get(identity, ())
+            label = None
+            if matches:
+                label, agrees = _compare_official(matches, alert, receipt)
+                if agrees is False:
+                    disputes["own"] = []
+                elif agrees is True:
+                    disputes.pop("own", None)
+                elif label in FINAL_STATUSES and not receipt:
+                    # The official result is known before the shadow has totals.
+                    disputes["own"] = []
+                links[aid] = f"Existing Log Trade entry · {label}"
+            else:
+                agrees = None
+
+            shared = _shared_receipts(
+                disputes, identity, receipts, index, claims, coverage, bool(receipt), agrees
+            )
+            if disputes:
+                holds[aid] = disputes
                 withheld.add(aid)
-                links[aid] = "Conflicting Log Trade identity · review"
-                continue
-            label = row["Status"]
-            if corroborated and not receipt:
-                receipt = dict(net=check["wallet_delta"], gross=-sum(min(e["net"], 0) for e in window["gold"]),
-                               credits=sum(max(e["net"], 0) for e in window["gold"]))
-            if label in ("Verified", "Matched") and receipt:
-                net = json.loads(row["ActualNet"])
-                if (any(net.get(k, 0) != receipt["net"].get(k, 0) for k in net.keys() | receipt["net"].keys())
-                        or int(row["Charged"]) != receipt["gross"] or int(row["Refunded"]) != receipt["credits"]):
-                    withheld.add(aid)
-                    label += " · amounts disagree"
-            links[aid] = f"Existing Log Trade entry · {label} · same attempt, count once"
+                if shared:
+                    links[aid] = "Evidence also claimed by another Log Trade entry · review"
+                elif agrees is not False:
+                    links[aid] = "Awaiting comparable Log Trade evidence · review"
+            else:
+                holds.pop(aid, None)
+                if label:
+                    links[aid] += " · same attempt, count once"
         return links
+
+    def _known_holds(self):
+        """The private journal outlives missing CSV and interrupted JSON publications."""
+        if self.previous_holds is None:
+            saved = self.j.db.execute("SELECT value FROM settings WHERE k='log_holds'").fetchone()
+            self.holds_saved = saved is not None
+            if saved:
+                self.previous_holds = json.loads(saved[0])
+            else:
+                try:
+                    rows = json.loads((self.root / "cohort.json").read_bytes())["opportunities"]
+                    self.previous_holds = {r["attempt_id"]: {"own": []} for r in rows if r.get("earnings_withheld")}
+                except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                    self.previous_holds = {}
+        return self.previous_holds
 
     def render(self, views):
         import trade_log
 
         try:
-            version = trade_log.ledger(self.profile).stat().st_mtime_ns
+            stat = trade_log.ledger(self.profile).stat()
+            version = stat.st_mtime_ns, stat.st_size, stat.st_ino
         except FileNotFoundError:
             version = None
         except OSError:
@@ -1050,25 +1150,27 @@ class Shadow:
             return
         withheld = set()
         unavailable = set()
+        previous = self._known_holds()
+        holds = previous.copy()
         try:
             if version == "unavailable":
                 raise OSError("Log Trade file unavailable")
-            links = self._log_links(views, withheld, unavailable=unavailable) if version is not None else {}
+            links = self._log_links(views, withheld, holds=holds, unavailable=unavailable)
             if unavailable:
                 stamp = None
         except (OSError, csv.Error, ValueError, KeyError, TypeError, AttributeError):
             links = dict.fromkeys(views, "Log Trade comparison unavailable")
             stamp = None  # Retry next tick. Never block the evidence worker.
-            # A failed comparison cannot clear a known ownership dispute,
-            # even across a journal restart. Keep other observations independent.
-            if self.previous_holds is None:
-                try:
-                    rows = json.loads((self.root / "cohort.json").read_bytes())["opportunities"]
-                    self.previous_holds = {row["attempt_id"] for row in rows if row.get("earnings_withheld")}
-                except (OSError, KeyError, TypeError, ValueError, AttributeError):
-                    self.previous_holds = set()
-            withheld.update(self.previous_holds.intersection(views))
+            holds = previous
+            withheld.update(holds.keys() & views.keys())
             withheld.update(aid for aid, v in views.items() if (review_evidence(v) or {}).get("route_check"))
+        # Distinguish a transient comparison failure from a pre-upgrade
+        # report with no ownership metadata when the worker next opens.
+        if holds != previous or (withheld and not self.holds_saved):
+            with self.j.db:
+                self.j.db.execute("INSERT OR REPLACE INTO settings VALUES('log_holds',?)", (pack(holds),))
+            self.previous_holds = holds
+            self.holds_saved = True
         cohort = measured.cohort(views, withheld=withheld)
         for row in cohort["opportunities"]:
             if row["attempt_id"] in links:
@@ -1079,7 +1181,6 @@ class Shadow:
                 if packet:
                     row["trade_review"] = packet
         write(self.root / "cohort.json", json.dumps(cohort, ensure_ascii=False, indent=2))
-        self.previous_holds = withheld
         reviews = {r["attempt_id"]: r["trade_review"] for r in cohort["opportunities"] if "trade_review" in r}
         lines = [
             "# Execution journal · shadow only",
