@@ -81,20 +81,28 @@ class NativeCards(unittest.TestCase):
         with TemporaryDirectory() as d:
             o = Observer(Path(d), "offline", Timings())
             o.editor = Mock()
-            o.editor.previous = dict(at="a", observed={"give": "A", "take": "B"})
-            store = Mock()
-            store.decode.return_value = dict(
-                cards=[], gaps=[], empty_counter=True, at="a"
-            )
+            reader = Mock(calibration="offline")
+
+            def prepare_next():
+                sample = o.sampler.out.get_nowait()
+                o.editor.previous = dict(at=sample["at"], observed={"give": "A", "take": "B"})
+                reader.read.return_value = dict(
+                    cards=[], gaps=[], empty_counter=True, at=sample["at"]
+                )
+                job = o.pending.begin(sample, reader.calibration)
+                o._prepare(job, reader, sample)
+                self.assertTrue(job.ready.is_set())
+                self.assertTrue(json.loads(job.body)["empty_counter"])
+
+            # Leave both samples pending to exercise burst backoff during a write stall.
             capture = Mock(return_value=region())
             o._poll(10, True, True, capture)
-            o.sampler.out.get_nowait()
-            o._consume(store, Mock(), {"at": "a"})
+            prepare_next()
             self.assertTrue(o.edit_trigger.is_set())
             o._poll(10.25, True, True, capture)
             self.assertEqual(o.bursts, 1)
             self.assertEqual(capture.call_count, 2)
-            o._consume(store, Mock(), {"at": "a"})
+            prepare_next()
             self.assertFalse(o.edit_trigger.is_set())
             o._poll(10.5, True, True, capture)
             o._poll(10.75, True, True, capture)

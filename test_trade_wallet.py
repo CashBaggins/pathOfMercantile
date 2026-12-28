@@ -210,6 +210,7 @@ class BothPaths(unittest.TestCase):
         worker.profile = self.folder
         worker.live = self.ledger.parent
         worker.starting_checks = set()
+        worker.health = dict(last_sequence=0)
         worker.cache = {}
         worker.errors = []
         worker.editor = Mock()
