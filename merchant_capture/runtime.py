@@ -5,6 +5,8 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import queue
+import threading
 from pathlib import Path
 import sys
 import time
@@ -107,7 +109,7 @@ class Desktop:
                 owner.metrics.record("selector", tick)
 
 
-def status(owner, state, consumer=None):
+def _snapshot(owner, state, consumer=None):
     """Small private diagnostics. Never put OCR text or balances here."""
     stored = owner.stored.copy()
     if stored["notice"] or stored["balance"]:
@@ -148,13 +150,96 @@ def status(owner, state, consumer=None):
     )
     labels = getattr(owner, "selector", None)
     info["selector"] = labels.health() if labels else {"state": "unavailable"}
-    path = owner.folder / "health.json"
+    return info
+
+
+def _publish(path, info, cancelled=None):
     try:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(info), encoding="utf8")
-        os.replace(tmp, path)
-    except OSError:
+        if cancelled is None or not cancelled.is_set():
+            os.replace(tmp, path)
+            return True
+    except (OSError, TypeError, ValueError):
         LOG.warning("Cannot publish merchant diagnostics")
+    return False
+
+
+def status(owner, state, consumer=None, *, pulse=None):
+    info = _snapshot(owner, state, consumer)
+    if pulse is not None:
+        info["publication"] = pulse.metrics()
+    _publish(owner.folder / "health.json", info)
+
+
+class Heartbeat:
+    """Only recorder ticks can refresh health. A stalled writer cannot timestamp it."""
+
+    interval = 3.0
+
+    def __init__(self, owner):
+        self.path = owner.folder / "health.json"
+        self.pending = queue.Queue(1)
+        self.cancelled = threading.Event()
+        self.skipped = self.failures = 0
+        self.last_ms = None
+        self.thread = threading.Thread(
+            target=self._run, name="capture-health", daemon=True
+        )
+        self.thread.start()
+        self.due = time.monotonic() + self.interval
+
+    def _run(self):
+        while True:
+            info = self.pending.get()
+            try:
+                if info is None:
+                    return
+                start = time.perf_counter()
+                if not _publish(self.path, info, self.cancelled):
+                    if self.cancelled.is_set():
+                        self.skipped += 1
+                    else:
+                        self.failures += 1
+                self.last_ms = round((time.perf_counter() - start) * 1000, 3)
+            finally:
+                self.pending.task_done()
+
+    def poll(self, owner, consumer):
+        now = time.monotonic()
+        if now < self.due:
+            return
+        self.due = now + self.interval
+        # Only health summaries coalesce. Never remove a queued panel.
+        self._discard()
+        try:
+            info = _snapshot(owner, "open", consumer)
+        except Exception as exc:
+            # Losing health is observable via the existing stale clock. Never
+            # interrupt acquisition or re-date the previous good snapshot.
+            LOG.warning("Health snapshot failed (%s)", type(exc).__name__)
+            self.failures += 1
+            return
+        info["publication"] = self.metrics()
+        self.pending.put_nowait(info)
+
+    def metrics(self):
+        return dict(
+            skipped=self.skipped, failures=self.failures, previous_ms=self.last_ms
+        )
+
+    def _discard(self):
+        try:
+            self.pending.get_nowait()
+            self.pending.task_done()
+            self.skipped += 1
+        except queue.Empty:
+            pass
+
+    def stop(self):
+        self.cancelled.set()
+        self._discard()
+        self.pending.put_nowait(None)
 
 
 def attach(profile, owner):
@@ -182,6 +267,7 @@ def serve(profile, sid, lines, desktop):
         stopped = False
         owner.exchange = None
         owner.selector = None
+        pulse = None
         try:
             try:
                 from order_cards.archive import capture_folder
@@ -204,6 +290,10 @@ def serve(profile, sid, lines, desktop):
             except Exception:
                 LOG.exception("Earnings consumer unavailable. Preserving inputs")
             status(owner, "open", consumer)
+            try:
+                pulse = Heartbeat(owner)
+            except RuntimeError:
+                LOG.warning("Health helper unavailable, using original cadence")
             next_check = time.monotonic() + 15
             for line in lines:
                 msg = json.loads(line)
@@ -212,10 +302,14 @@ def serve(profile, sid, lines, desktop):
                     stopped = True
                     break
                 desktop.tick(owner, msg)
-                if time.monotonic() >= next_check:
+                if pulse is not None:
+                    pulse.poll(owner, consumer)
+                elif time.monotonic() >= next_check:
                     status(owner, "open", consumer)
                     next_check = time.monotonic() + 15
         finally:
+            if pulse is not None:
+                pulse.stop()
             if owner.exchange:
                 owner.exchange.stop.set()
             if owner.selector:
@@ -232,7 +326,19 @@ def serve(profile, sid, lines, desktop):
                         LOG.warning("Consumer shutdown deferred")
                 except Exception:
                     LOG.exception("Consumer shutdown deferred")
-            status(owner, state if owner.written.is_set() else "interrupted", consumer)
+            # Keep one writer. A stuck disk must not hold up the evidence drain
+            # or allow a late open snapshot to overwrite the closing state.
+            if pulse is not None:
+                pulse.thread.join(timeout=0.25)
+            if pulse is None or not pulse.thread.is_alive():
+                status(
+                    owner,
+                    state if owner.written.is_set() else "interrupted",
+                    consumer,
+                    pulse=pulse,
+                )
+            else:
+                LOG.warning("Health publisher blocked at shutdown")
 
 
 def main():
