@@ -1,5 +1,5 @@
 """Private order evidence. One writer, independent read-only consumers."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -65,6 +65,15 @@ def read_events(path, after=0, limit=256):
         return out
 
 
+def image_omissions(path, seq):
+    """At-write exceptions only. None means the source event is no longer present."""
+    with closing(readonly(path)) as db:
+        row = db.execute("SELECT meta FROM events WHERE seq=?", (seq,)).fetchone()
+        if row is None:
+            return None
+        return json.loads(row[0] or "{}").get("retention", {})
+
+
 def pixels(db, digest, *, anchor=False):
     row = db.execute(
         "SELECT codec,shape,data,base FROM images WHERE digest=?", (digest,)
@@ -102,6 +111,46 @@ def read_pixels(path, digest):
     with closing(readonly(path)) as db:
         db.execute("BEGIN")
         return pixels(db, digest)
+
+
+class ImageUnavailable(Exception):
+    """An optional image failed before commit. Database faults are never optional."""
+
+
+def metadata(sample, calibration):
+    return dict(
+        at=sample["at"],
+        layout=sample["layout"],
+        xywh=sample["xywh"],
+        digest=sample["digest"],
+        gap=sample["gap"],
+        calibration=calibration,
+    )
+
+
+def tile(sample, card):
+    x, y, w, h = card["xywh"]
+    x -= sample["xywh"][0]
+    y -= sample["xywh"][1]
+    return sample["pixels"][y : y + h, x : x + w].copy()
+
+
+def recognize(reader, session, sample):
+    packet = reader.read(sample, session=session)
+    packet["calibration"] = reader.calibration
+    return packet, encode(packet)
+
+
+def failure(meta, exc):
+    return encode(
+        dict(
+            start=meta["at"],
+            stop=meta["at"],
+            reason="recognition_failed",
+            error=type(exc).__name__,
+            source=meta,
+        )
+    )
 
 
 class Store:
@@ -249,15 +298,35 @@ class Store:
                 encode(dict(start=start, stop=stop, reason=reason, **details)),
             )
 
+    @contextmanager
+    def _transaction(self):
+        # SQLite rolls back rows, but not the delta anchor or retention counters.
+        used, expired, written = self.used.copy(), self.expired.copy(), self.written
+        try:
+            with self.db:
+                yield
+        except Exception:
+            self.anchor = self.preview = None
+            self.large_delta = False
+            self.used, self.expired, self.written = used, expired, written
+            raise
+
+    def _retain(self, *args):
+        try:
+            self._image(*args)
+        except sqlite3.Error:
+            raise
+        except Exception as exc:
+            raise ImageUnavailable(type(exc).__name__) from exc
+
     def save(self, session, sample, calibration):
-        meta = {k: sample[k] for k in ("at", "layout", "xywh", "digest", "gap")}
-        meta["calibration"] = calibration
+        meta = metadata(sample, calibration)
         if sample.get("gap"):
             self.anchor = None
         self._stage("panel_event")
-        with self.db:
+        with self._transaction():
             seq = self._event(session, sample["at"], "panel", encode(meta), None)
-            self._image(seq, "panel", sample["digest"], sample["pixels"])
+            self._retain(seq, "panel", sample["digest"], sample["pixels"])
             self._stage("panel_commit")
         return seq
 
@@ -271,33 +340,41 @@ class Store:
                 raise ValueError("Calibration changed")
             if sample is None:
                 sample = dict(meta, pixels=pixels(self.db, meta["digest"]))
-            packet = reader.read(sample, session=session)
-            packet["calibration"] = reader.calibration
-            body = encode(packet)
+            packet, body = recognize(reader, session, sample)
         except Exception as exc:
-            self.previous.clear()
-            gap = dict(
-                start=meta["at"],
-                stop=meta["at"],
-                reason="recognition_failed",
-                error=type(exc).__name__,
-                source=meta,
+            packet, body = None, failure(meta, exc)
+        self.publish(seq, session, sample or meta, meta, packet, body)
+        return packet
+
+    def publish(
+        self, seq, session, sample, meta, packet, body, tiles=None, omitted=None
+    ):
+        """Finish the recoverable head or atomically insert an already decoded body."""
+        try:
+            return self._publish(
+                seq, session, sample, meta, packet, body, tiles, omitted
             )
-            self._stage("gap_write")
-            with self.db:
-                self.db.execute(
-                    "UPDATE events SET kind='gap',body=? WHERE seq=?",
-                    (encode(gap), seq),
-                )
-                self._stage("packet_commit")
-            return None
+        except ImageUnavailable:
+            # The first transaction rolled back, including all its attachments.
+            return self._publish(
+                seq, session, sample, meta, packet, body, {}, omitted, skip_cards=True
+            )
+
+    def _publish(
+        self, seq, session, sample, meta, packet, body, tiles, omitted, skip_cards=False
+    ):
+        retention = {"panel": omitted} if omitted else {}
+        if seq is None and not omitted:
+            raise ValueError("Missing panel checkpoint")
+        kind = "panel" if packet is not None else "gap"
         # Keep native changed tiles beyond the short whole-panel retention.
         # This comparison is only a storage optimization, never order identity.
         current = {}
-        if sample.get("gap"):
-            self.previous.clear()
-        with self.db:
-            for card in packet["cards"]:
+        with self._transaction():
+            insert = seq is None
+            if insert:
+                seq = self._event(session, meta["at"], kind, encode(meta), body)
+            for card in packet["cards"] if packet is not None else ():
                 key = (session, packet["layout"], card["slot"])
                 current[key] = tuple(
                     card[k]
@@ -313,18 +390,41 @@ class Store:
                         "occluded",
                     )
                 )
-                if self.previous.get(key) == current[key]:
+                if not meta.get("gap") and self.previous.get(key) == current[key]:
                     continue
-                x, y, w, h = card["xywh"]
-                x -= sample["xywh"][0]
-                y -= sample["xywh"][1]
-                tile = sample["pixels"][y : y + h, x : x + w].copy()
-                self._image(seq, "card", card["card_digest"], tile)
-            self._stage("packet_write")
-            self.db.execute("UPDATE events SET body=? WHERE seq=?", (body, seq))
+                digest = card["card_digest"]
+                crop = None
+                if not skip_cards:
+                    crop = (
+                        tile(sample, card) if "pixels" in sample else tiles.get(digest)
+                    )
+                if crop is None:
+                    if self.db.execute(
+                        "UPDATE images SET last_seq=? WHERE digest=? AND kind='card'",
+                        (seq, digest),
+                    ).rowcount:
+                        continue
+                    retention.setdefault("missing_cards", []).append(digest)
+                    current.pop(key)  # retry even if the next signatures agree
+                else:
+                    self._retain(seq, "card", digest, crop)
+            self._stage("packet_write" if packet is not None else "gap_write")
+            if insert:
+                self.db.execute(
+                    "UPDATE events SET meta=? WHERE seq=?",
+                    (encode(dict(meta, retention=retention)), seq),
+                )
+            else:
+                saved = dict(meta, retention=retention) if retention else meta
+                changed = self.db.execute(
+                    "UPDATE events SET meta=?,kind=?,body=? WHERE seq=? AND body IS NULL",
+                    (encode(saved), kind, body, seq),
+                )
+                if changed.rowcount != 1:
+                    raise RuntimeError("Missing pending checkpoint")
             self._stage("packet_commit")
         self.previous = current
-        return packet
+        return seq, retention
 
     def recover(self, reader):
         # One worker commits at most one undecoded panel before recognition.

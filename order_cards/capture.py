@@ -1,13 +1,23 @@
 """Exchange observations in the merchant child. No window, input or journal APIs."""
 from contextlib import closing
 from datetime import datetime, timezone
+import json
 import logging
+import sqlite3
 import queue
 import threading
 import time
 
 from execution_capture import Sampler
-from .archive import Store, capture_folder, spool_path
+from .archive import (
+    Store,
+    ImageUnavailable,
+    capture_folder,
+    failure,
+    recognize,
+    spool_path,
+)
+from .pending import Pending
 from .reader import Reader
 from .pressure import Pressure
 
@@ -28,7 +38,7 @@ class GuardedSampler(Sampler):
 
 
 class Observer:
-    """One producer in Desktop.tick and one bounded, lower-priority consumer."""
+    """Desktop.tick samples. One recognizer and one ordered durable writer."""
 
     def __init__(self, profile, session, metrics, *, adaptive=True):
         self.profile, self.session, self.metrics = profile, session, metrics
@@ -62,6 +72,12 @@ class Observer:
         self.editor = None
         self.editor_error = None
         self.pressure = Pressure()
+        self.pending = Pending()
+        self.recognized = self.retries = 0
+        self.last_recognition = self.retrying = None
+        self.decoder = threading.Thread(
+            target=self._recognize, name="order-reader", daemon=True
+        )
 
     def start(self):
         if not self.pack.is_file():
@@ -71,6 +87,7 @@ class Observer:
         self.worker.start()
 
     def health(self):
+        backlog = self.pending.status()
         if self.fault:
             status = "failed"
         elif not self.ready:
@@ -83,7 +100,7 @@ class Observer:
             status = "degraded"
         elif self.active and time.monotonic() - self.last_probe > 2:
             status = "stalled"
-        elif not self.decoded:
+        elif self.retrying or backlog["oldest_ms"] > 500 or not self.decoded:
             status = "pending"
         elif self.unresolved == self.decoded and not self.detected:
             status = "unresolved"
@@ -121,6 +138,15 @@ class Observer:
             retained_bytes=self.retained,
             written_bytes=self.written,
             expired=self.evicted,
+            persistence=dict(
+                backlog,
+                recognized=self.recognized,
+                last_recognition=self.last_recognition,
+                retries=self.retries,
+                retrying=self.retrying,
+                decoder_alive=self.decoder.is_alive(),
+                volatile=max(0, self.accepted - self.saved),
+            ),
             pressure=self.pressure.snapshot(self),
             editor=self.editor.health()
             if self.editor
@@ -138,80 +164,122 @@ class Observer:
             self.editor = None
             LOG.warning("Editor observation paused (%s)", self.editor_error)
 
+    def _retry(self, operation, *args):
+        delay = 0.05
+        while True:
+            try:
+                result = operation(*args)
+            except sqlite3.OperationalError as exc:
+                # Only retry rolled-back lock conflicts. An unknown commit outcome
+                # must stop the writer, never insert a second observation.
+                code = getattr(exc, "sqlite_errorcode", 0) & 255
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                self.retrying = exc.sqlite_errorname
+                self.retries += 1
+                time.sleep(delay)
+                delay = min(0.5, delay * 2)
+            else:
+                self.retrying = None
+                return result
+
     def _run(self):
-        stage = "archive"
+        stage = "controls"
         try:
-            with closing(Store(spool_path(self.profile))) as store:
-                stage = "controls"
-                reader = Reader(self.pack)
-                self.calibration = reader.calibration
+            start = utc()
+            self.reader = Reader(self.pack)
+            self.calibration = self.reader.calibration
+            # Recovery and startup commits can stall too. Never share the live
+            # reader's mutable previous-panel cache with a historical replay.
+            self.decoder.start()
+            stage = "archive"
+            with closing(self._retry(Store, spool_path(self.profile))) as store:
                 stage = "recovery"
-                self.recovered, self.failed = store.recover(reader)
+                if store.db.execute(
+                    "SELECT 1 FROM events WHERE body IS NULL LIMIT 1"
+                ).fetchone():
+                    self.recovered, self.failed = self._retry(
+                        store.recover, Reader(self.pack)
+                    )
                 self.retained = store.used.copy()
                 prev = store.db.execute(
                     "SELECT at FROM events ORDER BY seq DESC LIMIT 1"
                 ).fetchone()
-                start = utc()
-                self.pressure.gap_seq = store.gap(
-                    self.session, prev[0] if prev else start, start, "observer_start"
+                self.pressure.gap_seq = self._retry(
+                    store.gap,
+                    self.session,
+                    prev[0] if prev else start,
+                    start,
+                    "observer_start",
                 )
                 store.pressure = self.pressure
-                try:
-                    from .editor_feed import Feed
-
-                    self.editor = Feed(self.profile, self.session)
-                    self._editor("open")
-                    if self.editor is not None:
-                        self.editor.pressure = self.pressure
-                except Exception as exc:
-                    self.editor_error = type(exc).__name__
                 self.ready = True
                 stage = "storage"
-                while not self.stop.is_set() or not self.sampler.out.empty():
-                    try:
-                        sample = self.sampler.out.get(timeout=0.1)
-                    except queue.Empty:
-                        self._editor("flush")
-                        continue
-                    try:
-                        self._consume(store, reader, sample)
-                    finally:
-                        self.sampler.out.task_done()
+                while (job := self.pending.head()) is not None:
+                    self._commit(store, job)
+                    del job
+                if self.fault:
+                    return
                 gap = self.sampler.close_gap()
                 if gap:
-                    self.pressure.gap_seq = store.gap(self.session, **gap)
-                end = utc()
-                self.pressure.gap_seq = store.gap(
+                    self.pressure.gap_seq = self._retry(
+                        lambda: store.gap(self.session, **gap)
+                    )
+                self.pressure.gap_seq = self._retry(
+                    store.gap,
                     self.session,
                     gap["stop"] if gap else self.last_sample or start,
-                    end,
+                    utc(),
                     "observer_stop",
                 )
                 self.active = False
                 self.done = True
         except Exception as exc:
             self.fault = stage + ": " + type(exc).__name__
+            self.stop.set()
+            self.pending.end(abort=True)
             LOG.warning("Order evidence stopped (%s)", self.fault)
-        finally:
-            self._editor("clear", "stopped")
 
-    def _consume(self, store, reader, sample):
-        self.pressure.begin(sample["at"])
+    def _recognize(self):
         try:
-            self._process(store, reader, sample)
-        except Exception as exc:
-            self.pressure.finish(exc)
-            raise
-        self.pressure.finish()
+            try:
+                from .editor_feed import Latest
 
-    def _process(self, store, reader, sample):
-        # Publish fresh terms before potentially slow archive commits. The
-        # guarded sampler has already checked the title and screen ownership.
-        # Recovery never enters this path.
+                self.editor = Latest(self.profile, self.session)
+                self._editor("open")
+            except Exception as exc:
+                self.editor_error = type(exc).__name__
+            while (
+                not self.stop.is_set() or not self.sampler.out.empty()
+            ) and self.pending.room():
+                try:
+                    sample = self.sampler.out.get(timeout=0.05)
+                except queue.Empty:
+                    self._editor("flush")
+                    continue
+                try:
+                    job = self.pending.begin(sample, self.calibration)
+                    if job is None:
+                        return
+                    try:
+                        self._prepare(job, self.reader, sample)
+                    except Exception:
+                        job.ready.set()
+                        raise
+                    del job
+                finally:
+                    self.sampler.out.task_done()
+                    del sample
+        except Exception as exc:
+            self.fault = "reader: " + type(exc).__name__
+            self.stop.set()
+        finally:
+            self._editor("close")
+            self.pending.end()
+
+    def _prepare(self, job, reader, sample):
         tick = time.perf_counter()
         self._editor("consume", sample)
-        # A fast order may be terminal on its first card. Arm from visible
-        # changes before archive writes. Editor values never enter card OCR.
         view = getattr(self.editor, "previous", None)
         if (
             self.adaptive
@@ -226,31 +294,77 @@ class Observer:
         else:
             self.last_terms = None
         self.metrics.record("exchange_editor", tick)
-        start = time.perf_counter()
-        self.pressure.mark("save")
-        seq = store.save(self.session, sample, reader.calibration)
-        self.pressure.panel_seq = self.pressure.seq = seq
-        self.pressure.mark("decode")
-        self.saved += 1
-        self.metrics.record("exchange_save", start)
         tick = time.perf_counter()
-        packet = store.decode(seq, reader, sample)
-        if packet is None:
-            self.pressure.gap_seq = seq
-        else:
-            self.pressure.packet_seq = seq
-        self.pressure.mark("finish")
+        try:
+            packet, body = recognize(reader, self.session, sample)
+        except Exception as exc:
+            packet, body = None, failure(job.meta, exc)
         self.metrics.record("exchange_decode", tick)
+        if packet is not None:
+            self._arm(packet, sample)
+        else:
+            self._editor("clear", "invalid_panel")
+        self.recognized += 1
+        self.last_recognition = sample["at"]
+        self.pending.complete(job, sample, packet, body)
+
+    def _commit(self, store, job):
+        self.pressure.begin(job.meta["at"])
+        try:
+            self._persist(store, job)
+        except Exception as exc:
+            self.pressure.finish(exc)
+            raise
+        self.pressure.finish()
+
+    def _persist(self, store, job):
+        tick = time.perf_counter()
+        self.pressure.mark("save")
+        if "pixels" in job.sample:
+            try:
+                job.checkpoint = self._retry(
+                    store.save, self.session, job.sample, job.meta["calibration"]
+                )
+            except ImageUnavailable:
+                job.omitted = "image_error"
+            else:
+                self.pressure.panel_seq = self.pressure.seq = job.checkpoint
+                self.saved += 1
+        self.metrics.record("exchange_save", tick)
+        self.pressure.mark("decode")
+        job.ready.wait()
+        if not job.body:
+            raise RuntimeError("Panel preparation interrupted")
+        body = job.body.decode("utf-8")
+        payload = json.loads(body)
+        packet = None if payload.get("reason") == "recognition_failed" else payload
+        seq, retention = self._retry(
+            store.publish,
+            job.checkpoint,
+            self.session,
+            job.sample,
+            job.meta,
+            packet,
+            body,
+            job.tiles,
+            job.omitted,
+        )
+        if job.checkpoint is None:
+            self.pressure.panel_seq = self.pressure.seq = seq
+            self.saved += 1
+        self.pending.ack(job, retention)
+        self.pressure.mark("finish")
         self.retained = store.used.copy()
         self.evicted = store.expired.copy()
         self.written = store.written
         if packet is None:
-            self._editor("clear", "invalid_panel")
+            self.pressure.gap_seq = seq
             self.failed += 1
-            self.last_failure = dict(at=sample["at"], reason="recognition_failed")
+            self.last_failure = dict(at=job.meta["at"], reason="recognition_failed")
             return
+        self.pressure.packet_seq = seq
         self.decoded += 1
-        self.last_decode = sample["at"]
+        self.last_decode = job.meta["at"]
         self.detected += len(packet["cards"])
         self.partial += sum(c["ambiguous"] for c in packet["cards"])
         self.empty += int(packet["empty_counter"] and not packet["cards"])
@@ -258,6 +372,8 @@ class Observer:
             self.unresolved += 1
         else:
             self.last_good_panel = packet["at"]
+
+    def _arm(self, packet, sample):
         signature = [
             (
                 c["slot"],
@@ -302,7 +418,9 @@ class Observer:
                 self.active = False
             return
         self.active = True
-        pending = sampler.out.qsize()
+        # Apply the existing burst backoff to both queues. Keep regular
+        # sampling while a writer stall consumes volatile capacity.
+        pending = sampler.out.qsize() + max(0, len(self.pending.items) - 1)
         if self.edit_trigger.is_set():
             self.edit_trigger.clear()
             if t >= self.cooldown and pending < 2:
@@ -311,7 +429,7 @@ class Observer:
                 sampler.next_at = min(sampler.next_at, self.last_probe + 0.25)
         if self.trigger.is_set():
             self.trigger.clear()
-            if t >= self.cooldown:
+            if t >= self.cooldown and pending < 2:
                 self.until, self.cooldown = t + 1, t + 2
                 self.bursts += 1
                 sampler.next_at = min(sampler.next_at, self.last_probe + 0.25)
@@ -382,6 +500,7 @@ class Observer:
             wait_ms=round((time.perf_counter() - start) * 1000, 3),
             queued=self.sampler.out.qsize(),
             unsaved=self.accepted - self.saved,
+            persistence=self.pending.status(),
             panel_seq=self.pressure.panel_seq,
             packet_seq=self.pressure.packet_seq,
             gap_seq=self.pressure.gap_seq,
