@@ -1,8 +1,9 @@
 """Ordered local recorder writes. The existing gold mutex owns this connection and spool.
 
 Only the observation DB is authoritative. A blocked write is queued on an
-independent, private SQLite file, not attached to the locked database. The
-capture loop also pumps retries, so there's no second writer thread or timer.
+independent, private SQLite file, not attached to the locked database.
+The live watch loop uses gold_writer.Ordered to pump both paths off-thread.
+Standalone callers can still use Recorder synchronously.
 """
 from collections import deque
 from contextlib import closing
@@ -12,7 +13,10 @@ import math
 from pathlib import Path
 import sqlite3
 import time
+from time import perf_counter
 from uuid import uuid4
+
+from gold_timing import Timing
 
 
 # Leave room for the terminal checkpoint even when a prolonged stall fills the queue.
@@ -53,12 +57,15 @@ def _log(message):
         pass
 
 
-def _publish(path, **fields):
+def _publish(path, *, cancelled=None, **fields):
     if path:
         try:
             dest = health(path)
-            tmp = dest.with_suffix(".tmp")
+            tmp = dest.with_suffix(".tmp" if cancelled is None else f".{fields['owner']}.tmp")
             tmp.write_text(json.dumps(dict(v=1, at=time.time(), **fields)), encoding="utf-8")
+            if cancelled is not None and cancelled.is_set():
+                tmp.unlink(missing_ok=True)
+                return
             tmp.replace(dest)
         except OSError:
             pass  # Never fail recording just because the status file is open.
@@ -69,46 +76,66 @@ def starting(path, resume_id, start):
     _log("Waiting for database access before recording. This interval is unobserved.")
 
 
-def _apply(db, packets):
+def _apply(db, packets, timing=None):
     """Only a committed transaction advances seq. An interrupted spool ACK is replay-safe."""
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        sid, owner, *_ = packets[0]
-        cursor = db.execute(
-            "SELECT seq FROM gold_recorder WHERE session=? AND owner=?", (sid, owner)
-        ).fetchone()
-        if not cursor:
-            raise ValueError("Pending recorder data belongs to a different session owner")
-        seq = cursor[0]
-        for session, token, number, at, read, rows, wallet, final in packets:
-            if (session, token) != (sid, owner) or number > seq + 1:
-                raise ValueError("Invalid recorder queue sequence")
-            if number <= seq:
-                continue
-            if wallet:
-                if wallet[1] != sid:
-                    raise ValueError("Inconsistent wallet owner")
-                db.execute(WALLET, wallet)
-            for start, stop, focus, *rest in rows:
-                if focus == "unobserved" and start < stop:
-                    # The previous tick may be a zero-duration point with a trace,
-                    # including the last tick before a resume. Its key is (session,
-                    # start). Leave the point intact and start the gap at the next
-                    # representable instant. Never extend the observed duration.
-                    if db.execute("""SELECT 1 FROM gold_states WHERE session=? AND
-                                      start=? AND stop=start AND trace IS NOT NULL""",
-                                  (sid, start)).fetchone():
-                        start = math.nextafter(start, stop)
-                db.execute(STATE, (sid, start, stop, focus, *rest))
-            result = db.execute(
-                """UPDATE gold_sessions SET seen=?, last_read=?, ended=?
-                   WHERE id=? AND ended IS NULL AND seen<=?""",
-                (at, read, at if final else None, sid, at),
-            )
-            if result.rowcount != 1:
-                raise ValueError("Recorder checkpoint is stale or already closed")
-            seq = number
-        db.execute("UPDATE gold_recorder SET seq=? WHERE session=?", (seq, sid))
+    stage = "begin"
+    started = perf_counter()
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if timing:
+                timing.duration(stage, perf_counter() - started)
+            stage, started = "write", perf_counter()
+            _write(db, packets)
+            if timing:
+                timing.duration(stage, perf_counter() - started)
+            stage, started = "commit", perf_counter()
+    except sqlite3.Error as exc:
+        if timing:
+            timing.count(stage + ("_busy" if busy(exc) else "_error"))
+        raise
+    finally:
+        if timing:
+            timing.duration(stage, perf_counter() - started)
+
+
+def _write(db, packets):
+    sid, owner, *_ = packets[0]
+    cursor = db.execute(
+        "SELECT seq FROM gold_recorder WHERE session=? AND owner=?", (sid, owner)
+    ).fetchone()
+    if not cursor:
+        raise ValueError("Pending recorder data belongs to a different session owner")
+    seq = cursor[0]
+    for session, token, number, at, read, rows, wallet, final in packets:
+        if (session, token) != (sid, owner) or number > seq + 1:
+            raise ValueError("Invalid recorder queue sequence")
+        if number <= seq:
+            continue
+        if wallet:
+            if wallet[1] != sid:
+                raise ValueError("Inconsistent wallet owner")
+            db.execute(WALLET, wallet)
+        for start, stop, focus, *rest in rows:
+            if focus == "unobserved" and start < stop:
+                # The previous tick may be a zero-duration point with a trace,
+                # including the last tick before a resume. Its key is (session,
+                # start). Leave the point intact and start the gap at the next
+                # representable instant. Never extend the observed duration.
+                if db.execute("""SELECT 1 FROM gold_states WHERE session=? AND
+                                  start=? AND stop=start AND trace IS NOT NULL""",
+                              (sid, start)).fetchone():
+                    start = math.nextafter(start, stop)
+            db.execute(STATE, (sid, start, stop, focus, *rest))
+        result = db.execute(
+            """UPDATE gold_sessions SET seen=?, last_read=?, ended=?
+               WHERE id=? AND ended IS NULL AND seen<=?""",
+            (at, read, at if final else None, sid, at),
+        )
+        if result.rowcount != 1:
+            raise ValueError("Recorder checkpoint is stale or already closed")
+        seq = number
+    db.execute("UPDATE gold_recorder SET seq=? WHERE session=?", (seq, sid))
 
 
 def _configure_spool(db):
@@ -161,6 +188,7 @@ class Recorder:
 
     def __init__(self, db, session):
         self.db, self.session = db, session
+        self.timing = Timing()
         self.path = path_of(db)
         self.owner = uuid4().hex
         self.seq = self.size = self.durable = self.dropped = self.retries = 0
@@ -172,6 +200,10 @@ class Recorder:
         self.phase = None
         self.overflow = False
         self.atlas_pending = None
+
+    @property
+    def pressured(self):
+        return bool(self.queue)
 
     def claim(self):
         """Part of the transaction that creates the session or verifies the resume."""
@@ -196,53 +228,72 @@ class Recorder:
         volatile = self.queue[-1][0] - self.durable if self.queue else 0
         if self.atlas_pending and self.atlas_pending["seq"] <= self.seq - len(self.queue):
             self.atlas_pending = None
-        _publish(self.path, state=phase, session=self.session, queued=len(self.queue),
+        before = perf_counter()
+        _publish(self.path, state=phase, timing=self.timing.snapshot(),
+                 session=self.session, queued=len(self.queue),
                  memory_only=volatile, bytes=self.size, retries=self.retries,
                  dropped=self.dropped, blocked_since=self.since, seq=self.seq,
                  persisted=self.seq - len(self.queue),
                  **({"atlas_pending": self.atlas_pending} if self.atlas_pending else {}))
+        self.timing.duration("health", perf_counter() - before)
         if (changed or now >= self.notice) and (phase != "ready" or self.retries):
             self.notice = now + 15
             _log(f"{phase}, queued={len(self.queue)}, memory_only={volatile}, "
                  f"retries={self.retries}, dropped={self.dropped}")
 
-    def _sync(self):
+    def _missing(self):
+        # Freeze the exact prefix being spooled. New arrivals cannot become
+        # durable merely because an earlier side transaction committed.
+        if not self.queue or self.queue[-1][0] <= self.durable:
+            return ()
+        if self.queue[-1][0] == self.durable + 1:
+            return (self.queue[-1],)
+        return tuple(entry for entry in self.queue if entry[0] > self.durable)
+
+    def _sync(self, missing=None):
         """A failed side write leaves the ordered copy in memory for the next attempt."""
-        if not self.path or (not self.queue and not self.ack):
+        if missing is None:
+            missing = self._missing()
+        if not self.path or (not missing and not self.ack):
             return
+        stage = "spool_save" if missing else "spool_ack"
+        before = perf_counter()
         try:
             if self.spool is None:
                 self.spool = _open_spool(self.path)
             with self.spool:
                 if self.ack:
                     self.spool.execute("DELETE FROM queue WHERE seq<=?", (self.ack,))
-                if self.queue and self.queue[-1][0] > self.durable:
-                    if self.queue[-1][0] == self.durable + 1:
-                        missing = (self.queue[-1],)
-                    else:
-                        missing = (entry for entry in self.queue if entry[0] > self.durable)
+                if missing:
                     self.spool.executemany("INSERT INTO queue VALUES (?,?,?)",
                                            ((i, b, sha256(b).digest()) for i, b in missing))
             self.ack = 0
-            self.durable = self.seq
+            if missing:
+                self.durable = missing[-1][0]
         except sqlite3.Error:
             # A busy diagnostic/spool file must not prevent the primary DB retry.
+            self.timing.count(stage + "_error")
             self.status("memory only" if self.queue else "ack pending")
+        finally:
+            self.timing.duration(stage, perf_counter() - before)
 
     def _try(self, packets):
         try:
-            _apply(self.db, packets)
+            _apply(self.db, packets, self.timing)
         except sqlite3.OperationalError as exc:
             if not busy(exc):
                 raise
             self.retries += 1
-            if self.since is None:
-                self.since = time.time()
-            self.delay = min(.5, max(.04, self.delay * 2))
-            self.retry = time.monotonic() + self.delay
+            self._backoff()
             return False
         self.delay = self.retry = 0
         return True
+
+    def _backoff(self):
+        if self.since is None:
+            self.since = time.time()
+        self.delay = min(.5, max(.04, self.delay * 2))
+        self.retry = time.monotonic() + self.delay
 
     def pump(self, *, force=False):
         if not self.queue:

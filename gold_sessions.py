@@ -49,7 +49,11 @@ UNKNOWN = ("unobserved", "unknown", "", "", None, None, None, None, None)
 class Session:
     """Transitions close intervals. A periodic checkpoint bounds time after a crash."""
 
-    def __init__(self, db, start, resume_id=None, *, interrupted=False):
+    def __init__(self, db, start, resume_id=None, *, interrupted=False, background=False):
+        if background:
+            from gold_writer import Ordered as Writer
+        else:
+            Writer = gold_persistence.Recorder
         self.db, self.id = db, uuid4().hex
         self.last = self.flush = self.start = start
         self.state = self.last_read = self.wallet = self.missed = None
@@ -72,7 +76,7 @@ class Session:
                 db.execute("UPDATE gold_sessions SET ended=NULL WHERE id=?", (self.id,))
             else:
                 db.execute("INSERT INTO gold_sessions VALUES (?,?,?,NULL,NULL)", (self.id, start, start))
-            self.writer = gold_persistence.Recorder(db, self.id)
+            self.writer = Writer(db, self.id)
             self.writer.claim()
             self.previous_wallet = None
             if resume_id is not None:
@@ -127,6 +131,8 @@ class Session:
         if self.finishing:
             raise RuntimeError("Recorder already closing")
         self.writer.pump()
+        if trace and trace.get("inventory_v1"):
+            self.writer.timing.inventory(trace["inventory_v1"])
         now = max(now, self.last, self.missed or 0)
         if focus != "foreground":
             panel = None

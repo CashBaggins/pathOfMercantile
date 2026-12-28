@@ -128,13 +128,13 @@ class Sightings(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "stubbed Windows watch loop")
 class GuardedRecorder(unittest.TestCase):
-    def run_frames(self, frames, *, lock=False, stall=None):
+    def run_frames(self, frames, *, lock=False, stall=None, background=False):
         """Integers are simulated OCR results. Bytes use the actual pixel reader."""
         root = Path(self.enterContext(TemporaryDirectory()))
         path = root / "observations.sqlite3"
         db = self.enterContext(closing(sqlite3.connect(path)))
         gold.initialize(db)
-        session = gold.Session(db, 100)
+        session = gold.Session(db, 100, background=background)
         other = self.enterContext(closing(sqlite3.connect(path)))
         if lock:
             other.execute("BEGIN")
@@ -188,6 +188,7 @@ class GuardedRecorder(unittest.TestCase):
             patch("capture_evidence.Evidence"), patch("activity_reader.Probe", return_value=panel),
             patch("grind_reader.PlayProbe", return_value=None), patch("monitor_xp.BarSampler") as xp,
             patch("currency_status.CurrencyFeed", return_value=None),
+            patch("device_capture.optional", return_value=None),
             patch("inventory_feed.Recorder", return_value=None),
             patch.object(gold, "inventory_points", return_value=nullcontext()),
             patch.object(gold, "Context", return_value=zone),
@@ -236,6 +237,15 @@ class GuardedRecorder(unittest.TestCase):
         self.assertEqual([r["n"] for r in short], [1, 2, 1, 2])
         self.assertNotIn("previous", short[2])
 
+    def test_background_writer_preserves_guarded_transitions(self):
+        frames = [500]*3 + [490]*2 + ["away", "closed"] + [470]*3 + ["closed"]
+        expected = self.run_frames(frames, lock=True)
+        actual = self.run_frames(frames, lock=True, background=True)
+        # Same samples, losses and clock. Two reads of 490 are not a payment.
+        self.assertEqual(actual[:2], expected[:2])
+        self.assertEqual(actual[-1], expected[-1])
+        self.assertEqual([e[0] for e in actual[1]], [500, 470])
+
     def test_stable_order_then_immediate_close(self):
         rows, events, _, _ = self.run_frames([900]*4 + [580]*3 + ["closed"])
         self.assertEqual(events, [(900, None, "initial"), (580, -320, "visible")])
@@ -268,5 +278,6 @@ class GuardedRecorder(unittest.TestCase):
         for name in case["sequence"]:
             with Image.open(root / name) as image:
                 frames.extend([image.convert("RGB").tobytes()] * 4)
-        _, events, _, _ = self.run_frames(frames + ["closed"], lock=True)
-        self.assertEqual([r[1] for r in events], [None, *case["changes"]])
+        for background in (False, True):
+            _, events, _, _ = self.run_frames(frames + ["closed"], lock=True, background=background)
+            self.assertEqual([r[1] for r in events], [None, *case["changes"]])

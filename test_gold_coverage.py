@@ -1,5 +1,6 @@
 """Synthetic review fixtures. Never import the recorder or a live database."""
 import copy
+import json
 from datetime import datetime, timezone
 import unittest
 
@@ -16,6 +17,40 @@ def evidence(key, at, value, **changes):
     return dict(
         dict(id=key, at=at, session="s", source="test", balance=value, label=key), **changes
     )
+
+
+class Tentative(unittest.TestCase):
+    @staticmethod
+    def point(t, value, n=1, *, first=None, owner="one", state="seen"):
+        at = event(t, value)["observed_utc"]
+        trace = dict(gold_v1=dict(first=first or at, at=at, value=value, n=n, state=state),
+                     gold_window_v1=dict(last=at, run=owner, receipt=t+.02, reason="tick gap"))
+        return dict(session="s", start=t+.02, stop=t+.02, focus="foreground",
+                    wallet_state="visible", trace=json.dumps(trace))
+
+    def test_zero_duration_and_repeated_values_stay_separate_from_events(self):
+        first = self.point(10, 123)
+        gap = dict(session="s", focus="unobserved", start=10.021, stop=21, trace=None)
+        rows = [first, first, gap, self.point(21, 123), self.point(21.4, 123, 2,
+                first=event(21, 123)["observed_utc"])]
+        seen = gc.tentative("s", 1, 30, rows)
+        self.assertEqual([(r["value"], r["n"]) for r in seen], [(123, 1), (123, 2)])
+        self.assertTrue(all(p["evidence_only"] for p in seen))
+        self.assertEqual(seen[1]["first"], event(21, 123)["observed_utc"])
+        self.assertIsNone(gc.observation_edges("s", 1, 30, rows, []))
+        rows.append(self.point(22, 123, 3, first=seen[1]["first"], state="confirmed"))
+        self.assertEqual(gc.tentative("s", 1, 30, rows), seen[:1])
+
+    def test_no_fallback_from_conflicts_missing_owner_or_bad_scope(self):
+        p = self.point(10, 200)
+        rows = [self.point(1, 9), p, self.point(10, 201), dict(p, session="other"),
+                dict(self.point(11, 123), focus="background"),
+                dict(self.point(12, 123), wallet_state="unknown"),
+                self.point(13, 99, owner=None), self.point(14, 1, owner=[]),
+                self.point(15, None, state="unreadable"), self.point(16, 0),
+                self.point(20, 98)]
+        result = gc.tentative("s", 2, 20, rows)
+        self.assertEqual([e["value"] for e in result], [0])
 
 
 class Coverage(unittest.TestCase):
