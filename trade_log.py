@@ -560,6 +560,24 @@ def _display_lines(window, view, alert, debits, credits):
     return lines
 
 
+def _route_lines(window):
+    check = window.get("route_check")
+    if not check:
+        return []
+    if check["status"] == "historical_comparison":
+        delta = ", ".join(f"{n:+,} {NAMES.get(k,k)}" for k, n in check["wallet_delta"].items())
+        lines = [f"Earlier wallet comparison only · {delta} · attribution unverified"]
+    else:
+        lines = ["Route corroborated by wallet, personal orders and gold · pickups and profit unverified"]
+    if check["replacements"]:
+        lines.append(f"{len(check['replacements'])} reductions fit returned stacks, credits and reposts.")
+    for item in check["indirect"]:
+        lines.append(
+            f"{item['asset']} payout unreadable · next order requires {item['required']:,} · inferred only"
+        )
+    return lines
+
+
 def review_packet(view, alert):
     """A read-only companion to history. Never an input to classify or store."""
     from execution_evidence import key as digest
@@ -581,7 +599,9 @@ def review_packet(view, alert):
         + [[progress["session"], e["at"]] for e in window["gold"]],
     )
     if wallet.get("display_only"):
-        return dict(packet, lines=_display_lines(window, view, alert, direct, credits))
+        lines = _display_lines(window, view, alert, direct, credits)
+        lines[-1:-1] = _route_lines(window)
+        return dict(packet, lines=lines)
     net = ", ".join(f"{q:+,} {NAMES.get(k,k)}" for k, q in wallet["delta"].items())
     missing = ", ".join(window["unobserved"])
     lines = [
@@ -593,6 +613,7 @@ def review_packet(view, alert):
             else f"net spent {direct-credits:,} in window"
         ),
     ]
+    lines.extend(_route_lines(window))
     if window["issues"]:
         lines.append("Check " + ", ".join(window["issues"]))
     linked = {rid for o in view["orders"] for rid in o["posting_proofs"]}

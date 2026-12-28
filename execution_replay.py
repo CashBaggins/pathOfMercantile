@@ -128,12 +128,14 @@ def _boundaries(report, currencies, *, isolated=None, interim=None):
     return _read_accounts(report, currencies, isolated=isolated, interim=interim, snapshots_only=False)
 
 
-def _read_accounts(report, currencies, *, snapshots_only, isolated=None, interim=None):
+def _read_accounts(report, currencies, *, snapshots_only, isolated=None, interim=None, compare_aged=False):
     """Stop at the first independent paired inventory, even if a later one fits better.
 
     Review can retain the measured endpoints of an interrupted series. Such
     snapshots never enter the settlement, support or collection reducers.
+    Age can be reported separately only in a historical display comparison.
     """
+    require(not compare_aged or (snapshots_only and not isolated and not interim), "comparison only")
     forecast = report["forecast"]
     start = utc(forecast["timestamp"])
     scan = utc(forecast.get("scan_timestamp", start))
@@ -246,13 +248,14 @@ def _read_accounts(report, currencies, *, snapshots_only, isolated=None, interim
             require(prior, "missing prior audit for omitted currency")
             opening = _audit(prior["facts"]["row"])
             require(
-                0 <= elapsed(utc(opening["at"]), start) <= 900
-                and all(
+                all(
                     _paired_zero(opening, k) and int(prior["facts"]["row"].get(k) or 0) == 0
                     for k in sparse
                 ),
                 "unproven opening zero",
             )
+            age = elapsed(utc(opening["at"]), start)
+            require(age >= 0 and (age <= 900 or compare_aged), "stale sizing wallet")
         require(all(k in row or _paired_zero(after, k) for k in currencies), "unproven closing zero")
         if not checkpoints:
             checked = None if partials else after.get("beforeAt")
@@ -270,7 +273,8 @@ def _read_accounts(report, currencies, *, snapshots_only, isolated=None, interim
                 "incomplete prior currency reading",
             )
             checked = audit["at"]
-        require(0 <= elapsed(utc(checked), start) <= 900, "stale sizing wallet")
+        age = elapsed(utc(checked), start)
+        require(age >= 0 and (age <= 900 or compare_aged), "stale sizing wallet")
         import wealth
 
         fields = (set(row) | set(baseline)) - set(wealth.FIELDS)

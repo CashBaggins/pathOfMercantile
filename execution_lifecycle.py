@@ -8,6 +8,7 @@ import execution_support
 import execution_collection
 import execution_receipts
 import execution_window
+import execution_outcome
 from execution_replay import (
     _orders,
     _pickups,
@@ -507,6 +508,13 @@ def interpret(report, now):
         execution_collection.attach(result, report, rows)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
         result["issues"].append(f"incomplete collection evidence: {exc}")
+    window = result.get("review_window") or result.get("observed_sequence")
+    if window and window.get("progress"):
+        try:
+            window["route_check"] = execution_outcome.compare(report, result, window)
+            routes.partition_sightings(result, alert, rows, window["wallet"]["end"])
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
+            pass  # Preserve the independent review and any strict receipts.
     result["issues"] = list(dict.fromkeys(result["issues"]))
     return result
 
@@ -522,6 +530,7 @@ def dispute(item, issue):
     item.pop("exchange_only", None)
     if window := review_evidence(item):
         window["disputed"] = True
+        window.pop("route_check", None)
     if evidence := item.get("competition"):
         evidence.update(disputed=True, posts=[])
     if collection := item.get("collection"):
@@ -592,6 +601,8 @@ def conflicts(summaries):
     for aid, item in summaries.items():
         if window := review_evidence(item):
             proposals[("inventory", window["wallet"]["end"])].add(aid)
+            for rid in window.get("route_check", {}).get("stack_keys", ()):
+                proposals[("withdrawal", rid)].add(aid)
             for checkpoint in window["wallet"].get("partial_checks", ()):
                 proposals[("inventory", checkpoint["at"])].add(aid)
             for proof in window.get("stack_proofs", {}).values():
@@ -615,6 +626,8 @@ def conflicts(summaries):
             others = (group | owners.get(ref, set())) - {aid}
             if others:
                 entry = summaries[aid]
-                review_evidence(entry)["disputed"] = True
+                window = review_evidence(entry)
+                window["disputed"] = True
+                window.pop("route_check", None)
                 collisions[aid].update(others)
     return collisions
