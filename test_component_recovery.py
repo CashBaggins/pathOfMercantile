@@ -118,8 +118,14 @@ class ComponentTests(unittest.TestCase):
                      periods={}, warning="", recorded_bar=True)
         view = Mock(stop=self.stop, next_read=0, data=board, evidence=False,
                     full_wallet=None, error=False)
+        from desk_poll import Reply
+        view.current = None
+        view.history = monitor.Board(live=board.live, wallet=board.wallet, recorded_bar=True)
+        failed = Reply(0, None, ("OperationalError", None), "read")
+        view.recent.take.return_value = view.replay.take.return_value = failed
+        view.xp_points = []
         view.currency_feed.read.return_value = dict(total=7, session="active", state="Watching")
-        with (patch.object(monitor, "read_board", side_effect=sqlite3.OperationalError("locked")),
+        with (patch.object(monitor, "BarSampler"),
               patch.object(monitor, "draw_wallet") as gold, patch.object(monitor, "draw_currency") as wallet,
               patch.object(monitor, "draw_statement"), patch.object(monitor, "draw_activity"),
               patch.object(monitor, "draw_detail"), patch.object(monitor, "draw_periods"),

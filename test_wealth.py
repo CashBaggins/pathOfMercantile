@@ -130,11 +130,23 @@ class WealthTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Windows overlay")
     def test_overlay_and_terminal_share_the_same_view(self):
         import gui
-        window = Mock()
+        import time
+        window = Mock(valuation_timer=None, report=None, valuation_failed=False)
+        window.valuations = gui.WalletRefresh(self.root)
+        self.addCleanup(window.valuations.close)
+        window.poll_valuations.side_effect = lambda: gui.WealthTrackerWindow.poll_valuations(window)
         with patch.multiple(gui, SETTINGS=SimpleNamespace(profile=self.root), PROFILE=self.root):
             gui.WealthTrackerWindow.update_wealth_display(window)
+            deadline = time.monotonic() + 5
+            while window.valuations.busy:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.005)
+                window.poll_valuations()
         view = wealth.report(self.root)
-        window.draw_wallet.assert_called_once_with(view)
+        displayed = window.draw_wallet.call_args.args[0]
+        self.assertEqual(displayed.history, view.history)
+        self.assertEqual(displayed.wallet, view.wallet)
+        self.assertEqual({k: displayed.mark[k] for k in view.mark}, view.mark)
         self.assertEqual(wealth.display_lines(self.root)[0],
                          f"{view.mark['TotalDiv']:.4f} Div  |  {view.mark['TotalEx']:.2f} Ex")
         self.assertEqual([s[2] for s in view.sources()], [1, 3])

@@ -6,6 +6,7 @@ import math
 import os
 import sqlite3
 from bisect import bisect_left, bisect_right
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -125,6 +126,9 @@ class Board:
     currency_evidence: dict = field(default_factory=dict)
     pace: grind.Pace | None = None
     receipts: tuple = field(default=(None, ()), repr=False)
+    through: float | None = None
+    sampled: float | None = None
+    newest: str | None = None
 
 
 def total(rows, label):
@@ -692,10 +696,72 @@ def scan_windows(folder, start, seen):
     return sorted(pairs)
 
 
+def read_current(path, now, levels, xp_points=(), prior=None):
+    """One short consistent read. Fetch the XP freshness window and its opening span.
+
+    No cohort, inventory, milestone log, Atlas replay or valuation under the lock.
+    Historical eligibility (including empty closed sessions) belongs to read_board.
+    """
+    end = now.timestamp()
+    board = Board(sampled=end)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.12)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        session = db.execute("SELECT * FROM gold_sessions WHERE start<=? ORDER BY start DESC LIMIT 1",
+                             (end,)).fetchone()
+        # The view orders by wallet.rowid. With wallet_time SQLite otherwise
+        # sorts the entire event history under the recorder's read lock.
+        latest = db.execute("""SELECT * FROM gold_events WHERE seq=(
+            SELECT rowid FROM wallet NOT INDEXED WHERE observed_utc<=?
+            ORDER BY rowid DESC LIMIT 1)""", (iso(end),)).fetchone()
+        if session:
+            sid = session["id"]
+            seen = min(end, session["seen"])
+            cutoff = max(session["start"], seen - 30)
+            fields = "start,stop,focus,wallet_state,area,scene,trace"
+            source = db.execute(f"SELECT {fields} FROM gold_states WHERE session=? AND start BETWEEN ? AND ? "
+                                "ORDER BY start", (sid, cutoff, seen)).fetchall()
+            opening = db.execute(f"SELECT {fields} FROM gold_states WHERE session=? AND start<? "
+                                 "ORDER BY start DESC LIMIT 1", (sid, cutoff)).fetchone()
+    board.latest = dict(latest) if latest else None
+    if not session:
+        return board
+    live = board.live = dict(session, seen=seen, focus=None, wallet_state=None)
+    if (live["last_read"] or 0) > end:
+        live["last_read"] = None
+    source = [dict(s) for s in ([opening] if opening else []) + source]
+    if source:
+        live.update({k: source[-1][k] for k in ("focus", "wallet_state", "area", "scene")})
+        board.place = place(dict(code=live["area"] or "", scene=live["scene"]))
+        if live["scene"] == "Atlas":
+            for s in reversed(source):
+                if s["area"] == live["area"] and s["scene"] and s["scene"] != "Atlas":
+                    board.place = place(dict(code=s["area"], scene=s["scene"]))
+                    break
+    levels = [(t, n) for t, n in levels if t <= end]
+    board.level = levels[-1][1] if levels else None
+    states = list(timeline(source, source[0]["start"] if source else cutoff, seen))
+    # A just-published zero-duration transition can itself be a login boundary.
+    if source and source[-1]["start"] == seen and inventory_value.add_context(
+            {}, source[-1]["trace"]).get("login"):
+        board.recorded_bar = True
+        return board
+    same = prior and prior.live and prior.live["id"] == sid and cutoff <= prior.live["seen"] <= seen
+    points = bar_points(source, board, ())
+    if same:
+        board.recorded_bar |= prior.recorded_bar
+    if not board.recorded_bar and same:
+        points = xp_points
+    if not points and same and prior.last_progress and not any(s.get("login") for s in states):
+        points = [prior.last_progress]
+    current_progress(board, points, levels, states, live["start"], seen, end)
+    return board
+
+
 def read_board(path, now, feed, levels, step=10, xp_points=(), *, atlas=None):
     """One SQLite snapshot. No screenshots, remote fetches, writes or simulated rows."""
     end = now.timestamp()
-    board = Board()
+    board = Board(sampled=end)
     with read_snapshot(path) as db:
         latest = db.execute(
             "SELECT * FROM gold_events WHERE observed_utc<=? ORDER BY seq DESC LIMIT 1", (iso(end),)
@@ -706,7 +772,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=(), *, atlas=None):
         ).fetchone()
         if not session:
             return board
-        newest = session["id"]
+        board.newest = newest = session["id"]
         cohort = session_eligibility.assess(db, until=end)
         if cohort[session["id"]]["status"] in ("empty", "unknown"):
             session = db.execute("SELECT * FROM gold_sessions WHERE id=?",
@@ -715,7 +781,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=(), *, atlas=None):
                 return board
         live = board.live = dict(session)
         start, seen = live["start"], min(end, live["seen"])
-        live["seen"] = seen
+        board.through = live["seen"] = seen
         if (live["last_read"] or 0) > end:
             live["last_read"] = None
         sid = live["id"]
