@@ -17,6 +17,7 @@ from .archive import (
     recognize,
     spool_path,
 )
+from order_notice import Admissions
 from .pending import Pending
 from .reader import Reader
 from .pressure import Pressure
@@ -44,6 +45,7 @@ class Observer:
         self.profile, self.session, self.metrics = profile, session, metrics
         self.pack = capture_folder(profile) / "controls.npz"
         self.sampler = GuardedSampler(capacity=3, interval=0.25, heartbeat=0.25)
+        self.sampler.out = Admissions(self.sampler.out.maxsize, profile, session)
         self.stop = threading.Event()
         self.worker = threading.Thread(
             target=self._run, name="order-observer", daemon=True
@@ -353,6 +355,8 @@ class Observer:
             self.pressure.panel_seq = self.pressure.seq = seq
             self.saved += 1
         self.pending.ack(job, retention)
+        if isinstance(self.sampler.out, Admissions):
+            self.sampler.out.published()
         self.pressure.mark("finish")
         self.retained = store.used.copy()
         self.evicted = store.expired.copy()
