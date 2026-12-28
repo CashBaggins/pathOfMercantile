@@ -127,6 +127,8 @@ class Session:
         if self.finishing:
             raise RuntimeError("Recorder already closing")
         self.writer.pump()
+        if trace and trace.get("inventory_v1"):
+            self.writer.timing.inventory(trace["inventory_v1"])
         now = max(now, self.last, self.missed or 0)
         if focus != "foreground":
             panel = None

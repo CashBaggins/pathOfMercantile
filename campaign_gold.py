@@ -453,7 +453,9 @@ def observe(db, session, stop=None, merchant=None):
             strip = capture(760, 1416, 1040, 21)
             return progress(strip.rgb[1::3]) if strip is not None else None
 
+        timing = session.writer.timing
         while stop is None or win32event.WaitForSingleObject(stop, 0) != 0:
+            timing.tick()
             if desktop is not None and signaled(desktop):
                 if merchant is not None:
                     merchant.game_ended = bool(game and signaled(game))
@@ -509,7 +511,9 @@ def observe(db, session, stop=None, merchant=None):
                 ):
                     visibility = "obscured"
                     continue
+                timing.mark("guard")
                 shot = grabber.grab((left, top, left + w, top + h))
+                timing.mark("grab")
                 if win32gui.GetForegroundWindow() != hwnd:
                     focus = "background"
                     continue
@@ -526,6 +530,7 @@ def observe(db, session, stop=None, merchant=None):
                         if rejected == "unreadable":
                             signature = wallet_failure_signature(raw)
                     last_crop = raw
+                timing.mark("decode")
                 if last_value is None:
                     visibility = rejected
                     ledger.sample(None, None, None)
@@ -538,6 +543,7 @@ def observe(db, session, stop=None, merchant=None):
                         level=context.level,
                         crossings=context.crossings,
                     )
+                timing.mark("ledger")
                 if visibility in ("visible", "unreadable"):
                     # Only when the coin was recognized. Never save a hidden UI.
                     evidence.record("wallet", (x, y), lambda: raw, last_value,
@@ -563,6 +569,9 @@ def observe(db, session, stop=None, merchant=None):
             except (win32gui.error, mss.exception.ScreenShotError):
                 visibility = "unknown"
             finally:
+                timing.mark("panel" if sampled else "no_capture")
+                if interrupted:
+                    timing.count("tick_gaps")
                 if visibility not in ("visible", "hidden", "unreadable"):
                     ledger.interrupt()
                     if probe:
@@ -600,6 +609,7 @@ def observe(db, session, stop=None, merchant=None):
                             trace["bag_cells"] = cells
                     except Exception as exc:
                         print(f"Skipping bag cell evidence. {exc}", flush=True)
+                timing.mark("bag")
                 if inventory is not None:
                     try:
                         guarded = (not interrupted and trace["log"] and
@@ -610,6 +620,7 @@ def observe(db, session, stop=None, merchant=None):
                             trace["inventory_v1"] = points
                     except Exception as exc:
                         print(f"Skipping inventory evidence ({type(exc).__name__}).", flush=True)
+                timing.mark("inventory")
                 offer_key = None
                 if extra is not None:
                     try:
@@ -653,6 +664,7 @@ def observe(db, session, stop=None, merchant=None):
                     except Exception as exc:
                         print(f"NPC evidence paused ({type(exc).__name__}).", flush=True)
                         offers = None
+                timing.mark("probes")
                 checkpoint = time.time()
                 if device is not None:
                     try:
@@ -664,8 +676,10 @@ def observe(db, session, stop=None, merchant=None):
                     except Exception as exc:
                         print(f"Device evidence paused ({type(exc).__name__}).", flush=True)
                         device = None
+                timing.mark("device")
                 saved = session.update(checkpoint, focus, visibility, context, confirmed,
                                        panel=panel, map_gold=map_gold, bag=bag, trace=trace, sampled=sampled)
+                timing.mark("checkpoint")
                 if device is not None:
                     if saved and "device_probe_v1" in trace:
                         device_counts = trace["device_probe_v1"]
@@ -711,6 +725,7 @@ def observe(db, session, stop=None, merchant=None):
                         offers = None
                     if panel == "vendor":
                         delay = max(0., delay-(time.monotonic()-before))
+                timing.mark("post")
                 if pilot is None:
                     time.sleep(delay)
                 else:
