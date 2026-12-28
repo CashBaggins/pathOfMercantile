@@ -307,7 +307,7 @@ def project_session(db, session, player):
         # an independently captured entry from the scoped client log.
         if trace.get("watch") == player:
             for i, e in enumerate(trace.get("events", ())):
-                if e.get("kind") in ("entry", "login"):
+                if e.get("kind") in ("entry", "login", "death"):
                     add(start, f"log/{start}/{i}", **e)
         for e in trace.get("device_v1", ()):
             if (e.get("session") == session and e.get("player") == player

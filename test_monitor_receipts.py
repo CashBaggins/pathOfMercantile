@@ -179,11 +179,11 @@ class Projection(unittest.TestCase):
             _, rows = ui.saved_copies([state(event(item=tablet, remaining=value))], LIVE, 104)
             self.assertEqual(rows[0].remaining, expected)
             self.assertFalse(rows[0].stats)
-            self.assertEqual(ui.render(ui.Setup().declare(rows[0])).size, (824, 149))
+            self.assertEqual(ui.render(ui.Setup().declare(rows[0])).size, (824, 57 if expected == 0 else 149))
 
     def test_negative_origin_physical_pixels_and_fallback(self):
         row = ui.Copy((), 0, "waystone", "W" * 200, 15, "Rare", (("Pack Size", 22),))
-        setup = ui.Setup(row)
+        setup = ui.Setup(row,limit=3)
         for i in range(3):
             setup = setup.declare(ui.Copy((i,), 0, "tablet", "W" * 200, None, remaining=10))
         image = ui.render(setup)

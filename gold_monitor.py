@@ -17,6 +17,7 @@ from currency_status import CurrencyFeed
 from gold_sessions import add_lifetime, periods
 from monitor_data import LONG, SHORT, Board, Row, minutes, read_board, total
 from monitor_receipts import Receipts
+from tablet_choices import Choices, choices_file
 from monitor_xp import XP, BarSampler, Milestones, sample
 
 
@@ -778,7 +779,9 @@ class Monitor:
     def __init__(self, root, target, path=DB, owner=None, stop=None):
         self.root, self.path, self.owner = root, path, owner
         self.stop = stop
-        self.receipts = Receipts(root, target)
+        profile = Path(path).parent
+        self.receipts = Receipts(root, target, league=profile.name,
+                                 choices=Choices(choices_file(profile)))
         x, y, right, bottom = target
         x += (right - x - 1008) // 2
         y += (bottom - y - 548) // 2

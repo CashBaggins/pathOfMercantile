@@ -47,7 +47,7 @@ class DeclaredSetup(unittest.TestCase):
     def setUp(self):
         self.start = [state(105, copy(FIRST, 101), copy(SECOND, 102), copy(STONE, 103))]
 
-    def test_two_uses_two_maps_and_zero_on_next_preparation(self):
+    def test_two_uses_two_maps_and_release_on_zero(self):
         states = self.start.copy()
         a = replay(states, "P", 200)
         self.assertEqual([t.left for t in a.tablets], [2, 2])
@@ -70,8 +70,8 @@ class DeclaredSetup(unittest.TestCase):
         # New run, no new copy. Returning to the first layout is still not a third use.
         states.extend([entry(120, "MapHill", "2", "c"), entry(121), state(122, copy(STONE, 122))])
         c = replay(states, "P", 200)
-        self.assertEqual([t.left for t in c.tablets], [0, 0])
-        self.assertEqual(ui.count_source(c.tablets[0], set()), "Expired")
+        self.assertEqual([t.left for t in c.tablets], [1, 1])
+        self.assertEqual(ui.count_source(c.tablets[0], set()), "Check uses")
         self.assertIsNotNone(c.stone)
         self.assertEqual(replay(states, "P", 200), c)
         self.assertFalse(replay(states + [entry(130, "MapHill", "3", "d")], "P", 200).tablets)
@@ -81,11 +81,12 @@ class DeclaredSetup(unittest.TestCase):
         states = self.start + [entry(110), state(116, fix), state(117, fix)]
         result = replay(states, "P", 200)
         self.assertEqual(counts(result), {"Breach Tablet": 7, "Expedition Tablet": 1})
-        self.assertEqual(ui.count_source(result.tablets[-1], {("s", "P", "116")}), "Just read")
+        self.assertEqual(ui.count_source(result.tablets[0], {("s", "P", "116")}), "Just read")
         states.append(state(118, copy(FIRST.replace("Some modifier", "Other modifier"), 118)))
-        self.assertEqual(len(replay(states, "P", 200).tablets), 3)
+        self.assertEqual(len(replay(states, "P", 200).tablets), 2)
         states.append(entry(125, seed="2", instance="c"))
-        self.assertEqual([x.left for x in replay(states, "P", 200).tablets], [0, 6, 1])
+        self.assertIsNotNone(replay(states, "P", 200).pending)
+        self.assertEqual([x.left for x in replay(states, "P", 200).tablets], [7, 1])
 
     def test_copy_order_beats_delivery_order_and_same_tick_log_precedes_copy(self):
         other = copy(STONE.replace("Road", "Trail"), 119)
@@ -128,7 +129,7 @@ class DeclaredSetup(unittest.TestCase):
         self.assertIsNone(result.tablets[0].left)
         states = self.start + [
             entry(110),
-            entry(115, "MapOther", "2", "b"),
+            state(114, copy(STONE, 114)), entry(115, "MapOther", "2", "b"),
             state(116, copy(FIRST.replace("2 uses", "10 uses"), 116)),
         ]
         self.assertEqual(counts(replay(states, "P", 200)), {"Breach Tablet": 10})
@@ -139,8 +140,9 @@ class DeclaredSetup(unittest.TestCase):
         before = replay(previous + current, "P", 200)
         self.assertIsNone(before.stone)
         self.assertEqual([t.left for t in before.tablets], [1, 1])
+        current.append(state(158,copy(STONE,158,sid="next"),sid="next",start=150))
         current.append(entry(160, "MapHill", "4", "a", sid="next", start=150))
-        self.assertEqual([t.left for t in replay(previous + current, "P", 200).tablets], [0, 0])
+        self.assertEqual([t.left for t in replay(previous + current, "P", 200).tablets], [])
 
     def test_fresh_setup_and_cross_session_carry_in_real_board_snapshot(self):
         tmp = tempfile.TemporaryDirectory()

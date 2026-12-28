@@ -728,11 +728,11 @@ def read_board(path, now, feed, levels, step=10, xp_points=(), *, atlas=None):
         if sid == newest:
             board.receipts = saved_copies(source, live, end)
             scope, copies = board.receipts
-            if copies and atlas is not None:
+            if atlas is not None and (copies or atlas.needed(scope)):
                 try:
                     setup = atlas.setup(db, source, live, scope[1], end)
                     board.receipts = scope, copies, setup
-                except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError) as exc:
+                except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
                     # Never let an older damaged record hide a valid fresh receipt.
                     logging.warning("Tablet history unavailable (%s)", type(exc).__name__)
         live.update(focus=None, wallet_state=None)

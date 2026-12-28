@@ -98,49 +98,81 @@ def _special(e):
             or area.endswith("_Quest") or area.startswith("MapUberBoss"))
 
 
+STONE_ONLY = {"MapUberBoss_StoneCitadel_Quest"}
+SIDE_AREAS = {"abyss depths", "delirium area", "temple hub", "temple"}
+
+
 class MapVisits:
-    """Shared map identity. A conflicting instance is distinct from a known return."""
+    """A character's layout aliases and the parent of the current excursion.
+
+    Use one per league/player. Rebuild from ordered recorder history. A login
+    discards process hints, while a known layout still points at its old run.
+    """
 
     def __init__(self):
         self.instances = {}
-        self.layouts = set()
+        self.layouts = {}
         self.areas = set()
+        self.parent = self.last = None
+        self.death = False
 
     def copy(self):
-        visits = MapVisits()
+        import copy
+        visits = copy.copy(self)
         visits.areas = self.areas.copy()
         visits.layouts = self.layouts.copy()
         visits.instances = self.instances.copy()
         return visits
 
-    def new_regular_map(self, event):
-        return not _special(event) and self.record(event) is True
+    def boundary(self):
+        self.instances.clear()
+        self.depart()
 
-    def record(self, e):
+    def depart(self):
+        self.last = None
+        self.death = False
+
+    def record(self, e, *, selected=False):
         area = e["area"]
-        # A changed instance after death is not another expenditure. Keep
-        # previous layouts across hideout and side visits, including long delays.
-        iid, seed = e.get("client_instance_id"), e.get("seed")
-        layout = (area, seed)
-        seen = iid and iid in self.instances
-        repeated = seed and layout in self.layouts
-        if seen and self.instances[iid] != layout:
+        seed = "" if e.get("seed") is None else str(e["seed"])
+        iid = str(e.get("client_instance_id") or "")
+        layout = area, seed
+        previous = self.instances.get(iid)
+        prior = self.last
+        retry = self.death and prior and not selected and prior[0] == area and (
+            not prior[1] or not e.get("level") or prior[1] == e["level"])
+        self.depart()
+        if previous:
+            old, run = previous
+            if old[0] != area or (seed and old[1] and old != layout):
+                return None
+        elif seed and layout in self.layouts:
+            run = self.layouts[layout]
+        elif retry:
+            run = self.parent
+        elif not seed and area in self.areas:
             return None
-        incomplete = area in self.areas and not seed and not seen
+        else:
+            run = None
+        fresh = run is None
+        if fresh:
+            run = (e.get("session"), e.get("run_id") or e["id"])
         self.areas.add(area)
-        if iid:
-            self.instances[iid] = layout
+        if iid and (not previous or seed):
+            self.instances[iid] = layout, run
         if seed:
-            self.layouts.add(layout)
-        return not (seen or repeated or incomplete)
+            self.layouts[layout] = run
+        self.parent = run
+        self.last = area, e.get("level")
+        return fresh
 
 
-class _Device:
-    def __init__(self):
+class DeviceReplay:
+    def __init__(self, visits=None):
         self.pending = self.opening = self.pid = None
         self.copy_ids = set()
         self.slots = {}
-        self.visits = MapVisits()
+        self.visits = visits or MapVisits()
         self.runs = set()
         self.rows = []
 
@@ -211,11 +243,13 @@ class _Device:
         elif (e.get("conflict") or (direct and direct not in self.copy_ids)
               or (e.get("item_key") and e["item_key"] != selected["item"]["key"])):
             reason, selected = "conflict", None
-        elif special and not (direct or e.get("waystone_opening")):
+        elif special and not (direct or e.get("waystone_opening") or e.get("area") in STONE_ONLY):
             reason, selected = "special_destination", None
         self.release("associated" if selected else "uncertain")
         row = _row(e, "use", ("observed" if direct else "probable") if selected else "unknown",
                    area=e.get("area"), run_id=run, selection_id=selected["id"] if selected else None,
+                   seed=e.get("seed"), client_instance_id=e.get("client_instance_id"),
+                   observed_utc=e.get("utc"),
                    evidence="direct_use" if selected and direct else reason,
                    tablets=self.participants(e, selected and selected["item"], special))
         self.rows.append(row)
@@ -226,11 +260,18 @@ class _Device:
         area = e["area"]
         family = activity(area)
         if family in ("town", "hideout"):
+            self.visits.depart()
             return
         if not area.startswith("Map"):
+            self.visits.depart()
+            if family not in SIDE_AREAS:
+                self.visits.parent = None
             self.release("uncertain")
             return
-        fresh = self.visits.record(e)
+        if self.opening and self.opening["area"] in (None, area) and not e.get("run_id"):
+            e = dict(e, run_id=self.opening["run_id"])
+        fresh = self.visits.record(e, selected=bool(self.pending or self.opening
+                                  or e.get("used_selection_id") or e.get("waystone_opening")))
         if fresh is None:
             self.release("uncertain")
             return
@@ -257,12 +298,15 @@ class _Device:
             self.release("unlaunched" if kind == "end" else "uncertain")
             self.slots.clear()
             self.opening = None
+            self.visits.depart()
             if changed or kind in ("login", "end"):
-                self.visits = MapVisits()
+                self.visits.boundary()
         if pid:
             self.pid = pid
         if kind == "device_copy":
             self.copy(e)
+        elif kind == "death":
+            self.visits.death = self.visits.last is not None
         elif kind == "entry":
             self.entry(e)
         elif kind == "opening":
@@ -277,14 +321,17 @@ def project(events):
     for e in events:
         if e is None:
             continue
-        key = e["session"], e["player"], e["id"]
+        key = e.get("league") or "default", e["session"], e["player"], e["id"]
         if not all(key) or datetime.fromisoformat(e["at"]).tzinfo is None:
             raise ValueError("Expected scoped observation ID and offset-aware timestamp")
         latest[key] = e
     devices = {}
-    for (session, player, _), event in latest.items():
-        if (session, player) not in devices:
-            devices[session, player] = _Device()
-        device = devices[session, player]
+    histories = {}
+    for (league, session, player, _), event in latest.items():
+        if (league, session, player) not in devices:
+            visits = histories.setdefault((league, player), MapVisits())
+            visits.boundary()
+            devices[league, session, player] = DeviceReplay(visits)
+        device = devices[league, session, player]
         device.consume(event)
     return [row for device in devices.values() for row in device.rows]
