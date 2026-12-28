@@ -179,6 +179,7 @@ def receipt(view):
         or not view.get("totals")
         or view["issues"]
         or view.get("competing_attempts")
+        or view.get("earnings_withheld")
     ):
         raise ValueError("Only a paired, unambiguous settlement is eligible")
     return dict(
@@ -486,7 +487,7 @@ def _earnings(view, performance):
     """One signed result per attempt after dispute resolution. Never a wallet posting."""
     from execution_lifecycle import review_evidence
 
-    if not performance or view.get("confidence") == "conflict":
+    if not performance or view.get("confidence") == "conflict" or view.get("earnings_withheld"):
         return None
     decision = performance["decision"]
     actual = performance.get("actual")
@@ -525,7 +526,8 @@ def cohort(views, *, withheld=()):
     for i, v in enumerate(timeline):
         p = v.get("performance")
         category = p["category"] if p else "unmeasured"
-        a = p.get("actual") if p else None
+        blocked = v["attempt_id"] in withheld or v.get("earnings_withheld")
+        a = p.get("actual") if p and not blocked else None
         overlaps = []
         for c in p["commitments"] if p else []:
             for later in timeline[i + 1 :]:
@@ -556,7 +558,8 @@ def cohort(views, *, withheld=()):
                 status=v["status"],
                 disposition=v.get("route", {}).get("disposition"),
                 confidence=v["confidence"],
-                earnings=None if v["attempt_id"] in withheld else _earnings(v, p),
+                earnings=None if blocked else _earnings(v, p),
+                **({"earnings_withheld": True} if blocked else {}),
                 conversion_evidence=(v.get("support") or {}).get("conversions"),
                 supported_result=p.get("supported_result") if p else None,
                 forecast_div=p["decision"]["portfolio_div"] if p else None,

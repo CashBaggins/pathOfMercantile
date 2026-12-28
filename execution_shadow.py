@@ -227,6 +227,7 @@ class Shadow:
         self.seen = {}
         self.errors = []
         self.last_render = None
+        self.previous_holds = None
         self.health = {}
         self.ledger_version = None
         self.wallet_version = None
@@ -945,7 +946,33 @@ class Shadow:
             self._health_write_ms = round(1000 * (time.perf_counter() - before_write), 1)
         return combined
 
-    def _log_links(self, views, withheld=None):
+    def _settlement_keys(self, aid, view, gold_times):
+        """Same exclusive keys as trade_log._receipts, scoped to the actual proof.
+
+        A debit and a refund may belong to different recorder sessions. Never
+        substitute the alert session or all movements in the wallet interval.
+        Only look up proofs at times actually present in the official log.
+        """
+        if end := (view.get("bounds") or {}).get("end"):
+            yield "wallet", utc(end)
+        for order in view["orders"]:
+            for at, proof in (
+                (order["charge_bounds"][1], order["posting_proofs"][0]),
+                (order.get("credit_at"), order.get("credit_proof")),
+            ):
+                if not proof or utc(at) not in gold_times:
+                    continue
+                row = self.j.db.execute(
+                    "SELECT body FROM links JOIN readings ON id=reading WHERE attempt=? AND reading=?",
+                    (aid, proof),
+                ).fetchone()
+                if row:
+                    movement = json.loads(row[0])
+                    facts = movement["facts"]
+                    if movement["kind"] == "gold" and facts.get("net") and facts.get("segment"):
+                        yield facts["segment"], utc(movement["at"])
+
+    def _log_links(self, views, withheld=None, *, unavailable=None):
         """Presentation only. An official row can never supply a missing fill."""
         import trade_log
 
@@ -961,16 +988,30 @@ class Shadow:
         if not index:
             return {}
         links = {}
+        gold_times = {at for origin, at in claims if origin != "wallet"}
         for aid, view in views.items():
             alert = self.j._attempt(aid)[1]
             identity = (str(alert["scan_id"]), alert["session"], alert["timestamp"])
             window = review_evidence(view) or {}
             check = window.get("route_check") or {}
             corroborated = check.get("status") == "wallet_corroborated"
-            if corroborated:
-                receipts = [("wallet", window["wallet"]["end"])]
-                receipts.extend((window["progress"]["session"], e["at"]) for e in window["gold"])
-                if any(claims.get((origin, utc(at)), set()) - {identity} for origin, at in receipts):
+            receipt = view["totals"] or view.get("exchange_only")
+            strict_proofs = bool(view.get("bounds") and view.get("orders"))
+            if claims and (strict_proofs or corroborated):
+                receipts = []
+                if corroborated:
+                    receipts.append(("wallet", utc(window["wallet"]["end"])))
+                    receipts.extend((window["progress"]["session"], utc(e["at"])) for e in window["gold"])
+                if strict_proofs:
+                    try:
+                        receipts.extend(self._settlement_keys(aid, view, gold_times))
+                    except (sqlite3.Error, KeyError, TypeError, ValueError, IndexError):
+                        if unavailable is not None:
+                            unavailable.add(aid)
+                        withheld.add(aid)
+                        links[aid] = "Log Trade receipt comparison unavailable · review"
+                        continue
+                if any(claims.get(key, set()) - {identity} for key in receipts):
                     withheld.add(aid)
                     links[aid] = "Evidence also claimed by another Log Trade entry · review"
                     continue
@@ -983,7 +1024,6 @@ class Shadow:
                 links[aid] = "Conflicting Log Trade identity · review"
                 continue
             label = row["Status"]
-            receipt = view["totals"] or view.get("exchange_only")
             if corroborated and not receipt:
                 receipt = dict(net=check["wallet_delta"], gross=-sum(min(e["net"], 0) for e in window["gold"]),
                                credits=sum(max(e["net"], 0) for e in window["gold"]))
@@ -1009,11 +1049,25 @@ class Shadow:
         if stamp == self.last_render:
             return
         withheld = set()
+        unavailable = set()
         try:
-            links = self._log_links(views, withheld) if version is not None else {}
+            if version == "unavailable":
+                raise OSError("Log Trade file unavailable")
+            links = self._log_links(views, withheld, unavailable=unavailable) if version is not None else {}
+            if unavailable:
+                stamp = None
         except (OSError, csv.Error, ValueError, KeyError, TypeError, AttributeError):
             links = dict.fromkeys(views, "Log Trade comparison unavailable")
             stamp = None  # Retry next tick. Never block the evidence worker.
+            # A failed comparison cannot clear a known ownership dispute,
+            # even across a journal restart. Keep other observations independent.
+            if self.previous_holds is None:
+                try:
+                    rows = json.loads((self.root / "cohort.json").read_bytes())["opportunities"]
+                    self.previous_holds = {row["attempt_id"] for row in rows if row.get("earnings_withheld")}
+                except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                    self.previous_holds = set()
+            withheld.update(self.previous_holds.intersection(views))
             withheld.update(aid for aid, v in views.items() if (review_evidence(v) or {}).get("route_check"))
         cohort = measured.cohort(views, withheld=withheld)
         for row in cohort["opportunities"]:
@@ -1025,6 +1079,7 @@ class Shadow:
                 if packet:
                     row["trade_review"] = packet
         write(self.root / "cohort.json", json.dumps(cohort, ensure_ascii=False, indent=2))
+        self.previous_holds = withheld
         reviews = {r["attempt_id"]: r["trade_review"] for r in cohort["opportunities"] if "trade_review" in r}
         lines = [
             "# Execution journal · shadow only",
@@ -1050,13 +1105,15 @@ class Shadow:
         for aid, view in sorted(views.items(), key=lambda item: item[1]["alert_utc"], reverse=True):
             if aid in links:
                 view = dict(view, log_trade=links[aid])
+                if aid in withheld:
+                    view["earnings_withheld"] = True
             revision = key(view)
             if self.written.get(aid) != revision:
                 write(self.root / f"{aid}.json", json.dumps(view, ensure_ascii=False, indent=2))
                 self.written[aid] = revision
             title = view["status"].replace("_", " ")
             check = (review_evidence(view) or {}).get("route_check")
-            if check and aid in withheld:
+            if aid in withheld:
                 title += " · earnings withheld for ledger review"
             elif check:
                 title += (
@@ -1220,6 +1277,7 @@ class Shadow:
                 actual = performance.get("actual")
                 if (
                     actual
+                    and aid not in withheld
                     and actual["variance_div"] is not None
                     and actual["div_per_million"] is not None
                 ):
