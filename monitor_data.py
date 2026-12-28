@@ -23,6 +23,7 @@ from gold_activities import map_scene
 from observation_snapshot import read_snapshot
 from gold_sessions import iso, period_starts, periods
 from monitor_receipts import saved_copies
+from wallet_feedback import latest_partial
 from monitor_xp import XP
 from session_review import differences, epoch, observed_states, partition_receipts, timeline
 
@@ -872,6 +873,7 @@ def read_board(path, now, feed, levels, step=10, xp_points=(), *, atlas=None):
                 checks = []
             else:
                 checks = [t for t in checks if t > view.receipts[0][0]]
+            board.wallet["recorded_partial"] = latest_partial(view.receipts, start, end)
             board.wallet.update(price_clocks(path.parent, view))
         except (csv.Error, ValueError, KeyError, OSError, TypeError, sqlite3.Error) as exc:
             logging.warning("Wallet unavailable: %s", exc)

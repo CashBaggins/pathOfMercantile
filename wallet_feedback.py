@@ -33,6 +33,45 @@ class PartialCheck:
         return None, None, None
 
 
+def full_currency(sync):
+    """last_read may refer to another tab. Only use it for the current Currency page."""
+    if not sync:
+        return None
+    coverage = getattr(sync, "coverage", {})
+    if coverage.get("panel") == "currency":
+        return _capture_time(sync.last_read)
+    return _capture_time(coverage.get("views", {}).get("currency", {}).get("at"))
+
+
+def latest_partial(receipts, start, end):
+    """Display evidence only. Search persisted visits, including unchanged checks.
+
+    A later failed attempt, edit or different page cannot refresh this clock.
+    The live and replay checkpoints also cover full reads without ledger rows.
+    """
+    start = _capture_time(start)
+    if start is None:
+        return None
+    for written, counts, audit in reversed(receipts):
+        if written <= start:
+            break
+        if written > end or not isinstance(audit, dict) or audit.get("partial_edit") or audit.get("invalid"):
+            continue
+        scope = audit.get("coverage")
+        at = _capture_time(audit.get("at"))
+        if not isinstance(scope, dict) or scope.get("invalid") or at is None or not start < at <= written:
+            continue
+        if (scope.get("panel") == "currency" and audit.get("source", "currency") == "currency"
+                and not audit.get("warnings")):
+            break
+        if audit.get("source") != "currency_partial":
+            continue
+        check = partial_check(audit, counts, written=written, after=audit.get("last_clear"))
+        if check and check.confirmed:
+            return dict(at=at, checked=len(check.confirmed), held=check.blocked)
+    return None
+
+
 def partial_check(audit, saved, *, written, after):
     """One persisted visit. Only isolated historical inspection can omit a lower bound."""
     if not isinstance(audit, dict) or audit.get("partial_edit") or audit.get("invalid"):

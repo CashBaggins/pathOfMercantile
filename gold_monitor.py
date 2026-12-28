@@ -363,14 +363,37 @@ def currency_clocks(reading):
     return bag or None, tabs
 
 
+def stash_update(reading, tabs):
+    """Keep the newest accepted partial until a complete Currency check supersedes it."""
+    complete = tabs.get("currency", 0)
+    candidates = (reading.get("currency_partial"), reading.get("recorded_partial"))
+    return max((v for v in candidates if isinstance(v, dict)
+                and type(v.get("at")) in (float, int) and v["at"] > complete
+                and type(v.get("checked")) is int and v["checked"] > 0
+                and type(v.get("held")) is int and v["held"] >= 0),
+               key=lambda v: v["at"], default=None)
+
+
 def currency_footer(p, reading, now, state, color):
     y = p.h-18
-    p.c.create_oval(13,y-3,19,y+3,fill=color,outline=color)
-    p.text(26,y,state,15,color,"w",LABEL,fit=125,limit=125)
     bag, tabs = currency_clocks(reading)
+    update = stash_update(reading, tabs)
+    width = 125
+    if update:
+        age = short_age(now, update["at"])
+        if state.startswith("Partial · ") or state == "Watching":
+            state = f"Stash {age} · {update['checked']} confirmed · {update['held']} held"
+            color, width = AMBER, 216
+        else:
+            # Long error messages must not clip the independent last success.
+            width = 113
+            p.text(239,y,f"Partial stash {age}",15,AMBER,"e",LABEL,fit=94)
+    p.c.create_oval(13,y-3,19,y+3,fill=color,outline=color)
+    p.text(26,y,state,15,color,"w",LABEL,fit=width,limit=width)
     source = "Replay" if reading.get("replay") else "Scan"
-    clocks = [(225,"Bag",bag,300), (312,"Stash",tabs.get("currency"),900),
-              (399,source,reading.get("scan_at"),120),(488,"Feed",reading.get("feed_at"),5400)]
+    clocks = ([(312,"Bag",bag,300)] if update else
+              [(225,"Bag",bag,300), (312,"Stash",tabs.get("currency"),900)])
+    clocks.extend([(399,source,reading.get("scan_at"),120),(488,"Feed",reading.get("feed_at"),5400)])
     for x,name,stamp,ttl in clocks:
         stale = not stamp or stamp>now+2 or (ttl and now-stamp>=ttl)
         p.text(x,y,f"{name} {short_age(now,stamp)}",15,AMBER if stale else SUB,
@@ -381,6 +404,19 @@ def currency_reading(feed, board, last_full):
     """Keep the last complete estimate on a pricing failure, within this session only."""
     reading = dict(feed, **board.wallet)
     session = (board.live or {}).get("id")
+    if not session or feed.get("session") != session:
+        reading.pop("currency_partial", None)
+        if reading.get("state", "").startswith("Partial · "):
+            reading["state"] = "Awaiting reader"
+    if board.wallet.get("session", session) != session:
+        reading.pop("recorded_partial", None)
+    if reading.get("state", "").startswith("Partial · "):
+        # A newer complete checkpoint can arrive before the next reader report.
+        _, tabs = currency_clocks(reading)
+        pending = reading.get("currency_partial")
+        if (isinstance(pending, dict) and type(pending.get("at")) in (float, int)
+                and pending["at"] <= (tabs.get("currency") or 0) and not stash_update(reading, tabs)):
+            reading["state"] = "Full stash"
     # Compare valuation times, never heartbeat times. Reader activity alone
     # cannot advance a price, quantity or accounting period.
     newer = (feed.get("session") in (None, session)
@@ -453,7 +489,7 @@ def draw_currency(p, reading, now, session=None):
     if "recorded_tab" in reading or "bag_at" in reading:
         if (reading.get("missing") or reading.get("retained")) and state not in (
                 "ascan failed", "Reader stopped", "Reader offline", "Feed stale", "No feed"):
-            state,color = ("Last full" if reading.get("retained") else "Partial value"),AMBER
+            state,color = ("Last value" if reading.get("retained") else "Partial value"),AMBER
         currency_footer(p, reading, now.timestamp(), state, color)
     else:
         reading_footer(p, now, reading.get("last_read"), state, color, currency=True)
@@ -774,7 +810,12 @@ def draw_evidence(p, board, reading):
     largest=detail.get("largest")
     line(3,"Largest unassigned",f"{largest['delta']:,} {largest['item']}    {number(largest['div'],4)} Div"
          if largest else "—",DIV)
-    line(4,"Last successful",f"Bag {clock(bag)}   ·   Currency stash {clock(tabs.get('currency'))}")
+    update = stash_update(reading, tabs)
+    if update:
+        line(4,"Currency stash", f"Partial {clock(update['at'])} · {update['checked']} confirmed · "
+             f"{update['held']} held     Full {clock(tabs.get('currency'))}     Bag {clock(bag)}")
+    else:
+        line(4,"Last successful",f"Bag {clock(bag)}   ·   Currency stash {clock(tabs.get('currency'))}")
     line(5,"Other tabs","    ".join(f"{k.title()} {clock(v)}" for k,v in tabs.items() if k!="currency") or "—")
     quote = ("Oldest quote " + clock(reading["scan_at"]) if reading.get("scan_at") else
              "Quote age unknown   ·   Logged " + clock(reading.get("scan_logged")))

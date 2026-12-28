@@ -110,6 +110,12 @@ class CurrencyFeed:
             suffix = json.dumps(extra, allow_nan=False, separators=(",", ":")).encode("ascii")
             if len(payload) + len(suffix) - 1 <= self.SIZE:
                 payload = payload[:-1] + b"," + suffix[1:]
+        if mark.get("CurrencyPartial") and mark.get("SessionID"):
+            # Display-only. Never advance last_read, scope, bag evidence or periods.
+            extra = json.dumps(mark["CurrencyPartial"], separators=(",", ":")).encode("ascii")
+            extended = payload[:-1] + b',"currency_partial":' + extra + b"}"
+            if len(extended) <= self.SIZE:
+                payload = extended
         self.buffer[:] = payload.ljust(self.SIZE, b"\0")
 
     def end(self, *, failed=False):

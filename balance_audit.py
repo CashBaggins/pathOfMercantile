@@ -37,7 +37,7 @@ def observation_clocks(coverage, last_read, bag_at, feed_at, scan_at, source="Sc
         t = coverage.get("views", {}).get(name, {}).get("at")
         return clock(last_read if last_read and coverage.get("panel") == name else t)
 
-    return (f"Bag  {clock(bag_at)}    ·    Currency  {panel('currency')}    ·    Last clear pair  {clock(last_read)}",
+    return (f"Bag  {clock(bag_at)}    ·    Full Currency  {panel('currency')}    ·    Last clear pair  {clock(last_read)}",
             f"Price feed  {clock(feed_at)}     ·     {source} logged  {clock(scan_at)}",
             "    ·    ".join(f"{n.title()}  {panel(n)}" for n in ("essence", "ritual", "runes")))
 
@@ -77,7 +77,8 @@ class AuditWindow(tk.Toplevel):
 
         line("Wallet audit", GOLD, ("Georgia", -22))
         if check:
-            line(f"{check.stamp}   ·   {check.reason}   ·   {check.summary}", AMBER, strong)
+            label = "Partial Currency   " if check.blocked is not None else ""
+            line(f"{label}{check.stamp}   ·   {check.reason}   ·   {check.summary}", AMBER, strong)
         if missing:
             extra = "  ·  All names in python ascan.py --wealth" if len(missing) > 4 else ""
             line("No price   " + ", ".join(missing[:4]) + extra, AMBER)
