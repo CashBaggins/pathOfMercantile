@@ -8,8 +8,11 @@ from unittest.mock import patch
 import execution_performance as measured
 from session_review import trading_results
 from test_execution_pending import one
+from test_execution_outcome import demo
+from test_execution_performance import evaluate
 from test_execution_replay import t
 import test_execution_shadow as fixtures
+import test_execution_pending as witnesses
 import trade_log
 
 
@@ -20,6 +23,8 @@ def charge(at, segment="g", net=-42):
 class Ownership(TestCase):
     worker = fixtures.PrivateSession.worker
     packets = fixtures.PrivateSession.packets
+    write_health = witnesses.Witnesses.write_health
+    panel = witnesses.Witnesses.panel
 
     def setUp(self):
         fixtures.PrivateSession.setUp(self)
@@ -42,19 +47,21 @@ class Ownership(TestCase):
             Refunded=20,
             Evidence=json.dumps(evidence),
         )
-        before = self.ledger.stat().st_mtime_ns
+        before = self.ledger.stat().st_mtime_ns if self.ledger.exists() else 0
         with self.ledger.open("w", newline="") as f:
             writer = csv.DictWriter(f, trade_log.FIELDS)
             writer.writeheader()
             writer.writerow(dict(row, **fields))
-        stamp = before + 1_000_000_000
+        stamp = max(before, self.ledger.stat().st_mtime_ns) + 1_000_000_000
         os.utime(self.ledger, ns=(stamp, stamp))
         return self.ledger.read_bytes()
 
     def verify(self, worker, at, *, withheld):
-        saved = self.ledger.read_bytes()
+        saved = self.ledger.read_bytes() if self.ledger.exists() else None
         raw = one(worker, at)
-        self.assertEqual(saved, self.ledger.read_bytes())
+        self.assertEqual(
+            saved, self.ledger.read_bytes() if self.ledger.exists() else None
+        )
         self.assertEqual(raw["status"], "reconciled")
         self.assertEqual(raw["totals"]["net"], {"A": 2, "B": 2})
         self.assertEqual(len(raw["collection"]["withdrawals"]), 6)
@@ -114,6 +121,110 @@ class Ownership(TestCase):
             self.assertIn("also claimed", self.verify(worker, 27, withheld=True))
             self.save(charge(9, net=16), same=True)
             self.verify(worker, 28, withheld=False)
+
+    def test_disagreement_survives_pending_reopen_and_busy_source(self):
+        for status in ("Confirmed", "Matched", "Verified"):
+            with self.subTest(status=status):
+                self.save(charge(6), same=True, Status=status, Refunded=0)
+                with self.worker() as worker:
+                    self.assertIn(
+                        "amounts disagree", self.verify(worker, 25, withheld=True)
+                    )
+                    at = 22 - ("Confirmed", "Matched", "Verified").index(status) / 10
+                    path = self.write_health(at)
+                    view = one(worker, 26)
+                    self.assertEqual(view["confidence"], "pending")
+                    self.assertEqual(len(view["collection"]["withdrawals"]), 6)
+                    (row,) = json.loads((worker.root / "cohort.json").read_bytes())[
+                        "opportunities"
+                    ]
+                    self.assertTrue(row["earnings_withheld"])
+                    self.panel(at)
+                    path.unlink()
+                with self.worker() as worker:
+                    with patch.object(
+                        trade_log, "history", side_effect=PermissionError
+                    ):
+                        self.verify(worker, 27, withheld=True)
+                    self.assertIn(
+                        "amounts disagree", self.verify(worker, 28, withheld=True)
+                    )
+                    self.save(charge(6), same=True, Status=status, ActualGold=82)
+                    self.assertIn(status, self.verify(worker, 29, withheld=False))
+
+    def test_known_owner_needs_comparable_resolution(self):
+        self.save(charge(9, net=16))
+        with self.worker() as worker:
+            self.verify(worker, 25, withheld=True)
+            self.ledger.rename(self.ledger.with_suffix(".saved"))
+        with self.worker() as worker:
+            self.verify(worker, 26, withheld=True)
+            self.ledger.write_bytes(b"")
+            self.verify(worker, 27, withheld=True)
+            self.ledger.write_text(",".join(trade_log.FIELDS) + "\n")
+            self.verify(worker, 28, withheld=True)
+            self.save(charge(20), Session="unrelated")
+            self.verify(worker, 29, withheld=True)
+            self.save({"at": t(30)})
+            self.verify(worker, 30, withheld=True)
+            self.save(charge(20), Status="Pending")
+            self.verify(worker, 31, withheld=True)
+            self.save(charge(20), same=True)
+            self.verify(worker, 32, withheld=True)
+            self.save(charge(20), ActualNet="")
+            self.verify(worker, 33, withheld=True)
+            self.save(charge(6), same=True)
+            self.verify(worker, 34, withheld=True)
+            self.save(charge(20))
+            self.verify(worker, 35, withheld=False)
+
+    def test_own_disagreement_not_cleared_by_incomplete_or_different_entry(self):
+        self.save(charge(6), same=True, Status="Confirmed", ActualGold=500)
+        with self.worker() as worker:
+            self.verify(worker, 25, withheld=True)
+            self.save(charge(6), same=True, Status="Review")
+            self.verify(worker, 26, withheld=True)
+            self.save(charge(6), same=True, Status="Confirmed", ActualNet="")
+            self.verify(worker, 27, withheld=True)
+            self.save(charge(20))
+            self.verify(worker, 28, withheld=True)
+            self.save(charge(6), same=True, Status="Confirmed", ActualGold=82)
+            self.verify(worker, 29, withheld=False)
+
+    def test_empty_or_unavailable_without_prior_dispute_does_not_block(self):
+        self.ledger.rename(self.ledger.with_suffix(".saved"))
+        with self.worker() as worker:
+            self.verify(worker, 25, withheld=False)
+            self.ledger.write_bytes(b"")
+            self.verify(worker, 26, withheld=False)
+            self.save({}, same=True, Status="Pending")
+            self.verify(worker, 27, withheld=False)
+        with self.worker() as worker, patch.object(
+            trade_log, "history", side_effect=PermissionError
+        ):
+            self.verify(worker, 28, withheld=False)
+
+    def test_one_hold_keeps_unrelated_earnings_and_survives_missing_report(self):
+        self.save({"at": t(23)})
+        with self.worker() as worker:
+            view = one(worker, 25)
+            case = demo(retry=True)
+            case["forecast"]["rates"] = {"A": 1, "B": 0.25}
+            other = worker.j.start(worker.scope, case["forecast"])
+            views = {
+                view["attempt_id"]: view,
+                other: evaluate(dict(case, attempt_id=other)),
+            }
+            worker.render(views)
+            report = trading_results(self.profile, "g")
+            self.assertEqual([e["attempt_id"] for e in report["rows"]], [other])
+            self.assertEqual(report["marked_div"], 3)
+            (worker.root / "cohort.json").rename(worker.root / "saved.json")
+            self.ledger.rename(self.ledger.with_suffix(".saved"))
+        with self.worker() as worker:
+            self.verify(worker, 26, withheld=True)
+            self.save({"at": t(27)})
+            self.verify(worker, 27, withheld=False)
 
     def test_each_receipt_is_exclusive_including_returned_fees(self):
         with self.worker() as worker:
