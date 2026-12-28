@@ -339,6 +339,10 @@ class AtlasBoundary(unittest.TestCase):
             elapsed=True,
             full_wallet=None,
             xp_points=[],
+            current=None,
+            history=monitor.Board(recorded_bar=True),
+            replay_failed=False,
+            feed_key=(None,)*4,
             data=monitor.Board(recorded_bar=True),
             atlas_feedback=self.feedback,
         )
@@ -347,11 +351,13 @@ class AtlasBoundary(unittest.TestCase):
         self.enterContext(patch.object(monitor, "currency_reading", return_value=({}, None)))
         clock = self.enterContext(patch.object(monitor, "datetime", wraps=datetime))
         clock.now.return_value = datetime.fromtimestamp(113, timezone.utc)
-        with patch.object(
-            monitor, "read_board", side_effect=sqlite3.OperationalError()
-        ), self.assertLogs(level="WARNING"):
+        # Both independent workers return failed reads on this paint.
+        model.recent.take.return_value = Mock(error=sqlite3.OperationalError("busy"))
+        model.replay.take.return_value = Mock(error=sqlite3.OperationalError("busy"))
+        with self.assertLogs(level="WARNING"):
             monitor.Monitor.update(model)
         self.assertTrue(model.error)
+        self.assertTrue(model.replay_failed)
         labels = [call.args[2] for call in model.activity.text.call_args_list]
         self.assertTrue(any(s.startswith("Tablet saved · 4 left · ") for s in labels))
 

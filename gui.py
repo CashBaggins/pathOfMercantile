@@ -29,6 +29,7 @@ import trade_log
 import alert_panel
 import scan_desk
 import desk_poll
+from display_refresh import WalletRefresh
 import scan_protocol
 import desk_shortlist
 import early_check
@@ -1067,6 +1068,10 @@ class WealthTrackerWindow(tk.Toplevel):
         self.reader_watch = None
         self.reader_status = self.reader_caption = "Reader starting"
         if SETTINGS.profile:
+            self.valuations = WalletRefresh(PROFILE)
+            self.valuation_failed = False
+            self.valuation_timer = None
+            self.bind("<Destroy>", self.stop_valuations, add="+")
             self.resizable(False, True)
             self.canvas.bind("<Configure>", self.resize_panel)
             self.canvas.bind("<MouseWheel>", self.scroll_history)
@@ -1172,7 +1177,7 @@ class WealthTrackerWindow(tk.Toplevel):
                 self.update_wealth_display()
             elif bag is not None and not bag["stash"] and self.bag_tracker.matches == 3:
                 # Publish first. The recorder attaches area and panel evidence on its next tick.
-                self.after(750, self.update_wealth_display)
+                self.after(750, lambda: self.update_wealth_display(changed=False))
             status = "Audit open" if paused else self.sync.display_status(self.source.status)
             if not paused and self.source.status == "Bag":
                 status = self.bag_tracker.status
@@ -1307,6 +1312,7 @@ class WealthTrackerWindow(tk.Toplevel):
         available = height - wallet_panel.detail_height(check, height)
         self.first, _ = wallet_panel.history_range(len(self.report.history), self.first, available)
         image = wallet_panel.render(self.report, unit=self.unit, first=self.first, height=height, check=check,
+                                    delayed=self.valuations.failed,
                                     status=self.reader_caption, last_read=self.sync.last_read if self.sync else None)
         if self.scale < 1:
             image = image.resize((round(WINDOW_WIDTH * self.scale), round(height * self.scale)),
@@ -1324,9 +1330,30 @@ class WealthTrackerWindow(tk.Toplevel):
             self.deiconify()
             self.visible = True
 
+    def stop_valuations(self, event):
+        if event.widget == self:
+            self.valuations.close()
+            if self.valuation_timer is not None:
+                self.after_cancel(self.valuation_timer)
+
+    def poll_valuations(self):
+        self.valuation_timer = None
+        view = self.valuations.poll()
+        if self.valuations.busy:
+            self.valuation_timer = self.after(120, self.poll_valuations)
+        if view is not None:
+            if self.report is view:
+                if self.valuation_failed != self.valuations.failed:
+                    self.redraw()
+            else:
+                self.draw_wallet(view)
+            self.valuation_failed = self.valuations.failed
+        elif self.valuations.failed:
+            self.draw_text_list(["Waiting for saved balances"])
+
     def update_loop(self):
         """The main refresh loop for this window."""
-        self.update_wealth_display()
+        self.update_wealth_display(changed=False)
         self.after(WEALTH_POLL_INTERVAL_MS, self.update_loop)
 
     def draw_text_list(self, lines):
@@ -1347,13 +1374,15 @@ class WealthTrackerWindow(tk.Toplevel):
             )
             y_offset += LINE_SPACING
 
-    def update_wealth_display(self):
+    def update_wealth_display(self, *, changed=True):
         """Reads logs, calculates wealth, and updates the canvas."""
         display_lines = ["Loading..."]
         
         try:
             if SETTINGS.profile:
-                self.draw_wallet(wealth.report(PROFILE))
+                self.valuations.request(changed=changed)
+                if self.valuation_timer is None:
+                    self.poll_valuations()
                 return
             # Older, unscoped 2025 logs have only quantities and scan rates.
             # 1. Read most recent robust rates

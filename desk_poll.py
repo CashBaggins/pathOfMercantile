@@ -30,7 +30,10 @@ class Reader:
     While a read is outstanding, even a completed but unconsumed one, the
     channel accepts no more work. A blocked OS open cannot delay Tk shutdown.
     """
-    def __init__(self, name, read):
+    def __init__(self, name, read, *, dated=False):
+        # Only historical display projections carry their own evidence time.
+        # Actionable desk reads always retain the original deadline.
+        self.dated = dated
         self.name = name
         self.read = read
         self.closed = Event()
@@ -75,7 +78,7 @@ class Reader:
                 break
             self._job = None
             self.stage(self.phase)
-            if finished - started >= STALE_SECONDS:
+            if not self.dated and finished - started >= STALE_SECONDS:
                 # Bound this to one line per slow read. No paths, payloads or credentials.
                 elapsed, phase = self.slowest
                 try:
@@ -92,7 +95,7 @@ class Reader:
         # network work for a request we already know cannot be delivered.
         if self._job:
             generation, started = self._job
-            if generation != self.generation or now - started >= STALE_SECONDS:
+            if generation != self.generation or (not self.dated and now - started >= STALE_SECONDS):
                 raise _Discard
         elapsed = now - self.since
         if not self.slowest or elapsed > self.slowest[0]:
@@ -107,7 +110,7 @@ class Reader:
         self.started = None
         if self.closed.is_set() or generation != self.generation:
             return None
-        if time.monotonic() - started >= STALE_SECONDS:
+        if not self.dated and time.monotonic() - started >= STALE_SECONDS:
             return Reply(started, None, error or ("Late", None), phase)
         return Reply(started, value, error, phase)
 

@@ -108,15 +108,22 @@ class Projection(unittest.TestCase):
             self.enterContext(patch.object(monitor, "draw_" + fn))
         self.enterContext(patch.object(monitor, "currency_reading", return_value=({}, None)))
         self.enterContext(patch.object(monitor, "time", monotonic=lambda: 1))
-        with patch.object(monitor, "read_board", side_effect=[board, sqlite3.OperationalError()]) as read:
+        from desk_poll import Reply
+        model.current = None
+        model.recent.take.return_value = None
+        model.pending_at_read = model.receipts.history.pending
+        model.replay_failed = False
+        model.replay.take.side_effect = [
+            Reply(0, (board, model.receipts.history, model.step), None, "read"),
+            None, Reply(1, None, ("OperationalError", None), "read")]
+        monitor.Monitor.update(model)
+        monitor.Monitor.update(model)
+        self.assertIs(model.data, board)
+        with self.assertLogs(level="WARNING"):
             monitor.Monitor.update(model)
-            monitor.Monitor.update(model)
-            read.assert_called_once()
-            model.next_read = 0
-            with self.assertLogs(level="WARNING"):
-                monitor.Monitor.update(model)
-            self.assertTrue(model.error)
-            model.receipts.accept.assert_called_once_with(*board.receipts)
+        self.assertTrue(model.replay_failed)
+        self.assertFalse(model.error)
+        model.receipts.accept.assert_called_once_with(*board.receipts)
 
     def test_age_from_detection_and_safe_label(self):
         sources = [

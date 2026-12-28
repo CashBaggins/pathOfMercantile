@@ -56,6 +56,7 @@ def _gold_snapshot(folder):
         try:
             with closing(sqlite3.connect(db_file.resolve().as_uri() + "?mode=ro", uri=True,
                                          timeout=0.1)) as db:
+                db.execute("BEGIN")
                 row = db.execute("SELECT balance, observed_utc FROM wallet ORDER BY rowid DESC LIMIT 1").fetchone()
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='gold_sessions'").fetchone():
                     session = db.execute("SELECT id,start,ended FROM gold_sessions ORDER BY start DESC LIMIT 1").fetchone()
@@ -383,6 +384,15 @@ class WalletReport:
 
 def report(folder, *, db=None, now=None):
     """A display can share its read transaction with the gold and inventory replay."""
+    return _report(folder, db, now, saved_only=False)
+
+
+def saved_report(folder, now=None):
+    """Saved quantities at the same marks, without recorder replay or inferred income."""
+    return _report(folder, None, now, saved_only=True)
+
+
+def _report(folder, db, now, *, saved_only):
     if db is None:
         gold, observed, session = _gold_snapshot(folder)
     else:
@@ -398,8 +408,8 @@ def report(folder, *, db=None, now=None):
     reference, stamp = latest_reference(folder, now.astimezone(timezone.utc))
     rates = market.rates if market else {}
     moves = []
-    timing_available = True
-    if changes.current == {k: n for k, n in wallet.items() if n}:
+    timing_available = not saved_only
+    if not saved_only and changes.current == {k: n for k, n in wallet.items() if n}:
         if db is not None:
             moves = inventory_value.recent_in_snapshot(db, changes)
         else:
@@ -414,6 +424,8 @@ def report(folder, *, db=None, now=None):
     if any(m["confirmed"] is None for m in moves):
         mark["BagEstimate"] = True
         mark["Projected"] = projected
+    if saved_only and session:
+        mark.update(SessionID=session[0], SessionStart=session[1])
     if timing_available:
         mark.update(changes.totals(wallet, mark["rates"], moves))
     entries = []

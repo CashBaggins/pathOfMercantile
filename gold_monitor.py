@@ -1,5 +1,9 @@
 """Independent, read-only gold widgets for campaign_gold.py --watch."""
 import argparse
+from copy import copy
+from dataclasses import replace
+from desk_poll import Reader
+from observation_snapshot import display_replay
 import ctypes
 import logging
 import sqlite3
@@ -15,7 +19,7 @@ from PIL import Image, ImageTk
 from campaign_gold import DB
 from currency_status import CurrencyFeed
 from gold_sessions import add_lifetime, periods
-from monitor_data import LONG, SHORT, Board, Row, minutes, read_board, total
+from monitor_data import LONG, SHORT, Board, Row, minutes, read_board, read_current, total
 from monitor_receipts import Receipts
 from atlas_feedback import Feedback
 from tablet_choices import Choices, choices_file
@@ -377,11 +381,26 @@ def currency_reading(feed, board, last_full):
     """Keep the last complete estimate on a pricing failure, within this session only."""
     reading = dict(feed, **board.wallet)
     session = (board.live or {}).get("id")
-    if not session:
-        return reading, None
+    # Compare valuation times, never heartbeat times. Reader activity alone
+    # cannot advance a price, quantity or accounting period.
+    newer = (feed.get("session") in (None, session)
+             and (feed.get("valuation_at") or 0) > (board.sampled or 0))
     if last_full and last_full.get("session") != session:
         last_full = None
-    if reading.get("missing") or board.warning == "Check wallet":
+    if (newer and feed.get("missing") and session and board.wallet.get("session") == session
+            and board.wallet.get("total") is not None and not board.wallet.get("missing")
+            and not board.warning and not last_full):
+        last_full = board.wallet.copy()
+    if newer:
+        for name in ("total", "total_ex", "estimated", "priced", "held", "missing", "feed_at"):
+            reading[name] = feed.get(name)
+        if any(feed.get(key) != board.wallet.get(key)
+               for key in ("changed_at", "total", "total_ex", "session")):
+            for name in ("session_div", "session_ex", "change_div", "change_ex", "changed_at"):
+                reading.pop(name, None)
+    if not session:
+        return reading, None
+    if reading.get("missing") or (not newer and board.warning == "Check wallet"):
         if last_full:
             for key in ("total", "total_ex", "change_ex", "session_ex", "session_div",
                         "change_div", "changed_at", "estimated", "session"):
@@ -391,7 +410,7 @@ def currency_reading(feed, board, last_full):
                 if key not in reading:
                     reading[key] = last_full.get(key)
             reading["retained"] = True
-    elif not board.warning and board.wallet.get("total") is not None and reading.get("session")==session:
+    elif (newer or not board.warning) and reading.get("total") is not None and reading.get("session")==session:
         last_full = reading.copy()
     return reading, last_full
 
@@ -491,7 +510,8 @@ def draw_xp(p, board, pct, *, error=False, now=None):
     p.text(32, 16, str(level or "—"), 17, LIGHT, font=DEMI)
     last = getattr(board, "last_progress", None)
     now = time.time() if now is None else now
-    stale = last and (error or pct is None or now-last[0]>30)
+    stale = last and (error or pct is None or now-last[0]>30
+                      or now-(board.live or {}).get("seen", now)>4)
     if stale:
         pct = last[1]
     segments(p, 62, 10, 236, pct / 100 if pct is not None else None, "#617e79" if stale else "#98c8b8")
@@ -509,7 +529,8 @@ def draw_xp(p, board, pct, *, error=False, now=None):
     # The session can have a measured pace before the first level-up.
     rate = board.periods.get("Session", Row("")).rates()[2]
     eta = "—"
-    if level and level < 100 and rate and rate > 0 and pct < 100:
+    if level and level < 100 and rate and rate > 0 and pct < 100 and (
+            board.through is None or now - board.through <= 4):
         minutes_left = (XP[level + 1] - XP[level]) * (1 - pct / 100) * 60 / rate
         eta = number(minutes_left) + " min"
     p.text(445, 16, eta, 16, LIGHT, "e", DEMI, fit=50)
@@ -526,7 +547,16 @@ def draw_activity(p, board, elapsed, atlas=None):
     else:
         p.text(13, 19, "ZONE", 13, HRS, font=STRONG)
         p.text(54, 19, board.place or "Waiting for area", 18, LIGHT, font=STRONG, limit=289)
-    if live:
+    through = board.through
+    if through is None:
+        p.text(487, 19, "Stats pending", 15, SUB, "e", DEMI)
+        return
+    lag = time.time() - through
+    if lag > 4:
+        stamp = datetime.fromtimestamp(through)
+        clock = stamp.strftime("%H:%M:%S" if stamp.date() == datetime.now().date() else "%m/%d %H:%M")
+        p.text(487, 19, f"Stats {clock}", 15, AMBER, "e", DEMI, fit=137)
+    elif live:
         a, b = (datetime.fromtimestamp(live[k]) for k in ("start", "seen"))
         p.text(487, 19, f"{a:%H:%M}   →   {b:%H:%M}", 16, LIGHT, "e", DEMI)
     p.line(504, 6, 504, 31)
@@ -632,7 +662,7 @@ PERIOD = (
 )
 
 
-def draw_table(p, columns, rows, elapsed, summary=None):
+def draw_table(p, columns, rows, elapsed, summary=None, *, missing=()):
     p.clear()
     # Separate semantic groups by their last key so reordered columns stay aligned.
     dividers = {"up", "gph"}
@@ -681,7 +711,7 @@ def draw_table(p, columns, rows, elapsed, summary=None):
                     limit=right - left - (18 if dot else 6),
                 )
                 continue
-            value = rates[id(row)].get(key, getattr(row, key, None))
+            value = None if row.label in missing else rates[id(row)].get(key, getattr(row, key, None))
             negative = value is not None and value < -1e-10
             ink = SUB if value is None else RED if negative else color
             label = number(value, precision, scale)
@@ -733,11 +763,14 @@ def draw_evidence(p, board, reading):
         p.text(p.w-13,y,value,16,color,"e",LABEL,fit=p.w-190,limit=p.w-190)
     line(0,"CURRENCY EVIDENCE","‹ Return to areas",DIV)
     p.line(13,23,p.w-13,23)
-    line(1,"Movements", f"{detail.get('direct',0)} direct   ·   {detail.get('inferred',0)} inferred   ·   "
-         f"{detail.get('pending',0)} pending confirmation"
-         + (f"   ·   {detail['provisional']} provisional" if detail.get("provisional") else ""))
-    line(2,"Unassigned",f"{detail.get('wallet',0)} wallet only   ·   {detail.get('bag',0)} crossed a boundary"
-         f"   ·   {detail.get('unpriced',0)} unpriced gains",AMBER)
+    if not detail:
+        line(1, "Movements", "Awaiting performance", SUB)
+    else:
+        line(1, "Movements", f"{detail.get('direct',0)} direct   ·   {detail.get('inferred',0)} inferred   ·   "
+             f"{detail.get('pending',0)} pending confirmation"
+             + (f"   ·   {detail['provisional']} provisional" if detail.get("provisional") else ""))
+        line(2, "Unassigned", f"{detail.get('wallet',0)} wallet only   ·   {detail.get('bag',0)} crossed a boundary"
+             f"   ·   {detail.get('unpriced',0)} unpriced gains", AMBER)
     largest=detail.get("largest")
     line(3,"Largest unassigned",f"{largest['delta']:,} {largest['item']}    {number(largest['div'],4)} Div"
          if largest else "—",DIV)
@@ -777,7 +810,37 @@ def draw_detail(p, board, intervals, elapsed):
 
 
 def draw_periods(p, board, elapsed, view):
-    draw_table(p, PERIOD, [board.periods.get(name, Row(name)) for name in view], elapsed)
+    draw_table(p, PERIOD, [board.periods.get(name, Row(name)) for name in view], elapsed,
+               missing=set(view).difference(board.periods))
+
+
+def _current(reader, path, milestones, points, prior):
+    levels = tuple(milestones.read())
+    return read_current(path, datetime.now(), levels, points, prior), levels
+
+
+def _history(reader, path, feed, levels, step, points, atlas):
+    with display_replay():
+        board = read_board(path, datetime.now(), feed, levels, step, points, atlas=atlas)
+    return board, atlas, step
+
+
+def combined(current, history):
+    """Use only performance from the matching run. Never let it roll back live facts."""
+    if current is None:
+        return history
+    if not current.live or not history.live:
+        return current
+    if current.live["id"] != history.live["id"]:
+        # A closed empty launch can legitimately be skipped by cohort eligibility.
+        if current.live["ended"] is not None and current.live["id"] == history.newest:
+            return history
+        return current
+    if (history.sampled or 0) > (current.sampled or 0) and history.live["seen"] >= current.live["seen"]:
+        return history
+    return replace(history, live=current.live, latest=current.latest, place=current.place,
+                   level=current.level, recorded_bar=current.recorded_bar or history.recorded_bar,
+                   progress=current.progress, last_progress=current.last_progress)
 
 
 class Monitor:
@@ -821,13 +884,26 @@ class Monitor:
         self.view = SHORT
         self.data = Board()
         self.levels = Milestones()
+        self.recent = Reader("Current readings", _current, dated=True)
+        self.replay = Reader("Performance", _history, dated=True)
+        self.current = None
+        self.history = Board()
+        self.replay_failed = False
+        self.level_events = ()
+        root.bind("<Destroy>", self.stop_reads, add="+")
         self.bar = BarSampler()
         self.xp_points = []
         self.shortcut = RangeShortcut(root, self.toggle_range, self.toggle_detail)
         self.feed_key = None
         self.next_read = 0
         self.error = False
+        self.rendered = None
         self.tick()
+
+    def stop_reads(self, event):
+        if event.widget == self.root:
+            self.recent.close()
+            self.replay.close()
 
     def toggle_range(self):
         self.view = LONG if self.view == SHORT else SHORT
@@ -908,50 +984,100 @@ class Monitor:
                    for handle in (self.stop, self.owner) if handle):
                 self.root.destroy()
                 return
+        self.recent.request(self.path, self.levels, tuple(self.xp_points), self.current)
+        # Keep the existing cadence. Give the short read a Tk turn before painting.
+        self.root.after(60, self.paint)
+        self.root.after(970, self.tick)
+
+    def paint(self):
         try:
             self.update()
         except Exception:
             logging.exception("Display retry")
             self.error = True
-        self.root.after(970, self.tick)
 
     def update(self):
-        now, t = datetime.now(), time.monotonic()
         feed = self.currency_feed.read() if self.currency_feed else {}
-        feed_key = tuple(feed.get(k) for k in ("session", "last_read", "changed_at", "total"))
-        if t >= self.next_read or self.feed_key != feed_key:
-            self.feed_key = feed_key
-            try:
-                self.data = read_board(self.path, now, feed, self.levels.read(), self.step,
-                                       self.xp_points, atlas=self.receipts.history)
-                self.error = False
-            except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
+        tick = time.monotonic()
+        fresh = self.recent.take()
+        if fresh:
+            if fresh.error:
                 if not self.error:
-                    logging.warning("Display retry: %s", exc)
+                    logging.warning("Current readings unavailable: %s", fresh.error)
                 self.error = True
             else:
-                self.receipts.accept(*self.data.receipts)
-            self.next_read = t + 2.5
-            session = self.data.periods.get("Session", Row(""))
-            draw_statement(self.statement, session, self.data.pace, error=self.error)
-            draw_detail(self.detail, self.data, self.intervals, self.elapsed)
+                current, self.level_events = fresh.value
+                previous = (self.current.live or {}) if self.current else {}
+                live = current.live or {}
+                if (previous.get("id"), previous.get("ended")) != (live.get("id"), live.get("ended")):
+                    self.history = Board()
+                    self.replay_failed = False
+                    self.replay.invalidate()
+                    self.next_read = 0
+                    self.full_wallet = None
+                    self.xp_points.clear()
+                self.current, self.error = current, False
+
+        result = self.replay.take()
+        if result:
+            self.next_read = tick + 2.5
+            if result.error:
+                if not self.replay_failed:
+                    logging.warning("Performance unavailable: %s", result.error)
+                self.replay_failed = True
+            else:
+                board, atlas, step = result.value
+                if step != self.step or (self.current and self.current.live and
+                                          board.newest != self.current.live["id"]):
+                    self.next_read = 0
+                else:
+                    self.history = board
+                    self.replay_failed = False
+                    if self.receipts.history.pending == self.pending_at_read:
+                        self.receipts.history = atlas
+                        self.receipts.accept(*board.receipts)
+        feed_key = tuple(feed.get(k) for k in ("session", "last_read", "changed_at", "total"))
+        if tick >= self.next_read or self.feed_key != feed_key:
+            atlas = copy(self.receipts.history)
+            if self.replay.request(self.path, feed, self.level_events, self.step, tuple(self.xp_points), atlas):
+                self.feed_key = feed_key
+                self.pending_at_read = atlas.pending
+                self.next_read = tick + 2.5
+
+        self.data = combined(self.current, self.history)
+        now = datetime.now()
+        lag = self.data.through is None or now.timestamp() - self.data.through > 4
+        session = self.data.periods.get("Session", Row(""))
+        if self.data.through is not None:
+            draw_statement(self.statement, session, self.data.pace, error=self.replay_failed or lag)
+        else:
+            self.statement.clear()
+            self.statement.text(13, 13, "Stats unavailable" if self.replay_failed else "Stats pending",
+                                14, SUB, font=STRONG)
+        draw_activity(self.activity, self.data, self.elapsed, self.atlas_feedback.poll(now.timestamp()))
+        # Redraw dense tables only when their data or controls change.
+        rendered = (self.data.through, self.history.sampled, self.evidence, self.view, self.intervals, self.elapsed)
+        if self.rendered != rendered:
+            if not self.evidence:
+                draw_detail(self.detail, self.data, self.intervals, self.elapsed)
             draw_periods(self.performance, self.data, self.elapsed, self.view)
-        draw_activity(self.activity, self.data, self.elapsed, self.atlas_feedback.poll(datetime.now().timestamp()))
+            self.rendered = rendered
         live = self.data.live or {}
         exits = {}
         if self.stop:
             from desktop_workers import issues
             exits = issues()
+        now = datetime.now()  # measure reader age after table composition
         draw_wallet(self.wallet, self.data, now, self.error, self.elapsed, exits.get("gold"))
         reading, self.full_wallet = currency_reading(feed, self.data, self.full_wallet)
-        if self.error and feed.get("total") is not None and not feed.get("missing"):
+        if (self.error and feed.get("total") is not None and not feed.get("missing")
+                and feed.get("session") in (None, live.get("id"))
+                and (not self.data.sampled or (feed.get("valuation_at") or 0) > self.data.sampled
+                     or self.data.wallet.get("total") is None)):
             # The independent valuation remains useful during a board read failure.
             # Don't mix fresh totals with old session performance.
             reading = feed.copy()
-        elif self.error and feed.get("state") not in (
-                "Reader stopped", "Reader offline", "Feed stale", "No feed"):
-            reading["state"] = "Retrying"
-        elif self.data.warning and feed.get("state") not in (
+        elif self.data.warning and feed.get("total") is None and feed.get("state") not in (
                 "Reader stopped", "Reader offline", "Feed stale", "No feed"):
             reading["state"] = self.data.warning
         if "ascan" in exits:
@@ -962,7 +1088,7 @@ class Monitor:
             draw_evidence(self.detail, self.data, reading)
         # An already running recorder predating XP sampling can finish its
         # session without restarting. New recorders own the only HUD reader.
-        if not self.data.recorded_bar:
+        if self.data.live and not self.data.recorded_bar:
             key = None
             if ("gold" not in exits and live.get("focus") == "foreground" and live.get("ended") is None
                     and now.timestamp() - live["seen"] <= 4 and not self.error):

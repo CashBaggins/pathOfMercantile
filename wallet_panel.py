@@ -57,7 +57,7 @@ def detail_height(check, height):
     return STEP if check and check.examples and height >= MIN_HEIGHT + STEP else 0
 
 
-def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Auto-save on",
+def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Auto-save on", delayed=False,
            last_read=None, check=None):
     """Use explicit pixel columns so changing numbers never shuffle the table."""
     im = Image.new("RGB", (WIDTH, height), BG)
@@ -92,6 +92,10 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
     label = "Net worth"
     if check:
         label = "Estimate" if mark.get("BagEstimate") else "Saved value"
+    if delayed:
+        label = "Last value"
+        if mark.get("DisplayAt"):
+            label = "As of " + datetime.fromtimestamp(mark["DisplayAt"]).strftime("%H:%M")
     text(57, 28, label, 21, GOLD, SERIF, limit=124)
     total = mark["TotalDiv" if unit == "Div" else "TotalEx"]
     amount = "Awaiting prices" if total is None else (

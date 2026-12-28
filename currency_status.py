@@ -103,6 +103,13 @@ class CurrencyFeed:
         if len(payload)>self.SIZE:
             data.pop("sightings")
             payload = json.dumps(data, allow_nan=False).encode("ascii")
+        if mark.get("DisplayAt"):
+            # Optional presentation fields must never displace a cell observation.
+            extra = dict(valuation_at=mark["DisplayAt"], missing=mark.get("missing", []),
+                         feed_at=mark.get("DisplayFeedAt"))
+            suffix = json.dumps(extra, allow_nan=False, separators=(",", ":")).encode("ascii")
+            if len(payload) + len(suffix) - 1 <= self.SIZE:
+                payload = payload[:-1] + b"," + suffix[1:]
         self.buffer[:] = payload.ljust(self.SIZE, b"\0")
 
     def end(self, *, failed=False):
