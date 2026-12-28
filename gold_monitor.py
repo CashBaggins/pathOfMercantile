@@ -16,6 +16,7 @@ from campaign_gold import DB
 from currency_status import CurrencyFeed
 from gold_sessions import add_lifetime, periods
 from monitor_data import LONG, SHORT, Board, Row, minutes, read_board, total
+from monitor_receipts import Receipts
 from monitor_xp import XP, BarSampler, Milestones, sample
 
 
@@ -777,6 +778,7 @@ class Monitor:
     def __init__(self, root, target, path=DB, owner=None, stop=None):
         self.root, self.path, self.owner = root, path, owner
         self.stop = stop
+        self.receipts = Receipts(root, target)
         x, y, right, bottom = target
         x += (right - x - 1008) // 2
         y += (bottom - y - 548) // 2
@@ -911,12 +913,15 @@ class Monitor:
         if t >= self.next_read or self.feed_key != feed_key:
             self.feed_key = feed_key
             try:
-                self.data = read_board(self.path, now, feed, self.levels.read(), self.step, self.xp_points)
+                self.data = read_board(self.path, now, feed, self.levels.read(), self.step,
+                                       self.xp_points, atlas=self.receipts.history)
                 self.error = False
             except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
                 if not self.error:
                     logging.warning("Display retry: %s", exc)
                 self.error = True
+            else:
+                self.receipts.accept(*self.data.receipts)
             self.next_read = t + 2.5
             session = self.data.periods.get("Session", Row(""))
             draw_statement(self.statement, session, self.data.pace, error=self.error)
