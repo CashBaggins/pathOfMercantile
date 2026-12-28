@@ -1,5 +1,5 @@
 """Isolated child of campaign_gold. Read window metadata, never supply game input."""
-from contextlib import closing
+from contextlib import ExitStack, closing
 import ctypes
 import json
 import logging
@@ -13,10 +13,14 @@ import time
 
 import cv2 as cv
 
+from .bridge import CHILD_WAIT, EXCHANGE_UNFINISHED
 from .live import Session, ocr_binary
 from .producer import ownership
 
 LOG = logging.getLogger(__name__)
+
+# Shared deadline, not additive joins. Leave room for diagnostics and child exit.
+DRAIN_SECONDS = CHILD_WAIT - 1.0
 
 
 class Desktop:
@@ -181,6 +185,8 @@ class Heartbeat:
         self.path = owner.folder / "health.json"
         self.pending = queue.Queue(1)
         self.cancelled = threading.Event()
+        self.final = None
+        self.final_cancelled = threading.Event()
         self.skipped = self.failures = 0
         self.last_ms = None
         self.thread = threading.Thread(
@@ -194,6 +200,8 @@ class Heartbeat:
             info = self.pending.get()
             try:
                 if info is None:
+                    if self.final is not None and not self.final_cancelled.is_set():
+                        _publish(self.path, self.final, self.final_cancelled)
                     return
                 start = time.perf_counter()
                 if not _publish(self.path, info, self.cancelled):
@@ -236,9 +244,10 @@ class Heartbeat:
         except queue.Empty:
             pass
 
-    def stop(self):
+    def stop(self, final=None):
         self.cancelled.set()
         self._discard()
+        self.final = final
         self.pending.put_nowait(None)
 
 
@@ -257,9 +266,64 @@ def attach(profile, owner):
     )
 
 
+def _finish(owner, stopped, final, consumer, pulse):
+    deadline = time.monotonic() + DRAIN_SECONDS
+    exchange = owner.exchange
+    if pulse is not None:
+        pulse.cancelled.set()
+    # No more submissions. The ordered writer drains concurrently with
+    # merchant cleanup, including any checkpointless, body-only tail.
+    if exchange:
+        exchange.stop.set()
+    try:
+        if owner.selector:
+            owner.selector.close()
+        if not stopped:
+            owner.probe.emit(time.time(), "gap", reason="recorder disconnected")
+        closed = owner.close(final=final)
+    finally:
+        # Even a failed merchant close cannot strand accepted order evidence.
+        incomplete = False
+        if exchange and not exchange.close(timeout=max(0, deadline - time.monotonic())):
+            incomplete = bool(exchange.accepted)
+            if incomplete:
+                LOG.warning(
+                    "Exchange shutdown unfinished: accepted=%d saved=%d decoded=%d",
+                    exchange.accepted,
+                    exchange.saved,
+                    exchange.decoded,
+                )
+    state = "closed" if closed else "paused" if not final else "pending"
+    if consumer is not None:
+        try:
+            if not consumer.close(
+                producer_closed=closed, timeout=max(0, deadline - time.monotonic())
+            ):
+                LOG.warning("Consumer shutdown deferred")
+        except Exception:
+            LOG.exception("Consumer shutdown deferred")
+    # Only the merchant producer decides whether its own stream is closed.
+    if not owner.written.is_set():
+        state = "interrupted"
+    if pulse is None:
+        status(owner, state, consumer)
+    else:
+        # Use the existing single writer. Never add an unbounded synchronous
+        # health replacement at the end of an otherwise bounded drain.
+        info = _snapshot(owner, state, consumer)
+        info["publication"] = pulse.metrics()
+        pulse.stop(info)
+        pulse.thread.join(timeout=0.25)
+        if pulse.thread.is_alive():
+            pulse.final_cancelled.set()
+            LOG.warning("Health publisher blocked at shutdown")
+    return not incomplete
+
+
 def serve(profile, sid, lines, desktop):
     folder = profile / "live" / "merchant"
-    with ownership(folder):
+    with ExitStack() as lease:
+        lease.enter_context(ownership(folder))
         owner = Session(folder, sid, ocr_binary())
         owner.start()
         consumer = None
@@ -308,37 +372,19 @@ def serve(profile, sid, lines, desktop):
                     status(owner, "open", consumer)
                     next_check = time.monotonic() + 15
         finally:
-            if pulse is not None:
-                pulse.stop()
-            if owner.exchange:
-                owner.exchange.stop.set()
-            if owner.selector:
-                owner.selector.close()
-            if not stopped:
-                owner.probe.emit(time.time(), "gap", reason="recorder disconnected")
-            closed = owner.close(final=final)
-            if owner.exchange:
-                owner.exchange.close(timeout=0.5)
-            state = "closed" if closed else "paused" if not final else "pending"
-            if consumer is not None:
-                try:
-                    if not consumer.close(producer_closed=closed, timeout=5.0):
-                        LOG.warning("Consumer shutdown deferred")
-                except Exception:
-                    LOG.exception("Consumer shutdown deferred")
-            # Keep one writer. A stuck disk must not hold up the evidence drain
-            # or allow a late open snapshot to overwrite the closing state.
-            if pulse is not None:
-                pulse.thread.join(timeout=0.25)
-            if pulse is None or not pulse.thread.is_alive():
-                status(
-                    owner,
-                    state if owner.written.is_set() else "interrupted",
-                    consumer,
-                    pulse=pulse,
-                )
-            else:
-                LOG.warning("Health publisher blocked at shutdown")
+            try:
+                finished = _finish(owner, stopped, final, consumer, pulse)
+            finally:
+                if pulse is not None and pulse.final is None:
+                    pulse.stop()
+                # A timed-out system call may still return. Never let a new
+                # producer race that writer, even when serve runs in-process.
+                if owner.exchange and owner.exchange.worker.is_alive():
+                    held = lease.pop_all()
+                    owner.exchange.writer_exited.add_done_callback(
+                        lambda _: held.close()
+                    )
+        return finished
 
 
 def main():
@@ -359,7 +405,8 @@ def main():
     cv.setNumThreads(1)
     try:
         with closing(Desktop()) as desktop:
-            serve(profile, sys.argv[2], sys.stdin.buffer, desktop)
+            if not serve(profile, sys.argv[2], sys.stdin.buffer, desktop):
+                raise SystemExit(EXCHANGE_UNFINISHED)
     except Exception:
         LOG.exception("Merchant companion failed")
         raise SystemExit(1)
