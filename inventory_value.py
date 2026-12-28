@@ -1,8 +1,11 @@
 """Replay the existing wallet and bag evidence. No writes or trading inputs."""
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime
+from hashlib import sha256
 import json
+import marshal
 import math
+from threading import Lock
 from observation_snapshot import read_snapshot
 
 from gold_activities import map_scene
@@ -687,6 +690,78 @@ def recent(folder, changes):
         return recent_in_snapshot(db, changes)
 
 
+# Only memoize parsing, never inventory state or a financial result. Re-read
+# every projected column on the detached snapshot, including the previous
+# tail. A deferred trace can replace a row without changing either timestamp.
+_TRACE_ROWS = 256
+_TRACE_BLOCKS = 1024
+_contexts = OrderedDict()
+_context_lock = Lock()
+
+
+def _continuity(session, rows):
+    """The four trace fields read by replay(). Keep raw evidence out of the cache."""
+    decoder = add_context
+    start = rows[0][0]
+    key = (session, start)
+    traces = tuple(row[-1] for row in rows)
+    # Type/length-framed, ordered, process-local input. No deserialization.
+    digest = sha256(marshal.dumps(traces, 2)).digest()
+    with _context_lock:
+        saved = _contexts.get(key)
+        if saved is not None and saved[0] is decoder and saved[1] == digest:
+            _contexts.move_to_end(key)
+            return saved[2]
+
+    result = []
+    intern = {}  # Usually only a few combinations per block, even with busy telemetry.
+    reusable = True
+    for trace in traces:
+        s = decoder({}, trace)
+        seed = s.get("seed")
+        flags = seed, s.get("login"), s.get("entry"), s.get("unreliable")
+        # Nonstandard seeds still participate in this replay. Don't retain
+        # mutable or oversized values. Never lock while decoding.
+        if seed is not None and (not isinstance(seed, str) or len(seed) > 64):
+            reusable = False
+        result.append(intern.setdefault(flags, flags) if reusable else flags)
+    facts = tuple(result)
+    if reusable:
+        with _context_lock:
+            # Sessions are scanned oldest first. When the league outgrows
+            # the cache, don't evict the entire warm tail on every pass.
+            if len(_contexts) >= _TRACE_BLOCKS and key not in _contexts:
+                _, oldest = next(iter(_contexts))
+                if start < oldest:
+                    return facts
+                _contexts.popitem(last=False)
+            _contexts[key] = decoder, digest, facts
+            _contexts.move_to_end(key)
+    return facts
+
+
+def _wallet_states(db, session, end, trace):
+    # Without a bag sample there is no bag movement or legacy stash echo.
+    # Still run anchors and first-check accounting even for an empty list.
+    if not db.execute(
+        "SELECT 1 FROM gold_states WHERE session=? AND start<=? AND bag IS NOT NULL LIMIT 1",
+        (session, end),
+    ).fetchone():
+        return
+    cursor = db.execute(
+        f"""SELECT start, stop, focus, wallet_state, area, scene, panel, bag, {trace}
+            FROM gold_states WHERE session=? AND start<=? ORDER BY start""",
+        (session, end),
+    )
+    cursor.row_factory = None
+    while rows := cursor.fetchmany(_TRACE_ROWS):
+        for row, facts in zip(rows, _continuity(session, rows), strict=True):
+            a, b, focus, wallet, code, scene, panel, bag, _ = row
+            seed, login, entry, unreliable = facts
+            yield dict(a=a, b=b, focus=focus, wallet=wallet, code=code, scene=scene,
+                       panel=panel, bag=bag, seed=seed, login=login, entry=entry, unreliable=unreliable)
+
+
 def recent_in_snapshot(db, changes):
     """Caller owns the read transaction shared with session time and gold."""
     if not changes.session or not changes.receipts:
@@ -706,18 +781,7 @@ def recent_in_snapshot(db, changes):
             end = max((t for t, _, _ in changes.receipts if row["start"] <= t <= end), default=None)
             if end is None:
                 continue
-        # Preserve boundaries and panel evidence without decoding screenshots.
-        states = list(
-            map(
-                lambda row: add_context(dict(row), row["trace"]),
-                db.execute(
-                    f"""
-            SELECT start AS a, stop AS b, focus, wallet_state AS wallet, area AS code,
-                   scene, panel, bag, {trace} AS trace FROM gold_states WHERE session=? AND start<=? ORDER BY start""",
-                    (row["id"], end),
-                ),
-            )
-        ) if "bag" in columns else []
+        states = list(_wallet_states(db, row["id"], end, trace)) if "bag" in columns else []
         moves.extend(for_session(db, changes.receipts, states, row["start"], end, live, between=between))
     changes.between = between
     return moves
