@@ -2,6 +2,7 @@
 from datetime import datetime
 import json
 import sqlite3
+import time
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -66,6 +67,134 @@ class PollTests(TestCase):
             s.tick(t(26), final=True)
             self.assertGreaterEqual(s.health["poll"]["previous_health_write_ms"], 0)
             self.assertEqual((reads.call_count, ledger.call_count), (2, 2))
+
+    def test_busy_replay_stages_receipts_without_acknowledging_or_claiming_them(self):
+        self.packets(0, 7)
+        with self.worker() as s, patch.object(shadow, "time", wraps=time) as timer:
+            timer.monotonic.return_value = 0
+            s.cooperative = True
+            project = s._project
+            progress = []
+
+            def delayed(aid, now):
+                self.packets(7, 25)
+                timer.monotonic.return_value = 6
+                return project(aid, now)
+
+            s.startup = lambda phase, **info: progress.append((phase, info))
+            with patch.object(s, "_project", delayed), patch.object(s.editor, "poll") as editor:
+                views = s.tick(t(7))
+            editor.assert_called_once()
+            aid, view = next(iter(views.items()))
+            self.assertIsNone(view["totals"])
+            self.assertEqual(s.health["last_sequence"], 2)
+            self.assertEqual(s.health["staged_sequence"], 8)
+            self.assertEqual(s.health["at"], t(7))
+            self.assertTrue(s.health["backlog"])
+            self.assertTrue(
+                any(
+                    p == "replaying" and d["replay_rows"] and d["staged_sequence"] == 8
+                    for p, d in progress
+                )
+            )
+            db = s.j.db
+            self.assertEqual(db.execute("SELECT cursor,dirty FROM consumer").fetchone(), (2, 1))
+            self.assertEqual(db.execute("SELECT count(*) FROM queue").fetchone()[0], 8)
+
+        # A cold reopen must neither lose the pickup nor duplicate the post.
+        with self.worker() as s:
+            s.cooperative = True
+            recovered = s.tick(t(25))[aid]
+            self.assertEqual(recovered["status"], "reconciled", s.errors)
+            self.assertEqual(recovered["totals"]["net"], {"A": 2, "B": 2})
+            self.assertEqual(len(recovered["orders"]), 4)
+            self.assertEqual(s.health["last_sequence"], 8)
+            self.assertFalse(s.health["backlog"])
+            self.assertEqual(s.tick(t(25), final=True)[aid], recovered)
+            self.assertEqual(s.health["replay_rows"], 0)
+        self.assertEqual(self.ledger.read_bytes(), self.original[1])
+
+    def test_replay_does_not_publish_settlement_across_a_new_undecoded_head(self):
+        self.packets(0, 25)
+        with self.worker() as s, patch.object(shadow, "time", wraps=time) as timer:
+            timer.monotonic.return_value = 0
+            s.cooperative = True
+            project = s._project
+
+            def delayed(aid, now):
+                with self.feed:
+                    self.feed.execute("INSERT INTO events(session,at,kind) VALUES('g',?,'panel')", (t(15),))
+                timer.monotonic.return_value = 6
+                return project(aid, now)
+
+            with patch.object(s, "_project", delayed):
+                view = next(iter(s.tick(t(25)).values()))
+            self.assertTrue(s.health["backlog"])
+            self.assertIsNone(view["totals"])
+            self.assertEqual(s.health["staged_sequence"], 8)
+            view = next(iter(s.tick(t(26)).values()))
+            self.assertEqual(s.health["decode_pending_utc"], t(15))
+            self.assertIsNone(view["totals"])
+
+    def test_replay_feed_failure_withholds_result_until_clean_drain(self):
+        self.packets(0, 25)
+        with self.worker() as s, patch.object(shadow, "time", wraps=time) as timer:
+            timer.monotonic.return_value = 0
+            s.cooperative = True
+            intake, stage = s._inputs, s._stage
+
+            def slow(*args):
+                intake(*args)
+                timer.monotonic.return_value = 7
+
+            def busy(report=None):
+                if report is not None:
+                    raise sqlite3.OperationalError("feed busy")
+                stage()
+
+            with patch.object(s, "_inputs", slow), patch.object(s, "_stage", busy):
+                view = next(iter(s.tick(t(25), final=True).values()))
+            self.assertIsNone(view["totals"])
+            self.assertEqual(s.health["state"], "draining")
+            self.assertIn("Order feed: feed busy", s.errors)
+            self.assertFalse(s.health["stopped"])
+            self.assertEqual(s.health["last_sequence"], 8)
+            self.assertEqual(next(iter(s.tick(t(26), final=True).values()))["status"], "reconciled")
+            self.assertTrue(s.health["stopped"])
+
+    def test_interrupted_long_intake_keeps_committed_prefix_and_exclusive_claims(self):
+        self.packets(0, 7)
+        (self.plans / "restart-1.result.json").write_text(json.dumps(dict(self.plan, session="restart")))
+        with self.worker() as s, patch.object(shadow, "time", wraps=time) as timer:
+            timer.monotonic.return_value = 0
+            s.cooperative = True
+            intake = s._inputs
+
+            def pause(*args):
+                intake(*args)
+                if timer.monotonic.return_value:
+                    # The second consumer must use the original poll boundary
+                    # even though the newer packets have already been saved.
+                    self.assertEqual(s.j.db.execute("SELECT max(cursor) FROM consumer").fetchone()[0], 2)
+                    raise KeyboardInterrupt
+                self.packets(7, 25)
+                timer.monotonic.return_value = 6
+
+            with patch.object(s, "_inputs", pause), self.assertRaises(KeyboardInterrupt):
+                s.tick(t(7))
+            db = s.j.db
+            self.assertEqual(db.execute("SELECT max(seq) FROM queue").fetchone()[0], 8)
+            self.assertCountEqual(db.execute("SELECT cursor,dirty FROM consumer"), [(2, 1), (None, 1)])
+            self.assertEqual(s.summaries(), {})
+
+        with self.worker() as s:
+            s.cooperative = True
+            views = s.tick(t(25))
+            self.assertEqual(len(views), 2)
+            self.assertEqual(list(s.j.db.execute("SELECT cursor FROM consumer")), [(8,), (8,)])
+            for view in views.values():
+                self.assertIsNone(view["totals"])
+                self.assertEqual(view["confidence"], "conflict")
 
     def test_distinct_recorder_windows_get_independent_rows(self):
         self.two_consumers()
