@@ -70,18 +70,27 @@ def returned(view):
     return bool(o.get("last_pickup") and o.get("returned", 0) > 0 and view.get("confidence") == "observed")
 
 
-def current(health, now):
-    """Allow three publication intervals for the five-second shadow reader."""
+def current(health, now, session=None):
+    """Check liveness and known producer identities for this live comparison."""
     try:
         age = now - stamp(health["at"])
         capture_age = now - health["observer_reported"]
     except (KeyError, TypeError, ValueError):
         return False
+    # An older report can omit a producer ID. A known different recorder
+    # cannot refresh this attempt, even with a healthy journal heartbeat.
+    observer = health.get("observer")
+    recorder = health.get("recorder") or {}
+    if not isinstance(observer, dict) or not isinstance(recorder, dict):
+        return False
+    identities = (session, observer.get("session"), recorder.get("session"), health.get("observer_recorder"))
+    known = {s for s in identities if isinstance(s, str) and s}
     return (
         0 <= age <= 15
         and 0 <= capture_age <= 15
-        and isinstance(health.get("observer"), dict)
-        and health["observer"].get("status") in ("observing", "away", "waiting_for_exchange")
+        and recorder.get("state") != "ended"
+        and len(known) <= 1
+        and observer.get("status") in ("observing", "away", "waiting_for_exchange")
         and health.get("capture") == "available"
         and not any(health.get(k) for k in ("errors", "backlog", "stopped"))
     )

@@ -18,6 +18,24 @@ def _unavailable(reason):
     return Feedback("Settlement and profit unverified", reason, withheld=True)
 
 
+def pending(view):
+    """Only the journal can say whether missing evidence affects this attempt."""
+    return bool(view and (view.get("confidence") == "pending"
+                          or (view.get("order_receipts") or {}).get("withheld") is True))
+
+
+def _pending(view, snapshot):
+    issues = view.get("issues", ())
+    receipt = ("order receipt unconfirmed" in issues or
+               ("source catch-up pending" not in issues and (view.get("order_receipts") or {}).get("withheld")))
+    subject = "Order receipt" if receipt else "Journal evidence"
+    summary = subject + (" unconfirmed" if snapshot else " pending") + "   ·   Settlement and profit unverified"
+    collection = view.get("collection") or {}
+    facts = "Pickups recorded. " if collection.get("withdrawals") else "Orders recorded. " if view.get("orders") else ""
+    source = "Last read only. " if snapshot else ""
+    return Feedback(summary, source + facts + "Check orders in game before repeating a step.", withheld=True)
+
+
 def _reason(view, window):
     issues = set(view.get("issues", ())) | set(window.get("issues", ()))
     if "stale sizing wallet" in issues:
@@ -91,11 +109,9 @@ def describe(desk, view, now, original=None):
             and saved_for(desk.saved, original)):
         return Feedback("Settlement saved in Trade history",
                         "These order observations are separate from saved totals.", withheld=True)
-    if health.get("backlog") or key in (health.get("retry_attempts") or ()):
-        return _unavailable("Journal incomplete. Check outstanding orders in the exchange.")
     if (view.get("confidence") in ("conflict", "uncertain") or (window or {}).get("disputed")
             or (view.get("collection") or {}).get("disputed")):
-        if "source catch-up pending" in view.get("issues", ()):
+        if "source catch-up pending" in view.get("issues", ()) and view.get("confidence") != "conflict":
             return _unavailable("An earlier reading was incomplete. No verified settlement was published.")
         if view.get("confidence") == "uncertain" and set(view.get("issues", ())).intersection(
             ("matching card predates alert", "capture coverage expired")
@@ -103,8 +119,20 @@ def describe(desk, view, now, original=None):
             return _unavailable(_reason(view, {}))
         return _unavailable("Conflicting evidence. Check open orders and collections before posting again.")
     recorder = health.get("recorder") or {}
-    ended = recorder.get("state") == "ended"
-    if ended or desk.plans.problem or not desk_journal.current(health, now) or health.get("state", "active") != "active":
+    ended = isinstance(recorder, dict) and recorder.get("state") == "ended"
+    incomplete = health.get("backlog") or key in (health.get("retry_attempts") or ())
+    snapshot = (desk.plans.problem or not desk_journal.current(health, now, session)
+                or health.get("state", "active") != "active")
+    waiting = _pending(view, snapshot or incomplete) if pending(view) else None
+    if waiting and (not window or incomplete or snapshot):
+        return waiting
+    if (status == "awaiting_wallet" and (view.get("collection") or {}).get("withdrawals")
+            and (snapshot or incomplete)):
+        return Feedback("Pickups recorded   ·   Settlement and profit unverified",
+                        "Journal snapshot only. No confirmed closing wallet match.", withheld=True)
+    if incomplete:
+        return _unavailable("Journal incomplete. Check outstanding orders in the exchange.")
+    if snapshot:
         if status == "reconciled" and view.get("totals") and view.get("confidence") == "corroborated":
             return Feedback("Wallet matched at last read", "Journal snapshot only. See Trade history for saved totals.",
                             withheld=True)
@@ -130,12 +158,15 @@ def describe(desk, view, now, original=None):
             if original and (original["scan_id"] != view["scan"]
                              or stamp(original["timestamp"]) != stamp(view["alert_utc"])):
                 return _unavailable("Order identity differs. Check the exchange for changes.")
-            pending = health.get("decode_pending_utc")
-            if pending and stamp(pending) <= stamp(window["wallet"]["end"]):
-                return _unavailable("Order readings incomplete for this trade. Check open orders in game.")
+            decoding = health.get("decode_pending_utc")
+            if (decoding and (not health.get("decode_session") or health["decode_session"] in sources)
+                    and stamp(decoding) <= stamp(window["wallet"]["end"])):
+                return waiting or _unavailable("Order readings incomplete for this trade. Check open orders in game.")
             cards = _displays(view, window, sequence, sources.pop(), now)
         except (KeyError, IndexError, ValueError, TypeError, AttributeError, OSError, OverflowError):
             return _unavailable("Order display history incomplete. Check the exchange for changes.")
+        if waiting:
+            return waiting._replace(cards=cards, complete=sequence)
         check = window.get("route_check") or {}
         if isinstance(check, dict) and check.get("settled") is False:
             if check.get("status") == "historical_comparison":
@@ -183,6 +214,10 @@ def saved_for(row, record):
     return (row.get("ScanID"), row.get("Session"), row.get("AlertUTC")) == (
         str(record.get("scan_id")), record.get("session"), record.get("timestamp")
     )
+
+
+def saved_pending(desk, record):
+    return (desk.saved or {}).get("Status") == "Pending" and saved_for(desk.saved, record)
 
 
 def current(desk, now):

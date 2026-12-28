@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 from unittest import TestCase, skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 import cv2
@@ -150,6 +150,59 @@ class OperationalDesk(TestCase):
         self.assertIsNone(self.sample(gap="away"))
         scan_desk.render(self.d, T)
         self.assertIsNone(self.d.rendered_check)
+
+    def test_cached_editor_result_loses_to_a_change_or_gap_before_the_next_file_read(self):
+        from test_order_cards import sample
+
+        feed = editor_feed.Feed(self.profile, "g")
+        self.addCleanup(feed.invalidate, "stopped")
+        feed.reader = Mock()
+        frame = sample()
+
+        def emit(offset, terms):
+            when = datetime.fromtimestamp(T + offset, timezone.utc)
+            with patch.object(editor_feed, "now", return_value=when):
+                feed.reader.decode.return_value = view(terms, "1:68")
+                feed.consume(dict(frame, at=when.isoformat()))
+
+        order = self.orders[0]
+        emit(-0.5, order)
+        emit(0, order)
+        original = self.check_at(T)
+        self.assertEqual(original["changed"], [])
+        emit(0.2, order)
+        # A valid successor does not renew the cached comparison's clock.
+        self.assertEqual(observer.compare(self.d, T + 0.21), original)
+        self.assertIsNone(observer.compare(self.d, T + 0.8))
+        emit(0.3, dict(order, offered=order["offered"] + 1))
+        with (patch.object(Path, "read_bytes", side_effect=AssertionError),
+              patch.object(sqlite3, "connect", side_effect=AssertionError)):
+            self.assertIsNone(observer.compare(self.d, T + 0.31))
+        # A return to the same terms needs its own observation.
+        emit(0.32, order)
+        emit(0.73, order)
+        self.assertIsNone(observer.compare(self.d, T + 0.74))
+        self.assertEqual(self.check_at(T + 0.74), original)
+        scan_desk.render(self.d, T + 0.74)
+        self.assertEqual(self.d.rendered_check, original)
+        feed.invalidate("away")
+        self.assertIsNone(observer.compare(self.d, T + 0.75))
+        scan_desk.render(self.d, T + 0.75)
+        self.assertIsNone(self.d.rendered_check)
+
+    def test_revoke_while_worker_checks_recorder(self):
+        valid = Mock(return_value=True)
+        args = dict(observed=self.actual, displayed_rate=None)
+        read = sqlite3.connect
+
+        def superseded(*args, **kw):
+            valid.return_value = False
+            return read(*args, **kw)
+
+        with (patch.object(editor_feed, "read_comparison", return_value=({"at": AT}, args, valid)),
+              patch.object(sqlite3, "connect", superseded), patch("time.time", return_value=T)):
+            self.assertIsNone(observer.read_editor(self.profile, "g"))
+        valid.assert_called_once()
 
     def test_journal_identity_and_observed_transitions(self):
         d = self.d
