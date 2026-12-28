@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 
 import desk_sequence as seq
+import desk_searches
 from desk_pages import duration
 import market_search as search
 import scan_planner as planner
@@ -51,29 +52,69 @@ def action(feed, key):
     return ("sequence", key, feed.revision, id(feed.report))
 
 
+def library(p, d):
+    shelf = d.shelf
+    recent = shelf.tab == "Recent"
+    p.text(26, 25, "Discovery searches", 23, GOLD, SERIF)
+    p.button(349, 9, 128, "Recent", ("library", "Recent"), recent)
+    p.button(485, 9, 138, "Favorites", ("library", "Favorites"), not recent)
+    p.button(671, 9, 103, "Back", ("library", "back"))
+    p.text(26, 63, "Reopen the full request, including any missed markets. Prices are never reused."
+           if recent else "Saved in Edit search. Choosing a favorite restores its pins and exclusions.", 15, MUTED)
+    p.rule(82)
+    p.line(99, [(30, 82, "SCAN" if recent else ""), (115, 270, "SEARCH"), (-462, 77, "MARKETS"),
+                (492, 194, "HISTORY" if recent else "PINS")])
+    page = desk_searches.PAGE
+    start = shelf.offset
+    for i, row in enumerate(shelf.rows[start:start+page]):
+        y = 134 + i * 38
+        p.row(y, i, ("library", "stage", shelf, row), h=36)
+        status = row.coverage if recent else str(len(row.doc["pinned"]))
+        color = TEAL if status.endswith("verified") and not status.startswith("Partial") else AMBER if recent else TEXT
+        p.line(y, [(30, 72, str(row.scan) if recent else "Saved", MUTED, 15),
+                   (115, 259, row.doc["title"], TEXT, 16), (-462, 72, str(row.count), TEXT, 16),
+                   (492, 190, status, color, 14), (-769, 78, "Select", GOLD, 15)])
+    if not shelf.rows:
+        p.text(26, 169, "No local discovery plans yet." if recent else "Save a search in Edit search to see it here.",
+               17, TEXT)
+    p.rule(309)
+    p.text(26, 335, shelf.error or d.block or "Select a search to review it before scanning.", 15,
+           AMBER if shelf.error or d.block else MUTED, BOLD, limit=487)
+    if len(shelf.rows) > page:
+        p.text(589, 335, f"{start+1}–{min(start+page,len(shelf.rows))}", 14, MUTED, right=True)
+        p.button(604, 319, 85, "Previous", ("library", "page", shelf, start-page) if start else None)
+        p.button(697, 319, 77, "Next", ("library", "page", shelf, start+page) if start+page < len(shelf.rows) else None)
+
+
+def recall_label(d):
+    row = d.recalled
+    if not row or not d.discovery_selected:
+        return ""
+    if row.scan is None:
+        return "Favorite   ·   " + row.doc["title"]
+    return f"Scan {row.scan}   ·   {row.coverage}   ·   All {row.count} markets selected"
+
+
 def unstaged(p, d):
-    """Absence of a request is visible and the hotkey has nothing to launch."""
+    """A locally selected draft may predate the first coherent scan baseline."""
     feed = d.sequence
-    p.text(26, 98, "STARTUP", 12, MUTED, BOLD)
-    p.text(110, 98, feed.mode, 18, GOLD, SERIF, limit=640)
-    note = feed.note or (
-        "Waiting for current market research."
-        if feed.waiting
-        else "Choose a suggestion or open a saved or manual search."
-    )
-    p.text(26, 127, note, 16, AMBER if feed.note else TEXT, BOLD)
-    p.text(
-        26,
-        154,
-        "Edit search opens saved searches, history and fixed presets. No capture is queued.",
-        15,
-        MUTED,
-    )
-    p.button(26, 174, 154, "Edit search", "markets", True)
-    if feed.last:
-        p.button(190, 174, 195, f"Load scan {feed.last['scan']}", action(feed, "local"))
-    p.button(597, 174, 177, "Retry research", action(feed, "retry") if not feed.running else None)
-    strip(p, d)
+    if d.waiting_recheck:
+        p.text(26, 102, "Waiting for the previous result", 21, GOLD, SERIF)
+        p.text(26, 132, "You can choose a new discovery here. Trade history stays available.", 16, TEXT)
+    elif d.draft and d.choice is None:
+        pairs, marks, pins = planner.draft_pairs(d.draft)
+        groups = planner.ordered_groups(pairs | marks, pins)
+        caption = f"{len(pairs | marks)} markets   ·   ~{duration(planner.estimate(groups))}"
+        p.text(26, 102, recall_label(d) or "SELECTED SEARCH", 14, TEAL, BOLD)
+        p.text(26, 132, caption, 18, TEXT, BOLD)
+    else:
+        p.text(26, 102, "Choose a discovery search", 22, GOLD, SERIF)
+        p.text(26, 132, "Recent opens local discovery plans. Favorites are your saved searches.", 16, TEXT)
+    p.button(26, 166, 147, "Recent", ("library", "Recent"), True)
+    p.button(181, 166, 147, "Favorites", ("library", "Favorites"))
+    p.button(336, 166, 147, "Edit search", "markets")
+    p.text(774, 182, "Startup   ·   " + feed.mode, 14, MUTED, right=True, limit=265)
+    strip(p, d, local_buttons=False)
 
 
 def coverage(p, pairs):
@@ -107,14 +148,30 @@ def coverage(p, pairs):
     return True
 
 
-def strip(p, d):
+def research_status(feed):
+    if feed.link:
+        if feed.link == "Waiting for coherent result":
+            return "Waiting for matching scan files"
+        if feed.link == "Checking shared files":
+            return "Checking the laptop connection"
+        return "Suggestions paused   ·   Check the laptop share"
+    if feed.error:
+        return "Suggestions unavailable"
+    if feed.running and feed.started is not None:
+        if time.monotonic() - feed.started >= seq.SLOW_AFTER:
+            return "Suggestions delayed"
+        return "Preparing suggestions…"
+    return "Waiting for current scan data"
+
+
+def strip(p, d, *, local_buttons=True):
     """Leave the selected plan and manual shortcut in the header."""
     feed = d.sequence
     r = feed.report
     row = primary(feed)
     p.rule(220)
     same = bool(row and d.draft and d.draft == row["draft"] and not d.source)
-    p.text(26, 239, "WHY THIS SEARCH" if same else "SUGGESTION", 12, MUTED, BOLD)
+    p.text(26, 239, "WHY THIS SEARCH" if same else "SUGGESTION" if row else "RESEARCH", 12, MUTED, BOLD)
     if row:
         try:
             _, n, t = seq.checked(row["draft"], d)
@@ -139,35 +196,36 @@ def strip(p, d):
             why += "    ·    Check budget for " + ", ".join(map(planner.label, flags))
         p.text(26, 289, why, 14, AMBER if flags else MUTED, limit=748)
     else:
-        state = (
-            "No eligible new search"
-            if r
-            else "Research unavailable"
-            if feed.error
-            else "Preparing suggestions…"
-        )
-        if feed.running and feed.started is not None and not r:
-            state = f"Preparing suggestions   ·   {duration(max(0, int(time.monotonic() - feed.started)))} elapsed"
+        state = "No eligible new search" if r else research_status(feed)
         p.text(150, 239, state, 17, GOLD, BOLD, limit=585)
-        p.text(26, 269, "Edit search opens saved searches and history. No suggestion starts a scan.", 15, TEXT)
+        help_text = ("Choose or edit locally. Scanning needs a current connection." if feed.link else
+                     feed.note or "You can use a local search without waiting for suggestions.")
+        p.text(26, 269, help_text, 15, TEXT)
 
     def button(x, w, title, key, available=True, active=False):
         p.button(x, 313, w, title, action(feed, key) if available else None, active)
 
     repeat = (r or {}).get("repeat")
+    if local_buttons:
+        p.button(26, 313, 90, "Recent", ("library", "Recent"))
+        p.button(124, 313, 98, "Favorites", ("library", "Favorites"))
+    if not r:
+        if feed.last and (not d.request or planner.discovery(d.request)):
+            button(230, 150, f"Load scan {feed.last['scan']}", "local")
+        if not feed.running and not feed.link:
+            button(420, 163, "Retry research", "retry")
+        return
+    x = 230 if local_buttons else 26
     if same and seq.broad(r) and seq.broad(r) is not row:
-        button(26, 132, "View Broad", "broad")
+        button(x, 116, "View Broad", "broad")
     else:
         button(
-            26, 132, "Selected" if same else "Use search", "use", row and not same, bool(row and not same)
+            x, 116, "Selected" if same else "Use search", "use", row and not same, bool(row and not same)
         )
-    button(166, 95, "Edit", "edit", row)
-    if not r and feed.last and d.request and planner.discovery(d.request):
-        button(269, 143, f"Load scan {feed.last['scan']}", "local")
-    else:
-        button(269, 143, "Repeat last", "repeat", repeat)
-    button(420, 163, "Add to last" if repeat else "Add markets", "add", r)
-    button(591, 183, "Alternatives", "open")
+    button(x+124, 66, "Edit", "edit", row)
+    button(428, 105, "Repeat last", "repeat", repeat)
+    button(541, 110, "Add to last" if repeat else "Add markets", "add")
+    button(659, 115, "Alternatives", "open")
 
 
 def pair_list(pairs):
@@ -442,7 +500,7 @@ class Review(tk.Frame):
         lines = []
         note = ""
         if not self.report:
-            note = self.feed.error or "Checking research. Back returns to manual editing."
+            note = research_status(self.feed) + ". Back returns to local searches."
         else:
             rows = [self.rows[i] for i in self.list.curselection()]
             if not rows:

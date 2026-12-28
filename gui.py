@@ -421,8 +421,7 @@ class ArbitrageOverlay(tk.Toplevel):
                        inputs=inputs, failure=self.link or ("" if inputs else "Checking shared files"))
         if analysis_unavailable():
             self.desk.block = "Analysis unavailable · Reload ascan"
-        if not self.link:
-            self.desk.sequence.poll(self.desk)
+        self.desk.sequence.poll(self.desk, link=self.link or ("" if inputs else "Checking shared files"))
         if self.editor and hasattr(self.editor, "sync"):
             self.editor.sync()
         self.update_actions()
@@ -589,6 +588,10 @@ class ArbitrageOverlay(tk.Toplevel):
                 editing=False
             focused = desk_observer.showing_orders(self.desk)
             self.markets_button.pack_forget()
+            if self.desk.shelf:
+                self.plan_button.pack_forget()
+                self.scan_status.config(text="Select a search to stage it   ·   No scan starts here")
+                return
             if self.desk.view in ("shortlist", "options") and not (self.desk.progress or saved):
                 if hasattr(self, "plan_button"):
                     self.plan_button.pack_forget()

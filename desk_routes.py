@@ -162,7 +162,8 @@ class Plans:
         if not self.restored and self.rows:
             # Opening a window is not a decision. An offer alone cannot take over the desk.
             key = next((k for k in self.available() if self.pinned(k)), None)
-            if key and desk.view == "main" and desk.edit is None and not desk.active:
+            if (key and desk.view == "main" and desk.edit is None and not desk.active
+                    and not desk.discovery_selected and desk.shelf is None):
                 desk.view, self.key, desk.offset = "route", key, 0
             self.restored = True
 
