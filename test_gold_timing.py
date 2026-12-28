@@ -62,4 +62,3 @@ class ClockTests(unittest.TestCase):
         stages = report["timing"]["stages"]
         for name in ("begin", "write", "commit", "spool_save", "spool_ack", "health"):
             self.assertGreater(stages[name]["n"], 0)
-

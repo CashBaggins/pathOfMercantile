@@ -69,4 +69,3 @@ class Timing:
                       max_ms=round(peak * 1000, 3), peak_at=at)
             for key, n, total, peak, at in data
         })
-

@@ -157,6 +157,7 @@ class Ledger:
     def __init__(self, db, session_id=None, *, recorder=None):
         self.db = db
         self.recorder = recorder
+        self.log = getattr(getattr(recorder, "writer", None), "log", None)
         self.reset()
         if session_id is not None:
             self.segment = session_id
@@ -208,7 +209,7 @@ class Ledger:
                     self.db.execute(gold_persistence.WALLET, entry)
             else:
                 self.recorder.wallet = entry
-            print(stamp, value, net, category, scene, visibility, flush=True)
+            (self.log or print)(stamp, value, net, category, scene, visibility, flush=True)
         self.previous = value, zone, stamp
         self.hidden = self.interrupted = False
         return True
@@ -346,6 +347,7 @@ def final_points(session, inventory, extra, device=None):
 
 
 def observe(db, session, stop=None, merchant=None):
+    log = getattr(session.writer, "log", print)
     import ctypes
     import mss
     import win32api
@@ -365,25 +367,25 @@ def observe(db, session, stop=None, merchant=None):
         play = PlayProbe()
         field_box = native(FIELD)
     except Exception as exc:
-        print(f"Play signals unavailable. Gold tracking continues. {exc}", flush=True)
+        log(f"Play signals unavailable. Gold tracking continues. {exc}", flush=True)
         play = None
     bag_feed = visible_since = visible_zone = None
     try:
         bag_feed = CurrencyFeed(PROFILE.name)
     except OSError as exc:
-        print(f"Bag evidence unavailable. Gold tracking continues. {exc}", flush=True)
+        log(f"Bag evidence unavailable. Gold tracking continues. {exc}", flush=True)
     inventory = None
     try:
         from inventory_feed import Recorder
         inventory = Recorder(PROFILE.name)
     except Exception as exc:
-        print(f"Inventory evidence unavailable ({type(exc).__name__}).", flush=True)
+        log(f"Inventory evidence unavailable ({type(exc).__name__}).", flush=True)
     try:
         from activity_reader import Probe, signatures
         signatures()
         probe = Probe()
     except Exception as exc:
-        print(f"Activity probes unavailable. Gold tracking continues. {exc}", flush=True)
+        log(f"Activity probes unavailable. Gold tracking continues. {exc}", flush=True)
         probe = None
 
     desktop = desktop_stop()
@@ -394,7 +396,7 @@ def observe(db, session, stop=None, merchant=None):
         from device_capture import optional
         device = optional(session.id, expected_pid)
     except Exception as exc:
-        print(f"Device copies unavailable ({type(exc).__name__}).", flush=True)
+        log(f"Device copies unavailable ({type(exc).__name__}).", flush=True)
     config = read_json(PROFILE / "league.json")
     league_clock(config, datetime.now(timezone.utc))
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -405,7 +407,7 @@ def observe(db, session, stop=None, merchant=None):
     rejected = "hidden"
     last_tick = next_zone_check = time.time()
     x, y, w, h = BOX
-    print("Waiting for PoE 2 at 2560 x 1440. Alt-tab freely. End with Ctrl+C.", flush=True)
+    log("Waiting for PoE 2 at 2560 x 1440. Alt-tab freely. End with Ctrl+C.", flush=True)
     with (mss.mss() as grabber, Evidence(PROFILE, "gold", session.id) as evidence,
           inventory_points(session.id) as extra,
           inventory_hint(expected_pid, extra) as pilot,
@@ -469,7 +471,7 @@ def observe(db, session, stop=None, merchant=None):
             if game and win32event.WaitForSingleObject(game, 0) == 0:
                 if merchant is not None:
                     merchant.game_ended = True
-                print("PoE closed. Ending session.")
+                log("PoE closed. Ending session.")
                 return
             previous_gold = ledger.previous
             focus, visibility, confirmed = "unobserved", "unknown", False
@@ -564,7 +566,7 @@ def observe(db, session, stop=None, merchant=None):
                         probe.reset()
                     except Exception as exc:
                         # Optional enrichment cannot stop the primary ledger.
-                        print(f"Activity probes disabled for this run. {exc}", flush=True)
+                        log(f"Activity probes disabled for this run. {exc}", flush=True)
                         probe = None
             except (win32gui.error, mss.exception.ScreenShotError):
                 visibility = "unknown"
@@ -587,7 +589,7 @@ def observe(db, session, stop=None, merchant=None):
                         if bag is None and panel is None:
                             partial = bag_feed.fresh_items(visible_since)
                     except Exception as exc:
-                        print(f"Bag feed paused. Gold tracking continues. {exc}", flush=True)
+                        log(f"Bag feed paused. Gold tracking continues. {exc}", flush=True)
                         bag_feed = None
                 trace = context.trace(probe is not None, resolution)
                 sighting = wallet_sightings.observe(
@@ -608,7 +610,7 @@ def observe(db, session, stop=None, merchant=None):
                         if cells:
                             trace["bag_cells"] = cells
                     except Exception as exc:
-                        print(f"Skipping bag cell evidence. {exc}", flush=True)
+                        log(f"Skipping bag cell evidence. {exc}", flush=True)
                 timing.mark("bag")
                 if inventory is not None:
                     try:
@@ -619,7 +621,7 @@ def observe(db, session, stop=None, merchant=None):
                         if points:
                             trace["inventory_v1"] = points
                     except Exception as exc:
-                        print(f"Skipping inventory evidence ({type(exc).__name__}).", flush=True)
+                        log(f"Skipping inventory evidence ({type(exc).__name__}).", flush=True)
                 timing.mark("inventory")
                 offer_key = None
                 if extra is not None:
@@ -648,24 +650,26 @@ def observe(db, session, stop=None, merchant=None):
                         play.reset()
                         trace["play"] = "unavailable"
                     except Exception as exc:
-                        print(f"Play signals disabled. Gold tracking continues. {exc}", flush=True)
+                        log(f"Play signals disabled. Gold tracking continues. {exc}", flush=True)
                         play = None
                 try:
                     trace["xp_bar"] = xp.poll(key, time.time(), read_bar)
                 except Exception as exc:
                     # Optional evidence must never take down gold or bag observation.
                     trace["xp_bar"] = None
-                    print(f"XP strip unavailable: {exc}", flush=True)
+                    log(f"XP strip unavailable: {exc}", flush=True)
                 if offers is not None:
                     try:
                         rows = offers.drain()
                         if rows:
                             trace["npc_offers_v1"] = rows
                     except Exception as exc:
-                        print(f"NPC evidence paused ({type(exc).__name__}).", flush=True)
+                        log(f"NPC evidence paused ({type(exc).__name__}).", flush=True)
                         offers = None
                 timing.mark("probes")
                 checkpoint = time.time()
+                if sampled and checkpoint >= stamp.timestamp():
+                    timing.duration("sample_to_checkpoint", checkpoint - stamp.timestamp())
                 if device is not None:
                     try:
                         device.observe(trace, context, hwnd, checkpoint, focus, panel, interrupted)
@@ -674,7 +678,7 @@ def observe(db, session, stop=None, merchant=None):
                         if device.counts != device_counts:
                             trace["device_probe_v1"] = dict(device.counts)
                     except Exception as exc:
-                        print(f"Device evidence paused ({type(exc).__name__}).", flush=True)
+                        log(f"Device evidence paused ({type(exc).__name__}).", flush=True)
                         device = None
                 timing.mark("device")
                 saved = session.update(checkpoint, focus, visibility, context, confirmed,
@@ -703,7 +707,7 @@ def observe(db, session, stop=None, merchant=None):
                                       exchange_hint=getattr(probe, "candidate", None) == "exchange",
                                       selector_hint=getattr(probe, "selector_hint", None))
                     except Exception as exc:
-                        print(f"Merchant evidence paused. Gold continues. {exc}",flush=True)
+                        log(f"Merchant evidence paused. Gold continues. {exc}",flush=True)
                         merchant = None
                 # A hidden inventory or unreadable gold must not throttle
                 # the guarded ticks used by a short exchange burst.
@@ -719,9 +723,9 @@ def observe(db, session, stop=None, merchant=None):
                         offers.sample(extra, offer_key, context.code if trace["log"] else None,
                                       context.seed if trace["log"] else None, panel,
                                       visibility, capture, cursor, clear, budget=delay,
-                                      pressured=bool(getattr(session.writer, "queue", ())))
+                                      pressured=session.writer.pressured)
                     except Exception as exc:
-                        print(f"NPC sampling paused ({type(exc).__name__}).", flush=True)
+                        log(f"NPC sampling paused ({type(exc).__name__}).", flush=True)
                         offers = None
                     if panel == "vendor":
                         delay = max(0., delay-(time.monotonic()-before))
@@ -761,7 +765,7 @@ def save_review(session_id=""):
     print(f"Session review saved to {path}" if path else "No matching session found.", flush=True)
 
 
-def start_recorder(db, start, resume_id, stopping, *, interrupted=False):
+def start_recorder(db, start, resume_id, stopping, *, interrupted=False, background=False):
     """Bound each startup attempt. A locked schema must not terminate the launcher."""
     next_notice = 0
     while True:
@@ -769,7 +773,7 @@ def start_recorder(db, start, resume_id, stopping, *, interrupted=False):
             db.execute("PRAGMA busy_timeout=25")
             initialize(db)
             with review_jobs.transition(DB):
-                return Session(db, start, resume_id, interrupted=interrupted)
+                return Session(db, start, resume_id, interrupted=interrupted, background=background)
         except sqlite3.OperationalError as exc:
             if not gold_persistence.busy(exc):
                 raise
@@ -865,7 +869,7 @@ def main():
                         (parent is not None and signaled(parent)))
 
             session = start_recorder(db, time.time(), args.resume_session, stopping,
-                                     interrupted=args.recover_interrupted)
+                                     interrupted=args.recover_interrupted, background=True)
             if session is None:
                 return
             review_jobs.arm(DB, session.id)
