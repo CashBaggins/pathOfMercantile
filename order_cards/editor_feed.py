@@ -3,9 +3,12 @@
 from datetime import datetime, timezone
 from fractions import Fraction
 import json
+import mmap
 import os
 import threading
 import time
+import uuid
+import weakref
 
 from .archive import capture_folder
 from .editor import FIELDS, SCHEMA, Reader, reference
@@ -27,8 +30,49 @@ def age(at, when):
     return (when - datetime.fromisoformat(at)).total_seconds()
 
 
-def latest(profile, session, *, when=None):
-    """Read once on each refresh. Forget any previous result on None or not ready."""
+# A generation covers one uninterrupted run of equivalent comparisons. The
+# publisher cannot recall a replace already in the OS, or remove a previous
+# file while the disk is stalled. Revoke its one-byte marker in RAM instead.
+_local = weakref.WeakValueDictionary()
+
+
+def _marker(token, access):
+    return mmap.mmap(-1, 1, tagname=rf"Local\MercantileEditor-{token}", access=access)
+
+
+def _validity(row):
+    if "_confirmation" not in row:  # Older producers only have the time limit.
+        return lambda: True
+    token = row.pop("_confirmation")
+    if not isinstance(token, str) or uuid.UUID(hex=token).hex != token:
+        raise ValueError("Invalid editor confirmation")
+    if os.name != "nt":  # In-process offline replay.
+        return lambda: token in _local
+    # Opening a vanished mapping yields a new, zero-filled byte. Only the
+    # worker opens a handle. Its lifetime is that of the returned predicate.
+    marker = _marker(token, mmap.ACCESS_READ)
+    return lambda: marker[0] == 1
+
+
+class _Confirmation:
+    def __init__(self, key):
+        self.key = key
+        self.token = uuid.uuid4().hex
+        if os.name == "nt":
+            self.marker = _marker(self.token, mmap.ACCESS_WRITE)
+            self.marker[0] = 1
+        else:
+            _local[self.token] = self
+
+    def revoke(self):
+        if os.name == "nt":
+            self.marker[0] = 0
+            self.marker.close()
+        else:
+            _local.pop(self.token, None)
+
+
+def _reading(profile, session, when):
     try:
         row = json.loads(path_for(profile).read_bytes())
         if (
@@ -41,14 +85,39 @@ def latest(profile, session, *, when=None):
         elapsed = age(row["at"], when or now())
         if not 0 <= elapsed <= LIFETIME:
             return None
-        return dict(row, age_ms=round(1000 * elapsed))
+        valid = _validity(row)
+        if valid():
+            return dict(row, age_ms=round(1000 * elapsed)), valid
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
 
 
+def latest(profile, session, *, when=None):
+    """Read once on each refresh. Forget any previous result on None or not ready."""
+    result = _reading(profile, session, when)
+    return result[0] if result else None
+
+
+def read_comparison(profile, session, *, when=None):
+    """Worker read -> (row, check_args, valid) or None.
+
+    Recheck valid() after slow work and on each paint. This memory-only test
+    detects supersession. The caller must still expire the original timestamp.
+    """
+    result = _reading(profile, session, when)
+    if result:
+        row, valid = result
+        args = _comparison(row)
+        if args and valid():
+            return row, args, valid
+
+
 def check_args(profile, session, *, when=None):
     """Read immediately before comparison. Empty means no reliable check."""
-    row = latest(profile, session, when=when)
+    return _comparison(latest(profile, session, when=when))
+
+
+def _comparison(row):
     if not row or row.get("ready") is not True or row.get("state") != "stable":
         return None
     observed = row.get("observed")
@@ -95,6 +164,7 @@ class Feed:
         self.session = session
         self.path = path_for(profile)
         self.lock = threading.Lock()
+        self.confirmation = None
         self.reader = None
         self.previous = None
         self.invalid_before = None
@@ -145,8 +215,6 @@ class Feed:
         self.publishing = time.perf_counter()
         if self.pressure is not None:
             self.pressure.mark("editor_publish")
-        self.last = data["at"]
-        self.state = data["state"]
         try:
             path = self.path
             tmp = path.with_suffix(".tmp")
@@ -161,12 +229,17 @@ class Feed:
             # A gap or later observation can arrive during a slow file write.
             if data.get("ready"):
                 with self.lock:
-                    if self.invalid_before and age(data["at"], self.invalid_before) > 0:
+                    if (
+                        not self.confirmation
+                        or self.confirmation.token != data["_confirmation"]
+                    ):
                         self.invalidated += 1
                         return
             os.replace(tmp, path)
+            self.last = data["at"]
+            self.state = data["state"]
         except Exception as exc:
-            self.previous = None
+            # A failed old write says nothing about more recent decoded terms.
             self.state = "write_failed"
             self.publish_failures += 1
             self.error(exc)
@@ -178,10 +251,28 @@ class Feed:
             if self.pressure is not None:
                 self.pressure.mark("editor")
 
+    def _update_confirmation(self, view):
+        # Called under the decoder lock. A later identical reading may keep an
+        # earlier one eligible, but never extend its original timestamp.
+        args = _comparison(view)
+        key = (view["layout"], view["confirmed_since"], args) if args else None
+        if self.confirmation and self.confirmation.key != key:
+            self.confirmation.revoke()
+            self.confirmation = None
+        if key:
+            if not self.confirmation:
+                self.confirmation = _Confirmation(key)
+            view["_confirmation"] = self.confirmation.token
+            self.ready += 1
+        elif view and view["ready"]:
+            self.previous = None
+            view.update(ready=False, state="uncertain")
+
     def invalidate(self, state):
         # The guarded producer never waits for disk. Reject older queued frames
         # even if the reader returns to the panel before the worker wakes.
         with self.lock:
+            self._update_confirmation(None)
             self.previous = None
             self.invalid_before = now()
             self.pending = dict(
@@ -263,9 +354,9 @@ class Feed:
                         )
                         if view["displayed_rate"] != prev["displayed_rate"]:
                             view["displayed_rate"] = None
-                        self.ready += 1
                     else:
                         view.update(state="changing", displayed_rate=None)
+                self._update_confirmation(view)
             self._write(view)
             self.flush()
         except Exception as exc:
@@ -289,6 +380,8 @@ class Latest(Feed):
 
     def _write(self, data):
         with self.condition:
+            if self.closed:
+                return
             if self.waiting is not None:
                 self.replaced += 1
             self.waiting = data
