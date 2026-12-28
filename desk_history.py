@@ -20,6 +20,8 @@ class Check:
     quote: float | None = None
     size: int | None = None
     gold: int | None = None
+    stamp: str = ""
+    prep: int | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,9 @@ class Idea:
     refunded: int = 0
     fills: str = ""
     basis: str = "Verified"
+    quoted_gold: int | None = None
+    prep: int | None = None
+    earlier: tuple = ()
 
 
 def _time(stamp):
@@ -114,20 +119,29 @@ def _link(req, saved, usable, choices):
     if ref and ref != dict(session=session, scan_id=source, index=index, timestamp=original.identity[2]):
         return
     plan = saved["plan"]
-    outcome = Check(scan, "Unknown")
-    if (plan["selected"] == selected and original.markets <= usable and len(usable) == plan["count"]
-            and _time(saved["timestamp"]) >= original.at):
+    if _time(saved["timestamp"]) < original.at:
+        return
+    outcome = Check(scan, "Unknown", stamp=saved["timestamp"])
+    if (plan["selected"] == selected and original.markets <= usable and len(usable) == plan["count"]):
         status = (desk_assessment.read(saved) or {}).get("status")
         if status == "selection_unavailable" and saved["profitable"] is False and not plan["candidates"]:
-            outcome = Check(scan, "Gone")
+            outcome = Check(scan, "Gone", stamp=saved["timestamp"])
         elif desk_assessment.official(saved) and plan["candidates"]:
             bid = plan["candidates"][0]
             if bid["route"] == selected["route"] and _supported(bid, usable):
-                outcome = Check(scan, "Rechecked", bid["profit"], bid["investment"], bid["gold"])
-    choices[key] = index, replace(original, check=outcome)
+                outcome = Check(scan, "Rechecked", bid["profit"], bid["investment"], bid["gold"],
+                                saved["timestamp"], _amount(bid, "funding_gold"))
+    earlier = original.earlier + ((original.check,) if original.check else ())
+    choices[key] = index, replace(original, check=outcome, earlier=earlier)
 
 
-def opportunities(profile):
+def _amount(item, key):
+    value = item.get(key)
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0 and int(value) == value:
+        return int(value)
+
+
+def opportunities(profile, *, coverage=None):
     league = files.read(profile / "league.json")["league"]
     folder = profile / "live" / "plans"
     choices = {}
@@ -148,12 +162,15 @@ def opportunities(profile):
                 continue
             stamp = saved["timestamp"]
             when = _time(stamp)
+            if coverage is not None:
+                coverage[session, scan] = frozenset(usable)
             for index, item in enumerate(saved["plan"]["candidates"]):
                 try:
                     books = _supported(item, usable)
                     key = session, scan, _terms(item)
                     idea = Idea((session, scan, stamp, key[2]), scan, when, tuple(item["route"]), books,
-                                item["profit"], item["gold"], item["investment"], len(usable), len(req["pairs"]))
+                                item["profit"], item["gold"], item["investment"], len(usable), len(req["pairs"]),
+                                quoted_gold=item["gold"], prep=_amount(item, "funding_gold"))
                     choices.setdefault(key, (index, idea))
                 except INVALID:
                     skipped += 1
@@ -221,7 +238,8 @@ def _winner(row):
         label = "Includes cancellation"
     return Idea(key + (row.get("UpdatedUTC"),), int(row["ScanID"]), when, route, frozenset(pairs),
                 quote, debits-credits, mark=value, net=tuple((n, v) for n, v in net.items() if v),
-                refunded=credits, fills=label)
+                refunded=credits, fills=label, size=_amount(loop, "investment"),
+                quoted_gold=_amount(loop, "gold_cost"), prep=_amount(loop, "funding_gold"))
 
 
 def _reviewed(profile, row):
@@ -262,7 +280,8 @@ def _reviewed(profile, row):
         mark = None
     key = str(scan), session, stamp, row["source"]
     return Idea(key, scan, _time(stamp), route, books, item["profit"], gold, mark=mark, basis=row["basis"],
-                net=tuple((n, v) for n, v in changes.items() if v))
+                net=tuple((n, v) for n, v in changes.items() if v), size=item["investment"],
+                quoted_gold=item["gold"], prep=_amount(item, "funding_gold"))
 
 
 def _additional(profile, ledger, counts):

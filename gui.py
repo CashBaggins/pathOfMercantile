@@ -202,6 +202,7 @@ class ArbitrageOverlay(tk.Toplevel):
         if self.desk:
             self.resizable(False, False)
             self.canvas.bind("<Button-1>", self.choose_market)
+            self.canvas.bind("<KeyPress>", self.filter_routes)
             self.canvas.bind("<Motion>", lambda e: self.canvas.configure(
                 cursor="hand2" if self.desk_target(e) is not None else ""))
 
@@ -280,10 +281,20 @@ class ArbitrageOverlay(tk.Toplevel):
             if l <= event.x <= r and t <= event.y <= b:
                 return target
 
+    def filter_routes(self, event):
+        # Only keys typed into this explicitly selected canvas field. No global hook.
+        view = self.desk.catalog.view
+        if (view and self.desk.shelf is not None and not self.desk.progress
+                and not self.editor and view.type_filter(event.char, event.keysym)):
+            self.update_display()
+            return "break"
+
     def choose_market(self, event):
         target = self.desk_target(event)
         if target is not None:
             self.desk_action(target)
+            if isinstance(target, tuple) and target[:2] == ("library", "find"):
+                self.canvas.focus_set()
 
     def choose_search(self, target):
         _, key, revision, report_id = target

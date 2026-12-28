@@ -191,14 +191,15 @@ class Discovery(TestCase):
         self.d.block = "Check shared files"
         ideas = [bid([D, E, V]), bid([D, C, E])]
         self.save(4, ideas)
-        self.click("Opportunities")
+        with patch.object(trade_log, "history", return_value=[receipt()]):
+            self.click("Opportunities")
+        self.click("mode", 1)
         self.click("inside")
         self.click("toggle")
-        self.click("filter")
-        self.click("toggle", 2)
+        self.click("return")
+        self.click("toggle", 1)
         old = self.actions("combine")[0]
-        with patch.object(trade_log, "history", return_value=[receipt()]):
-            self.click("Winners")
+        self.click("tab", 1)
         self.click("toggle")
         self.d.action(old)
         self.assertIsNone(self.d.start())
@@ -215,9 +216,11 @@ class Discovery(TestCase):
 
     def test_filters_stale_buttons_missing_selector_and_pages(self):
         self.d.use_search(market_search.document("Pinned", [(C, E)], [(C, E)], excluded=[A]))
-        for n in range(1, 7):
-            self.save(n, [bid([D, C, A] if n==6 else [D, C, V])])
+        # Five distinct loops keep the paging test meaningful after collapsing rotations.
+        for n, loop in enumerate(([D, C, V], [D, E, V], [D, V, E], [D, V, C], [D, C, A]), 1):
+            self.save(n, [bid(loop, n/10)])
         self.click("Opportunities")
+        self.click("mode", 1)
         self.click("toggle")
         self.assertIn("Excluded", self.d.shelf.error)
         self.assertIsNone(self.d.catalog.combined)
@@ -267,17 +270,21 @@ class Discovery(TestCase):
             self.click("Winners")
             self.assertEqual(self.d.shelf.summary["Reported"], 2)
             self.assertEqual(self.d.shelf.summary["Verified"], 0)
-            rows = self.d.shelf.visible()
+            view = self.d.catalog.view
+            self.assertEqual(len(view.rows(self.d.shelf.rows)), 1)
+            group = view.rows(self.d.shelf.rows)[0].route
+            rows = [event.result for event in group.wins]
             self.assertEqual([i.scan for i in rows], [4, 3, 1])
             self.assertIsNone(rows[0].mark)
             self.assertIsNone(rows[0].gold)
             self.assertAlmostEqual(rows[1].mark, .1)
             self.assertEqual(rows[2].mark, .11)
-            self.click("outcome", 1)
-            self.assertEqual(self.d.shelf.visible(), [])
-            self.click("outcome", 2)
-            self.assertEqual([i.scan for i in self.d.shelf.visible()], [2])
-            self.assertIsNone(self.d.shelf.visible()[0].mark)
+            self.assertEqual(group.pooled.mark, rows[1].mark)
+            self.click("mode", 2)
+            self.assertEqual(view.rows(self.d.shelf.rows), [])
+            self.click("tab", 2)
+            self.assertEqual([i.source.scan for i in view.rows(self.d.shelf.rows)], [2])
+            self.assertIsNone(view.rows(self.d.shelf.rows)[0].source.mark)
             self.click("toggle")
             self.click("combine")
         self.assertEqual(self.d.request["mode"], "discovery")
@@ -315,11 +322,73 @@ class Discovery(TestCase):
             self.assertEqual([r.basis for r in rows], ["Verified"])
             self.assertEqual(counts["Reported"], 0)
 
+    def test_native_rate_sort_filter_and_review_optional_market(self):
+        small = dict(bid([D, E, V], .2), gold=2000)
+        large = dict(bid([D, E, A], .8), gold=40000)
+        self.save(1, [large, small])
+        self.click("Opportunities")
+        self.click("mode", 1)
+        view = self.d.catalog.view
+        self.assertEqual(view.rows(self.d.shelf.rows)[0].rate, 100)
+        self.click("toggle")
+        stale = self.actions("combine")[0]
+        self.click("menu")
+        self.click("sort", 1)
+        self.assertEqual(view.rows(self.d.shelf.rows)[0].rate, 20)
+        self.d.action(stale)
+        self.assertIsNotNone(self.d.shelf)
+        self.click("find")
+        for c in "Alch":
+            view.type_filter(c, c)
+        self.assertEqual(len(self.actions("toggle")), 1)
+        self.click("toggle")
+        self.click("reset")
+        self.assertEqual(view.combined[1:], (5, 59))
+        self.click("section")
+        self.assertEqual(view.section, "Required")
+        self.click("section", 2)
+        self.assertEqual(view.section, "Optional")
+        self.click("extra")
+        self.assertEqual(view.combined[1:], (6, 69))
+        self.click("combine")
+        self.assertEqual(len(self.d.request["pairs"]), 6)
+        self.assertEqual(self.d.request["mode"], "discovery")
+        self.assertIsNone(self.d.active)
+
+    def test_recheck_outcome_and_second_size_have_independent_costs(self):
+        low = dict(bid([C, E, D], .2), gold=2000, funding_gold=600)
+        high = dict(low, profit=.8, gold=40000, investment=100)
+        self.save(1, [low, high])
+        updated = dict(high, profit=.9, gold=60000)
+        _, result = self.save(2, [updated], high, result=dict(profitable=True))
+        row = dict(scan=2, session=SESSION, alert_utc=result["timestamp"], source="review",
+                   basis="Reported", estimate_div=.96, gold=48000, route=high["route"])
+        self.annotate([row])
+        self.click("Opportunities")
+        view = self.d.catalog.view
+        r, = view.rows(self.d.shelf.rows)
+        self.assertEqual((r.event.found_rate, r.rate, r.gain.rate), (20, 15, 20))
+        self.click("inside")
+        self.click("history")
+        self.assertEqual(len(self.actions("event")), 2)
+        self.click("event", 1)
+        self.click("return")
+        self.click("mode", 1)
+        other, = view.rows(self.d.shelf.rows)
+        self.assertEqual(other.rate, 100)
+        self.assertIsNone(other.event.check)
+        self.assertIsNone(other.gain)
+        self.click("toggle")
+        self.click("tab", 1)
+        self.click("toggle")
+        self.assertIsNone(view.combined)
+        self.assertFalse(view.picks)
+
     def test_history_in_flight_does_not_hold_editor_or_retarget_a_click(self):
         release, started = Event(), Event()
         self.addCleanup(release.set)
 
-        def wait(_):
+        def wait(_, **kwargs):
             started.set()
             release.wait(3)
             return [], 0

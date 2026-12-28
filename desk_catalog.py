@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 import desk_history
 import desk_poll
+import route_history
+import desk_route_view
 import desk_searches
 import desk_sequence
 import market_search as search
@@ -84,9 +86,7 @@ def _load(reader, profile, tab, draft):
     reader.stage("local discovery library")
     if tab == "Themes":
         return _themes(draft), None
-    if tab == "Opportunities":
-        return desk_history.opportunities(profile)
-    return desk_history.winners(profile)
+    return route_history.load(profile)
 
 
 class Browser:
@@ -98,13 +98,24 @@ class Browser:
 
     def reset(self):
         self.pages = {}
-        self.picks = {}
-        self.combined = None
+        self.view = None
 
     def open(self, desk, tab):
         if desk.shelf is None:
             self.reset()
-        if tab in LOCAL:
+        if tab in HISTORY:
+            old = self.pages.get("routes")
+            if old is None or (old.error and not old.rows and not old.loading):
+                old = desk_searches.Shelf(tab, [], loading=True)
+                self.pages["routes"] = old
+            if not self.view:
+                self.view = desk_route_view.View(tab)
+            else:
+                self.view.select_tab(tab)
+            desk.shelf = old
+            old.tab = tab
+            self.poll(desk)
+        elif tab in LOCAL:
             desk.shelf = desk_searches.Shelf.open(desk.sequence.profile, tab)
         elif tab == "Fixed baskets":
             desk.shelf = desk_searches.Shelf(tab, _fixed(desk.draft))
@@ -132,21 +143,9 @@ class Browser:
             self.pending = shelf
         return changed
 
-    def toggle(self, desk, item):
-        shelf = desk.shelf
-        chosen = dict(self.picks)
-        if item.identity in chosen:
-            del chosen[item.identity]
-        else:
-            chosen[item.identity] = item
-        combined = None
-        if chosen:
-            pairs = set().union(*(i.markets for i in chosen.values()))
-            doc = _draft("Route history", pairs, desk.draft)
-            combined = desk_sequence.checked(doc, desk)
-        self.combined = combined
-        self.picks = chosen
-        shelf.error = ""
+    @property
+    def combined(self):
+        return self.view.combined if self.view else None
 
     def action(self, desk, target):
         feed = desk.sequence
@@ -164,41 +163,25 @@ class Browser:
             return
         if not shelf or target[2] is not shelf:
             return
-        if key == "page":
-            if 0 <= target[3] < len(shelf.items()):
-                shelf.page(target[3])
-            return
-        if key == "outcome":
-            shelf.outcomes = target[3]
-            shelf.page(0)
-            return
-        if key == "filter":
-            if shelf.inside:
-                shelf.inside = None
-                shelf.page(shelf.return_offset)
-            else:
-                shelf.checked_only = not shelf.checked_only
-                shelf.page(0)
-            return
         try:
-            if key == "combine":
-                if not self.combined or self.combined is not target[3]:
+            if shelf.tab in HISTORY:
+                _, _, _, revision, value = target
+                if self.view.revision != revision:
                     return
-                doc = self.combined[0]
-                recalled = None
+                shelf.error = ""
+                if key != "combine":
+                    self.view.action(desk, key, value)
+                    return
+                if self.combined is None or self.combined is not value:
+                    return
+                doc, recalled = value[0], None
+            elif key == "page":
+                if 0 <= target[3] < len(shelf.items()):
+                    shelf.page(target[3])
+                return
             else:
                 row = target[3]
-                if not any(i is row for i in shelf.visible()):
-                    return
-                if key == "inside":
-                    shelf.inside = row.identity[:3]
-                    shelf.return_offset = shelf.offset
-                    shelf.page(0)
-                    return
-                if key == "toggle":
-                    self.toggle(desk, row)
-                    return
-                if key != "stage" or not row.doc:
+                if key != "stage" or not any(i is row for i in shelf.visible()) or not row.doc:
                     return
                 doc = row.doc
                 recalled = row if shelf.tab in LOCAL else None
