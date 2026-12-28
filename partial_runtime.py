@@ -14,7 +14,7 @@ from uuid import uuid4
 import currency_tab as ct
 import inventory_evidence
 import paired_cells as pc
-from bag_objects import Objects
+from bag_objects import CatalogReviewRequired, Objects
 from partial_consumer import Consumer
 from partial_evaluation import Control, whole_check
 from partial_journal import encode, _local
@@ -158,6 +158,8 @@ def _calibration(objects):
         "partial_evaluation.py",
     ):
         h.update(Path(__file__).with_name(name).read_bytes())
+    if objects and objects.held:
+        h.update(encode(sorted(objects.held)))
     return h.hexdigest() + "/" + (objects.reference if objects else "no-exclusions")
 
 
@@ -294,6 +296,8 @@ class Worker(Consumer):
                 scanner=self.scanner,
                 updated_ms=time_ns() // 1_000_000,
                 pack=bool(self.objects),
+                changed_icons=self.objects.changed if self.objects else None,
+                held_objects=len(self.objects.held) if self.objects else None,
                 scope="conditional visible only",
                 account_confirmed=0,
                 pairs=self.pairs,
@@ -332,7 +336,7 @@ def _snapshot(sync, reading):
 class Source(pc.PairedSource):
     """A single guarded source. Its ordinary poll result always goes to BalanceSync first."""
 
-    def __init__(self, profile, scanner, sync, evidence, objects):
+    def __init__(self, profile, scanner, sync, evidence):
         self.profile = profile
         self.scanner = scanner
         self.saved = _wallet(profile)
@@ -344,6 +348,7 @@ class Source(pc.PairedSource):
         self.proofs = {}
         super().__init__(None, evidence)
         try:
+            objects = _load_objects(directory(profile), self.reader)
             self.sink = Worker(profile, scanner, objects, self.plan)
         except Exception:
             self.screen.close()
@@ -438,9 +443,23 @@ def create_source(profile, scanner, sync, evidence):
     config = json.loads((root / "enabled.json").read_bytes())
     if config != ENABLE or config["enabled"] is not True:
         return inventory_evidence.ScreenSource(evidence)
+    return Source(profile, scanner, sync, evidence)
+
+
+def _load_objects(root, reader):
     try:
-        objects = Objects.load(root / PACK)
+        objects = Objects.load(root / PACK, reader)
+        if objects and objects.changed:
+            print(f"Partial wallet shadow checked {objects.changed} changed icons, "
+                  f"held {len(objects.held)} of {len(objects.shapes)} reference objects", flush=True)
+        return objects
     except Exception as exc:
-        print(f"Partial wallet running without object exclusions ({type(exc).__name__})", flush=True)
-        objects = None
-    return Source(profile, scanner, sync, evidence, objects)
+        # Never include private paths or arbitrary exception messages.
+        if isinstance(exc, CatalogReviewRequired):
+            reason = "catalog changed or incomplete, review bag references"
+        elif isinstance(exc, FileNotFoundError):
+            reason = "bag reference pack missing"
+        else:
+            reason = f"bag references unavailable or unverified, {type(exc).__name__}"
+        print(f"Partial wallet shadow running without object exclusions ({reason})", flush=True)
+        return None

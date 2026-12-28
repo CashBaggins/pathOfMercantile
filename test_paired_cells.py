@@ -62,7 +62,7 @@ class PositiveEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             Objects.load(Path(__file__))
         with patch.dict(ct.stack_marks.LIMITS, {"unreviewed item": 5}):
-            with self.assertRaisesRegex(ValueError, "changed currency catalog"):
+            with self.assertRaisesRegex(ValueError, "unreviewed bag reference pack"):
                 Objects.load(Path(__file__))
 
     def test_retains_identity_only_when_positively_identified(self):
