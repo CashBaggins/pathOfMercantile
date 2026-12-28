@@ -58,12 +58,13 @@ class ProbeTests(unittest.TestCase):
             baseline = reader.read_slot(tile, xy, None, bag=True)
             return probe.evaluate(refs, tile, "bag", 1, xy, baseline)
         self.assertEqual(reader.read_slot(a, xy, None, bag=True)[:3],
-                         ("Orb of Augmentation", None, "digits"))
+                         ("Orb of Augmentation", 27, None))
         result = read(a)
         self.assertEqual((result["candidate"], result["status"]), (27, "quantity only"))
         self.assertNotIn(sha256(a.tobytes()).hexdigest(), result["refs"])
         damaged = a.copy()
         damaged[:28, 16:27] = 28
+        self.assertIsNone(reader.read_slot(damaged, xy, None, bag=True)[1])
         self.assertIsNone(read(damaged)["candidate"])
         def control(digest):
             with Image.open(folder/"data"/(digest+".png")) as im:

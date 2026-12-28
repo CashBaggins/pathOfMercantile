@@ -13,7 +13,7 @@ from stack_stencils import STENCILS
 
 
 PATH = Path(__file__).with_name("stack_proofs.json")
-PIN = "476cc4c79dd7dace80fb45b2bb5fd5aa2dec895cec9e06087dfedd775fdfbfae"
+PIN = "ff39ee3758dd083deea0ed6faf03664e2b1f18fe7c9eb9da5d52d0a01eafa959"
 # Keep a full additional glyph plus its outline visible after the print.
 LAST = 50
 
@@ -135,20 +135,34 @@ def _incoherent_patch(tile, end):
     return bool(np.any(gram[range(3), idx]**2 > .5*gram.diagonal()*gram.diagonal()[idx]))
 
 
+def _registered(tile, panel, choices):
+    """Use the same registration for recovery and prefix protection."""
+    art = tile
+    proof = choices.get(body(art))
+    if proof is None and panel == "bag" and tile.shape == (68, 68, 3):
+        # A rounded bag crop may include one extra column on the left.
+        # All witnesses end at column 66, so this still exposes them in
+        # full. Never realign a recognized but contradictory profile.
+        art = tile[:, 1:]
+        proof = choices.get(body(art))
+    return art, proof, tile.shape[1] - art.shape[1]
+
+
 def conflicting_suffix(tile, panel, name, end):
     """A known background remains a veto even for a perfectly formed prefix."""
     if blocked(tile, end):
         return True
     choices = profiles().get(panel, {}).get(name)
     if choices:
-        proof = choices.get(body(tile))
+        art, proof, offset = _registered(tile, panel, choices)
         if proof:
-            if rails(tile) != proof["rails"]:
+            if rails(art) != proof["rails"]:
                 return True
-            start = max(end+2, proof["veto"])
-            if start <= LAST and seal(tile, start) != proof["suffix"][start-proof["veto"]]:
+            exposed = end+2-offset
+            start = max(exposed, proof["veto"])
+            if start <= LAST and seal(art, start) != proof["suffix"][start-proof["veto"]]:
                 return True
-            if end+2 >= proof["veto"] and start <= LAST:
+            if exposed >= proof["veto"] and start <= LAST:
                 return False
     return _incoherent_patch(tile, end)
 
@@ -258,19 +272,34 @@ def recover(tile, panel, name, groups, covered, outlined):
     choices = profiles().get(panel, {}).get(name)
     if not choices or tile.shape != (68, 68, 3) or tile.dtype != np.uint8:
         return None
-    proof = choices.get(body(tile))
-    if not proof or rails(tile) != proof["rails"]:
+    art, proof, offset = _registered(tile, panel, choices)
+    if not proof or rails(art) != proof["rails"]:
         return None
     if panel == "bag" and needs_badge(name):
-        if not proof.get("badge") or badge_seal(tile, name) != proof["badge"]:
+        if not proof.get("badge") or badge_seal(art, name) != proof["badge"]:
+            return None
+        if offset and stack_marks.badge(tile) != stack_marks.TIERS.get(name, (name, 1))[1]:
             return None
     marks = stack_guard._print(tile)
     parsed = stack_guard.text(tile, marks)
     if not parsed:
         return None
     digits, first, line, end = parsed
-    start = end+2
-    if (len(digits) < 2 or line != proof["line"] or first not in proof["origins"]
+    if offset:
+        # Both segmentations must locate the same complete digits. Keep
+        # obstruction and component checks in original coordinates.
+        if [(x, y, d) for x, y, _, d in groups if d] != marks:
+            return None
+    first -= offset
+    start = end+2-offset
+    # Mixed baselines from inventory grid rounding are valid only at
+    # reviewed origins. Old mixed profiles remain veto-only.
+    if proof["line"] is None:
+        if panel != "bag" or [first, line] not in proof.get("placements", ()):
+            return None
+    elif line != proof["line"]:
+        return None
+    if (len(digits) < 2 or first not in proof["origins"]
             or not proof["start"] <= start <= LAST or int(digits) > 5000
             or covered(tile, end) or outlined(tile, end) or blocked(tile, end)):
         return None
@@ -281,8 +310,10 @@ def recover(tile, panel, name, groups, covered, outlined):
             return None
     # One complete reviewed suffix, independently corroborated on overlap.
     # Never splice strips from two different pictures.
-    if seal(tile, start) != proof["suffix"][start-proof["veto"]]:
+    if seal(art, start) != proof["suffix"][start-proof["veto"]]:
         return None
-    if glints(tile, marks, start) & ~int(proof["glints"], 16):
+    if offset:
+        marks = [(x-offset, y, d) for x, y, d in marks]
+    if glints(art, marks, start) & ~int(proof["glints"], 16):
         return None
     return int(digits)

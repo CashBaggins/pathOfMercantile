@@ -38,23 +38,27 @@ def propose(samples):
         if start > veto and proof.seal(first, start-1) == proof.seal(other, start-1):
             start -= 1
         glints = 0
-        origins = set()
+        placements = set()
         for (_, x, y, right), marks, tile in controls:
             # Exact agreement on mutually visible art. Different renderings
             # cannot contribute fragments to a common witness.
             # Integer rounding can move the text while leaving the sprite
-            # registered. In that case keep the veto but disable recovery.
+            # registered. Keep complete (column, baseline) pairs so a
+            # shifted baseline cannot authorize an unseen combination.
             if y != line:
                 line = None
             if (proof.rails(first) != proof.rails(tile)
                     or proof.seal(first, right+2) != proof.seal(tile, right+2)):
                 break
-            origins.add(x)
+            placements.add((x, y))
             glints |= proof.glints(tile, marks, proof.LAST)
         else:
             group = dict(
-                rails=proof.rails(first), origins=sorted(origins), line=line, start=start, glints=format(glints, "x"),
+                rails=proof.rails(first), origins=sorted({x for x, _ in placements}), line=line,
+                start=start, glints=format(glints, "x"),
                 veto=veto, suffix=[proof.seal(first, x) for x in range(veto, proof.LAST+1)])
+            if line is None and panel == "bag":
+                group["placements"] = [list(pair) for pair in sorted(placements)]
             # The body key ends one row before the full inventory badge.
             # Only a separately reviewed complete badge may enable a retry
             # on a family where concealing a stem changes the denomination.
