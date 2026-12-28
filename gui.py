@@ -263,7 +263,8 @@ class ArbitrageOverlay(tk.Toplevel):
     def poll_editor(self):
         """Retire comparisons on their capture clock even between regular GUI polls."""
         try:
-            if self.desk.receive_journal():
+            library_changed = self.desk.catalog.pending and self.desk.catalog.poll(self.desk)
+            if self.desk.receive_journal() or library_changed:
                 self.update_actions()
                 self.update_display()
             key = desk_observer.editor_key(self.desk)
@@ -590,7 +591,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.markets_button.pack_forget()
             if self.desk.shelf:
                 self.plan_button.pack_forget()
-                self.scan_status.config(text="Select a search to stage it   ·   No scan starts here")
+                self.scan_status.config(text=self.desk.block or "Review only   ·   Stage a search before scanning")
                 return
             if self.desk.view in ("shortlist", "options") and not (self.desk.progress or saved):
                 if hasattr(self, "plan_button"):
@@ -675,6 +676,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.poller.close()
             if self.desk:
                 self.desk.journal_reader.close()
+                self.desk.catalog.reader.close()
 
     def begin_read(self):
         if self.poller.request(PROFILE, BASE_SHARED_DIR, ARBITRAGE_ALERT_FILE,

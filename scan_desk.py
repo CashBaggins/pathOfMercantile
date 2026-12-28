@@ -22,8 +22,8 @@ import desk_routes
 import desk_poll
 import desk_route_panel
 import sequence_panel
-import desk_searches
-import desk_sequence
+import desk_catalog
+import discovery_panel
 import desk_quotes
 import desk_pages
 import desk_shortlist
@@ -99,6 +99,7 @@ class Desk:
         self.crosses = set()
         self.draft = self.search_view = None
         self.shelf = None
+        self.catalog = desk_catalog.Browser()
         self.recalled = None
         self.discovery_selected = False
         self.sequence = None
@@ -535,28 +536,7 @@ class Desk:
                     self.warn("Could not cancel. Check capture status.")
             return
         if isinstance(target, tuple) and target[0] == "library":
-            if not self.sequence or self.edit is not None or self.picker is not None:
-                return
-            self.sequence.touch()
-            key = target[1]
-            if key in ("Recent", "Favorites"):
-                self.shelf = desk_searches.Shelf.open(self.sequence.profile, key)
-            elif key == "back":
-                self.shelf = None
-            elif self.shelf and self.shelf is target[2]:
-                if key == "page":
-                    self.shelf.page(target[3])
-                elif key == "stage":
-                    try:
-                        self.refresh_coverage()
-                        doc = desk_sequence.checked(target[3].doc, self)[0]
-                        self.use_search(doc)
-                        self.recalled = target[3]
-                        self.shelf = None
-                        self.sequence.note = ""
-                        self.sequence.invalidate()
-                    except (OSError, ValueError, KeyError, TypeError) as exc:
-                        self.shelf.error = str(exc)
+            self.catalog.action(self, target)
             return
         if desk_choice_panel.action(self, target):
             return
@@ -821,7 +801,7 @@ def render(desk, now=None):
         return f"{n} markets   ·   ~{desk_pages.duration(planner.estimate(groups))}"
 
     if desk.shelf and not desk.progress:
-        sequence_panel.library(paint, desk)
+        discovery_panel.library(paint, desk)
         return image, hits
     if desk.picker is not None:
         desk_holdings.render(paint, desk, image, time.time() if now is None else now)
@@ -1084,7 +1064,9 @@ def render(desk, now=None):
         return image, hits
     lost = bool(selected and not desk.ideas and not record.get("problem") and not record.get("profitable"))
     if lost and not assessment and not plan:
-        text(26, 101, f"Scan {number}    ·    Selected route no longer qualifies", 17, AMBER, BOLD)
+        if desk.sequence:
+            discovery_panel.tabs(paint)
+        text(26, 119, f"Scan {number}    ·    Selected route no longer qualifies", 17, AMBER, BOLD)
         text(26, 139, "No orders to place. Choose a discovery search.", 16, TEXT)
         button(26, 169, 130, "Edit search", "markets", True)
         if desk.sequence:
@@ -1194,20 +1176,21 @@ def render(desk, now=None):
                         else "Edit search to change markets, pins or exclusions")
                 if feed.automatic and desk.draft == feed.automatic[1] and not desk.source:
                     hint = "Startup selection   ·   " + hint
+            discovery_panel.tabs(paint)
             if planner.discovery(plan) and (early_stop or record.get("problem") or "History only" in desk.note):
-                text(26, 91, "SELECTED SEARCH", 13, TEAL, BOLD, limit=155)
-                text(774, 91, note, 14, AMBER, BOLD, right=True, limit=579)
+                text(26, 117, "SELECTED SEARCH", 13, TEAL, BOLD, limit=155)
+                text(774, 117, note, 14, AMBER, BOLD, right=True, limit=579)
             else:
-                text(26, 91, note if lost else hint or note, 15, AMBER if lost or feed.note or record.get("problem") else MUTED, BOLD)
+                text(26, 117, note if lost else hint or note, 15, AMBER if lost or feed.note or record.get("problem") else MUTED, BOLD)
             if sequence_panel.coverage(paint, plan["pairs"]):
                 sequence_panel.strip(paint, desk)
                 return image, hits
             for x, s in ((26, "HAVE"), (223, "WALLET"), (253, "WANT"), (771, "MARKETS")):
-                text(x, 113, s, 12, MUTED, BOLD, right=x in (223, 771))
-            rule(125)
+                text(x, 138, s, 12, MUTED, BOLD, right=x in (223, 771))
+            rule(148)
             for i, group in enumerate(groups[:4]):
                 have, targets = group["base_currency"], group["target_currencies"]
-                y = 138 + i * 22
+                y = 159 + i * 17
                 text(26, y, planner.label(have), 15, TEXT, BOLD, limit=140)
                 text(223, y, f"{desk.wallet.get(have,0):,}", 15, BLUE, BOLD, right=True, limit=54)
                 summary = "    ".join(planner.label(t) for t in targets[:4])
