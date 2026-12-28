@@ -9,6 +9,11 @@ import threading
 import time
 
 
+# Share the stop budget with the companion. Expiry never kills a writer.
+CHILD_WAIT = 6.0
+EXCHANGE_UNFINISHED = 3
+
+
 class Bridge:
     def __init__(self, profile, session):
         self.profile = Path(profile)
@@ -113,11 +118,18 @@ class Bridge:
                 self.sender.join(timeout=0.25)
             # Called after the gold database commits its last state. Never hold
             # the recording lifecycle hostage to a stalled recognizer.
-            if self.child.wait(timeout=6) != 0:
+            code = self.child.wait(timeout=CHILD_WAIT)
+            if code == EXCHANGE_UNFINISHED:
+                print(
+                    "Exchange capture unfinished at shutdown. Check capture health.",
+                    flush=True,
+                )
+            elif code:
                 self.warn()
         except subprocess.TimeoutExpired:
             print(
-                "Merchant recovery deferred. Remaining inputs stay private.", flush=True
+                "Capture shutdown pending. Only committed inputs are recoverable.",
+                flush=True,
             )
         except Exception:
             self.warn()

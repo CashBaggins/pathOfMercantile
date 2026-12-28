@@ -1,4 +1,5 @@
 """Exchange observations in the merchant child. No window, input or journal APIs."""
+from concurrent.futures import Future
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -47,6 +48,7 @@ class Observer:
         self.sampler = GuardedSampler(capacity=3, interval=0.25, heartbeat=0.25)
         self.sampler.out = Admissions(self.sampler.out.maxsize, profile, session)
         self.stop = threading.Event()
+        self.writer_exited = Future()
         self.worker = threading.Thread(
             target=self._run, name="order-observer", daemon=True
         )
@@ -92,6 +94,8 @@ class Observer:
         backlog = self.pending.status()
         if self.fault:
             status = "failed"
+        elif self.pressure.shutdown and not self.done:
+            status = "unfinished"
         elif not self.ready:
             status = "starting"
         elif not self.attempts:
@@ -234,13 +238,16 @@ class Observer:
                     utc(),
                     "observer_stop",
                 )
-                self.active = False
-                self.done = True
+            self.active = False
+            self.done = True
         except Exception as exc:
             self.fault = stage + ": " + type(exc).__name__
             self.stop.set()
             self.pending.end(abort=True)
             LOG.warning("Order evidence stopped (%s)", self.fault)
+        finally:
+            # Release any deferred owner only after the SQLite connection closes.
+            self.writer_exited.set_result(None)
 
     def _recognize(self):
         try:
