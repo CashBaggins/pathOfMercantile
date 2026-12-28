@@ -693,7 +693,7 @@ def trading_results(folder, session_id):
         return dict(rows=rows, **trading_summary(rows))
 
 
-def review(db, folder, session_id=None, *, enriched=True):
+def review(db, folder, session_id=None, *, enriched=True, checkpoint=None):
     cur = db.cursor()
     cur.row_factory = sqlite3.Row
     if not cur.execute(
@@ -712,6 +712,8 @@ def review(db, folder, session_id=None, *, enriched=True):
         "SELECT * FROM gold_states WHERE session=? ORDER BY start", (s["id"],)
     )
     state_rows = list(map(dict, state_rows))
+    if checkpoint:
+        checkpoint()
     states = observed_states(state_rows, start, end)
     rows = cur.execute(
         "SELECT * FROM gold_events WHERE session=? ORDER BY observed_utc, seq",
@@ -748,6 +750,8 @@ def review(db, folder, session_id=None, *, enriched=True):
     projection = dict(locations={}, area_rates=[], area_reconstruction={})
     projected = []
     report_evidence = {}
+    if checkpoint:
+        checkpoint()
     if timing_available and (earnings or receipts):
         try:
             _, anchors = inventory_value.anchors(db, receipts, start, end, states)
@@ -790,6 +794,8 @@ def review(db, folder, session_id=None, *, enriched=True):
         warnings.append(
             "Trade history incomplete. Check the trade log before attributing fees."
         )
+    if checkpoint:
+        checkpoint()
     vendor_runs(changes)
     marks = sorted(markers + checks, key=lambda m: m["t"])
     visits = list(stretches(states, changes, marks))
@@ -866,6 +872,8 @@ def review(db, folder, session_id=None, *, enriched=True):
         links = gold_returns.links(states, changes, rows=rows, cash=cash)
         if links:
             data["gold_returns"] = {str(k): v for k, v in links.items()}
+    if checkpoint:
+        checkpoint()
     if projected or changes:
         import session_economy
 
@@ -903,13 +911,15 @@ def render(data, template):
     return template.replace("__REVIEW_DATA__", content).encode("utf-8")
 
 
-def write_review(db, folder, session_id=None):
-    data = review(db, folder, session_id)
+def write_review(db, folder, session_id=None, *, save=None, index=True, checkpoint=None):
+    data = review(db, folder, session_id, checkpoint=checkpoint)
     if not data:
         return None
+    if checkpoint:
+        checkpoint()
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     path = folder / "live" / "reviews" / (data["id"] + ".html")
-    atomic(path, render(data, template))
-    if data["ended"]:
-        session_performance.publish(db, folder)
+    (save or atomic)(path, render(data, template))
+    if index and data["ended"]:
+        session_performance.publish(db, folder, save=save, checkpoint=checkpoint)
     return path

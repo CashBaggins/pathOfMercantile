@@ -9,8 +9,10 @@ import session_eligibility
 import gold_coverage
 
 
-def report(db, folder):
+def report(db, folder, *, checkpoint=None):
     cohort = session_eligibility.assess(db, folder, detailed=True)
+    if checkpoint:
+        checkpoint()
     folder = Path(folder)
     wallets = {}
     for sid, at, balance, net in db.execute(
@@ -37,7 +39,9 @@ def report(db, folder):
             if (folder / "live" / "reviews" / (sid + ".enrichment.json")).exists():
                 from session_review import review
 
-                detail = review(db, folder, sid)
+                if checkpoint:
+                    checkpoint()
+                detail = review(db, folder, sid, checkpoint=checkpoint)
                 if detail and detail.get("enrichment"):
                     e = detail["enrichment"]
                     row.update(gross=detail["history"]["cash"]["receipts"],
@@ -146,9 +150,9 @@ def render(data):
     ).encode("utf8")
 
 
-def publish(db, folder):
+def publish(db, folder, *, save=None, checkpoint=None):
     path = folder / "live" / "performance.html"
-    data = report(db, folder)
+    data = report(db, folder, checkpoint=checkpoint)
     data["replay"] = (path.parent / "replay.html").is_file()
-    atomic(path, render(data))
+    (save or atomic)(path, render(data))
     return path

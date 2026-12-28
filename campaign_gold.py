@@ -16,6 +16,7 @@ from gold_sessions import Session, install, periods, add_lifetime, show_summary
 from gold_activities import activity, show
 import gameplay_log
 import gold_persistence
+import review_jobs
 from wallet_reader import BOX, has_wallet_icon, read_balance
 
 DB = PROFILE / "observations.sqlite3"
@@ -740,9 +741,8 @@ def launch_overlay():
         print("Could not launch overlay. Observation continues.", exc)
 
 
-def save_review(db, session_id=None):
-    from session_review import write_review
-    path = write_review(db, DB.parent, session_id)
+def save_review(session_id=""):
+    path = review_jobs.run(DB, requested=session_id)
     print(f"Session review saved to {path}" if path else "No matching session found.", flush=True)
 
 
@@ -753,7 +753,8 @@ def start_recorder(db, start, resume_id, stopping, *, interrupted=False):
         try:
             db.execute("PRAGMA busy_timeout=25")
             initialize(db)
-            return Session(db, start, resume_id, interrupted=interrupted)
+            with review_jobs.transition(DB):
+                return Session(db, start, resume_id, interrupted=interrupted)
         except sqlite3.OperationalError as exc:
             if not gold_persistence.busy(exc):
                 raise
@@ -781,9 +782,10 @@ def finish_recorder(db, session, characters, merchant):
               "The next recorder startup retries saved checkpoints.", flush=True)
         return
     try:
-        save_review(db, session.id)
+        review_jobs.launch(DB, session.id)
     except Exception as exc:
-        print(f"Session saved. Could not write review. {exc}", flush=True)
+        print(f"Session saved. Could not launch report worker. {exc} "
+              f"Retry with --review {session.id}.", flush=True)
 
 
 def main():
@@ -851,6 +853,7 @@ def main():
                                      interrupted=args.recover_interrupted)
             if session is None:
                 return
+            review_jobs.arm(DB, session.id)
             if os.environ.get("POM_RECORDER_RECEIPT"):
                 try:
                     from desktop_workers import receipt
@@ -880,10 +883,10 @@ def main():
             finally:
                 finish_recorder(db, session, characters, merchant)
     elif DB.exists():
+        if args.review is not None:
+            return save_review(args.review)
         from observation_snapshot import read_snapshot
         with read_snapshot(DB) as db:
-            if args.review is not None:
-                return save_review(db, args.review or None)
             if args.summary:
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='gold_sessions'").fetchone():
                     return print("Run --watch once to initialize session tracking.")

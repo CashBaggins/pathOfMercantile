@@ -101,9 +101,13 @@ The small gold icon comes from the inventory in the Dec 18 screenshot. The [tran
 
 ### Reports
 
-Ending a session writes a self-contained HTML review to `leagues/<league>/live/reviews/<id>.html` without opening a browser. Rebuild it at any time with `python campaign_gold.py --review` for the latest eligible session or `python campaign_gold.py --review ID` for an earlier one. During play this produces a snapshot. Closing the observer after a resume updates the same file. These private reports include times, locations and financial history. Keep them within the private desktop and NAS archive.
+Ending a session saves the final recorder checkpoint and starts a hidden, low-priority worker. The recorder exits without waiting for the worker to finish. The worker writes a self-contained HTML review to `leagues/<league>/live/reviews/<id>.html` without opening a browser. Rebuild it at any time with `python campaign_gold.py --review` for the latest eligible session or `python campaign_gold.py --review ID` for an earlier one. During play this produces a snapshot. Closing the observer after a resume updates the same file. These private reports include times, locations and financial history. Keep them within the private desktop and NAS archive.
 
-Each closed review also refreshes `leagues/<league>/live/performance.html`. It lists completed activity, links to individual reviews and keeps **Excluded sessions** available with IDs and reasons. The current session can contribute to rolling windows as soon as there is evidence. It enters completed averages at close.
+While reports are building, the launcher can still show the last available review. The worker reads a detached snapshot. If a recorder starts or resumes during processing, the worker checks for the change between stages and again before replacing a file. It leaves unfinished work for the next successful close. An explicit review command waits its turn and finishes synchronously.
+
+Check `live/report-jobs/worker.log` inside the league folder for results and errors. A `.pending` file registers a session for review, including the current open session. Only the recorder's committed end proves completion. A `performance.due` file means the index still needs refreshing. Overlapping workers serialize and recheck pending work. The next successful close retries pending reports, or you can use the review command above.
+
+Each group of closed reviews also refreshes `leagues/<league>/live/performance.html`. It lists completed activity, links to individual reviews and keeps **Excluded sessions** available with IDs and reasons. The current session can contribute to rolling windows as soon as there is evidence. It enters completed averages at close.
 
 Use `session_eligibility.assess(db, folder)` for comparisons, session lists and trends. Select rows whose decision has `included=True` before counting or summing time. For completed comparisons also require `ended`. The same reader handles resumed IDs, recovered wallet links and late evidence. Keep recorder, archive and recovery queries unfiltered. Rebuild an excluded review with its ID.
 

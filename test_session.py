@@ -235,6 +235,8 @@ sys.exit(17)
 
         with (tempfile.TemporaryDirectory() as temp,
               patch.object(gold, "DB", Path(temp) / "observations.sqlite3"),
+              # A detached publisher would outlive this temporary profile.
+              patch.object(gold.review_jobs, "launch") as publish,
               patch("merchant_capture.bridge.Bridge") as bridge,
               patch("character_history.Collector"),
               patch("inventory_hint.windows"),
@@ -252,6 +254,8 @@ sys.exit(17)
             with closing(sqlite3.connect(gold.DB)) as db:
                 rows = db.execute("SELECT id,start,ended FROM gold_sessions").fetchall()
             self.assertEqual(len(rows), 2)
+            self.assertCountEqual([call.args for call in publish.call_args_list],
+                                  [(gold.DB, row[0]) for row in rows])
             self.assertEqual({call.args for call in bridge.call_args_list},
                              {(Path(temp), row[0]) for row in rows})
             self.assertEqual(bridge.return_value.start.return_value.close.call_count, 2)

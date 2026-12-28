@@ -244,9 +244,9 @@ class Persistence(unittest.TestCase):
         characters, merchant = Mock(), Mock()
         characters.close.side_effect = RuntimeError("unavailable")
         with patch.object(gp.time, "sleep", side_effect=lambda _: self.other.rollback()), \
-                patch.object(gold, "save_review") as review:
+                patch.object(gold.review_jobs, "launch") as review:
             gold.finish_recorder(self.db, self.session, characters, merchant)
-            review.assert_called_once_with(self.db, self.session.id)
+            review.assert_called_once_with(self.path, self.session.id)
         characters.close.assert_called_once()
         merchant.close.assert_called_once()
         self.assertEqual(self.session_row(), (100, 101, 101, 101))
