@@ -63,7 +63,7 @@ def _startup(root, start):
     """Lease holder only. Report actual progress, never inherited coverage."""
     last = None
 
-    def progress(phase):
+    def progress(phase, **details):
         nonlocal last
         now = time.monotonic()
         if last is not None and now - last < 5:
@@ -71,7 +71,7 @@ def _startup(root, start):
         last = now
         report = execution_health.heartbeat(clock(), start, "starting")
         try:
-            write(root / "health.json", json.dumps(dict(report, phase=phase)))
+            write(root / "health.json", json.dumps(dict(report, phase=phase, **details)))
         except OSError:
             pass  # A busy status file must not prevent recovery.
 
@@ -173,13 +173,19 @@ class Shadow:
         self.root.mkdir(parents=True, exist_ok=True)
         self.start = now or clock()
         self.startup = None
+        self.cooperative = False
+        self.first_poll = None
         self.stream = stream
         self.j = Journal(self.root / "journal.sqlite3")
         db = self.j.db
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=FULL")
+        # Only this private connection. Watched attempts share readings whose
+        # hash index otherwise churns the default ~2 MiB SQLite page cache.
+        db.execute("PRAGMA cache_size=-32768")
         db.executescript(
             """
+          BEGIN;
           -- The unique (attempt, reading) key is in hash order. Index the
           -- replay cursor (attempt, implicit rowid) to stream just its suffix
           -- without sorting entire reading bodies on cold start.
@@ -198,6 +204,7 @@ class Shadow:
             attempt TEXT REFERENCES attempts, at TEXT, body TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS decisions(
             attempt TEXT PRIMARY KEY REFERENCES attempts, body TEXT NOT NULL);
+          COMMIT;
         """
         )
         with db:
@@ -291,22 +298,24 @@ class Shadow:
     def summaries(self):
         return {a: json.loads(v) for a, v in self.j.db.execute("SELECT attempt,result FROM latest")}
 
-    def _stage(self):
+    def _stage(self, report=None):
         """Acknowledge only durable, complete packets. Older attempts consume from their own cursor."""
         from order_cards.archive import spool_path, read_events, readonly
 
+        if report is None:
+            report = self.health
         stream = self.stream or spool_path(self.profile)
         status = self.live / "merchant" / "health.json"
         if status.is_file():
             try:
                 source = json.loads(status.read_text(encoding="utf-8-sig"))
-                self.health.update(observer=source.get("exchange"), observer_reported=source.get("t"))
+                report.update(observer=source.get("exchange"), observer_reported=source.get("t"))
             except (OSError, ValueError):
-                self.health["observer"] = "health unreadable"
+                report["observer"] = "health unreadable"
         db = self.j.db
         position = db.execute("SELECT value FROM settings WHERE k='sequence'").fetchone()
         cursor = int(position[0]) if position else 0
-        self.health.update(last_sequence=cursor, capture="no capture database")
+        report.update(last_sequence=cursor, capture="no capture database")
         if not stream.is_file():
             return
         events = read_events(stream, after=cursor, limit=512)
@@ -327,7 +336,7 @@ class Shadow:
             head = feed.execute(
                 "SELECT seq,at,body IS NULL FROM events WHERE seq>? ORDER BY seq LIMIT 1", (cursor,)
             ).fetchone()
-        self.health.update(
+        report.update(
             last_sequence=cursor,
             capture="available",
             last_packet_utc=last[0] if last else None,
@@ -336,15 +345,19 @@ class Shadow:
         )
         loss = db.execute("SELECT value FROM settings WHERE k='lost_before'").fetchone()
         if loss:
-            self.health["expired_before"] = loss[0]
+            report["expired_before"] = loss[0]
 
     def _inputs(self, aid, alert, cursor, committed, now, batch):
         db = self.j.db
         start = utc(alert.get("scan_timestamp", alert["timestamp"]))
+        # Feed service can append during a catch-up pass. All consumers in
+        # this pass see the same prefix, including after an early commit.
         events = [
             json.loads(x[0])
             for x in db.execute(
-                "SELECT payload FROM queue WHERE seq>? ORDER BY seq LIMIT 512", (cursor or 0,)
+                "SELECT payload FROM queue WHERE seq>? AND seq<=coalesce(?,seq) "
+                "ORDER BY seq LIMIT 512",
+                (cursor or 0, self.health.get("last_sequence")),
             )
         ]
         if events:
@@ -401,20 +414,68 @@ class Shadow:
         db.execute("UPDATE consumer SET through=?,dirty=1 WHERE attempt=?", (now, aid))
         return committed
 
+    def _service_feed(self, phase):
+        """Between pages or committed consumers, never inside a transaction."""
+        now = time.monotonic()
+        if now >= self._next_stage:
+            # A new packet belongs to the *next* intake. Do not advance an
+            # attempt cursor or overwrite the poll's original coverage clocks.
+            staged = {}
+            try:
+                self._stage(staged)
+            except Exception as exc:
+                self.errors.append(f"Order feed: {exc}")
+                staged["capture"] = "unavailable"
+            self._next_stage = time.monotonic() + (0.25 if staged.get("backlog") else 5)
+            if staged.get("capture") == "available":
+                self.health["staged_sequence"] = staged["last_sequence"]
+            boundary = ("capture", "last_sequence", "decode_pending_utc")
+            if staged.get("backlog") or any(staged.get(k) != self.health.get(k) for k in boundary):
+                self.health["backlog"] = True
+        if time.monotonic() >= self._next_editor:
+            self.editor.poll(datetime.now(timezone.utc))
+            self._next_editor = time.monotonic() + 0.15
+        if self.startup:
+            self.startup(
+                phase,
+                poll_started=self.health["at"],
+                replay_rows=self.health["replay_rows"],
+                staged_sequence=self.health.get("staged_sequence", self.health.get("last_sequence")),
+            )
+
+    def _history(self, aid, position):
+        # Yield by both link count and elapsed time. Close each cursor before
+        # servicing the editor and durable spool. Only the owner inserts links,
+        # and staging packets does not link them to any attempt.
+        page = 256
+        query = (
+            "SELECT links.rowid,body FROM links JOIN readings ON id=reading "
+            "WHERE attempt=? AND links.rowid>? ORDER BY links.rowid LIMIT ?"
+        )
+        while True:
+            count = 0
+            with closing(self.j.db.execute(query, (aid, position, page))) as rows:
+                for position, body in rows:
+                    count += 1
+                    yield position, body
+                    if self.cooperative:
+                        self.health["replay_rows"] += 1
+                        if time.monotonic() >= self._next_editor:
+                            break
+                else:
+                    if count < page:
+                        return
+            if self.cooperative:
+                self._service_feed("replaying")
+
     def _project(self, aid, now):
         # An in-progress gold interval can be extended by the next recorder
         # commit. Keep all raw versions and reduce only the longest revision.
         alert = self.j._attempt(aid)[1]
         scan = utc(alert.get("scan_timestamp", alert["timestamp"]))
         position, context, readings = self.cache.get(aid, (0, {}, []))
-        for rowid, body in self.j.db.execute(
-            "SELECT links.rowid,body FROM links JOIN readings ON id=reading "
-            "WHERE attempt=? AND links.rowid>? ORDER BY links.rowid",
-            (aid, position),
-        ):
+        for rowid, body in self._history(aid, position):
             position = rowid
-            if self.startup:
-                self.startup("replaying")
             r = json.loads(body)
             if r["kind"] == "context":
                 c = r["facts"]
@@ -494,6 +555,9 @@ class Shadow:
             self.health["capture"] = "unavailable"
             self.errors.append(f"Order feed: {exc}")
         staged = time.perf_counter()
+        self.health["replay_rows"] = 0
+        self._next_editor = time.monotonic() + 0.15
+        self._next_stage = time.monotonic() + (0.25 if self.health["backlog"] else 5)
         old = self.summaries()
         old_digests = {aid: digest(v) for aid, v in old.items()}
         updates = {}
@@ -577,7 +641,13 @@ class Shadow:
         if scheduled:
             with db:
                 db.execute("BEGIN")
-                for aid, alert, cursor, committed in scheduled:
+                for index, (aid, alert, cursor, committed) in enumerate(scheduled):
+                    if self.cooperative and index and time.monotonic() >= self._next_stage:
+                        # A long catch-up may span several feed polls. Keep each
+                        # consumer's receipts, progress and dirty flag atomic.
+                        db.commit()
+                        self._service_feed("collecting")
+                        db.execute("BEGIN")
                     if self.startup:
                         self.startup("collecting")
                     try:
@@ -598,6 +668,8 @@ class Shadow:
         batch.clear()
         ingested = time.perf_counter()
         for aid, alert in ready:
+            if self.cooperative and time.monotonic() >= self._next_editor:
+                self._service_feed("projecting")
             if self.startup:
                 self.startup("projecting")
             try:
@@ -606,6 +678,8 @@ class Shadow:
                 self.cache.pop(aid, None)
                 retry.add(aid)
                 self.errors.append(f"Scan {alert['scan_id']}: {exc}")
+        if self.cooperative and ready and time.monotonic() >= self._next_stage:
+            self._service_feed("projecting")
         projected = time.perf_counter()
         self.ledger_version = version
         self.wallet_version = tip
@@ -705,6 +779,7 @@ class Shadow:
         clocks = [started, discovered, staged, prepared, ingested, projected, reconciled, time.perf_counter()]
         self.health["poll"] = dict(
             consumers=len(scheduled),
+            replay_rows=self.health["replay_rows"],
             recorder_reads=reads,
             recorder_read_ms=recorder_ms,  # Included in intake, excludes wallet_tip.
             worker_cpu_ms=round(1000 * (time.thread_time() - cpu), 1),
@@ -721,8 +796,12 @@ class Shadow:
         )
         # Do not replace newer startup progress with a long-ago poll timestamp.
         # The supervisor immediately polls once more after a slow first pass.
+        if self.startup:
+            self.first_poll = dict(at=now, **self.health["poll"])
+        if self.first_poll:
+            self.health["first_poll"] = self.first_poll
         if self.startup and not final and elapsed(now, clock()) >= 5:
-            self.startup("refreshing")
+            self.startup("refreshing", poll_started=now, poll=self.health["poll"])
         else:
             before_write = time.perf_counter()
             write(self.root / "health.json", json.dumps(self.health, indent=2))
@@ -1094,6 +1173,7 @@ class Supervisor:
                 progress = _startup(root, start)
                 with Shadow(self.profile, now=start) as shadow:
                     shadow.startup = progress
+                    shadow.cooperative = True
                     while True:
                         final = self.stop.is_set()
                         shadow.tick(final=final)

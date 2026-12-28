@@ -89,7 +89,10 @@ class Startup(TestCase):
             self.assertEqual(health.read_health(self.profile, now=t(40))["state"], "starting")
             reader.startup = None
             reader.tick(t(41))
-            self.assertEqual(health.read_health(self.profile, now=t(41))["state"], "degraded")
+            info = health.read_health(self.profile, now=t(41))
+            self.assertEqual(info["state"], "degraded")
+            self.assertEqual(info["report"]["at"], t(41))
+            self.assertEqual(info["report"]["first_poll"]["at"], t(1))
 
     def test_existing_links_stream_in_cursor_order_and_accept_late_delivery(self):
         alert = example()["forecast"]
@@ -97,7 +100,7 @@ class Startup(TestCase):
             aid = j.start("demo", alert)
             other = j.start("demo", dict(alert, scan_id=2))
             with j.db:
-                for n in range(180):
+                for n in range(768):
                     j.observe(aid if n % 3 else other, "gap", t(7), "fixture", str(n), {})
             original = j.db.execute("SELECT rowid,* FROM links ORDER BY rowid").fetchall()
 
