@@ -104,6 +104,12 @@ def visible_frame(hwnd, outer):
     return outer
 
 
+# A fixed-size Tk window clamps ordinary SetWindowPos requests to its old
+# dimensions in WM_WINDOWPOSCHANGING. Bypass that constraint only for our
+# explicit dock placements. Windows still delivers WM_WINDOWPOSCHANGED to Tk.
+_DOCK_FLAGS = win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER | win32con.SWP_NOSENDCHANGING
+
+
 class DeskStack:
     """Expand a still-docked desk. Leave manually moved or resized windows alone."""
     def __init__(self, frames, bottom, wallet_min):
@@ -120,18 +126,26 @@ class DeskStack:
         extra = min(height - scan_desk.HEIGHT, max(0, self.bottom - v - self.wallet_min))
         if extra == self.extra:
             return
-        # Match the last placements, including invisible resize borders.
-        def placement(d):
-            return ((desk, x, y, w, h+d), (wallet, u, v+d, a, min(b, self.bottom-v-d)))
+
+        def wallet_frame(delta):
+            top = v + delta
+            return u, top, a, min(b, self.bottom - top)
 
         try:
-            for hwnd, l, t, width, size in placement(self.extra):
+            # Match the last placements, including invisible resize borders.
+            expected = ((desk, x, y, w, h + self.extra), (wallet, *wallet_frame(self.extra)))
+            for hwnd, l, t, width, size in expected:
                 if win32gui.GetWindowRect(hwnd) != (l, t, l+width, t+size):
                     self.frames = None
                     return
-            self.extra = extra
-            for hwnd, l, t, width, size in placement(extra):
-                win32gui.SetWindowPos(hwnd, 0, l, t, width, size, win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER)
+            win32gui.SetWindowPos(desk, 0, x, y, w, h + extra, _DOCK_FLAGS)
+            # Move the wallet by the height actually granted, even if the
+            # canvas is still waiting for its Configure event.
+            _, top, _, bottom = win32gui.GetWindowRect(desk)
+            granted = bottom - top - h
+            if granted != self.extra:
+                self.extra = granted
+                win32gui.SetWindowPos(wallet, 0, *wallet_frame(granted), _DOCK_FLAGS)
         except win32gui.error:
             self.frames = None  # The canvas can still fit the current client area.
 
@@ -155,7 +169,7 @@ def stack_windows(overlay, wallet, work):
                  width + (outer[2] - outer[0]) - (r - left),
                  height + (outer[3] - outer[1]) - (b - top))
         frames.append((hwnd, *frame))
-        win32gui.SetWindowPos(hwnd, 0, *frame, win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER)
+        win32gui.SetWindowPos(hwnd, 0, *frame, _DOCK_FLAGS)
         y += height
     # Convert the work edge and minimum wallet client height to native outer bounds.
     return DeskStack(frames, bottom + outer[3] - b,
