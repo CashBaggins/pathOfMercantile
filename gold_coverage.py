@@ -129,6 +129,45 @@ def observation_edges(session, start, end, rows, readings):
     return edges or None
 
 
+def tentative(session, start, end, rows):
+    """Scoped review evidence only. Never add elapsed time or a ledger entry."""
+    from capture_history import gold_runs
+
+    # Keep barriers. Parsing only matching traces avoids decoding unrelated
+    # inventory payloads on a long session. No joining by value or proximity.
+    def source():
+        for row in rows:
+            if (row.get("session") == session and row.get("focus") == "foreground"
+                    and row.get("wallet_state") == "visible"
+                    and "gold_v1" in (row.get("trace") or "")):
+                yield row
+            else:
+                yield {}
+
+    points, excluded = {}, set()
+    for run in gold_runs(session, source()):
+        if not run.get("id"):
+            continue
+        _, owner, first = key = run["id"]
+        if not isinstance(owner, str) or not owner:
+            continue
+        if run.get("gap") or run["state"] != "seen":
+            excluded.add(key)
+            continue
+        times = [datetime.fromisoformat(run[k]).timestamp() for k in ("first", "at", "last")]
+        receipt = run.get("receipt")
+        if (type(receipt) not in (float, int)
+                or not start <= times[0] <= times[1] <= times[2] <= receipt <= end):
+            continue
+        point = dict(run=owner, first=first, at=run["at"], last=run["last"],
+                     receipt=receipt, value=run["value"], n=run["n"],
+                     reason=run["reason"], evidence_only=True)
+        if key in points and points[key] != point:
+            excluded.add(key)
+        points[key] = point
+    return [point for key, point in points.items() if key not in excluded]
+
+
 def _balance(value):
     if type(value) is not int or value < 0:
         raise ValueError("Invalid gold balance")

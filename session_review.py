@@ -847,6 +847,12 @@ def review(db, folder, session_id=None, *, enriched=True, checkpoint=None):
                 data["gold_coverage"]["sightings"] = edges
         except BAD_DATA:
             warnings.append("Observation times unavailable. Recorded gold balances are unchanged.")
+        try:
+            tentative = gold_coverage.tentative(session_id, start, end, state_rows)
+            if tentative:
+                data["gold_coverage"]["tentative"] = tentative
+        except BAD_DATA:
+            warnings.append("Tentative gold samples unavailable. Recorded balances are unchanged.")
     if enriched and data["ended"] and eligibility["included"]:
         root = folder / "live" / "reviews"
         path = root / (s["id"] + ".enrichment.json")
