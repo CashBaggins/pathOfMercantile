@@ -227,6 +227,7 @@ class Shadow:
         self.seen = {}
         self.errors = []
         self.last_render = None
+        self.previous_holds = None
         self.health = {}
         self.ledger_version = None
         self.wallet_version = None
@@ -240,6 +241,7 @@ class Shadow:
         self.channel = notice.channel(profile)
         self.admissions = set()
         self.last_admissions = set()
+        self.published = {}
         saved = db.execute("SELECT value FROM settings WHERE k='pending_intake'").fetchone()
         self.interrupted = {tuple(item) for item in json.loads(saved[0])} if saved else set()
 
@@ -317,6 +319,52 @@ class Shadow:
     def summaries(self):
         return {a: json.loads(v) for a, v in self.j.db.execute("SELECT attempt,result FROM latest")}
 
+    def _withdraw(self, attempts):
+        """Revoke only affected *old* report credits before replacing latest.
+
+        A crash between SQLite and JSON must not leave yesterday's earnings
+        for a known pending attempt. Never introduce a credit on this path.
+        """
+        if not attempts:
+            return
+        path = self.root / "cohort.json"
+        self.last_render = None
+        try:
+            rows = json.loads(path.read_bytes())["opportunities"]
+            changed = False
+            for row in rows:
+                if row["attempt_id"] in attempts and row.get("earnings"):
+                    row.update(earnings=None, marked_div=None, net_gold=None, status="review",
+                               category="attempt_unresolved", confidence="pending")
+                    changed = True
+            if changed:
+                write(path, json.dumps(measured.aggregate(rows), ensure_ascii=False, indent=2))
+            for aid in attempts:
+                self.published.pop(aid, None)
+        except FileNotFoundError:
+            pass
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            self.errors.append(f"Previous earnings export: {exc}")
+
+    def _protect(self):
+        """Make new witnesses recoverable before fallible feed and projection work."""
+        fresh = self.admissions - self.last_admissions - self.interrupted
+        db = self.j.db
+        if not fresh or not db.execute("SELECT 1 FROM consumer LIMIT 1").fetchone():
+            return
+        with db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES('pending_intake',?)",
+                       (pack(sorted(self.admissions)),))
+        self.interrupted = self.admissions.copy()
+        affected = set()
+        for aid, view in self.published.items():
+            hits = execution_pending.in_window(fresh, view, _evidence_cutoff(view, self.health["at"]))
+            if hits:
+                linked = execution_pending.linked_sessions(view, self.j._attempt(aid)[1], self.cache.get(aid))
+                if not linked or any(sid in linked for sid, _, _ in hits):
+                    affected.add(aid)
+        self._withdraw(affected)
+
     def _stage(self, report=None):
         """Acknowledge only durable, complete packets. Older attempts consume from their own cursor."""
         from order_cards.archive import spool_path, read_events, readonly
@@ -332,19 +380,20 @@ class Shadow:
                 if not isinstance(source, dict):
                     raise ValueError("Invalid recorder health")
                 recorder = source.get("gold")
-                report.update(observer=source.get("exchange"), observer_reported=source.get("t"))
+                report.update(observer=source.get("exchange"), observer_reported=source.get("t"),
+                              observer_recorder=recorder)
             except (OSError, ValueError):
                 report["observer"] = "health unreadable"
         db = self.j.db
         # Snapshot admissions before reading SQLite. An ack can only remove
         # an item after durable publication. Neither signal advances a cursor.
         self.admissions.update(execution_pending.witnesses(self.channel, report.get("observer"), recorder))
+        self._protect()
         position = db.execute("SELECT value FROM settings WHERE k='sequence'").fetchone()
         cursor = int(position[0]) if position else 0
         report.update(last_sequence=cursor, capture="no capture database")
-        if not stream.is_file():
-            return
-        events = read_events(stream, after=cursor, limit=512)
+        exists = stream.is_file()
+        events = read_events(stream, after=cursor, limit=512) if exists else []
         with db:
             for event in events:
                 if event["seq"] <= cursor:
@@ -357,10 +406,12 @@ class Shadow:
                 cursor = event["seq"]
             if events:
                 db.execute("INSERT OR REPLACE INTO settings VALUES('sequence',?)", (str(cursor),))
+        if not exists:
+            return
         last = db.execute("SELECT at FROM queue ORDER BY seq DESC LIMIT 1").fetchone()
         with closing(readonly(stream)) as feed:
             head = feed.execute(
-                "SELECT seq,at,body IS NULL FROM events WHERE seq>? ORDER BY seq LIMIT 1", (cursor,)
+                "SELECT seq,at,body IS NULL,session FROM events WHERE seq>? ORDER BY seq LIMIT 1", (cursor,)
             ).fetchone()
         report.update(
             last_sequence=cursor,
@@ -368,6 +419,7 @@ class Shadow:
             last_packet_utc=last[0] if last else None,
             backlog=len(events) == 512 or bool(head and not head[2]),
             decode_pending_utc=utc(head[1]) if head and head[2] else None,
+            decode_session=head[3] if head and head[2] else None,
         )
         loss = db.execute("SELECT value FROM settings WHERE k='lost_before'").fetchone()
         if loss:
@@ -575,6 +627,11 @@ class Shadow:
         )
         db = self.j.db
         self.admissions = self.interrupted.copy()
+        old = self.summaries()
+        self.published = {
+            aid: view for aid, view in old.items()
+            if measured._earnings(view, view.get("performance"))
+        }
         self._discover(now)
         discovered = time.perf_counter()
         try:
@@ -586,7 +643,6 @@ class Shadow:
         self.health["replay_rows"] = 0
         self._next_editor = time.monotonic() + 0.15
         self._next_stage = time.monotonic() + (0.25 if self.health["backlog"] else 5)
-        old = self.summaries()
         old_digests = {aid: digest(v) for aid, v in old.items()}
         updates = {}
         invalid_choices = set()
@@ -600,7 +656,9 @@ class Shadow:
         # read next time. The recorder checkpoint remains the sole resume clock.
         tip = wallet_tip(self.profile / "observations.sqlite3") if consumers else None
         scheduled = []
-        at_intake = self.admissions.copy()
+        # A frame captured while we poll can be ahead of this observation
+        # horizon. Persist it until eligible, even if the writer disappears.
+        at_intake = {p for p in self.admissions if p[1] <= now}
         additions = at_intake - self.last_admissions
         pending = self.health.get("decode_pending_utc")
         new_head = pending and pending != last_pending
@@ -620,10 +678,15 @@ class Shadow:
                 invalid_choices.add(aid)
                 retry.add(aid)
                 dirty = True
-            if (additions or new_head) and _has_claims(previous):
-                # Do not wake old unselected offers on every queue change.
+            witnessed = False
+            if previous and (additions or new_head):
                 end = _evidence_cutoff(previous, now)
-                if (new_head and pending <= end) or execution_pending.in_window(additions, previous, end):
+                witnessed = bool(
+                    (new_head and previous["alert_utc"] <= pending <= end)
+                    or execution_pending.in_window(additions, previous, end)
+                )
+                # Even a previously final claim may need to be withheld.
+                if witnessed and _has_claims(previous):
                     dirty = True
             route = previous.get("route")
             if not route:  # Migrate old projections, including previously hidden timeouts.
@@ -657,7 +720,9 @@ class Shadow:
                 ):
                     self.cache.pop(aid, None)
                     continue
-            if not dirty and through:
+            # A quiet open attempt may still be waiting for its first pickup.
+            # Apply the existing dormancy rules above before waking it.
+            if not dirty and not witnessed and through:
                 if (
                     not final
                     and self.ledger_version == version
@@ -678,13 +743,6 @@ class Shadow:
         if scheduled:
             with db:
                 db.execute("BEGIN")
-                # Ride the normal intake transaction. A crash between import
-                # and publication must not erase a positive admission.
-                if additions:
-                    db.execute(
-                        "INSERT OR REPLACE INTO settings VALUES('pending_intake',?)",
-                        (pack(sorted(self.admissions)),),
-                    )
                 for index, (aid, alert, cursor, committed) in enumerate(scheduled):
                     if self.cooperative and index and time.monotonic() >= self._next_stage:
                         # A long catch-up may span several feed polls. Keep each
@@ -742,20 +800,30 @@ class Shadow:
         # Keep independently supported personal order observations available.
         active = execution_pending.witnesses(self.channel, None, None)
         self.admissions.update(active)
-        # A durable undecoded head still blocks publication. A change to it
-        # or a committed sequence wakes the attempt, even during quiet polls.
-        blocked = set()
-        if pending:
+        self._protect()
+        # A late admission can arrive after scheduling. Preserve it for
+        # the next pass, and check any exposed prior claims before rendering.
+        deferred = self.admissions - at_intake
+        failed = retry - updates.keys()
+        if deferred or failed:
             for aid, view in combined.items():
-                if (aid in updates or _has_claims(view)) and pending <= _evidence_cutoff(view, now):
-                    blocked.add(aid)
+                if aid in updates or not _has_claims(view):
+                    continue
+                if aid in failed or execution_pending.in_window(deferred, view, _evidence_cutoff(view, now)):
+                    updates[aid] = view
+
+        blocked = set()
         for aid, view in updates.items():
             cutoff = _evidence_cutoff(view, now)
-            waiting = bool((old.get(aid) or {}).get("order_receipts") or self.admissions) and (
-                execution_pending.check(
-                    self.admissions, old.get(aid, {}), view, cutoff, self.j._attempt(aid)[1], self.cache.get(aid)
+            waiting = False
+            if (old.get(aid) or {}).get("order_receipts") or self.admissions or pending:
+                linked = execution_pending.linked_sessions(view, self.j._attempt(aid)[1], self.cache.get(aid))
+                if (pending and view["alert_utc"] <= pending <= cutoff
+                        and (not linked or self.health.get("decode_session") in linked)):
+                    blocked.add(aid)
+                waiting = execution_pending.check(
+                    self.admissions, old.get(aid, {}), view, cutoff, linked, self.cache.get(aid)
                 )
-            )
             # A pending recorder transition only matters to this observation
             # window if it is the same recorder and we have not passed it.
             if behind and transition.get("session") and progress.get(aid, "") < cutoff:
@@ -767,14 +835,28 @@ class Shadow:
             # A missing producer is not a reason to spin, prevent pruning or
             # delay shutdown. A later durable sequence wakes this consumer.
             if (aid in retry or waiting or aid in blocked) and _has_claims(view):
-                dispute(view, "order receipt unconfirmed" if waiting else "source catch-up pending")
+                # A new panel does not revoke an earlier collection. With no
+                # financial claim yet there need not be any change of status.
+                if (view.get("totals") or view.get("exchange_only") or review_evidence(view)
+                        or view.get("support") or not (view.get("collection") or {}).get("complete")):
+                    dispute(view, "order receipt unconfirmed" if waiting else "source catch-up pending",
+                            pending=True)
         for aid in invalid_choices & combined.keys():
             dispute(combined[aid], "invalid or conflicting desk decision")
             updates[aid] = combined[aid]
         collisions = conflicts(combined)
+        self._withdraw({aid for aid in self.published if (aid in updates or aid in collisions)
+                        and not measured._earnings(combined[aid], combined[aid].get("performance"))})
+        self.published.clear()
+        carry = self.admissions if failed else deferred
+        if not consumers:
+            carry = set()
         with db:
-            if not (retry - updates.keys()) and ((scheduled and additions) or self.interrupted):
-                db.execute("DELETE FROM settings WHERE k='pending_intake'")
+            if carry != self.interrupted:
+                if carry:
+                    db.execute("INSERT OR REPLACE INTO settings VALUES('pending_intake',?)", (pack(sorted(carry)),))
+                else:
+                    db.execute("DELETE FROM settings WHERE k='pending_intake'")
             for aid in retry:
                 db.execute("UPDATE consumer SET dirty=1 WHERE attempt=?", (aid,))
             if final:
@@ -796,7 +878,7 @@ class Shadow:
                 # The producer owns crop retention. Keep only a short late-alert buffer here.
                 db.execute("DELETE FROM queue WHERE at<?", (shifted(now, -900),))
                 db.execute("DELETE FROM stable_edits WHERE at<?", (shifted(now, -900),))
-        self.interrupted = self.admissions.copy() if retry - updates.keys() else set()
+        self.interrupted = carry
         self.last_admissions = at_intake - self.interrupted
         self.refresh.difference_update(updates)
         self.health.update(
@@ -864,7 +946,33 @@ class Shadow:
             self._health_write_ms = round(1000 * (time.perf_counter() - before_write), 1)
         return combined
 
-    def _log_links(self, views, withheld=None):
+    def _settlement_keys(self, aid, view, gold_times):
+        """Same exclusive keys as trade_log._receipts, scoped to the actual proof.
+
+        A debit and a refund may belong to different recorder sessions. Never
+        substitute the alert session or all movements in the wallet interval.
+        Only look up proofs at times actually present in the official log.
+        """
+        if end := (view.get("bounds") or {}).get("end"):
+            yield "wallet", utc(end)
+        for order in view["orders"]:
+            for at, proof in (
+                (order["charge_bounds"][1], order["posting_proofs"][0]),
+                (order.get("credit_at"), order.get("credit_proof")),
+            ):
+                if not proof or utc(at) not in gold_times:
+                    continue
+                row = self.j.db.execute(
+                    "SELECT body FROM links JOIN readings ON id=reading WHERE attempt=? AND reading=?",
+                    (aid, proof),
+                ).fetchone()
+                if row:
+                    movement = json.loads(row[0])
+                    facts = movement["facts"]
+                    if movement["kind"] == "gold" and facts.get("net") and facts.get("segment"):
+                        yield facts["segment"], utc(movement["at"])
+
+    def _log_links(self, views, withheld=None, *, unavailable=None):
         """Presentation only. An official row can never supply a missing fill."""
         import trade_log
 
@@ -880,16 +988,30 @@ class Shadow:
         if not index:
             return {}
         links = {}
+        gold_times = {at for origin, at in claims if origin != "wallet"}
         for aid, view in views.items():
             alert = self.j._attempt(aid)[1]
             identity = (str(alert["scan_id"]), alert["session"], alert["timestamp"])
             window = review_evidence(view) or {}
             check = window.get("route_check") or {}
             corroborated = check.get("status") == "wallet_corroborated"
-            if corroborated:
-                receipts = [("wallet", window["wallet"]["end"])]
-                receipts.extend((window["progress"]["session"], e["at"]) for e in window["gold"])
-                if any(claims.get((origin, utc(at)), set()) - {identity} for origin, at in receipts):
+            receipt = view["totals"] or view.get("exchange_only")
+            strict_proofs = bool(view.get("bounds") and view.get("orders"))
+            if claims and (strict_proofs or corroborated):
+                receipts = []
+                if corroborated:
+                    receipts.append(("wallet", utc(window["wallet"]["end"])))
+                    receipts.extend((window["progress"]["session"], utc(e["at"])) for e in window["gold"])
+                if strict_proofs:
+                    try:
+                        receipts.extend(self._settlement_keys(aid, view, gold_times))
+                    except (sqlite3.Error, KeyError, TypeError, ValueError, IndexError):
+                        if unavailable is not None:
+                            unavailable.add(aid)
+                        withheld.add(aid)
+                        links[aid] = "Log Trade receipt comparison unavailable · review"
+                        continue
+                if any(claims.get(key, set()) - {identity} for key in receipts):
                     withheld.add(aid)
                     links[aid] = "Evidence also claimed by another Log Trade entry · review"
                     continue
@@ -902,7 +1024,6 @@ class Shadow:
                 links[aid] = "Conflicting Log Trade identity · review"
                 continue
             label = row["Status"]
-            receipt = view["totals"] or view.get("exchange_only")
             if corroborated and not receipt:
                 receipt = dict(net=check["wallet_delta"], gross=-sum(min(e["net"], 0) for e in window["gold"]),
                                credits=sum(max(e["net"], 0) for e in window["gold"]))
@@ -928,11 +1049,25 @@ class Shadow:
         if stamp == self.last_render:
             return
         withheld = set()
+        unavailable = set()
         try:
-            links = self._log_links(views, withheld) if version is not None else {}
+            if version == "unavailable":
+                raise OSError("Log Trade file unavailable")
+            links = self._log_links(views, withheld, unavailable=unavailable) if version is not None else {}
+            if unavailable:
+                stamp = None
         except (OSError, csv.Error, ValueError, KeyError, TypeError, AttributeError):
             links = dict.fromkeys(views, "Log Trade comparison unavailable")
             stamp = None  # Retry next tick. Never block the evidence worker.
+            # A failed comparison cannot clear a known ownership dispute,
+            # even across a journal restart. Keep other observations independent.
+            if self.previous_holds is None:
+                try:
+                    rows = json.loads((self.root / "cohort.json").read_bytes())["opportunities"]
+                    self.previous_holds = {row["attempt_id"] for row in rows if row.get("earnings_withheld")}
+                except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                    self.previous_holds = set()
+            withheld.update(self.previous_holds.intersection(views))
             withheld.update(aid for aid, v in views.items() if (review_evidence(v) or {}).get("route_check"))
         cohort = measured.cohort(views, withheld=withheld)
         for row in cohort["opportunities"]:
@@ -944,6 +1079,7 @@ class Shadow:
                 if packet:
                     row["trade_review"] = packet
         write(self.root / "cohort.json", json.dumps(cohort, ensure_ascii=False, indent=2))
+        self.previous_holds = withheld
         reviews = {r["attempt_id"]: r["trade_review"] for r in cohort["opportunities"] if "trade_review" in r}
         lines = [
             "# Execution journal · shadow only",
@@ -969,13 +1105,15 @@ class Shadow:
         for aid, view in sorted(views.items(), key=lambda item: item[1]["alert_utc"], reverse=True):
             if aid in links:
                 view = dict(view, log_trade=links[aid])
+                if aid in withheld:
+                    view["earnings_withheld"] = True
             revision = key(view)
             if self.written.get(aid) != revision:
                 write(self.root / f"{aid}.json", json.dumps(view, ensure_ascii=False, indent=2))
                 self.written[aid] = revision
             title = view["status"].replace("_", " ")
             check = (review_evidence(view) or {}).get("route_check")
-            if check and aid in withheld:
+            if aid in withheld:
                 title += " · earnings withheld for ledger review"
             elif check:
                 title += (
@@ -1139,6 +1277,7 @@ class Shadow:
                 actual = performance.get("actual")
                 if (
                     actual
+                    and aid not in withheld
                     and actual["variance_div"] is not None
                     and actual["div_per_million"] is not None
                 ):

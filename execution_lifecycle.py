@@ -524,21 +524,28 @@ def review_evidence(view):
     return view.get("review_window") or view.get("review_fragments") or view.get("observed_sequence")
 
 
-def dispute(item, issue):
-    """Remove economic attribution without discarding independent observations."""
-    item.update(status="review", confidence="conflict", totals=None)
+def dispute(item, issue, *, pending=False):
+    """Defer financial attribution on missing evidence. Only a conflict revokes pickups."""
+    if pending and item["confidence"] == "conflict":
+        return
+    if item.get("order_receipts") is not None:
+        item["order_receipts"]["withheld"] = pending
+    confidence = "pending" if pending else "conflict"
+    if pending and item["confidence"] == "uncertain":
+        confidence = "uncertain"
+    item.update(status="review", confidence=confidence, totals=None)
     item.pop("exchange_only", None)
     if window := review_evidence(item):
-        window["disputed"] = True
+        window["pending" if pending else "disputed"] = True
         window.pop("route_check", None)
-    if evidence := item.get("competition"):
+    if not pending and (evidence := item.get("competition")):
         evidence.update(disputed=True, posts=[])
-    if collection := item.get("collection"):
+    if not pending and (collection := item.get("collection")):
         collection.update(disputed=True, withdrawals=[], complete=False)
         for order in collection["orders"]:
             order.update(quantities={}, progress="disputed")
     if support := item.get("support"):
-        support["conversions"] = "disputed"
+        support["conversions"] = "pending" if pending else "disputed"
         support.pop("residual_consistent", None)
         support.update(verified_net_gold=None, fee_receipt=None)
         if issue not in support["issues"]:
