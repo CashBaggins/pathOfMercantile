@@ -171,6 +171,7 @@ class Recorder:
         self.since = None
         self.phase = None
         self.overflow = False
+        self.atlas_pending = None
 
     def claim(self):
         """Part of the transaction that creates the session or verifies the resume."""
@@ -193,10 +194,13 @@ class Recorder:
         self.report = now + 1
         self.phase = phase
         volatile = self.queue[-1][0] - self.durable if self.queue else 0
+        if self.atlas_pending and self.atlas_pending["seq"] <= self.seq - len(self.queue):
+            self.atlas_pending = None
         _publish(self.path, state=phase, session=self.session, queued=len(self.queue),
                  memory_only=volatile, bytes=self.size, retries=self.retries,
                  dropped=self.dropped, blocked_since=self.since, seq=self.seq,
-                 persisted=self.seq - len(self.queue))
+                 persisted=self.seq - len(self.queue),
+                 **({"atlas_pending": self.atlas_pending} if self.atlas_pending else {}))
         if (changed or now >= self.notice) and (phase != "ready" or self.retries):
             self.notice = now + 15
             _log(f"{phase}, queued={len(self.queue)}, memory_only={volatile}, "

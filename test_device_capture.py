@@ -97,7 +97,7 @@ class Read(unittest.TestCase):
         self.scope.offset += 1
         self.probe.sample(self.scope, 10, 3)
         copy, = self.result()
-        self.assertEqual(copy["source_tick"], 3)
+        self.assertEqual(copy["source_tick"], 2)  # first detection, not later eligibility
         self.assertEqual(copy["kind"], "device_copy")
 
     def test_unknown_or_oversize_never_retained_and_race_has_no_text(self):
@@ -319,27 +319,30 @@ class CopyTiming(unittest.TestCase):
             self.probe.ready.put_nowait(self.probe.ready.get(timeout=2))
         return self.probe.drain()
 
-    def test_late_owner_must_resolve_before_open(self):
+    def test_late_game_owner_recognized_without_mandatory_wait(self):
         self.clip.GetClipboardOwner.side_effect = [
             self.clip.error(0, "GetClipboardOwner", "sensitive"), 0, *([8]*8)]
         self.begin()
         event, = self.finish()
         self.assertEqual((event["kind"], event["source_tick"]), ("device_copy", 2))
-        self.assertEqual(self.probe.counts["retries"], 1)
+        self.assertEqual(event["ownership"], "game")
+        self.assertEqual(self.probe.counts["retries"], 0)
         self.clip.OpenClipboard.assert_called_once()
         self.probe.sample(self.scope, 10, 3)
         self.assertEqual(self.finish(), [])
         self.clip.GetClipboardData.assert_called_once()
         self.assertNotIn("sensitive", json.dumps(self.probe.counts))
 
-    def test_no_owner_never_opens_or_displaces_an_existing_intent(self):
+    def test_ownerless_nonitem_does_not_displace_intent_or_authorize_foreign_reads(self):
         self.begin()
         old = self.finish()
         self.clip.GetClipboardOwner.side_effect = self.clip.error(0, "GetClipboardOwner", "x")
+        self.clip.GetClipboardData.return_value = "private"
         self.begin()
         self.assertEqual(self.finish(), [])
-        self.assertEqual(self.probe.counts["owner_unverified"], 1)
-        self.assertEqual(self.wait.call_count, 3)
+        self.assertEqual(self.probe.counts["not_device"], 1)
+        self.assertEqual(self.wait.call_count, 0)
+        self.clip.OpenClipboard.reset_mock()
         self.clip.GetClipboardOwner.side_effect = None
         self.clip.GetClipboardOwner.return_value = 77
         self.begin()
@@ -348,7 +351,7 @@ class CopyTiming(unittest.TestCase):
         self.clip.GetClipboardOwner.return_value = 8
         self.probe.sample(self.scope, 10, 3)
         self.assertEqual(self.finish(), [])
-        self.clip.OpenClipboard.assert_called_once()
+        self.clip.OpenClipboard.assert_not_called()
         self.assertEqual(dc.project(old)[0]["status"], "pending")
 
     def test_busy_then_delayed_unicode_and_renderer(self):
@@ -387,10 +390,12 @@ class CopyTiming(unittest.TestCase):
 
     def test_owner_switched_while_waiting(self):
         self.clip.GetClipboardOwner.return_value = None
+        self.clip.OpenClipboard.side_effect = self.clip.error(5, "OpenClipboard", "busy")
         self.wait.side_effect = lambda _: setattr(self.clip.GetClipboardOwner, "return_value", 77)
         self.begin()
         self.assertEqual(self.finish(), [])
-        self.clip.OpenClipboard.assert_not_called()
+        self.clip.OpenClipboard.assert_called_once()
+        self.clip.GetClipboardData.assert_not_called()
 
     def test_drop_first_change_when_log_revision_moves_before_poll(self):
         self.scope.partial = b"incomplete"
@@ -485,6 +490,7 @@ class CopyTiming(unittest.TestCase):
     def test_shutdown_during_null_owner_check_cannot_manufacture_a_gap(self):
         entered, release = Event(), Event()
         self.clip.GetClipboardOwner.return_value = None
+        self.clip.OpenClipboard.side_effect = self.clip.error(5, "OpenClipboard", "busy")
         self.wait.side_effect = lambda _: (entered.set(), release.wait(2))
         self.begin()
         try:
@@ -493,4 +499,5 @@ class CopyTiming(unittest.TestCase):
         finally:
             release.set()
         self.probe.ready.get(timeout=2)
-        self.clip.OpenClipboard.assert_not_called()
+        self.clip.OpenClipboard.assert_called_once()
+        self.clip.GetClipboardData.assert_not_called()

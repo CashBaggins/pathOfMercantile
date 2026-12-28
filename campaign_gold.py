@@ -489,7 +489,7 @@ def observe(db, session, stop=None, merchant=None):
                     context.pid = pid
                 if pid != game_pid:
                     continue
-                if now >= next_zone_check:
+                if now >= next_zone_check or (device is not None and device.deferred):
                     context.poll()
                     next_zone_check = now + 0.5
                 if win32gui.GetForegroundWindow() != hwnd:
@@ -652,11 +652,10 @@ def observe(db, session, stop=None, merchant=None):
                     except Exception as exc:
                         print(f"NPC evidence paused ({type(exc).__name__}).", flush=True)
                         offers = None
+                checkpoint = time.time()
                 if device is not None:
                     try:
-                        copies = device.drain()
-                        if copies:
-                            trace["device_v1"] = copies
+                        device.observe(trace, context, hwnd, checkpoint, focus, panel, interrupted)
                         # Sparse recorder-run counters. Diagnostics alone never
                         # create an item receipt or invalidate a prior selection.
                         if device.counts != device_counts:
@@ -664,8 +663,13 @@ def observe(db, session, stop=None, merchant=None):
                     except Exception as exc:
                         print(f"Device evidence paused ({type(exc).__name__}).", flush=True)
                         device = None
-                saved = session.update(time.time(), focus, visibility, context, confirmed,
+                saved = session.update(checkpoint, focus, visibility, context, confirmed,
                                        panel=panel, map_gold=map_gold, bag=bag, trace=trace, sampled=sampled)
+                if device is not None:
+                    if saved and "device_probe_v1" in trace:
+                        device_counts = trace["device_probe_v1"]
+                    if trace.get("device_v1"):
+                        device.delivery(session.writer, trace["device_v1"], saved)
                 if saved:
                     if confirmed:
                         context.crossings.clear()
@@ -706,18 +710,6 @@ def observe(db, session, stop=None, merchant=None):
                         offers = None
                     if panel == "vendor":
                         delay = max(0., delay-(time.monotonic()-before))
-                if device is not None:
-                    ready = (saved and key is not None and not interrupted and trace["log"]
-                             and panel in (None, "inventory")
-                             and visibility in ("hidden", "visible", "unreadable"))
-                    try:
-                        if not saved:
-                            device.retry = trace.get("device_v1", [])
-                        elif "device_probe_v1" in trace:
-                            device_counts = trace["device_probe_v1"]
-                        device.sample(context, hwnd if ready else None, session.last)
-                    except Exception as exc:
-                        print(f"Device copy skipped ({type(exc).__name__}).", flush=True)
                 if pilot is None:
                     time.sleep(delay)
                 else:
