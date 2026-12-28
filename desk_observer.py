@@ -72,18 +72,10 @@ def editor_key(desk):
 def read_editor(profile, session):
     from order_cards import editor_feed
 
-    # check_args deliberately omits the timestamp. Bound its lifetime by the
-    # earlier read and reject transitions across the two atomic file reads.
-    row = editor_feed.latest(profile, session)
-    if not row or not row.get("ready"):
+    sample = editor_feed.read_comparison(profile, session)
+    if not sample:
         return None
-    args = editor_feed.check_args(profile, session)
-    if (
-        not args
-        or args["observed"] != row["observed"]
-        or args["displayed_rate"] != row.get("displayed_rate")
-    ):
-        return None
+    row, args, valid = sample
     stamp = datetime.fromisoformat(row["at"]).timestamp()
     uri = (profile / "observations.sqlite3").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.025)) as db:
@@ -96,9 +88,10 @@ def read_editor(profile, session):
         or current[3] is not None
         or stamp < current[1]
         or not 0 <= time.time() - current[2] <= HEARTBEAT_TTL
+        or not valid()  # The producer can revoke while this worker is in SQLite.
     ):
         return None
-    return stamp, stamp + editor_feed.LIFETIME, args
+    return stamp, stamp + editor_feed.LIFETIME, valid, args
 
 
 class EditorPoll:
@@ -127,7 +120,8 @@ class EditorPoll:
                     result = read_editor(self.profile, req[0][3])
                 except Exception:  # Optional recognition must fail closed, including import errors.
                     result = None
-                self.response = (req, result)
+                if req is self.request:
+                    self.response = (req, result)
             self.stop.wait(0.125)
 
 
@@ -140,9 +134,10 @@ def compare(desk, now):
     req, sample = response
     if not sample or req is not feed.request or req[0] != editor_key(desk):
         return None
-    stamp, deadline, args = sample
-    # Reserve the next Tk polling interval so a nearly expired match is retired early.
-    if not req[1] <= stamp <= now <= deadline - 0.1:
+    stamp, deadline, valid, args = sample
+    # The worker already opened the marker. Recheck its byte at paint time,
+    # even between reads, without touching the file or renewing the deadline.
+    if not req[1] <= stamp <= now <= deadline - 0.1 or not valid():
         return None
     orders = desk.record["best_loop"]["orders"]
     actual = args["observed"]
