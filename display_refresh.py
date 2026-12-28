@@ -4,6 +4,7 @@ from time import time
 
 import wealth
 from desk_poll import Reader
+from wallet_feedback import latest_partial
 from observation_snapshot import display_replay
 
 
@@ -18,7 +19,7 @@ def _revision(folder):
     return stamp(folder / "my_currency.json"), stamp(wealth.ledger(folder))
 
 
-def _wallet(reader, folder, saved):
+def _wallet(reader, folder, saved, started):
     before = _revision(folder)
     at = time()
     with display_replay():
@@ -26,6 +27,8 @@ def _wallet(reader, folder, saved):
     if before != _revision(folder):
         return None  # wallet or ledger changed during this read
     view.mark["DisplayAt"] = at
+    start = view.mark.get("SessionStart")
+    view.mark["CurrencyPartial"] = latest_partial(view.receipts, started if start is None else start, at)
     if view.reference_stamp:
         view.mark["DisplayFeedAt"] = datetime.fromisoformat(view.reference_stamp).timestamp()
     return before, view
@@ -36,6 +39,7 @@ class WalletRefresh:
 
     def __init__(self, folder):
         self.folder = folder
+        self.started = time()
         self.saved = Reader("Saved balances", _wallet, dated=True)
         self.full = Reader("Wallet history", _wallet, dated=True)
         self.again = self.replay = False
@@ -73,9 +77,9 @@ class WalletRefresh:
                     self.failed = False
             else:
                 self.failed = True
-        if self.again and self.saved.request(self.folder, True):
+        if self.again and self.saved.request(self.folder, True, self.started):
             self.again = False
-        if self.replay and self.saved.started is None and self.full.request(self.folder, False):
+        if self.replay and self.saved.started is None and self.full.request(self.folder, False, self.started):
             self.replay = False
         return self.report
 

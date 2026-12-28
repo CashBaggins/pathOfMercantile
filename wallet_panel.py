@@ -58,7 +58,7 @@ def detail_height(check, height):
 
 
 def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Auto-save on", delayed=False,
-           last_read=None, check=None):
+           last_read=None, check=None, full_stash=None):
     """Use explicit pixel columns so changing numbers never shuffle the table."""
     im = Image.new("RGB", (WIDTH, height), BG)
     draw = ImageDraw.Draw(im)
@@ -101,13 +101,26 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
     amount = "Awaiting prices" if total is None else (
         f"{total:,.4f} Div" if unit == "Div" else f"{total:,.2f} Ex")
     text(190, 26, amount, 30, TEXT, BOLD, limit=342)
+    update = mark.get("CurrencyPartial")
+    if update and update["at"] > (full_stash or 0):
+        full = datetime.fromtimestamp(full_stash).strftime("%H:%M:%S") if full_stash else "—"
+        stamp = datetime.fromtimestamp(update["at"]).strftime("%H:%M:%S")
+        text(649, 19, "Partial " + stamp, 15, TEXT, SANS, "rm", 111)
+        text(649, 40, "Full " + full, 15, MUTED, SANS, "rm", 111)
+    else:
+        update = None
     offset = detail_height(check, height)
     if check:
         reason = check.reason
         if " (" in reason:
             reason = reason.partition(" (")[0] + " · unclear stack"
-        text(28, 60, f"{check.stamp}   {reason}", 15, AMBER, limit=282)
-        text(320, 60, check.summary, 15, MUTED, limit=185)
+        if update and check.confirmed:
+            text(28, 60, "Currency stash   ·   " + reason, 15, AMBER, limit=282)
+            text(320, 60, f"{len(check.confirmed)} confirmed", 15, TEAL, limit=108)
+            text(496, 60, f"{check.blocked} held", 15, AMBER, SANS, "rm", 63)
+        else:
+            text(28, 60, f"{check.stamp}   {reason}", 15, AMBER, limit=282)
+            text(320, 60, check.summary, 15, MUTED, limit=185)
         if offset:
             for i, (name, side, seen, saved) in enumerate(check.examples):
                 x = 28 + i * 385
@@ -117,7 +130,10 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
             rule(117)
     else:
         checked = datetime.fromisoformat(last_read).astimezone().strftime("%b %d   %H:%M:%S") if last_read else "—"
-        text(28, 60, "Last read   " + checked, 15, TEAL if last_read else MUTED)
+        if update:
+            text(28, 60, f"Stash   ·   {update['checked']} confirmed", 15, TEAL, limit=215)
+        else:
+            text(28, 60, "Last read   " + checked, 15, TEAL if last_read else MUTED)
         if mark.get("BagEstimate"):
             text(260, 60, "Includes bag estimate", 15, AMBER)
         else:

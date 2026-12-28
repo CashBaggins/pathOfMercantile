@@ -39,7 +39,7 @@ import desk_sequence
 import sequence_panel
 import scan_planner
 import wallet_panel
-from wallet_feedback import current_check
+from wallet_feedback import current_check, full_currency
 from currency_status import CurrencyFeed
 from ascan_settings import get_settings, read_json, matches_run
 
@@ -1387,7 +1387,7 @@ class WealthTrackerWindow(tk.Toplevel):
         available = height - wallet_panel.detail_height(check, height)
         self.first, _ = wallet_panel.history_range(len(self.report.history), self.first, available)
         image = wallet_panel.render(self.report, unit=self.unit, first=self.first, height=height, check=check,
-                                    delayed=self.valuations.failed,
+                                    delayed=self.valuations.failed, full_stash=full_currency(self.sync),
                                     status=self.reader_caption, last_read=self.sync.last_read if self.sync else None)
         if self.scale < 1:
             image = image.resize((round(WINDOW_WIDTH * self.scale), round(height * self.scale)),
