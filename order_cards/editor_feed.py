@@ -5,6 +5,7 @@ from fractions import Fraction
 import json
 import os
 import threading
+import time
 
 from .archive import capture_folder
 from .editor import FIELDS, SCHEMA, Reader, reference
@@ -98,6 +99,10 @@ class Feed:
         self.previous = None
         self.invalid_before = None
         self.pending = None
+        self.pressure = None
+        self.publishing = None
+        self.peak_publish_ms = 0
+        self.late = self.invalidated = self.skipped_invalid = self.publish_failures = 0
         self.frames = self.ready = self.failures = 0
         self.state = "waiting"
         self.fault = self.last = None
@@ -115,16 +120,31 @@ class Feed:
         self.fault = type(exc).__name__
 
     def health(self):
+        start = self.publishing
         return dict(
+            publishing_ms=None if start is None else self._elapsed(start),
+            peak_publish_ms=self.peak_publish_ms,
             state=self.state,
             at=self.last,
             frames=self.frames,
             confirmed=self.ready,
+            late=self.late,
+            invalidated=self.invalidated,
+            skipped_invalid=self.skipped_invalid,
+            publish_failures=self.publish_failures,
             errors=self.failures,
             fault=self.fault,
         )
 
+    @staticmethod
+    def _elapsed(start):
+        return round(1000 * (time.perf_counter() - start), 3)
+
     def _write(self, data):
+        # An invalidation may also flush between panels or during shutdown.
+        self.publishing = time.perf_counter()
+        if self.pressure is not None:
+            self.pressure.mark("editor_publish")
         self.last = data["at"]
         self.state = data["state"]
         try:
@@ -142,7 +162,15 @@ class Feed:
         except Exception as exc:
             self.previous = None
             self.state = "write_failed"
+            self.publish_failures += 1
             self.error(exc)
+        finally:
+            self.peak_publish_ms = max(
+                self.peak_publish_ms, self._elapsed(self.publishing)
+            )
+            self.publishing = None
+            if self.pressure is not None:
+                self.pressure.mark("editor")
 
     def invalidate(self, state):
         # The guarded producer never waits for disk. Reject older queued frames
@@ -173,6 +201,14 @@ class Feed:
             return
         try:
             at = sample["at"]
+            # A later gap already retired these terms. Only skip the ephemeral
+            # comparison. The independent panel save and card decode still run.
+            # Recheck after decode for invalidation while OCR was in flight.
+            with self.lock:
+                if self.invalid_before and age(at, self.invalid_before) > 0:
+                    self.invalidated += 1
+                    self.skipped_invalid += 1
+                    return
             validate_crop(sample)
             view = self.reader.decode(
                 reference(sample["pixels"]), pixels=sample["pixels"]
@@ -180,6 +216,7 @@ class Feed:
             with self.lock:
                 current = now()
                 if self.invalid_before and age(at, self.invalid_before) > 0:
+                    self.invalidated += 1
                     return
                 self.pending = None
                 self.frames += 1
@@ -194,6 +231,7 @@ class Feed:
                 prev = self.previous
                 self.previous = None
                 if not 0 <= age(at, current) <= LIFETIME:
+                    self.late += 1
                     view.update(state="late", displayed_rate=None)
                 elif view["state"] == "populated":
                     repeated = (

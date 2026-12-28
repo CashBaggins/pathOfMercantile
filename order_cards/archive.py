@@ -108,6 +108,7 @@ class Store:
     """Lossless write-ahead panel spool plus longer-lived changed-card proofs."""
 
     def __init__(self, path, *, panels=512 << 20, cards=128 << 20, events=60000):
+        self.pressure = None
         self.db = sqlite3.connect(path, timeout=1)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -141,11 +142,17 @@ class Store:
     def close(self):
         self.db.close()
 
+    def _stage(self, name):
+        if self.pressure is not None:
+            self.pressure.mark(name)
+
     def _image(self, seq, kind, digest, image):
+        self._stage(kind + "_lookup")
         if self.db.execute(
             "UPDATE images SET last_seq=? WHERE digest=?", (seq, digest)
         ).rowcount:
             return
+        self._stage(kind + "_hash_delta")
         if sha256(image).hexdigest() != digest:
             raise ValueError("Pixel digest mismatch")
         base = None
@@ -175,6 +182,7 @@ class Store:
             ):
                 # One lossless delta only. A cold start needs no in-memory reference.
                 base, view = key, np.subtract(image, ref, dtype=np.uint8)
+        self._stage(kind + "_compress")
         if self.compressor:
             codec, data = "zstd", self.compressor.compress(view)
         else:
@@ -188,6 +196,7 @@ class Store:
             )
         if len(data) > self.limits[kind]:
             raise ValueError("Crop exceeds retention budget")
+        self._stage(kind + "_insert")
         self.db.execute(
             "INSERT INTO images VALUES(?,?,?,?,?,?,?)",
             (digest, kind, seq, codec, encode(image.shape), data, base),
@@ -200,6 +209,10 @@ class Store:
             self.large_delta = base is not None and len(data) > 200_000
         self.used[kind] += len(data)
         self.written += len(data)
+        if self.pressure is not None:
+            self.pressure.written += len(data)
+        if self.used[kind] > self.limits[kind]:
+            self._stage(kind + "_evict")
         while self.used[kind] > self.limits[kind]:
             key, size = self.db.execute(
                 """SELECT digest,length(data) FROM images i WHERE kind=? AND NOT EXISTS
@@ -209,6 +222,9 @@ class Store:
             self.db.execute("DELETE FROM images WHERE digest=?", (key,))
             self.used[kind] -= size
             self.expired[kind] += 1
+            if self.pressure is not None:
+                self.pressure.evictions += 1
+                self.pressure.reclaimed += size
 
     def _event(self, session, at, kind, meta, body):
         seq = self.db.execute(
@@ -238,9 +254,11 @@ class Store:
         meta["calibration"] = calibration
         if sample.get("gap"):
             self.anchor = None
+        self._stage("panel_event")
         with self.db:
             seq = self._event(session, sample["at"], "panel", encode(meta), None)
             self._image(seq, "panel", sample["digest"], sample["pixels"])
+            self._stage("panel_commit")
         return seq
 
     def decode(self, seq, reader, sample=None):
@@ -265,11 +283,13 @@ class Store:
                 error=type(exc).__name__,
                 source=meta,
             )
+            self._stage("gap_write")
             with self.db:
                 self.db.execute(
                     "UPDATE events SET kind='gap',body=? WHERE seq=?",
                     (encode(gap), seq),
                 )
+                self._stage("packet_commit")
             return None
         # Keep native changed tiles beyond the short whole-panel retention.
         # This comparison is only a storage optimization, never order identity.
@@ -300,7 +320,9 @@ class Store:
                 y -= sample["xywh"][1]
                 tile = sample["pixels"][y : y + h, x : x + w].copy()
                 self._image(seq, "card", card["card_digest"], tile)
+            self._stage("packet_write")
             self.db.execute("UPDATE events SET body=? WHERE seq=?", (body, seq))
+            self._stage("packet_commit")
         self.previous = current
         return packet
 

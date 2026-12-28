@@ -9,6 +9,7 @@ import time
 from execution_capture import Sampler
 from .archive import Store, capture_folder, spool_path
 from .reader import Reader
+from .pressure import Pressure
 
 LOG = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ class Observer:
         self.done = False
         self.editor = None
         self.editor_error = None
+        self.pressure = Pressure()
 
     def start(self):
         if not self.pack.is_file():
@@ -119,6 +121,7 @@ class Observer:
             retained_bytes=self.retained,
             written_bytes=self.written,
             expired=self.evicted,
+            pressure=self.pressure.snapshot(self),
             editor=self.editor.health()
             if self.editor
             else dict(state="unavailable", fault=self.editor_error),
@@ -149,14 +152,17 @@ class Observer:
                     "SELECT at FROM events ORDER BY seq DESC LIMIT 1"
                 ).fetchone()
                 start = utc()
-                store.gap(
+                self.pressure.gap_seq = store.gap(
                     self.session, prev[0] if prev else start, start, "observer_start"
                 )
+                store.pressure = self.pressure
                 try:
                     from .editor_feed import Feed
 
                     self.editor = Feed(self.profile, self.session)
                     self._editor("open")
+                    if self.editor is not None:
+                        self.editor.pressure = self.pressure
                 except Exception as exc:
                     self.editor_error = type(exc).__name__
                 self.ready = True
@@ -173,9 +179,9 @@ class Observer:
                         self.sampler.out.task_done()
                 gap = self.sampler.close_gap()
                 if gap:
-                    store.gap(self.session, **gap)
+                    self.pressure.gap_seq = store.gap(self.session, **gap)
                 end = utc()
-                store.gap(
+                self.pressure.gap_seq = store.gap(
                     self.session,
                     gap["stop"] if gap else self.last_sample or start,
                     end,
@@ -190,6 +196,15 @@ class Observer:
             self._editor("clear", "stopped")
 
     def _consume(self, store, reader, sample):
+        self.pressure.begin(sample["at"])
+        try:
+            self._process(store, reader, sample)
+        except Exception as exc:
+            self.pressure.finish(exc)
+            raise
+        self.pressure.finish()
+
+    def _process(self, store, reader, sample):
         # Publish fresh terms before potentially slow archive commits. The
         # guarded sampler has already checked the title and screen ownership.
         # Recovery never enters this path.
@@ -212,11 +227,19 @@ class Observer:
             self.last_terms = None
         self.metrics.record("exchange_editor", tick)
         start = time.perf_counter()
+        self.pressure.mark("save")
         seq = store.save(self.session, sample, reader.calibration)
+        self.pressure.panel_seq = self.pressure.seq = seq
+        self.pressure.mark("decode")
         self.saved += 1
         self.metrics.record("exchange_save", start)
         tick = time.perf_counter()
         packet = store.decode(seq, reader, sample)
+        if packet is None:
+            self.pressure.gap_seq = seq
+        else:
+            self.pressure.packet_seq = seq
+        self.pressure.mark("finish")
         self.metrics.record("exchange_decode", tick)
         self.retained = store.used.copy()
         self.evicted = store.expired.copy()
@@ -331,6 +354,8 @@ class Observer:
             reason = sampler.latest_reason
             self._editor("invalidate", reason)
             self.consecutive += 1
+            if reason == "queue_full":
+                self.pressure.drop(self.last_attempt, t < self.until, pending)
             self.drops += int(reason == "queue_full")
             self.refused += int(reason != "queue_full")
             if not isinstance(detail, str):
@@ -346,7 +371,20 @@ class Observer:
             self.consecutive = 0
 
     def close(self, timeout=1):
+        start = time.perf_counter()
         self.stop.set()
         if self.worker.ident is not None:
             self.worker.join(timeout)
+        self.pressure.shutdown = dict(
+            at=utc(),
+            finished=self.done,
+            worker_alive=self.worker.is_alive(),
+            wait_ms=round((time.perf_counter() - start) * 1000, 3),
+            queued=self.sampler.out.qsize(),
+            unsaved=self.accepted - self.saved,
+            panel_seq=self.pressure.panel_seq,
+            packet_seq=self.pressure.packet_seq,
+            gap_seq=self.pressure.gap_seq,
+            in_flight=self.pressure.active(),
+        )
         return self.done
