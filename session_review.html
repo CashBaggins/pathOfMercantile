@@ -1217,10 +1217,21 @@
           values.forEach((v,j)=>el(i ? "td":"th",v,j ? "num" : null,tr));
         }
       }
-      if (econ?.windows?.length || econ?.merchant?.length || D.economy?.cash || D.economy?.origins?.length) {
+      if (D.trading || econ?.windows?.length || econ?.merchant?.length || D.economy?.cash || D.economy?.origins?.length) {
         const box = $("economic");
         box.hidden = false;
-        if (!D.enrichment && (D.economy.cash || D.economy.origins)) {
+        if (D.trading) {
+          const t = D.trading;
+          el("h3", "Trading earnings · " + div(t.marked_div) + " Div", null, box);
+          el("p", "At alert prices · " + t.settled_count + " settled · " + t.corroborated_count +
+            " corroborated (" + div(t.corroborated_div) + " Div included) · " + t.unpriced + " unpriced", "note", box);
+          grid(box, ["Scan", "Evidence", "Wallet change", "Div", "Net gold spent"],
+            t.rows.map(r => [r.scan, r.basis, Object.entries(r.net).filter(([,n]) => n)
+              .map(([k,n]) => signed(n) + " " + k).join(" · ") || "0", div(r.marked_div), num(r.net_gold)]));
+          el("p", "Corroborated trades match the wallet, orders and fees while some pickups remain unverified. " +
+            "These movements are already in the wallet. Unpriced trades are excluded from the Div total.", "note", box);
+        }
+        if (!D.enrichment && (D.economy?.cash || D.economy?.origins)) {
           const link = el("a", econ ? "Inspect original statement and areas" : "Show estimates", null, box);
           link.href = econ ? "?original" : location.pathname.split("/").pop();
         }

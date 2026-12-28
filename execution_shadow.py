@@ -712,32 +712,53 @@ class Shadow:
             self._health_write_ms = round(1000 * (time.perf_counter() - before_write), 1)
         return combined
 
-    def _log_links(self, views):
+    def _log_links(self, views, withheld=None):
         """Presentation only. An official row can never supply a missing fill."""
         import trade_log
 
         index = {}
+        claims = {}
+        if withheld is None:
+            withheld = set()
         for row in trade_log.history(self.profile):
-            index.setdefault(trade_log.key(row), []).append(row)
+            identity = trade_log.key(row)
+            index.setdefault(identity, []).append(row)
+            for origin, at in trade_log._receipts(row):
+                claims.setdefault((origin, utc(at)), set()).add(identity)
         if not index:
             return {}
         links = {}
         for aid, view in views.items():
             alert = self.j._attempt(aid)[1]
             identity = (str(alert["scan_id"]), alert["session"], alert["timestamp"])
+            window = review_evidence(view) or {}
+            check = window.get("route_check") or {}
+            corroborated = check.get("status") == "wallet_corroborated"
+            if corroborated:
+                receipts = [("wallet", window["wallet"]["end"])]
+                receipts.extend((window["progress"]["session"], e["at"]) for e in window["gold"])
+                if any(claims.get((origin, utc(at)), set()) - {identity} for origin, at in receipts):
+                    withheld.add(aid)
+                    links[aid] = "Evidence also claimed by another Log Trade entry · review"
+                    continue
             matches = index.get(identity)
             if not matches:
                 continue
             row = matches[0]
             if len(matches) != 1 or json.loads(row["Prediction"]) != alert:
+                withheld.add(aid)
                 links[aid] = "Conflicting Log Trade identity · review"
                 continue
             label = row["Status"]
             receipt = view["totals"] or view.get("exchange_only")
+            if corroborated and not receipt:
+                receipt = dict(net=check["wallet_delta"], gross=-sum(min(e["net"], 0) for e in window["gold"]),
+                               credits=sum(max(e["net"], 0) for e in window["gold"]))
             if label in ("Verified", "Matched") and receipt:
                 net = json.loads(row["ActualNet"])
                 if (any(net.get(k, 0) != receipt["net"].get(k, 0) for k in net.keys() | receipt["net"].keys())
                         or int(row["Charged"]) != receipt["gross"] or int(row["Refunded"]) != receipt["credits"]):
+                    withheld.add(aid)
                     label += " · amounts disagree"
             links[aid] = f"Existing Log Trade entry · {label} · same attempt, count once"
         return links
@@ -754,12 +775,14 @@ class Shadow:
         stamp = key(views, version)
         if stamp == self.last_render:
             return
+        withheld = set()
         try:
-            links = self._log_links(views) if version is not None else {}
+            links = self._log_links(views, withheld) if version is not None else {}
         except (OSError, csv.Error, ValueError, KeyError, TypeError, AttributeError):
             links = dict.fromkeys(views, "Log Trade comparison unavailable")
             stamp = None  # Retry next tick. Never block the evidence worker.
-        cohort = measured.cohort(views)
+            withheld.update(aid for aid, v in views.items() if (review_evidence(v) or {}).get("route_check"))
+        cohort = measured.cohort(views, withheld=withheld)
         for row in cohort["opportunities"]:
             if row["attempt_id"] in links:
                 row["log_trade"] = links[row["attempt_id"]]
@@ -779,6 +802,16 @@ class Shadow:
             "[All opportunities](cohort.json) · [Health](health.json) · [Supporting evidence](journal.sqlite3)",
             "",
         ]
+        earned = {row["attempt_id"]: row["earnings"] for row in cohort["opportunities"] if row["earnings"]}
+        summary = cohort["trading_earnings"]
+        if summary["marked_div"] is not None:
+            lines.extend([
+                f"Trading earnings at alert prices · {summary['marked_div']:.4f} Div · "
+                f"{summary['net_gold']:,} net gold spent",
+                f"{summary['settled_count']} settled · {summary['corroborated_count']} corroborated "
+                f"({summary['corroborated_div']:.4f} Div included) · {summary['unpriced']} unpriced",
+                "",
+            ])
         if not views:
             lines.append("Waiting for an actionable desktop alert.")
         for aid, view in sorted(views.items(), key=lambda item: item[1]["alert_utc"], reverse=True):
@@ -790,7 +823,9 @@ class Shadow:
                 self.written[aid] = revision
             title = view["status"].replace("_", " ")
             check = (review_evidence(view) or {}).get("route_check")
-            if check:
+            if check and aid in withheld:
+                title += " · earnings withheld for ledger review"
+            elif check:
                 title += (
                     " · route corroborated"
                     if check["status"] == "wallet_corroborated"
@@ -806,6 +841,11 @@ class Shadow:
             )
             if aid in links:
                 lines.extend([f"**{links[aid]}**", ""])
+            if aid in earned:
+                item = earned[aid]
+                value = item["marked_div"]
+                amount = f"{value:.4f} Div included" if value is not None else "unpriced · excluded from Div total"
+                lines.extend([f"Trading earnings · {item['basis']} · {amount} · {item['net_gold']:,} net gold spent", ""])
             if window := review_evidence(view):
                 if window["disputed"]:
                     lines.extend(["Overlapping or disputed review evidence. No attribution.", ""])
@@ -869,7 +909,9 @@ class Shadow:
                         if fee is not None
                         else f"Candidate debits · {amount} gold · {support['forecast_gold']:,} forecast",
                         f"Legs without a matching debit · {missing}",
-                        "Pickup evidence is provisional. Excluded from settled results."
+                        "Individual pickups remain unverified."
+                        if check and aid in earned
+                        else "Pickup evidence is provisional. Excluded from settled results."
                         if supported
                         else "Net gold and realized profit unverified. Excluded from settled results.",
                         "",
@@ -917,7 +959,7 @@ class Shadow:
                         ]
                     )
                 elif isinstance(quote, (float, int)):
-                    lines.extend([f"Quoted profit only · {quote:+.6f} Div", ""])
+                    lines.extend([f"Original quote · {quote:+.6f} Div" if aid in earned else f"Quoted profit only · {quote:+.6f} Div", ""])
                 if support["issues"]:
                     lines.extend(["Evidence to review · " + " · ".join(support["issues"]), ""])
             if (route := view.get("route")) and not supported:

@@ -482,7 +482,43 @@ def summarize(view, prediction, observed):
     )
 
 
-def cohort(views):
+def _earnings(view, performance):
+    """One signed result per attempt after dispute resolution. Never a wallet posting."""
+    from execution_lifecycle import review_evidence
+
+    if not performance or view.get("confidence") == "conflict":
+        return None
+    decision = performance["decision"]
+    actual = performance.get("actual")
+    if actual:
+        basis = "settled"
+        value, gold = actual["marked_div"], actual["net_gold"]
+        delta = actual["net"]
+    else:
+        window = review_evidence(view) or {}
+        check = window.get("route_check") or {}
+        if window.get("disputed") or check.get("status") != "wallet_corroborated":
+            return None
+        basis = "corroborated"
+        delta, gold = check["wallet_delta"], check["net_gold_spent"]
+        value = mark(delta, decision.get("rates") or {})
+    return dict(basis=basis, session=(decision.get("gold_read") or {}).get("session"),
+                marked_div=value, net_gold=gold, net=delta)
+
+
+def trading_summary(entries):
+    """Aggregate priced outcomes only, disclosing incomplete coverage."""
+    priced = [e for e in entries if e["marked_div"] is not None]
+    value = math.fsum(e["marked_div"] for e in priced) if priced else None
+    gold = sum(e["net_gold"] for e in priced)
+    provisional = [e for e in priced if e["basis"] == "corroborated"]
+    return dict(marked_div=value, net_gold=gold if priced else None,
+                div_per_million=per_million(value, gold), unpriced=len(entries) - len(priced),
+                settled_count=len(priced) - len(provisional), corroborated_count=len(provisional),
+                corroborated_div=math.fsum(e["marked_div"] for e in provisional))
+
+
+def cohort(views, *, withheld=()):
     """All opportunities, including censored cases. No rate averaging or hypothetical proceeds."""
     counts = Counter()
     rows = []
@@ -529,6 +565,7 @@ def cohort(views):
                 status=v["status"],
                 disposition=v.get("route", {}).get("disposition"),
                 confidence=v["confidence"],
+                earnings=None if v["attempt_id"] in withheld else _earnings(v, p),
                 conversion_evidence=(v.get("support") or {}).get("conversions"),
                 supported_result=p.get("supported_result") if p else None,
                 forecast_div=p["decision"]["portfolio_div"] if p else None,
@@ -543,6 +580,7 @@ def cohort(views):
         schema="execution-cohort/v1",
         opportunities=rows,
         counts=dict(counts),
+        trading_earnings=trading_summary([r["earnings"] for r in rows if r["earnings"]]),
         priced_settlements=priced,
         settled_net_gold=gold,
         settled_mark_div=marked if priced else None,

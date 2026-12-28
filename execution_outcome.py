@@ -2,8 +2,8 @@
 
 Compare independent observations with a *conditional* reconstruction. First
 readable counters may already be reduced. Even an exact match cannot rule out
-offsetting activity or identify every pickup. Do not feed this to reservations,
-P&L, order creation or the trade ledger.
+offsetting activity or identify every pickup. Only wallet-corroborated results can inform
+reported trading earnings. Never change reservations, order creation or the ledger.
 """
 from collections import Counter
 

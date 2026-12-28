@@ -221,6 +221,22 @@ Credits, travel, repeated directions and changed first terms remain visible
 for review. A disputed window cannot support attribution. Never add a window
 to the same attempt's order totals, trading profit, map earnings or CSV.
 
+### Reported trading earnings
+
+The execution journal and the exchange section of newly generated session reviews
+report signed wallet changes at the original alert prices. The published cohort
+uses one earnings row per attempt after conflict checks. A settled result takes
+precedence. Otherwise only an undisputed `wallet_corroborated` route can contribute.
+Personal order evidence, paired balances and net gold including refunds must agree.
+The total identifies the corroborated portion separately. Unpriced trades retain
+quantities and fees but contribute neither value nor fees to the priced efficiency ratio.
+Stale comparisons, quotes and manual progress marks cannot supply an earnings amount.
+
+These are trading attributions within the existing wallet. Settlement-only measures,
+the CSV, reservations, order controls and map income stay independent. The session
+report uses the latest available journal publication for that gameplay session at
+render time. Later corrections appear on regeneration.
+
 Log Trade can queue a Review when a fully funded intermediate has no paired
 reading, the measured changes match, and an ordered charge sequence supports
 the route. The missing name appears in `Evidence.unobserved`. Confirming

@@ -670,6 +670,29 @@ def _recover_locations(data, path, envelope, projected):
 
 
 
+def trading_results(folder, session_id):
+    """Use a single journal publication. Wallet changes already include the proceeds."""
+    from execution_shadow import folder as journal_folder
+    from execution_performance import trading_summary
+
+    path = journal_folder(folder) / "cohort.json"
+    if not path.is_file():
+        return None
+    cohort = json.loads(path.read_bytes())
+    rows = []
+    seen = set()
+    for row in cohort["opportunities"]:
+        entry = row.get("earnings")
+        if not entry or entry.get("session") != session_id:
+            continue
+        if row["attempt_id"] in seen or entry["basis"] not in ("settled", "corroborated"):
+            raise ValueError("Invalid trading report")
+        seen.add(row["attempt_id"])
+        rows.append(dict(scan=row["scan"], attempt_id=row["attempt_id"], **entry))
+    if rows:
+        return dict(rows=rows, **trading_summary(rows))
+
+
 def review(db, folder, session_id=None, *, enriched=True):
     cur = db.cursor()
     cur.row_factory = sqlite3.Row
@@ -864,6 +887,12 @@ def review(db, folder, session_id=None, *, enriched=True):
                     data["economy"] = dict(detail, origins=links, area_rates=rates)
             except BAD_DATA:
                 warnings.append("Additional economic origins unavailable. Original area totals retained.")
+    try:
+        trading = trading_results(folder, s["id"])
+        if trading:
+            data["trading"] = trading
+    except BAD_DATA:
+        warnings.append("Trading breakdown unavailable. Recorded balances are unchanged.")
     return data
 
 
