@@ -64,6 +64,10 @@ def _result(p, x, y, gain):
         note = ""
     elif gain.basis == "Completed":
         note = gain.confirmed or "Unknown"
+    elif gain.basis == "Disputed":
+        note = "Disputed"
+    elif gain.mark is None:
+        note = "Unknown"
     elif gain.rate is None:
         note = "Fee missing"
     else:
@@ -156,7 +160,6 @@ class Panel:
         p, v = self.p, self.view
         opp = v.tab == "Opportunities"
         checked = v.mode == "Last recheck"
-        completed = v.tab == "Completed"
         if opp:
             _group(p, 393, 609, "DIV / 1M GOLD")
             _group(p, 633, 756, "AT CHECK" if checked else "AT QUOTE")
@@ -209,24 +212,23 @@ class Panel:
             else:
                 g = row.gain
                 used = sum(w.gain.rate is not None for w in group.wins)
-                count = (sum(bool(t.result and (t.result.confirmed or t.result.basis == "Completed"))
-                             for t in group.events) if completed else len(group.wins))
+                count = row.count
                 note = f"{used} used" if v.mode == "Pooled" and 0 < used < count else ""
                 _number(p, 344, y, 55, str(count), note)
                 pooled = v.mode == "Pooled" and count > 1 and used
                 source = "Pool" if pooled else a.confirmed or g.basis
                 _number(p, 442, y, 93, _rate(row.rate), source, PINK if (row.rate or 0) < 0 else TEXT, 18)
-                basis = "Estimate" if g.basis in ("Reported", "Est. pool") else g.basis
+                basis = {"Reported": "Estimate", "Est. pool": "Estimate", "Confirmed": "Wallet"}.get(g.basis, g.basis)
                 if g.mark is None and g.basis != "Disputed":
-                    basis = {"loss": "Loss", "break_even": "Break-even",
+                    basis = {"loss": "Loss", "break_even": "Break-even", "disputed": "Disputed",
                              "profit": "Gain"}.get(a.outcome, "Unknown")
-                if pooled and a.confirmed:
+                if pooled and a.confirmed and basis != "Estimate":
                     basis = "Known only"
                 _number(p, 522, y, 72, _div(row.value), basis, PINK if (row.value or 0) < 0 else CYAN)
                 _number(p, 606, y, 78, quantity(row.gold), color=GOLD)
                 if a.declaration and not pooled and g.mark is None:
                     p.text(623, y-7, a.declaration, 13, TEXT, BOLD, limit=135)
-                    p.text(623, y+9, "Reported " + a.outcome, 12, MUTED, limit=135)
+                    p.text(623, y+9, "Reported " + a.outcome.replace("_", "-"), 12, MUTED, limit=135)
                 else:
                     _net(p, 623, y, g.net, 135)
 
@@ -241,7 +243,8 @@ class Panel:
         self.button(635, 7, 143, "Remove route" if selected else "Add route", "toggle", a, not selected)
         self.button(20, 50, 113, "Comparison" if v.history else f"History ({len(events)})", "history")
         checks = f"{sum(bool(c.check_rate) for c in r.checks)}/{len(r.checks)} held" if r.checks else "No linked checks"
-        wins = f"{len(r.wins)} done  ·  {r.positive} verified gains" if r.wins else "No verified gain"
+        count = len(r.wins) if v.tab == "Winners" else len(r.completed)
+        wins = f"{count} done  ·  {r.positive} verified gains"
         p.text(148, 66, f"{len(r.listings)}/{r.covered} found  ·  {checks}  ·  {wins}", 14, MUTED, limit=444)
         if v.history:
             _group(p, 284, 533, "DIV / 1M GOLD")
@@ -317,7 +320,7 @@ class Panel:
             detail = "No linked trade outcome"
             if w:
                 detail = {"loss": "Loss reported", "break_even": "Break-even reported",
-                          "profit": "Gain reported"}.get(w.outcome, "Trade completed")
+                          "profit": "Gain reported", "disputed": "Conflicting results"}.get(w.outcome, "Trade completed")
                 if w.declaration:
                     detail += "   ·   " + w.declaration
                 if w.basis == "Disputed":
@@ -372,7 +375,7 @@ class Panel:
             p.line(y, [(55, 261, _pair(item), TEXT), (328, 144, coverage, TEXT),
                        (-624, 140, use, TEXT), (-766, 128, cost, MUTED)])
 
-    def footer(self):
+    def footer(self, items):
         p, v, shelf = self.p, self.view, self.shelf
         p.rule(294)
         if shelf.error:
@@ -410,6 +413,13 @@ class Panel:
                     if counts['No route'] else
                     f"{counts['User']} confirmed by you   ·   {counts['Verified']} verified results   ·   "
                     "Dashes mean unknown. Only paired returns and fees enter the pool.")
+            if v.tab == "Winners":
+                routes = [v.route] if v.route else [row.route for row in items]
+                shown = [e.result for route in routes for e in route.results(v.mode)]
+                unknown = sum(w.mark is None and not w.outcome for w in shown)
+                verified = sum(w.basis == "Verified" and w.mark is not None for w in shown)
+                note = (f"{verified} verified gains   ·   {unknown} with return unknown   ·   "
+                        "Losses and break-evens stay in Completed.")
             if counts["Reports unavailable"]:
                 note = "User reports unavailable. Reopen history to try again."
             p.text(25, 340, note, 13, MUTED, limit=748)
@@ -433,4 +443,4 @@ def render(p, desk):
         panel.headings()
         panel.route_list(items, start)
     panel.pager(items, start, size)
-    panel.footer()
+    panel.footer(items)

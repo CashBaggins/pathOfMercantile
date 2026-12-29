@@ -95,11 +95,27 @@ class Route:
 
     @cached_property
     def wins(self):
-        return tuple(e for e in self.events if e.result and (e.result.confirmed or e.result.basis != "Completed"))
+        return tuple(e for e in self.events if e.result and e.result.winner)
+
+    @cached_property
+    def completed(self):
+        return tuple(e for e in self.events if e.result and
+                     (e.result.confirmed or e.result.basis in ("Completed", "Verified", "Reported", "Disputed")))
+
+    @cached_property
+    def verified(self):
+        return tuple(e for e in self.wins if e.result.basis == "Verified" and e.result.mark is not None)
+
+    def results(self, mode):
+        if mode == "Completed":
+            return self.completed
+        if mode == "Verified":
+            return self.verified
+        return self.wins
 
     @cached_property
     def positive(self):
-        return sum(e.result.basis == "Verified" and e.result.mark > 0 for e in self.wins)
+        return len(self.verified)
 
     @cached_property
     def pooled(self):
@@ -116,9 +132,7 @@ class Route:
             return self.discovery
         if mode == "Last recheck":
             return next(iter(self.checks), None)
-        if mode == "Completed":
-            return next((e for e in self.events if e.result and (e.result.confirmed or e.result.basis == mode)), None)
-        return next((e for e in self.wins if mode != "Verified" or (e.result.basis == mode and e.result.mark > 0)), None)
+        return next(iter(self.results(mode)), None)
 
 
 @dataclass(frozen=True)
@@ -131,6 +145,7 @@ class Row:
     gold: int | None
     gain: Gain | None
     at: datetime
+    count: int = 0
 
     @classmethod
     def make(cls, route, event, mode):
@@ -142,13 +157,13 @@ class Row:
             return cls(route, event, event.quote, event.check_rate, c.quote, c.gold, event.gain, event.at)
         a = event.result
         gain = (route.pooled or event.gain) if mode == "Pooled" else event.gain
-        return cls(route, event, a, gain.rate, gain.mark, gain.gold, gain, a.at)
+        return cls(route, event, a, gain.rate, gain.mark, gain.gold, gain, a.at, len(route.results(mode)))
 
     def order(self, sort):
         if sort == "Recent":
             return self.at
         if sort in ("Wins", "Done"):
-            return len(self.route.wins)
+            return self.count
         if sort == "Found":
             return len(self.route.listings)
         value = self.value if sort == "Div" else self.rate
@@ -200,7 +215,7 @@ def load(profile):
     except history.INVALID:
         quotes, skipped = [], 1
     try:
-        outcomes, counts = history.winners(profile)
+        outcomes, counts = history.outcomes(profile)
     except history.INVALID:
         outcomes, counts = [], Counter({"Ledger unavailable": 1})
     counts["Skipped"] = skipped

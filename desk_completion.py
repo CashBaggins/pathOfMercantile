@@ -46,7 +46,7 @@ def identity(record):
     return str(record["scan_id"]), record["session"], record["timestamp"]
 
 
-def entries(profile, ledger=()):
+def alert_index(ledger):
     # The journal normalizes ISO offsets. Reuse a ledger spelling only on an exact
     # session / scan / instant match. A scan alone is never a key.
     match = {}
@@ -56,6 +56,11 @@ def entries(profile, ledger=()):
                 match[(k[0], k[1], utc(k[2]))] = k
             except (ValueError, TypeError):
                 continue
+    return match
+
+
+def entries(profile, ledger=()):
+    match = alert_index(ledger)
     result = {}
     for record, state in history(profile):
         k = identity(record)
@@ -72,19 +77,25 @@ def source(state):
 def result(state):
     values = {f["value"] for f in state.get("facts", ()) if f["field"] == "result"
               and f["value"] in ("profit", "loss", "break_even") and not f.get("step")}
-    if not values:
-        values = {f["field"] for f in state.get("facts", ()) if f["field"] in ("profit", "loss")
-                  and type(f["value"]) in (float, int) and f["value"] > 0 and not f.get("step")}
+    for f in state.get("facts", ()):
+        if (f["field"] in ("profit", "loss") and not f.get("step")
+                and type(f["value"]) in (int, float)):
+            amount = f["value"]
+            if amount == 0:
+                if not f.get("qualifier"):
+                    values.add("break_even")
+            else:
+                values.add("loss" if amount < 0 else f["field"])
     return next(iter(values), None) if len(values) <= 1 else "disputed"
 
 
 def reported_amount(state):
     """Retain units and qualifications as supplied, never convert or pool a declaration."""
-    amounts = {" ".join(str(part) for part in (f.get("qualifier"), f["value"], f["unit"]) if part)
+    amounts = {" ".join(str(part) for part in (f.get("qualifier"), f["value"], f["unit"]) if part not in (None, ""))
                for f in state.get("facts", ()) if f["field"] in ("profit", "loss")
                and not f.get("step") and f.get("unit") and type(f["value"]) in (float, int)
-               and f["value"] > 0}
-    return amounts.pop() if len(amounts) == 1 and result(state) in ("profit", "loss") else ""
+               and (f["value"] or not f.get("qualifier"))}
+    return amounts.pop() if len(amounts) == 1 and result(state) in ("profit", "loss", "break_even") else ""
 
 
 def compatible(state, record):

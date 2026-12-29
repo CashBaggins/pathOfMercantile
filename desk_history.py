@@ -50,6 +50,15 @@ class Idea:
     outcome: str = ""
     declaration: str = ""
 
+    @property
+    def winner(self):
+        """An unknown return can accompany a player confirmation. A known non-gain cannot."""
+        if self.basis == "Disputed" or self.outcome not in ("", "profit"):
+            return False
+        if self.mark is not None:
+            return _positive(self.mark)
+        return bool(self.confirmed or self.basis == "Reported")
+
 
 def _time(stamp):
     when = datetime.fromisoformat(stamp)
@@ -184,13 +193,44 @@ def opportunities(profile, *, coverage=None):
     return rows, skipped
 
 
-def _winner(row, *, completed=False):
+def _financial_alert(row):
     alert = json.loads(row["Prediction"])
-    loop = alert["best_loop"]
     key = trade_log.key(row)
     if (key != (str(alert["scan_id"]), alert["session"], alert["timestamp"]) or not alert["session"]
             or alert.get("replay") or alert.get("profitable") is not True):
         raise ValueError("Wrong alert")
+    return alert
+
+
+def _confirmed_result(row, state):
+    """Confirmed wallet totals apply to a completed attempt, never to individual fills."""
+    alert = _financial_alert(row)
+    evidence = json.loads(row["Evidence"])
+    net, fees = evidence["net"], evidence["fees"]
+    if (not evidence.get("clean") or evidence.get("unobserved") or not net
+            or not isinstance(fees, list) or not fees or not all(_integer(v) for v in fees)
+            or not all(_integer(v) for v in net.values())):
+        raise ValueError("Incomplete confirmed totals")
+    charged, refunded = -sum(v for v in fees if v < 0), sum(v for v in fees if v > 0)
+    # Use the ledger's frozen-rate calculation. This pure formatter never stores a row.
+    expected = trade_log.result(row, "Confirmed", net, charged, refunded)
+    if (json.loads(row["ActualNet"]) != net or any(row[k] != expected[k] for k in
+            ("Charged", "Refunded", "ActualGold", "MarkDiv"))):
+        raise ValueError("Conflicting confirmed totals")
+    mark = float(expected["MarkDiv"]) if expected["MarkDiv"] else None
+    if mark is not None and not math.isfinite(mark):
+        raise ValueError("Invalid confirmed valuation")
+    outcome = ""
+    if mark is None and max(net.values()) <= 0:
+        outcome = "loss" if any(net.values()) else "break_even"
+    return replace(_from_plan(alert, state), basis="Confirmed", mark=mark, outcome=outcome,
+                   gold=charged-refunded, refunded=refunded, net=tuple((n, v) for n, v in net.items() if v))
+
+
+def _verified_result(row):
+    alert = _financial_alert(row)
+    loop = alert["best_loop"]
+    key = trade_log.key(row)
     when = _time(alert["timestamp"])
     orders = json.loads(row["ActualOrders"])
     plan = loop["orders"]
@@ -224,8 +264,6 @@ def _winner(row, *, completed=False):
     value = math.fsum(rates[name] * qty for name, qty in net.items())
     if not math.isfinite(value) or not math.isclose(value, float(row["MarkDiv"])):
         raise ValueError("Conflicting valuation")
-    if value <= 0 and not completed:
-        return None
     quote = loop["profit_benchmark"]
     if not _positive(quote) or not math.isclose(quote, float(row["ProfitBenchmark"])):
         raise ValueError("Inconsistent quote")
@@ -307,14 +345,14 @@ def _additional(profile, ledger, counts):
         except INVALID:
             counts["Missing"] += 1
     rows = []
+    settled = desk_completion.alert_index(k for k, r in ledger.items() if r.get("Status") in ("Verified", "Confirmed"))
     for key, row in unique.items():
         if key in conflicts:
             counts["Missing"] += 1
             continue
-        if ledger.get(key, {}).get("Status") == "Verified":
-            continue
         try:
-            rows.append(_reviewed(profile, row))
+            if (key[0], key[1], desk_completion.utc(key[2])) not in settled:
+                rows.append(_reviewed(profile, row))
         except INVALID:
             counts["Missing"] += 1
     return rows
@@ -340,7 +378,7 @@ def _from_plan(record, state):
                 quoted_gold=_amount(loop, "gold_cost"), prep=_amount(loop, "funding_gold"))
 
 
-def _user_results(rows, entries, ledger, counts):
+def _user_results(rows, entries, ledger, counts, disputed):
     indexed = {row.identity[:3]: row for row in rows}
     for key, (record, state) in entries.items():
         prior = indexed.get(key)
@@ -351,45 +389,57 @@ def _user_results(rows, entries, ledger, counts):
                 prior = None
             elif not any(f["source"] == "reviewed" and f["field"] == "profit" for f in state["facts"]):
                 prior = indexed[key] = replace(prior, mark=None)
-        if not state["complete"]:
+        # A reviewed historical estimate never overrides a more specific player report
+        # or a measured result. Keep its route, without recycling its gain or costs.
+        direct = dict(state, facts=[f for f in state.get("facts", ()) if f.get("source") != "reviewed"])
+        stated = desk_completion.result(direct)
+        measured = prior and prior.basis in ("Verified", "Confirmed")
+        if not state["complete"] and not (measured and stated):
             continue
-        counts["User"] += 1
+        confirmed = desk_completion.source(state) if state["complete"] else ""
+        counts["User"] += bool(confirmed)
+        reports = direct if measured or stated else state
+        outcome = desk_completion.result(reports) or ""
         try:
             if "best_loop" not in record and key in ledger and ledger[key].get("Prediction"):
                 candidate = json.loads(ledger[key]["Prediction"])
                 if desk_completion.identity(candidate) == key and desk_completion.compatible(state, candidate):
                     record = candidate
-            if prior and prior.basis == "Verified":
+            if measured:
                 actual = json.loads(ledger[key]["Prediction"])
                 if not desk_completion.compatible(state, actual):
+                    if not confirmed:
+                        continue
                     counts["Review"] += 1
                     prior = None  # Never attribute economics from incompatible plans.
                     del indexed[key]
+            elif prior and stated in ("loss", "break_even", "disputed"):
+                prior = replace(prior, basis="Completed", mark=None, net=(), gold=None)
             idea = prior or _from_plan(record, state)
-            outcome = desk_completion.result(state) or ""
-            if prior and prior.mark is not None:
-                observed = "profit" if prior.mark > 0 else "loss" if prior.mark < 0 else "break_even"
+            if key in disputed:
+                idea = replace(idea, mark=None, net=(), gold=None, basis="Disputed")
+            elif prior and (prior.mark is not None or prior.outcome):
+                observed = prior.outcome or ("profit" if prior.mark > 0 else "loss" if prior.mark < 0 else "break_even")
                 if outcome and outcome != observed:
                     # Keep both sources in Trade history. A disputed result cannot enter a pool.
                     counts["Review"] += 1
                     idea = replace(idea, mark=None, net=(), gold=None, basis="Disputed")
                 else:
                     outcome = observed
-            indexed[key] = replace(idea, confirmed=desk_completion.source(state), outcome=outcome,
-                                   declaration=desk_completion.reported_amount(state))
+            indexed[key] = replace(idea, confirmed=confirmed, outcome=outcome,
+                                   declaration=desk_completion.reported_amount(reports))
         except INVALID:
             # Keep the attempt visible, without manufacturing a currency path.
             counts["No route"] += 1
             indexed[key] = Idea(key + (state["id"],), int(key[0]), _time(key[2]),
-                                (), frozenset(), None, None, basis="Completed",
-                                confirmed=desk_completion.source(state),
-                                outcome=desk_completion.result(state) or "",
-                                declaration=desk_completion.reported_amount(state))
+                                (), frozenset(), None, None, basis="Disputed" if key in disputed else "Completed",
+                                confirmed=confirmed, outcome=outcome,
+                                declaration=desk_completion.reported_amount(reports))
     return list(indexed.values())
 
 
-def winners(profile):
-    """The local ledger is one reviewed source. Missing history is never a loss."""
+def outcomes(profile, *, only_winners=False):
+    """Keep all completed evidence for history, even when a result is ineligible for Winners."""
     attempts = {}
     disputed = set()
     receipts = defaultdict(set)
@@ -422,19 +472,31 @@ def winners(profile):
     for key, row in attempts.items():
         if key in disputed:
             counts["Review"] += 1
-        elif row.get("Status") != "Verified":
-            counts["Matched" if row.get("Status") == "Matched" else "Review"] += 1
-        else:
-            try:
-                item = _winner(row, completed=key in entries and entries[key][1]["complete"])
-                if item:
-                    rows.append(item)
-            except INVALID:
-                counts["Review"] += 1
+            continue
+        status = row.get("Status")
+        try:
+            if status == "Verified":
+                rows.append(_verified_result(row))
+            elif status == "Confirmed" and key in entries and entries[key][1]["complete"]:
+                rows.append(_confirmed_result(row, entries[key][1]))
+            else:
+                counts["Matched" if status == "Matched" else "Review"] += 1
+        except INVALID:
+            disputed.add(key)
+            counts["Review"] += 1
     try:
         rows.extend(_additional(profile, attempts, counts))
     except INVALID:
         counts["Missing"] += 1
-    rows = _user_results(rows, entries, attempts, counts)
+    rows = _user_results(rows, entries, attempts, counts, disputed)
+    if only_winners:
+        rows = [row for row in rows if row.winner]
+        counts["User"] = sum(bool(row.confirmed) for row in rows)
+        counts["No route"] = sum(not row.route for row in rows)
     counts.update(row.basis for row in rows)
     return sorted(rows, key=lambda row: row.at, reverse=True), counts
+
+
+def winners(profile):
+    """Winner-only consumers use the very same eligibility rule as the route browser."""
+    return outcomes(profile, only_winners=True)

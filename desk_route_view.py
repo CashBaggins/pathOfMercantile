@@ -66,6 +66,9 @@ class View:
                 # Keep the selected attempt and its exact books even when other scans used this circuit.
                 events = tuple(e for e in group.events if e.result and e.result.scan == int(query))
                 group = routes.Route(group.key, events, group.covered)
+            if self.tab == "Winners":
+                # The row, drill-down and staged example must use the same qualifying attempts.
+                group = routes.Route(group.key, group.results(self.mode), group.covered)
             event = group.pick(self.mode)
             if event:
                 result.append(routes.Row.make(group, event, self.mode))

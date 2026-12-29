@@ -153,7 +153,8 @@ class Completion(TestCase):
         entry, = entries
         self.assertEqual(entry.state["facts"][2]["qualifier"], "about")
         self.assertTrue(entry.state["complete"])
-        results, _ = desk_history.winners(self.root)
+        self.assertFalse(desk_history.winners(self.root)[0])
+        results, _ = desk_history.outcomes(self.root)
         self.assertEqual(len(results), 1)
         self.assertEqual((results[0].outcome, results[0].mark), ("loss", None))
         self.assertEqual(results[0].declaration, "about 3 Chaos")
@@ -162,7 +163,8 @@ class Completion(TestCase):
             self.assertTrue(self.m.confirmed)
         ledger = trade_log.prediction(self.quote)
         with patch.object(trade_log, "history", return_value=[ledger]):
-            self.assertEqual(len(desk_history.winners(self.root)[0]), 1)
+            self.assertFalse(desk_history.winners(self.root)[0])
+            self.assertEqual(len(desk_history.outcomes(self.root)[0]), 1)
             self.assertEqual(len(reports.review(None, self.root, False)[0]), 1)
             old = self.m.report
             reports.declare(self.root, self.quote, undo=entry.state["completion_ids"][0])
@@ -229,7 +231,8 @@ class Completion(TestCase):
             measured["rates"][record["best_loop"]["orders"][0]["give"]] = rate
             linked = dict(row, Prediction=json.dumps(measured), MarkDiv=str(expected))
             with patch.object(trade_log, "history", return_value=[linked, linked]):
-                ideas, counts = desk_history.winners(self.root)
+                ideas, counts = desk_history.outcomes(self.root)
+                self.assertEqual(bool(desk_history.winners(self.root)[0]), expected > 0)
                 self.assertEqual(len(ideas), 1)
                 self.assertEqual(counts["User"], 1)
                 self.assertAlmostEqual(ideas[0].mark, expected)
@@ -237,12 +240,45 @@ class Completion(TestCase):
                 self.assertTrue(ideas[0].confirmed)
                 group, = route_history.assemble([], ideas, {})
                 self.assertEqual(group.positive, int(expected > 0))
+                self.assertEqual(len(View("Winners").rows([group])), int(expected > 0))
+                self.assertAlmostEqual(View("Completed").rows([group])[0].value, expected)
                 self.assertIsNotNone(group.pick("Completed"))
                 self.assertEqual(bool(group.pick("Verified")), expected > 0)
         with patch.object(trade_log, "history", return_value=[row, dict(row, Status="Review")]):
-            ideas, _ = desk_history.winners(self.root)
+            ideas, _ = desk_history.outcomes(self.root)
             self.assertEqual(len(ideas), 1)
             self.assertIsNone(ideas[0].mark)
+            self.assertFalse(desk_history.winners(self.root)[0])
+
+    def test_wallet_confirmation_with_finish_is_not_fill_verification(self):
+        row = trade_log.prediction(self.quote)
+        plan = self.quote["best_loop"]["orders"]
+        currency = plan[0]["give"]
+        self.save(None)
+        for quantity in (-2, 0, 3):
+            with self.subTest(quantity=quantity):
+                proof = dict(clean=True, fees=[-o["fee"] for o in plan], net={currency: quantity})
+                reviewed = dict(row, Status="Review", Evidence=trade_log.pack(proof))
+                with patch.object(trade_log, "store", side_effect=lambda folder, updated, previous: updated):
+                    actual = trade_log.confirm_totals(self.root, reviewed)
+                with patch.object(trade_log, "history", return_value=[actual, actual]):
+                    groups, counts = route_history.load(self.root)
+                    done, = View("Completed").rows(groups)
+                    self.assertEqual(done.source.basis, "Confirmed")
+                    self.assertEqual(done.value, float(actual["MarkDiv"]))
+                    self.assertEqual(done.gold, int(actual["ActualGold"]))
+                    self.assertEqual(done.source.outcome, {-2: "loss", 0: "break_even", 3: "profit"}[quantity])
+                    self.assertEqual(counts["User"], 1)
+                    self.assertEqual(len(View("Winners").rows(groups)), int(quantity > 0))
+                    self.assertEqual(bool(done.route.pooled), quantity > 0)
+                    self.assertFalse(done.route.verified)
+        for status in ("Review", "Pending", "Matched"):
+            with patch.object(trade_log, "history", return_value=[dict(actual, Status=status)]):
+                idea, = desk_history.winners(self.root)[0]
+                self.assertEqual((idea.mark, idea.outcome, idea.basis), (None, "", "Completed"))
+        with patch.object(trade_log, "history", return_value=[dict(actual, MarkDiv="999")]):
+            self.assertFalse(desk_history.winners(self.root)[0])
+            self.assertEqual(desk_history.outcomes(self.root)[0][0].basis, "Disputed")
 
     @skipUnless(reports.reports, "Shared assertion reader required")
     def test_declared_loss_over_conflicting_positive_measurement_not_pooled(self):
@@ -251,13 +287,14 @@ class Completion(TestCase):
         self.quote["timestamp"] = self.quote["timestamp"].replace("+00:00", "Z")
         self.tell([dict(field="completed", value=True), dict(field="result", value="loss")])
         with patch.object(trade_log, "history", return_value=[row]):
-            ideas, counts = desk_history.winners(self.root)
+            ideas, counts = desk_history.outcomes(self.root)
+            self.assertFalse(desk_history.winners(self.root)[0])
             self.assertEqual(len(ideas), 1)
             self.assertEqual((ideas[0].outcome, ideas[0].basis), ("loss", "Disputed"))
             self.assertIsNone(ideas[0].mark)
             self.assertEqual(counts["User"], 1)
             group, = route_history.assemble([], ideas, {})
-            self.assertFalse(group.pick("Verified") or group.pooled)
+            self.assertFalse(group.pick("Verified") or group.pick("Pooled") or group.pooled)
             self.assertTrue(group.pick("Completed"))
             entries, _, _ = reports.review(None, self.root, False)
             entry, = entries
@@ -299,3 +336,73 @@ class Completion(TestCase):
             self.assertTrue(warning)
             self.assertTrue(entries[0].state["complete"])
             self.assertIsNone(entries[0].ledger)
+
+    @skipUnless(reports.reports, "Shared assertion reader required")
+    def test_legacy_gain_estimate_cannot_leak_after_reported_loss(self):
+        from test_discovery_desk import Discovery
+
+        sample = Discovery()
+        self.addCleanup(sample.doCleanups)
+        sample.setUp()
+        estimate = sample.evidence(7, "Reported", estimate_div=.15, gold=300)
+        sample.annotate([estimate])
+        self.root = sample.root
+        path = scan_planner.path(self.root, estimate["session"], estimate["scan"])
+        self.quote = json.loads(path.with_suffix(".result.json").read_bytes())
+        before, = desk_history.winners(self.root)[0]
+        self.assertEqual(before.mark, .15)
+        # The reviewed gain must also disappear if an actual wallet/fill result
+        # uses an equivalent UTC spelling for this same attempt.
+        ledger = receipt()
+        plan = json.loads(ledger["Prediction"])
+        plan["rates"][plan["best_loop"]["orders"][0]["give"]] = .08
+        ledger["AlertUTC"] = plan["timestamp"] = estimate["alert_utc"].replace("+00:00", "Z")
+        ledger.update(Prediction=json.dumps(plan), MarkDiv="-0.02")
+        with patch.object(trade_log, "history", return_value=[ledger]):
+            self.assertFalse(desk_history.winners(self.root)[0])
+            actual, = desk_history.outcomes(self.root)[0]
+            self.assertEqual(actual.basis, "Verified")
+            self.assertAlmostEqual(actual.mark, -.02)
+        self.tell([dict(field="completed", value=True), dict(field="profit", value=-1, unit="Div")])
+        groups, counts = route_history.load(self.root)
+        self.assertEqual(counts["User"], 1)
+        self.assertFalse(View("Winners").rows(groups))
+        done, = View("Completed").rows(groups)
+        self.assertEqual((done.source.route, done.source.outcome, done.source.declaration),
+                         (before.route, "loss", "-1 Div"))
+        self.assertFalse(done.route.pooled)
+        self.assertIsNone(done.value)
+        self.assertIsNone(done.gold)
+
+    @skipUnless(reports.reports, "Shared assertion reader required")
+    def test_report_correction_changes_winner_eligibility_without_unfinishing(self):
+        self.tell([dict(field="completed", value=True), dict(field="result", value="profit")])
+        for i, value in enumerate(("profit", "loss", "break_even", "profit")):
+            if i:
+                old = next(f for f in reports.current(self.root, self.quote)["facts"] if f["field"] == "result")
+                self.tell([dict(field="result", value=value)], f"edit-{i}", retract=[old["id"]])
+            groups, counts = route_history.load(self.root)
+            self.assertEqual(counts["User"], 1)
+            self.assertEqual(len(View("Winners").rows(groups)), int(value == "profit"))
+            done, = View("Completed").rows(groups)
+            self.assertEqual((done.count, done.source.outcome), (1, value))
+            self.assertIsNone(done.rate)
+            self.assertIsNone(done.route.pooled)
+            self.assertTrue(reports.review(None, self.root, False)[0][0].state["complete"])
+
+    @skipUnless(reports.reports, "Shared assertion reader required")
+    def test_no_quote_whole_zero_vs_qualified_step_or_fee(self):
+        minimal = dict(session=self.quote["session"], timestamp=self.quote["timestamp"])
+        zero = dict(field="profit", value=0, unit="Div")
+        for i, fact in enumerate((zero, dict(zero, qualifier="about"), dict(zero, step=2),
+                                  dict(zero, field="fee"), dict(zero, value=-1)), 10):
+            self.quote = dict(minimal, scan_id=i)
+            self.tell([dict(field="completed", value=True), fact], f"result-{i}")
+        groups, counts = route_history.load(self.root)
+        done = {r.source.scan: r for r in View("Completed").rows(groups)}
+        self.assertEqual((len(done), counts["User"]), (5, 5))
+        self.assertEqual((done[10].source.outcome, done[10].source.declaration), ("break_even", "0 Div"))
+        self.assertEqual(done[14].source.outcome, "loss")
+        self.assertEqual({r.source.scan for r in View("Winners").rows(groups)}, {11, 12, 13})
+        self.assertTrue(all(r.value is None and r.rate is None for r in done.values()))
+        self.assertFalse(any(done[n].source.outcome for n in (11, 12, 13)))
