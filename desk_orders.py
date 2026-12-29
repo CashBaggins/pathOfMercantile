@@ -217,10 +217,15 @@ def finished_note(d, record):
     result = desk_completion.result(dict(facts=d.marks.facts))
     if result:
         return f"Your report    ·    {result.replace('_', ' ')}    ·    See Trade history for details."
-    if desk_feedback.saved_for(d.saved or {}, record) and d.saved.get("Status") == "Verified":
-        return "Verified amounts in Trade history."
-    if d.paired or desk_feedback.saved_for(d.saved or {}, record):
+    if desk_feedback.saved_for(d.saved or {}, record):
+        if d.saved.get("Status") == "Verified":
+            return "Verified amounts in Trade history."
         return "Profit unverified. See Trade history for amounts and fees."
+    try:
+        if d.paired and d.paired >= desk_feedback.stamp(record["timestamp"]):
+            return "Profit unverified. See Trade history for amounts and fees."
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        pass
     return "Profit unknown. A Currency check after collection can help account for the proceeds."
 
 
@@ -270,6 +275,8 @@ def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=F
                    (-fee, 74 if not model else 94, quantity(o["fee"]), GOLD, 15)])
         if saved:
             status, ink = desk_route_panel.progress(saved[2], i, saved[3])
+            if marks.confirmed and not saved[2]:
+                status = "No order reading"
             p.line(y, [(530, 164, status, ink)])
         else:
             stock, clock, color = "—", "—", MUTED
@@ -380,6 +387,8 @@ def draw(p, d, now, age, expired, warning):
         note = f"Observed net    {amounts(total['net'])}    ·    {total['net_gold']:,} gold spent"
         if not decision.fits(note, 744):
             note = "Wallet matched. See Order activity for the full settlement."
+    elif finished:
+        note = "You confirmed completion    ·    Original prices and fees shown for comparison"
     elif assessment:
         note = desk_review.exposure(item)
     else:
@@ -456,8 +465,17 @@ def draw(p, d, now, age, expired, warning):
         elif state != "covered" or activity:
             hint = "Editor unavailable    ·    No fields verified"
     if finished and not warning and not detail:
-        action = (activity[0] if activity else finished_note(d, r))
-        hint = feedback.reason if feedback else finished_note(d, r) if activity and not settled else ""
+        action = finished_note(d, r)
+        hint = ""
+        if feedback:
+            action, hint = feedback.summary, feedback.reason
+        elif activity:
+            action = "Fills and receipts are tracked separately. See Order activity for the latest evidence."
+            if settled:
+                action = "Wallet matched. See Trade history for details."
+            elif view and view["status"] in ("partial", "listed", "awaiting_collection", "cancelled"):
+                action = "Check open orders and pickups in game. Completion does not release reserved funds."
+                hint = finished_note(d, r)
     if detail:
         if not decision.fits(hint, 742):
             hint = f"STOP   {mismatch+1}    Entered {terms(check['actual'])}    ·    {check['actual']['fee']:,} gold"
@@ -475,7 +493,7 @@ def draw(p, d, now, age, expired, warning):
         # Leave x >= 606 to the pager on long routes and wrapped order names.
         controls = [("Summary", ("review", "Summary"), 80), ("Risks", ("review", "Risks"), 55),
                     ("Changes", ("page", "changes"), 74)]
-    if models and not settled:
+    if models and not settled and not finished:
         controls.append(("Compare", ("page", "sizes"), 80 if assessment else 94))
     if (not settled and not finished) or check:
         position = 0 if mismatch is not None or state == "covered" else len(controls)

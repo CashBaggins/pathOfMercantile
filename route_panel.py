@@ -211,18 +211,24 @@ class Panel:
                 used = sum(w.gain.rate is not None for w in group.wins)
                 count = (sum(bool(t.result and (t.result.confirmed or t.result.basis == "Completed"))
                              for t in group.events) if completed else len(group.wins))
-                note = f"{used} used" if v.mode == "Pooled" and used < count else ""
+                note = f"{used} used" if v.mode == "Pooled" and 0 < used < count else ""
                 _number(p, 344, y, 55, str(count), note)
-                source = a.confirmed or g.basis
-                if a.confirmed and a.outcome in ("loss", "break_even"):
-                    source = "Loss" if a.outcome == "loss" else "Break-even"
+                pooled = v.mode == "Pooled" and count > 1 and used
+                source = "Pool" if pooled else a.confirmed or g.basis
                 _number(p, 442, y, 93, _rate(row.rate), source, PINK if (row.rate or 0) < 0 else TEXT, 18)
                 basis = "Estimate" if g.basis in ("Reported", "Est. pool") else g.basis
-                if g.mark is None:
-                    basis = "Unknown"
+                if g.mark is None and g.basis != "Disputed":
+                    basis = {"loss": "Loss", "break_even": "Break-even",
+                             "profit": "Gain"}.get(a.outcome, "Unknown")
+                if pooled and a.confirmed:
+                    basis = "Known only"
                 _number(p, 522, y, 72, _div(row.value), basis, PINK if (row.value or 0) < 0 else CYAN)
                 _number(p, 606, y, 78, quantity(row.gold), color=GOLD)
-                _net(p, 623, y, g.net if g else (), 135)
+                if a.declaration and not pooled and g.mark is None:
+                    p.text(623, y-7, a.declaration, 13, TEXT, BOLD, limit=135)
+                    p.text(623, y+9, "Reported " + a.outcome, 12, MUTED, limit=135)
+                else:
+                    _net(p, 623, y, g.net, 135)
 
     def detail(self, events, start):
         p, v = self.p, self.view
@@ -312,7 +318,14 @@ class Panel:
             if w:
                 detail = {"loss": "Loss reported", "break_even": "Break-even reported",
                           "profit": "Gain reported"}.get(w.outcome, "Trade completed")
-                detail += "   ·   Amounts and fees unknown"
+                if w.declaration:
+                    detail += "   ·   " + w.declaration
+                if w.basis == "Disputed":
+                    detail += "   ·   Different results in Trade history"
+                elif w.outcome:
+                    detail += "   ·   See Trade history for reported details"
+                else:
+                    detail += "   ·   Return and fees unverified"
             stage(2, "Result", (w.confirmed or w.basis) if w else "", message=detail)
 
     def review(self, items, start):
@@ -397,6 +410,8 @@ class Panel:
                     if counts['No route'] else
                     f"{counts['User']} confirmed by you   ·   {counts['Verified']} verified results   ·   "
                     "Dashes mean unknown. Only paired returns and fees enter the pool.")
+            if counts["Reports unavailable"]:
+                note = "User reports unavailable. Reopen history to try again."
             p.text(25, 340, note, 13, MUTED, limit=748)
 
 

@@ -9,6 +9,7 @@ import desk_progress
 import desk_observer
 import scan_planner
 import trade_log
+from execution_evidence import key, utc
 
 try:
     import execution_assertions as reports
@@ -45,8 +46,21 @@ def identity(record):
     return str(record["scan_id"]), record["session"], record["timestamp"]
 
 
-def entries(profile):
-    return {identity(record): (record, state) for record, state in history(profile)}
+def entries(profile, ledger=()):
+    # The journal normalizes ISO offsets. Reuse a ledger spelling only on an exact
+    # session / scan / instant match. A scan alone is never a key.
+    match = {}
+    for k in ledger:
+        if k[1] and k[2]:
+            try:
+                match[(k[0], k[1], utc(k[2]))] = k
+            except (ValueError, TypeError):
+                continue
+    result = {}
+    for record, state in history(profile):
+        k = identity(record)
+        result[match.get((k[0], k[1], utc(k[2])), k)] = record, state
+    return result
 
 
 def source(state):
@@ -56,8 +70,31 @@ def source(state):
 
 
 def result(state):
-    return next((f["value"] for f in state.get("facts", ()) if f["field"] == "result"
-                 and not f.get("step")), None)
+    values = {f["value"] for f in state.get("facts", ()) if f["field"] == "result"
+              and f["value"] in ("profit", "loss", "break_even") and not f.get("step")}
+    if not values:
+        values = {f["field"] for f in state.get("facts", ()) if f["field"] in ("profit", "loss")
+                  and type(f["value"]) in (float, int) and f["value"] > 0 and not f.get("step")}
+    return next(iter(values), None) if len(values) <= 1 else "disputed"
+
+
+def reported_amount(state):
+    """Retain units and qualifications as supplied, never convert or pool a declaration."""
+    amounts = {" ".join(str(part) for part in (f.get("qualifier"), f["value"], f["unit"]) if part)
+               for f in state.get("facts", ()) if f["field"] in ("profit", "loss")
+               and not f.get("step") and f.get("unit") and type(f["value"]) in (float, int)
+               and f["value"] > 0}
+    return amounts.pop() if len(amounts) == 1 and result(state) in ("profit", "loss") else ""
+
+
+def compatible(state, record):
+    """An aggregate wallet result cannot identify a different plan at the same instant."""
+    orders = (record.get("best_loop") or {}).get("orders")
+    session = (record.get("gold_read") or {}).get("session") or record.get("gameplay")
+    if session and state.get("gameplay") and session != state["gameplay"]:
+        return False
+    return not state.get("plan_id") or not orders or state["plan_id"] == key(
+        "single-plan/v1", state["attempt_id"], orders)
 
 
 def declare(profile, record, *, undo=None):
@@ -94,9 +131,10 @@ class Entry:
 
 
 def clock(stamp):
-    if not stamp:
+    try:
+        return datetime.fromisoformat(stamp).astimezone().strftime("%m/%d %H:%M:%S")
+    except (TypeError, ValueError):
         return "Time unknown"
-    return datetime.fromisoformat(stamp).astimezone().strftime("%m/%d %H:%M:%S")
 
 
 def choices(profile):
@@ -123,8 +161,10 @@ def review(reader, profile, past):
         rows = []
         warnings.append("Trade ledger unavailable")
     by_key = {}
-    for row in rows:
+    for i, row in enumerate(rows):
         k = trade_log.key(row)
+        if not all(k):
+            k = (*k, i)  # Do not collapse unkeyed legacy estimates by scan number.
         try:
             record = json.loads(row.get("Prediction") or "{}")
             if identity(record) != k:
@@ -134,17 +174,23 @@ def review(reader, profile, past):
         by_key[k] = Entry(k, record, {}, row)
     pending = []
     try:
-        for record, state in history(profile):
-            k = identity(record)
+        for k, (record, state) in entries(profile, by_key).items():
             old = by_key.get(k)
+            if state.get("read_issues") and "Some report files unavailable" not in warnings:
+                warnings.append("Some report files unavailable")
+            if old and not compatible(state, old.record):
+                warnings.append(f"Scan {k[0]} has conflicting plan details. Amounts withheld.")
+                old = None
             if old and "best_loop" not in record and old.record:
                 record = old.record
             by_key[k] = Entry(k, record, state, old and old.ledger)
         if reports:
-            pending = reports.unlinked(profile)
+            pending = [r for r in reports.unlinked(profile) if r["facts"]]
     except (ValueError, OSError, KeyError, TypeError):
         warnings.append("Reports unavailable")
     ordered = sorted(by_key.values(), key=lambda e: e.key[2] or (e.ledger or {}).get("Timestamp", ""), reverse=True)
+    if pending:
+        warnings.append(f"Unlinked reports   {len(pending)}    ·    Choose one in the list to assign it.")
     ordered.extend(Entry(("unlinked", r["id"]), {}, {}, unlinked=r) for r in pending)
     focused = sorted(choices(profile), key=lambda e: e.key[2], reverse=True) if past or pending else []
     if past:

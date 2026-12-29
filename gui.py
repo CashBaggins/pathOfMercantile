@@ -214,6 +214,11 @@ def saved_for_alert(alert):
                  if trade_log.key(r) == alert_key(alert)), None)
 
 
+def finished_quote(desk):
+    return bool(desk and desk.attempt_key and (desk.marks.identity or {}).get("attempt_id") == desk.attempt_key
+                and desk.marks.confirmed)
+
+
 def update_views(overlay):
     if getattr(overlay, "views", None):
         try:
@@ -650,11 +655,6 @@ class ArbitrageOverlay(tk.Toplevel):
             self.desk.warn(message)
         print(f"Capture exited with code {code}.", flush=True)
 
-    def finished_quote(self):
-        d = self.desk
-        return bool(d and d.attempt_key and (d.marks.identity or {}).get("attempt_id") == d.attempt_key
-                    and d.marks.confirmed)
-
     def progress_changed(self):
         if self.desk:
             d = self.desk
@@ -703,7 +703,7 @@ class ArbitrageOverlay(tk.Toplevel):
             key = self.desk.attempt_key
             keys = plans.available()
             reviewing = self.desk.view in ("route", "prices")
-            finished = focused and self.finished_quote()
+            finished = focused and finished_quote(self.desk)
             if hasattr(self, "plan_button"):
                 self.plan_button.pack_forget()
                 if keys and not (editing or self.desk.progress or reviewing):
@@ -750,7 +750,7 @@ class ArbitrageOverlay(tk.Toplevel):
             label = "Trade history"
             if saved and not self.dismissed_timestamp:
                 label = "Review trade" if saved["Status"] == "Review" else "View trade"
-                if self.finished_quote() and saved["Status"] == "Review":
+                if finished_quote(self.desk) and saved["Status"] == "Review":
                     label = "Check amounts"
             self.history_button.config(text=label)
         if self.dismissed_timestamp:
@@ -1001,7 +1001,7 @@ class ArbitrageOverlay(tk.Toplevel):
             if self.desk and self.desk.attempt_key in self.desk.plans.rows:
                 return
             print("Alert dismissed.", flush=True)
-            if self.desk and not self.finished_quote():
+            if self.desk and not finished_quote(self.desk):
                 try:
                     scan_planner.record_skip(PROFILE, self.alert_record)
                 except OSError as error:

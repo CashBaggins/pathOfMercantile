@@ -129,7 +129,7 @@ class TradeWindow(tk.Toplevel):
     def change(self, entry, action):
         try:
             action()
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, StopIteration):
             line(self.body, "Couldn't save that change. Refresh to check this attempt.", AMBER)
             return
         for w in self.body.winfo_children():
@@ -140,9 +140,17 @@ class TradeWindow(tk.Toplevel):
         if self.on_progress:
             self.on_progress()
 
-    def unlinked_report(self, report):
+    def unlinked_report(self, entry):
+        report = entry.unlinked
         line(self.body, "Report saved    ·    Choose the exact attempt to link it", GOLD, BOLD)
-        line(self.body, report["statement"], TEXT)
+        line(self.body, "Original statement    ·    " + report["statement"], TEXT)
+        for fact in report["facts"]:
+            if fact.get("id"):
+                row = tk.Frame(self.body, bg=BG)
+                row.pack(fill="x")
+                button(row, "Undo", lambda fid=fact["id"]: self.change(
+                    entry, lambda: completion.declare(self.folder, None, undo=fid))).pack(side="right")
+                line(row, self.fact_label(fact))
         if not self.focused:
             line(self.body, "No archived focused quotes available. Your report remains saved.")
             return
@@ -158,9 +166,8 @@ class TradeWindow(tk.Toplevel):
     def progress(self, entry):
         state, record = entry.state, entry.record
         if state.get("complete"):
-            line(self.body, f"Trade finished    ·    {completion.source(state)}    ·    "
-                 f"Reported {completion.clock(state['at'])}" if state.get("at") else
-                 f"Trade finished    ·    {completion.source(state)}    ·    Report time unknown", TEAL, BOLD)
+            when = f"Reported {completion.clock(state['at'])}" if state.get("at") else "Report time unknown"
+            line(self.body, f"Trade finished    ·    {completion.source(state)}    ·    {when}", TEAL, BOLD)
         if state.get("steps"):
             steps = sorted(state["steps"], key=lambda s: s["step"])
             line(self.body, "Completed steps    " + "   ·   ".join(str(s["step"]) for s in steps)
@@ -186,7 +193,8 @@ class TradeWindow(tk.Toplevel):
             button(controls, "Trade finished", lambda: self.change(
                 entry, lambda: completion.declare(self.folder, record))).pack(side="left", padx=(0, 12))
         if corrections:
-            pick = ttk.Combobox(controls, state="readonly", width=45, font=FONT, values=[v for v, _ in corrections])
+            pick = ttk.Combobox(controls, state="readonly", width=45, font=FONT,
+                                values=[f"{i}   {v}" for i, (v, _) in enumerate(corrections, 1)])
             pick.pack(side="left")
             if len(corrections) == 1:
                 pick.current(0)
@@ -218,7 +226,7 @@ class TradeWindow(tk.Toplevel):
             return
         entry = self.rows[self.selector.current()]
         if entry.unlinked:
-            self.unlinked_report(entry.unlinked)
+            self.unlinked_report(entry)
             return
         self.row = row = entry.ledger
         status = (row or {}).get("Status")
@@ -229,10 +237,14 @@ class TradeWindow(tk.Toplevel):
         line(self.body, f"Scan {entry.key[0]}    ·    {title}", AMBER if status in ("Review", "Pending") else GOLD, BOLD)
         line(self.body, entry.route, TEXT, BOLD)
         self.progress(entry)
+        if row and row.get("MarkDiv") and status == "Verified":
+            amount = float(row["MarkDiv"])
+            measured = "profit" if amount > 0 else "loss" if amount < 0 else "break_even"
+            if completion.result(entry.state) not in (None, measured):
+                line(self.body, "Your result differs from the recorded return. Excluded from the return pool.", AMBER)
         if not row or not row.get("Prediction"):
             if entry.state.get("complete"):
-                line(self.body, "Settlement unverified. Only reported details are known. "
-                     "A Currency check after collection can help reconcile amounts.")
+                line(self.body, "Settlement unverified. Reported details and original terms are kept separately.")
             orders = entry.record.get("best_loop", {}).get("orders", [])
             if orders:
                 table(self.body, ["Step", "Original quote", "Quoted gold"],

@@ -156,6 +156,7 @@ class Completion(TestCase):
         results, _ = desk_history.winners(self.root)
         self.assertEqual(len(results), 1)
         self.assertEqual((results[0].outcome, results[0].mark), ("loss", None))
+        self.assertEqual(results[0].declaration, "about 3 Chaos")
         with patch.object(reports.reports, "completion", return_value=None):
             self.poll()
             self.assertTrue(self.m.confirmed)
@@ -242,3 +243,59 @@ class Completion(TestCase):
             ideas, _ = desk_history.winners(self.root)
             self.assertEqual(len(ideas), 1)
             self.assertIsNone(ideas[0].mark)
+
+    @skipUnless(reports.reports, "Shared assertion reader required")
+    def test_declared_loss_over_conflicting_positive_measurement_not_pooled(self):
+        row = receipt()
+        self.quote = json.loads(row["Prediction"])
+        self.quote["timestamp"] = self.quote["timestamp"].replace("+00:00", "Z")
+        self.tell([dict(field="completed", value=True), dict(field="result", value="loss")])
+        with patch.object(trade_log, "history", return_value=[row]):
+            ideas, counts = desk_history.winners(self.root)
+            self.assertEqual(len(ideas), 1)
+            self.assertEqual((ideas[0].outcome, ideas[0].basis), ("loss", "Disputed"))
+            self.assertIsNone(ideas[0].mark)
+            self.assertEqual(counts["User"], 1)
+            group, = route_history.assemble([], ideas, {})
+            self.assertFalse(group.pick("Verified") or group.pooled)
+            self.assertTrue(group.pick("Completed"))
+            entries, _, _ = reports.review(None, self.root, False)
+            entry, = entries
+            self.assertTrue(entry.state["complete"])
+            self.assertEqual(entry.ledger, row)
+
+    @skipUnless(reports.reports, "Shared assertion reader required")
+    def test_archive_only_focused_attempts_and_history_correction_reach_open_desk(self):
+        f = scan_planner.path(self.root, self.quote["session"], 3).with_suffix(".result.json")
+        f.write_text(json.dumps(dict(self.quote, scan_id=3, plan=dict(mode="discovery"))))
+        rows, _, _ = reports.review(None, self.root, True)
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(rows[0].state or rows[0].ledger)
+        self.save(None)
+        self.poll()
+        state = reports.current(self.root, self.quote)
+        reports.undo_mark(self.root, self.quote, None, state)
+        self.poll()
+        self.assertFalse(self.m.confirmed)
+        self.assertEqual(self.m.revision, 2)
+        self.assertTrue(self.m.target(None))
+        self.assertFalse(desk_history.winners(self.root)[0])
+
+    @skipUnless(reports.reports, "Shared assertion reader required")
+    def test_same_alert_different_plan_never_merges_financial_results(self):
+        row = receipt()
+        self.quote = json.loads(row["Prediction"])
+        self.quote["plan"] = {"mode": "refresh"}
+        self.quote["best_loop"]["orders"][0]["offered"] += 1
+        path = scan_planner.path(self.root, self.quote["session"], self.quote["scan_id"])
+        path.with_suffix(".result.json").write_text(json.dumps(self.quote))
+        self.tell([dict(field="completed", value=True)])
+        with patch.object(trade_log, "history", return_value=[row]):
+            ideas, counts = desk_history.winners(self.root)
+            self.assertEqual(counts["User"], 1)
+            self.assertEqual(len(ideas), 1)
+            self.assertIsNone(ideas[0].mark)
+            entries, _, warning = reports.review(None, self.root, False)
+            self.assertTrue(warning)
+            self.assertTrue(entries[0].state["complete"])
+            self.assertIsNone(entries[0].ledger)

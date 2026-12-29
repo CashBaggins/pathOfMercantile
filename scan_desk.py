@@ -445,7 +445,7 @@ class Desk:
                 self.record, self.ideas, self.choice = {}, [], None
                 self.block = "Updating scan result"
             if saved and saved.get("Status") == "Pending" and not dismissed:
-                self.block = "Settlement pending · Close quote to continue"
+                self.block = "Check pending trade amounts or close quote"
             if self.record.get("reserved"):
                 self.gold = self.evidence.get("reservation") or "Some balances unavailable for sizing"
             elif self.record.get("search") and self.record["plan"]["mode"] != "consolidate":

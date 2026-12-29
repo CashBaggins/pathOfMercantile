@@ -48,6 +48,7 @@ class Idea:
     earlier: tuple = ()
     confirmed: str = ""
     outcome: str = ""
+    declaration: str = ""
 
 
 def _time(stamp):
@@ -356,26 +357,34 @@ def _user_results(rows, entries, ledger, counts):
         try:
             if "best_loop" not in record and key in ledger and ledger[key].get("Prediction"):
                 candidate = json.loads(ledger[key]["Prediction"])
-                if desk_completion.identity(candidate) == key:
+                if desk_completion.identity(candidate) == key and desk_completion.compatible(state, candidate):
                     record = candidate
-            if prior and prior.basis == "Verified" and "best_loop" in record:
+            if prior and prior.basis == "Verified":
                 actual = json.loads(ledger[key]["Prediction"])
-                if record["best_loop"]["orders"] != actual["best_loop"]["orders"]:
+                if not desk_completion.compatible(state, actual):
                     counts["Review"] += 1
                     prior = None  # Never attribute economics from incompatible plans.
                     del indexed[key]
             idea = prior or _from_plan(record, state)
             outcome = desk_completion.result(state) or ""
-            if prior and prior.basis == "Verified":
-                outcome = "profit" if prior.mark > 0 else "loss" if prior.mark < 0 else "break_even"
-            indexed[key] = replace(idea, confirmed=desk_completion.source(state), outcome=outcome)
+            if prior and prior.mark is not None:
+                observed = "profit" if prior.mark > 0 else "loss" if prior.mark < 0 else "break_even"
+                if outcome and outcome != observed:
+                    # Keep both sources in Trade history. A disputed result cannot enter a pool.
+                    counts["Review"] += 1
+                    idea = replace(idea, mark=None, net=(), gold=None, basis="Disputed")
+                else:
+                    outcome = observed
+            indexed[key] = replace(idea, confirmed=desk_completion.source(state), outcome=outcome,
+                                   declaration=desk_completion.reported_amount(state))
         except INVALID:
             # Keep the attempt visible, without manufacturing a currency path.
             counts["No route"] += 1
             indexed[key] = Idea(key + (state["id"],), int(key[0]), _time(key[2]),
                                 (), frozenset(), None, None, basis="Completed",
                                 confirmed=desk_completion.source(state),
-                                outcome=desk_completion.result(state) or "")
+                                outcome=desk_completion.result(state) or "",
+                                declaration=desk_completion.reported_amount(state))
     return list(indexed.values())
 
 
@@ -390,11 +399,6 @@ def winners(profile):
     except INVALID:
         counts["Ledger unavailable"] += 1
         records = []
-    try:
-        entries = desk_completion.entries(profile)
-    except INVALID:
-        entries = {}
-        counts["Reports unavailable"] += 1
     for row in records:
         key = trade_log.key(row)
         if attempts.setdefault(key, row) != row:
@@ -404,6 +408,13 @@ def winners(profile):
                 receipts[receipt].add(key)
         except INVALID:
             disputed.add(key)
+    try:
+        entries = desk_completion.entries(profile, attempts)
+        if any(s.get("read_issues") for _, s in entries.values()):
+            counts["Reports unavailable"] += 1
+    except INVALID:
+        entries = {}
+        counts["Reports unavailable"] += 1
     for owners in receipts.values():
         if len(owners) > 1:
             disputed.update(owners)
