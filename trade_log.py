@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import inventory_value
 import wealth
 import trade_wallet
 
@@ -276,8 +277,75 @@ def _review_sequence(expected, fees):
     return i == len(fees)
 
 
+def _balances(entry):
+    return {k: int(v or 0) for k, v in entry.items() if k not in wealth.FIELDS}
+
+
+def _closing(rows, scan_id, start, baseline, names):
+    """Cross independent receipts, never search forward for a better economic result."""
+    previous, captured = baseline, start
+    first_before = None
+    checkpoints = []
+    last = None
+    for entry in rows:
+        if entry["Event"] in ("Scan", "Edit"):
+            return
+        if entry["Event"] != "Inventory":
+            continue
+        audit = json.loads(entry.get("BalanceRead") or "null")
+        if not isinstance(audit, dict) or entry["ScanID"] != scan_id:
+            return
+        after = _balances(entry)
+        if audit == last and after == previous:
+            continue  # Exact redelivery is not a new frame or economic change.
+        last = audit
+        scope = audit.get("coverage", {})
+        before = audit.get("before")
+        if (not isinstance(scope, dict) or scope.get("invalid") or audit.get("invalid")
+                or audit.get("partial_edit") or audit.get("unidentified")
+                or any(not isinstance(audit.get(k), dict) for k in ("before", "stash", "bag"))
+                or not isinstance(audit.get("carried", {}), dict) or not audit.get("at")
+                or any(type(n) is not int or n < 0 for n in before.values())
+                or any(delta(before, previous).values())):
+            return
+        at = datetime.fromisoformat(audit["at"])
+        if not captured < at <= datetime.fromisoformat(entry["Timestamp"]):
+            return
+        captured = at
+        if first_before is None:
+            first_before = before
+        changes = {k: n for k, n in delta(after, previous).items() if n}
+        proof = inventory_value.receipt_evidence(audit, after)
+        if names.intersection(proof["blocked"]) or names.intersection(audit.get("opening", {})):
+            return
+        source = audit.get("source")
+        panel = scope.get("panel", source or "currency")
+        if panel == "currency" and source in (None, "currency"):
+            # This is the first whole endpoint, even if unchanged or inexact.
+            if audit.get("warnings") or changes.keys() - names:
+                return
+            return audit, after, first_before, checkpoints, proof["splits"]
+
+        # A scoped write is neither a new opening nor a closing observation.
+        # Check custody of each independent change against this exact frame.
+        if (source != panel or panel not in ("currency_partial", "essence", "ritual", "runes")
+                or (audit.get("warnings") and panel != "currency_partial")
+                or names.intersection(changes) or changes.keys() - proof["splits"].keys()
+                or any(type(n) is not int or not 0 <= n <= previous.get(k, 0)
+                       for k, n in audit.get("carried", {}).items() if k in names)):
+            return
+        if panel == "currency_partial" and (
+            scope.get("panel") != panel or scope.get("partial_at", audit["at"]) != audit["at"]
+            or set(scope.get("confirmed", ())) != audit["bag"].keys()
+            or audit["bag"].keys() != audit["stash"].keys()
+        ):
+            return
+        checkpoints.append(dict(at=audit["at"], panel=panel, separate=changes))
+        previous = after
+
+
 def observation(folder, row):
-    """Use only the first clean inventory change after this exact live scan."""
+    """Compare the exact sizing snapshot with its first independent Currency close."""
     stamp = row["AlertUTC"]
     start = datetime.fromisoformat(stamp)
     alert = json.loads(row["Prediction"])
@@ -287,57 +355,45 @@ def observation(folder, row):
     path = wealth.ledger(folder)
     if not path.exists():
         return
-    baseline = None
+    predicted = json.loads(row["PredictedNet"])
+    plan = alert["best_loop"]["orders"]
     history = []
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        for entry in csv.DictReader(stream):
-            event = entry["Event"]
-            if baseline is None:
-                trade_wallet.retain(history, entry)
-                if event == "Scan" and entry["ScanID"] == row["ScanID"] and entry["Timestamp"] == scan_stamp:
-                    baseline = {k: int(v or 0) for k, v in entry.items() if k not in wealth.FIELDS}
-                    if "scan_timestamp" in alert and alert.get("sizing_wallet_id") != wallet_id(baseline):
-                        return
-                continue
-            if event in ("Scan", "Edit"):
-                return
-            if event == "Inventory":
+        rows = csv.DictReader(stream)
+        for entry in rows:
+            trade_wallet.retain(history, entry)
+            if (entry["Event"] == "Scan" and entry["ScanID"] == row["ScanID"]
+                    and entry["Timestamp"] == scan_stamp):
                 break
         else:
             return
-    audit = json.loads(entry["BalanceRead"] or "null")
-    if not audit or audit.get("warnings") or audit.get("source") or entry["ScanID"] != row["ScanID"]:
+        baseline = _balances(entry)
+        if (("scan_timestamp" in alert or "sizing_wallet_id" in alert)
+                and alert.get("sizing_wallet_id") != wallet_id(baseline)):
+            return
+        close = _closing(rows, row["ScanID"], start, baseline, set(predicted))
+    if not close:
         return
+    audit, after, before, checkpoints, splits = close
     end = datetime.fromisoformat(audit["at"])
-    if end <= start or any(delta(audit["before"], baseline).values()):
-        return
-    predicted = json.loads(row["PredictedNet"])
-    plan = alert["best_loop"]["orders"]
     paired = audit["stash"].keys() & audit["bag"].keys()
     missing = predicted.keys() - paired
     coverage = audit.get("coverage") or {}
-    if any(set(predicted).intersection(coverage.get(k) or ())
-           for k in ("held", "overlap", "deferred", "unresolved", "manual")):
-        return
     if missing and (
         coverage.get("panel") != "currency"
         or not missing <= neutral_intermediates(plan)
         or any(k in audit["stash"] or k in audit["bag"] or baseline.get(k)
-               or k in audit["before"] or k in (audit.get("carried") or ()) for k in missing)
+               or k in before or k in audit["before"] or k in (audit.get("carried") or ()) for k in missing)
     ):
         return
-    after = {k: int(v or 0) for k, v in entry.items() if k not in wealth.FIELDS}
     changes = delta(after, baseline)
-    if any(v for k, v in changes.items() if k not in predicted or k in missing):
-        return
     net = {k: changes.get(k, 0) for k in predicted if k in paired}
-    if not any(net.values()) or any(
-            after.get(k, 0) != audit["bag"][k] + audit["stash"][k] for k in net):
+    if not any(net.values()) or net.keys() - splits.keys() or any(changes.get(k) for k in missing):
         return
     # A CSV header can be extended later. Its backfilled zero is not a
     # measurement. Require the opening audit or an independent paired read.
     prior = json.loads(history[0].get("BalanceRead") or "null") if history else None
-    omitted = net.keys() - audit["before"].keys()
+    omitted = net.keys() - before.keys()
     for k in omitted:
         if not (prior and not prior.get("warnings") and not prior.get("source")
                 and prior.get("at") and not baseline.get(k)
@@ -347,7 +403,7 @@ def observation(folder, row):
         checks = trade_wallet.starting_checks(folder / "observations.sqlite3", scan_stamp)
     except sqlite3.Error:
         checks = []  # A busy or older recorder cannot supply an unchanged visit.
-    opening = trade_wallet.opening(history, checks, baseline, net, audit["before"],
+    opening = trade_wallet.opening(history, checks, baseline, net, before,
                                    audit.get("beforeAt"), scan_stamp, stamp)
     fresh = opening["status"] == "fresh"
     # Keep the existing settlement gate. A carried zero, a lookback across
@@ -379,15 +435,25 @@ def observation(folder, row):
     charges_match = direct and started and [v for v in fees if v < 0] == expected
     allow_resume = exact or (charges_match and any(v > 0 for v in fees))
     clean = (bool(fees) and len({(e["segment"], e["area"]) for e in events}) == 1 and
+             len({e["observed_utc"] for e in changes_in_gold}) == len(fees) and
              all(reliable_event(e, stamp, allow_resume=allow_resume) for e in events) and
              all(e["balance"] - p["balance"] == e["net"] for p, e in zip(events, events[1:])))
     observed = dict(at=audit["at"], net=net, fees=fees, gold=events, clean=clean, fresh=fresh, opening=opening,
                     exact=exact, started_at=first["observed_utc"] if started else None)
+    if checkpoints:
+        origin = alert.get("gold_read") or {}
+        if events and (
+            (origin.get("session") and any(e["segment"] != origin["session"] for e in events))
+            or (origin.get("balance") is not None and events[0]["balance"] - (events[0]["net"] or 0)
+                != origin["balance"])
+        ):
+            return
+        observed["checkpoints"] = checkpoints
     if missing:
         opening = alert.get("gold_read") or {}
         if not (fresh and started and clean and _review_sequence(expected, fees)
                 and opening.get("session") and events[0]["balance"] - events[0]["net"] == opening.get("balance")
-                and all(k in audit["before"] and k in baseline for k in net)
+                and all(k in before and k in baseline for k in net)
                 and all(predicted[k] == v for k, v in net.items())
                 and all(e["segment"] == opening["session"] for e in events)):
             return
@@ -437,15 +503,22 @@ def reconcile(folder, alert, *, requested=False):
     saved = next((r for r in history(folder) if key(r) == key(proposed)), None)
     if saved and saved["Status"] != "Pending":
         return saved
+    pinned = saved is not None
+    if pinned and any(json.loads(saved[k]) != json.loads(proposed[k])
+                      for k in ("Prediction", "PredictedNet")):
+        return saved
     if requested and not saved:
         saved = store(folder, proposed)
     if not saved:
         candidate = automatic_candidate(folder, alert)
         return store(folder, candidate) if candidate else None
     observed = observation(folder, saved)
-    if observed and (observed.get("unobserved") or
-                     (not requested and not (observed["clean"] and observed["started_at"]))):
-        return saved  # A wallet coincidence cannot release a pending funding hold.
+    # Review rows do not reserve funding. Neither a retry nor reopening an
+    # existing pin is permission to free it on partial or conflicting evidence.
+    if pinned and observed and not (observed["clean"] and observed["exact"] and observed["started_at"]):
+        return saved
+    if observed and observed.get("unobserved"):
+        return saved
     return store(folder, classify(saved, observed), previous=saved) if observed else saved
 
 
