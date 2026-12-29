@@ -139,7 +139,7 @@ def stamp(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat()
 
 
-def assess(db, folder=None, *, until=None, only=None, detailed=False):
+def assess(db, folder=None, *, until=None, only=None, detailed=False, trades=()):
     """Return {id: decision} in chronological order. Fast path skips proven sessions' traces."""
     cur = db.cursor()
     cur.row_factory = sqlite3.Row
@@ -179,6 +179,10 @@ def assess(db, folder=None, *, until=None, only=None, detailed=False):
             _inspect(map(dict, states), start, end, signals, errors)
             if detailed or not signals:
                 _supplement(folder, sid, start, end, signals, errors)
+        # Full reports can include explicit gameplay-linked declarations
+        # without reading the journal on the live statistics path.
+        if sid in trades and not signals:
+            signals.add("trading activity")
         item = decision(signals, errors, closed)
         if detailed:
             missing = sorted({"gold", "XP", "currency"} - signals)

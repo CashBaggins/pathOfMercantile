@@ -670,27 +670,133 @@ def _recover_locations(data, path, envelope, projected):
 
 
 
-def trading_results(folder, session_id):
-    """Use a single journal publication. Wallet changes already include the proceeds."""
+def trade_sources(folder):
+    """Read one journal publication plus the independently resolved player facts.
+
+    This is report-only. No wallet, order or opportunity state is inferred from
+    a declaration. A missing journal cannot make a player's report disappear.
+    """
     from execution_shadow import folder as journal_folder
     from execution_performance import trading_summary
 
-    path = journal_folder(folder) / "cohort.json"
-    if not path.is_file():
-        return None
-    cohort = json.loads(path.read_bytes())
-    rows = []
-    seen = set()
-    for row in cohort["opportunities"]:
-        entry = row.get("earnings")
-        if not entry or entry.get("session") != session_id:
+    folder = Path(folder)
+    issues = []
+    opportunities, declarations = [], {}
+    try:
+        path = journal_folder(folder) / "cohort.json"
+        if path.is_file():
+            cohort = json.loads(path.read_bytes())
+            published = cohort.get("user_completions", {})
+            if isinstance(published, dict):
+                declarations = {aid: c for aid, c in published.items()
+                                if aid and isinstance(c, dict) and c.get("attempt_id") == aid}
+            if cohort.get("report_read_issues"):
+                issues.append("The journal could not verify every player report.")
+            rows = cohort.get("opportunities", [])
+            if not isinstance(rows, list):
+                raise ValueError("Invalid journal")
+            opportunities = [r for r in rows if isinstance(r, dict)]
+            if len(opportunities) != len(rows):
+                issues.append("An unreadable trading record was skipped.")
+    except BAD_DATA:
+        issues.append("Trading journal unavailable. Measured results may be incomplete.")
+
+    # Only use a cached declaration for its own attempt. A current, explicit
+    # correction takes precedence, including an empty set after Undo.
+    sessions = {}
+    outcomes = {}
+    conflicts = set()
+    for row in opportunities:
+        aid, cached, entry = row.get("attempt_id"), row.get("user_completion"), row.get("earnings")
+        if not isinstance(aid, str) or not aid:
             continue
-        if row["attempt_id"] in seen or entry["basis"] not in ("settled", "corroborated"):
-            raise ValueError("Invalid trading report")
-        seen.add(row["attempt_id"])
-        rows.append(dict(scan=row["scan"], attempt_id=row["attempt_id"], **entry))
-    if rows:
-        return dict(rows=rows, **trading_summary(rows))
+        if isinstance(entry, dict) and entry.get("session"):
+            if sessions.setdefault(aid, entry["session"]) != entry["session"]:
+                sessions[aid] = None
+            prior = outcomes.setdefault(aid, row)
+            if (prior["earnings"] != entry or prior.get("scan") != row.get("scan")
+                    or row.get("earnings_withheld")):
+                conflicts.add(aid)
+        if isinstance(cached, dict) and cached.get("attempt_id") == aid:
+            declarations.setdefault(aid, cached)
+    try:
+        import execution_assertions
+    except ImportError as exc:
+        if not isinstance(exc, ModuleNotFoundError) or exc.name != "execution_assertions":
+            issues.append("Player reports unavailable. Check the execution reader.")
+    else:
+        try:
+            if hasattr(execution_assertions, "Snapshot"):
+                # Let the owner arbitrate corrections and truncated input streams.
+                snapshot = execution_assertions.Snapshot(folder)
+                snapshot.refresh(declarations)
+                states = snapshot.states.values()
+                if snapshot.errors:
+                    issues.append("Some player reports are incomplete. Earlier evidence retained.")
+            else:
+                states = (state for _, state in execution_assertions.history(folder))
+            for state in states:
+                if isinstance(state, dict) and isinstance(state.get("attempt_id"), str) and state["attempt_id"]:
+                    aid = state["attempt_id"]
+                    cached = declarations.get(aid, {})
+                    declarations[aid] = dict(state, gameplay=state.get("gameplay") or cached.get("gameplay"))
+        except BAD_DATA + (sqlite3.Error, IndexError, ImportError):
+            issues.append("Player reports incomplete. Cached confirmations may be out of date.")
+
+    linked = {}
+    for aid, state in declarations.items():
+        sid = state.get("gameplay") or sessions.get(aid)
+        if not isinstance(sid, str) or not sid:
+            continue  # Never match on scan number, quote terms or wall time.
+        steps, facts = state.get("steps") or [], state.get("facts") or []
+        if not isinstance(steps, list) or not isinstance(facts, list):
+            issues.append("Player report details incomplete.")
+            steps = steps if isinstance(steps, list) else []
+            facts = facts if isinstance(facts, list) else []
+        if not (state.get("complete") is True or steps or facts):
+            continue
+        # Preserve structured facts with qualifiers and provenance. Do not
+        # embed original conversations, quoted plans or inactive statements.
+        keys = ("attempt_id", "scan_id", "source", "via", "at", "id", "revision", "completion_ids")
+        report = {k: state[k] for k in keys if k in state}
+        report["complete"] = state.get("complete") is True
+        report["steps"] = [{k: step[k] for k in ("id", "at", "source", "step") if k in step}
+                           for step in steps if isinstance(step, dict)]
+        fields = ("field", "value", "unit", "qualifier", "step", "id", "at", "source", "reference", "report_id")
+        report["facts"] = [{k: fact[k] for k in fields if k in fact}
+                           for fact in facts if isinstance(fact, dict)]
+        linked.setdefault(sid, []).append(report)
+
+    measured = {}
+    for aid, row in outcomes.items():
+        entry = row["earnings"]
+        value = entry.get("marked_div")
+        if (aid in conflicts or "scan" not in row
+                or not isinstance(entry["session"], str)
+                or entry.get("basis") not in ("settled", "corroborated")
+                or "marked_div" not in entry
+                or (value is not None and (type(value) not in (float, int) or not math.isfinite(value)))
+                or type(entry.get("net_gold")) is not int or not isinstance(entry.get("net"), dict)
+                or not all(type(n) is int for n in entry["net"].values())):
+            issues.append("Conflicting trading evidence. A financial result was withheld.")
+            continue
+        measured.setdefault(entry["session"], []).append(dict(
+            scan=row["scan"], attempt_id=aid, session=entry["session"], basis=entry["basis"],
+            marked_div=value, net=entry["net"], net_gold=entry["net_gold"]))
+    results = {}
+    for sid in measured.keys() | linked.keys():
+        rows, statements = measured.get(sid, []), linked.get(sid, [])
+        result = dict(rows=rows, **trading_summary(rows))
+        if statements:
+            result.update(confirmations=statements,
+                          confirmed_count=sum(r["complete"] for r in statements))
+        results[sid] = result
+    return results, issues
+
+
+def trading_results(folder, session_id):
+    """One measured outcome per attempt. Completion is a separate fact."""
+    return trade_sources(folder)[0].get(session_id)
 
 
 def review(db, folder, session_id=None, *, enriched=True, checkpoint=None):
@@ -700,8 +806,9 @@ def review(db, folder, session_id=None, *, enriched=True, checkpoint=None):
         "SELECT 1 FROM sqlite_master WHERE name='gold_sessions'"
     ).fetchone():
         return None
+    trading, trade_issues = trade_sources(folder)
     if session_id is None:
-        session_id = session_eligibility.latest(session_eligibility.assess(db, folder))
+        session_id = session_eligibility.latest(session_eligibility.assess(db, folder, trades=trading))
     s = cur.execute("SELECT * FROM gold_sessions WHERE id=?", (session_id,)).fetchone()
     if not s:
         return None
@@ -816,7 +923,8 @@ def review(db, folder, session_id=None, *, enriched=True, checkpoint=None):
     except BAD_DATA:
         history = None
         warnings.append("Check historical evidence or wallet continuity. Statement withheld.")
-    eligibility = session_eligibility.assess(db, folder, only={session_id}, detailed=True)[session_id]
+    eligibility = session_eligibility.assess(
+        db, folder, only={session_id}, detailed=True, trades=trading)[session_id]
     data = dict(
         id=s["id"],
         eligibility=eligibility,
@@ -901,12 +1009,9 @@ def review(db, folder, session_id=None, *, enriched=True, checkpoint=None):
                     data["economy"] = dict(detail, origins=links, area_rates=rates)
             except BAD_DATA:
                 warnings.append("Additional economic origins unavailable. Original area totals retained.")
-    try:
-        trading = trading_results(folder, s["id"])
-        if trading:
-            data["trading"] = trading
-    except BAD_DATA:
-        warnings.append("Trading breakdown unavailable. Recorded balances are unchanged.")
+    warnings.extend(dict.fromkeys(trade_issues))
+    if s["id"] in trading:
+        data["trading"] = trading[s["id"]]
     return data
 
 

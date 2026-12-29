@@ -120,4 +120,3 @@ class Gross(unittest.TestCase):
         rows = review.partition_receipts([(-1, {}, None), *events], moves, 0, 6, {E: 0.01})
         self.assertEqual([(m["delta"], m["area"]) for m in rows], [(1, FIELD), (6, None)])
         self.assertAlmostEqual(sum(m["div"] for m in rows), 0.07)
-

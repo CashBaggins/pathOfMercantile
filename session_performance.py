@@ -10,7 +10,9 @@ import gold_coverage
 
 
 def report(db, folder, *, checkpoint=None):
-    cohort = session_eligibility.assess(db, folder, detailed=True)
+    from session_review import trade_sources
+
+    cohort = session_eligibility.assess(db, folder, detailed=True, trades=trade_sources(folder)[0])
     if checkpoint:
         checkpoint()
     folder = Path(folder)
