@@ -1,4 +1,4 @@
-"""Local user bookmarks for one quoted execution. Never journal or wallet inputs."""
+"""User-reported completion of a quoted execution. No fill, cash or settlement claims."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
@@ -28,6 +28,27 @@ def reopen(profile, path):
     return attempt, quote
 
 
+def completion(profile, record):
+    """Read only durable progress for this exact focused quote. None is not an Undo."""
+    try:
+        if (record["plan"]["mode"] != "refresh" or not record["best_loop"]["orders"]
+                or record.get("problem") or record.get("modeled_only") or record.get("comparison_only")):
+            return None
+        attempt = desk_observer.attempt(profile, record)
+        if not attempt:
+            return None
+        marks = Marks()
+        marks.bind(profile, attempt, record)
+        if not marks.revision:
+            return None
+        final = marks.completed
+        return dict(marks.identity, revision=marks.revision, steps=list(marks.active.values()),
+                    complete=bool(final), via=("finish" if marks.finish else "all_steps") if final else None,
+                    at=final and final["at"], id=final and final["id"])
+    except (OSError, AttributeError, ValueError, TypeError, KeyError, IndexError, OverflowError):
+        return None
+
+
 class Marks:
     def __init__(self):
         self.writer = None
@@ -38,6 +59,7 @@ class Marks:
         self.folder = None
         self.error = ""
         self.active = {}
+        self.finish = None
         self.count = 0
         self.revision = None
 
@@ -61,32 +83,52 @@ class Marks:
                 if self.revision is not None:
                     for path, event, _ in self.pending:
                         if path.parent == folder and int(path.stem) == self.revision+1:
-                            if event["action"] != self._operation(event["step"] - 1):
+                            if event["action"] != self._operation(event["step"] - 1 if "step" in event else None):
                                 break  # A second desk published a different revision. Wait for the write result.
                             self._apply(event)
             return True
         return False
 
     @property
+    def completed(self):
+        if not self.revision:
+            return None
+        if self.finish:
+            return self.finish
+        if self.count and len(self.active) == self.count:
+            return next(reversed(self.active.values()))
+
+    @property
     def next_step(self):
+        if self.completed:
+            return None
         return next((i for i in range(self.count) if i not in self.active), None)
 
     def _read(self):
-        self.active, self.revision, self.error = {}, 0, ""
+        self.active, self.finish, self.revision, self.error = {}, None, 0, ""
+        seen = set()
         if not self.folder:
             return
         try:
             for f in sorted(self.folder.glob("*.json")):
                 event = json.loads(f.read_text(encoding="utf8"))
-                i = event["step"] - 1
-                if (f.stem != f"{self.revision+1:08d}" or type(i) is not int or not 0 <= i < self.count
-                        or not all(event[k] == v for k, v in self.identity.items())
-                        or event["leg_id"] != key(self.identity["plan_id"], "leg", i)
-                        or event["planned_pair"] != self.legs[i]
-                        or event["action"] != self._operation(i) or not event["id"]
-                        or event.get("undoes") != self.active.get(i, {}).get("id")
+                if (f.stem != f"{self.revision+1:08d}" or not all(event[k] == v for k, v in self.identity.items())
+                        or not isinstance(event["id"], str) or not event["id"] or event["id"] in seen
                         or datetime.fromisoformat(event["at"]).utcoffset() is None):
                     raise ValueError("Inconsistent user marks")
+                seen.add(event["id"])
+                if event["action"] in ("finish", "undo_finish"):
+                    if (any(k in event for k in ("step", "leg_id", "planned_pair"))
+                            or event["action"] != self._operation(None)
+                            or event.get("undoes") != (self.finish or {}).get("id")):
+                        raise ValueError("Inconsistent completion")
+                else:
+                    i = event["step"] - 1
+                    if (type(event["step"]) is not int or not 0 <= i < self.count
+                            or event["leg_id"] != key(self.identity["plan_id"], "leg", i)
+                            or event["planned_pair"] != self.legs[i] or event["action"] != self._operation(i)
+                            or event.get("undoes") != self.active.get(i, {}).get("id")):
+                        raise ValueError("Inconsistent step")
                 if event["action"] == "done" and self.active:
                     previous = next(reversed(self.active.values()))
                     seconds = elapsed(previous["at"], event["at"])
@@ -101,36 +143,50 @@ class Marks:
             self.revision = None
 
     def _apply(self, event):
-        i = event["step"] - 1
-        if event["action"] == "done":
-            self.active[i] = event
+        if event["action"] == "finish":
+            self.finish = event
+        elif event["action"] == "undo_finish":
+            self.finish = None
+        elif event["action"] == "done":
+            self.active[event["step"] - 1] = event
         else:
-            del self.active[i]
+            del self.active[event["step"] - 1]
+            self.finish = None  # An explicit correction of a required step reopens the plan.
         self.revision += 1
 
     def _operation(self, i):
+        if i is None:
+            return "undo_finish" if self.finish else None if self.completed else "finish"
         return "undo" if i in self.active else "done"
 
     def target(self, i):
-        if self.folder and self.revision is not None and type(i) is int and 0 <= i < self.count:
-            return ("mark", self.identity["plan_id"], i, self._operation(i), self.revision)
+        if (self.folder and self.count and self.revision is not None
+                and (i is None or type(i) is int and 0 <= i < self.count)):
+            action = self._operation(i)
+            if action:
+                return ("mark", self.identity["plan_id"], i, action, self.revision)
 
     def save(self, target, at):
-        if len(target) != 5:
+        if not target or len(target) != 5:
             return False
         i = target[2]
         if target != self.target(i):
             return False
         event = dict(self.identity, id=uuid4().hex, at=at.astimezone(timezone.utc).isoformat(),
-                     action=self._operation(i), planned_pair=self.legs[i], step=i+1, leg_id=key(self.identity["plan_id"], "leg", i))
-        if i in self.active:
-            event["undoes"] = self.active[i]["id"]
-        elif self.active:
-            # Time between user actions includes waits and relists. Never infer fills.
-            previous = next(reversed(self.active.values()))
-            event["previous_mark"] = previous["id"]
-            seconds = elapsed(previous["at"], event["at"])
-            event["elapsed_seconds"] = seconds if seconds >= 0 else None
+                     action=self._operation(i))
+        if i is None:
+            if self.finish:
+                event["undoes"] = self.finish["id"]
+        else:
+            event.update(planned_pair=self.legs[i], step=i+1, leg_id=key(self.identity["plan_id"], "leg", i))
+            if i in self.active:
+                event["undoes"] = self.active[i]["id"]
+            elif self.active:
+                # Time between user actions includes waits and relists. Never infer fills.
+                previous = next(reversed(self.active.values()))
+                event["previous_mark"] = previous["id"]
+                seconds = elapsed(previous["at"], event["at"])
+                event["elapsed_seconds"] = seconds if seconds >= 0 else None
         path = self.folder / f"{self.revision+1:08d}.json"
         tmp = path.with_suffix("." + event["id"] + ".tmp")
         if self.writer:
