@@ -91,6 +91,7 @@ def expanded_fit(reader, region, ranking):
     if (stack_marks.LIMITS.get(name) != 1 or best < .80 or best - second < .075
             or best + .018 > 1 or name not in references()[0]):
         return None
+    shared = best < .95 and name in references()[1]
     fits = []
     for dx, dy in ((0, 1), (1, 0), (1, 1)):
         # Sample in sprite coordinates, not relative to the smaller crop.
@@ -105,13 +106,32 @@ def expanded_fit(reader, region, ranking):
         left, top = x - 5, y - 4
         # Require a meaningful improvement even when the original lower
         # icon already passed but the complete object was out of register.
-        if score >= max(.95, best + .018) and 0 <= left <= 2-dx and 0 <= top <= 2-dy:
+        if (score >= best + .018 and (score >= .95 or shared)
+                and 0 <= left <= 2-dx and 0 <= top <= 2-dy):
             fits.append((score, left, top, dx, dy, body))
     if not fits:
         return None
     score, left, top, dx, dy, body = max(fits, key=lambda fit: fit[0])
     winner, aligned, runner = reader._rank_icons(body, None, 1, True)
-    if winner == name and aligned >= .95 and aligned - max(runner, .87) >= .075:
+    if winner != name:
+        return None
+    if score < .95:
+        # Shared quest art can be bright enough to clip its highlights.
+        # Keep the raw winner and placement. Project one exposure onto the
+        # catalog, never repair the observed pixels or license a unit count.
+        if min(score, aligned) < .89 or aligned - runner < .075:
+            return None
+        ref = reader.icons[name]
+        x, y = left + 5, top + 4
+        h, w = ref.shape[:2]
+        patch = body[y:y+h, x:x+w]
+        gain = patch.std() / max(1., ref.std())
+        if not 1 < gain <= 1.6 or patch.max() != 255:
+            return None
+        lit = cv2.convertScaleAbs(ref, alpha=gain)
+        score = cv2.matchTemplate(patch, lit, cv2.TM_CCOEFF_NORMED).item()
+        aligned = score
+    if aligned >= .95 and aligned - max(runner, .87) >= .075:
         return name, score, left, top, dx, dy
     return None
 
