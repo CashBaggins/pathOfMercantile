@@ -89,4 +89,3 @@ class Visits(unittest.TestCase):
         point, = reported["account_observations"]["visits"]
         self.assertEqual(point["account_change"], {"A": 2, "B": 2})
         self.assertEqual(point["at"], t(23))
-

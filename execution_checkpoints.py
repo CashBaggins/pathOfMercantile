@@ -116,4 +116,3 @@ def observe(alert, rows, view):
         }
     return dict(observations_only=True, sizing_id=anchor["id"], first_post_bounds=post,
                 opening=opening, missing_opening=sorted(names - opening.keys()), visits=visits, gaps=gaps)
-

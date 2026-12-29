@@ -111,6 +111,22 @@ class Declarations(unittest.TestCase):
         self.say("other", [FINISHED], record=dict(self.minimal, scan_id=2, gameplay="another"))
         self.assertEqual({s["gameplay"] for _, s in reports.history(self.profile)}, {"g", "another"})
 
+    def test_delayed_archive_keeps_four_steps_and_gameplay_with_no_journal(self):
+        import scan_planner
+        quote = dict(self.alert, session="desk-test", plan={"mode": "refresh"},
+                     best_loop={"orders": self.alert["best_loop"]["orders"] * 2})
+        self.say("four", [dict(FINISHED, step=i) for i in (1, 2, 3, 4)], record=quote)
+        archive = scan_planner.path(self.profile, quote["session"], 1).with_suffix(".result.json")
+        direct = reports.completion(self.profile, quote)
+        for stage in ("before", "after"):
+            if stage == "after":
+                archive.parent.mkdir(parents=True)
+                archive.write_text(json.dumps(quote))
+            (_, state), = reports.history(self.profile)
+            self.assertTrue(state["complete"])
+            self.assertEqual(state, direct)
+            self.assertEqual(state["gameplay"], "g")
+
     def test_unlinked_correction_follows_its_own_source_only(self):
         first = self.say("first", [FINISHED, dict(field="fee", value=124)])
         self.say("second", [FINISHED])
@@ -198,4 +214,3 @@ class Journal(unittest.TestCase):
             self.assertEqual(len(corrected["user_completion"]["facts"]), 1)
             self.assertEqual(shadow.j.export(aid)["attributions"], [])
         self.assertEqual(d.original, [p.read_bytes() for p in (d.source, d.ledger, d.live / "wealth_log.csv")])
-

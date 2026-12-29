@@ -162,4 +162,3 @@ class WalletContinuity(unittest.TestCase):
         self.close()
         self.assertEqual(log.resume_pending(self.root), pin)
         self.assertEqual(self.free(), 0)
-
