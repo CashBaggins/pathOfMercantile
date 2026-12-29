@@ -6,6 +6,7 @@ from execution_evidence import elapsed, posting_cards, utc
 import execution_routes as routes
 import execution_support
 import execution_collection
+import execution_checkpoints
 import execution_receipts
 import execution_window
 import execution_outcome
@@ -515,6 +516,16 @@ def interpret(report, now):
             routes.partition_sightings(result, alert, rows, window["wallet"]["end"])
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
             pass  # Preserve the independent review and any strict receipts.
+    # This is read-only account context. It must not relax the first-close
+    # rule in settlement or compete for any financial claim.
+    if not duplicates and (result["orders"] or result["route"].get("selection")
+                           or report.get("player_activity")):
+        try:
+            trail = execution_checkpoints.observe(alert, readings, result)
+            if trail:
+                result["account_observations"] = trail
+        except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
+            result["account_observations_unavailable"] = True
     result["issues"] = list(dict.fromkeys(result["issues"]))
     return result
 

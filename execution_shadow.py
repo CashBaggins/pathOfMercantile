@@ -17,6 +17,7 @@ import execution_inputs as inputs
 import execution_performance as measured
 import execution_competition
 import execution_health
+import execution_assertions
 import execution_pending
 import order_notice as notice
 
@@ -267,6 +268,8 @@ def digest(view):
         view.get("totals"),
         view.get("route"),
         view.get("unlinked_debits"),
+        view.get("user_completion"),
+        view.get("account_observations"),
         view.get("unassigned_cards"),
         view.get("later_sightings"),
         view.get("unassigned_wallet"),
@@ -286,6 +289,7 @@ class Shadow:
     def __init__(self, profile, *, now=None, stream=None):
         self.profile = Path(profile)
         self.live = self.profile / "live"
+        self.declarations = execution_assertions.Snapshot(self.profile)
         self.root = folder(profile)
         self.root.mkdir(parents=True, exist_ok=True)
         self.start = now or clock()
@@ -702,6 +706,7 @@ class Shadow:
                 forecast=alert,
                 evidence=[*readings, *context.values()],
                 recorder_sessions=True,
+                player_activity=aid in self.declarations.states,
             ),
             now,
         )
@@ -733,6 +738,8 @@ class Shadow:
         db = self.j.db
         self.admissions = self.interrupted.copy()
         old = self.summaries()
+        declarations = self.declarations
+        declarations.refresh({a: v["user_completion"] for a, v in old.items() if v.get("user_completion")})
         self.published = {
             aid: view for aid, view in old.items()
             if measured._earnings(view, view.get("performance"))
@@ -950,6 +957,17 @@ class Shadow:
             dispute(combined[aid], "invalid or conflicting desk decision")
             updates[aid] = combined[aid]
         collisions = conflicts(combined)
+        # Independent of claim resolution and the recorder cursor. A correction
+        # can arrive after a consumer has gone quiet, or before any observation.
+        annotated = set()
+        for aid in combined.keys() & declarations.states.keys():
+            state = declarations.states[aid]
+            if combined[aid].get("user_completion") != state:
+                combined[aid]["user_completion"] = state
+                annotated.add(aid)
+        self.health.update(player_completions=sum(s["complete"] for s in declarations.states.values()),
+                           unassigned_reports=len(declarations.unassigned),
+                           report_read_issues=len(declarations.errors))
         self._withdraw({aid for aid in self.published if (aid in updates or aid in collisions)
                         and not measured._earnings(combined[aid], combined[aid].get("performance"))})
         self.published.clear()
@@ -969,12 +987,14 @@ class Shadow:
                     "UPDATE runs SET stopped=?,last_sequence=? WHERE started=?",
                     (now, self.health.get("last_sequence"), self.start),
                 )
-            for aid in updates.keys() | collisions.keys():
+            for aid in updates.keys() | collisions.keys() | annotated:
                 view = combined[aid]
                 body = pack(view)
                 if old_digests.get(aid) != digest(view):
                     db.execute("INSERT INTO changes VALUES(?,?,?)", (aid, now, body))
                 db.execute("INSERT OR REPLACE INTO latest VALUES(?,?)", (aid, body))
+                if aid not in updates and aid not in collisions:
+                    continue  # Annotation-only updates must never advance catch-up.
                 db.execute(
                     "UPDATE consumer SET dirty=? WHERE attempt=?",
                     (int(aid in retry or self.health["backlog"]), aid),
@@ -1181,7 +1201,8 @@ class Shadow:
             version = None
         except OSError:
             version = "unavailable"
-        stamp = key(views, version)
+        declarations = self.declarations
+        stamp = key(views, version, declarations.states, declarations.unassigned, declarations.errors)
         if stamp == self.last_render:
             return
         withheld = set()
@@ -1208,6 +1229,11 @@ class Shadow:
             self.previous_holds = holds
             self.holds_saved = True
         cohort = measured.cohort(views, withheld=withheld)
+        # One declaration per attempt, even when an opportunity was never
+        # projected. Do not manufacture a forecast, earnings row or ledger ID.
+        cohort["user_completions"] = declarations.states
+        cohort["unassigned_reports"] = declarations.unassigned
+        cohort["report_read_issues"] = declarations.errors
         for row in cohort["opportunities"]:
             if row["attempt_id"] in links:
                 row["log_trade"] = links[row["attempt_id"]]
@@ -1237,7 +1263,16 @@ class Shadow:
                 f"({summary['corroborated_div']:.4f} Div included) · {summary['unpriced']} unpriced",
                 "",
             ])
-        if not views:
+        if declarations.errors:
+            lines.extend(["Some player reports are unavailable. Prior assertions retained where known.", ""])
+        if declarations.unassigned:
+            lines.extend([f"Player reports awaiting an attempt · {len(declarations.unassigned)}", ""])
+        for aid in sorted(declarations.states.keys() - views.keys()):
+            state = declarations.states[aid]
+            label = "Completed" if state["complete"] else "Player update"
+            lines.extend([f"## Scan {state['scan_id']} · {label} · {state['source']}",
+                          "", f"Alert {state['alert']} · No machine evaluation", ""])
+        if not views and not declarations.states:
             lines.append("Waiting for an actionable desktop alert.")
         for aid, view in sorted(views.items(), key=lambda item: item[1]["alert_utc"], reverse=True):
             if aid in links:
@@ -1249,6 +1284,9 @@ class Shadow:
                 write(self.root / f"{aid}.json", json.dumps(view, ensure_ascii=False, indent=2))
                 self.written[aid] = revision
             title = view["status"].replace("_", " ")
+            player = view.get("user_completion")
+            if player and player["complete"]:
+                title = f"Completed · {player['source']} · Evidence {title}"
             check = (review_evidence(view) or {}).get("route_check")
             if aid in withheld:
                 title += " · earnings withheld for ledger review"
