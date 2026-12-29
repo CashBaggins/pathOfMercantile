@@ -934,7 +934,7 @@ def _windows(name, anchors, end):
         yield start, end, balance, None, carried, None, holds
 
 
-def _panel_change(s, name, stack, departure, until, carried, as_of):
+def _panel_change(s, name, stack, departure, until, carried, as_of, *, ceiling=None):
     """Panel frames cannot locate a pickup, but can disprove retention."""
     for stream in ("inventory_v1", "inventory_probe_v1", "bag_cells"):
         for row in s.get(stream, ()):
@@ -956,6 +956,12 @@ def _panel_change(s, name, stack, departure, until, carried, as_of):
                         return True
                     cells = ((slot, item, counts[item]) for slot, item, *_ in row["items"])
                 for slot, item, units in cells:
+                    if ceiling is not None and item == name and units:
+                        # Later receipts can add stacks. Only the original
+                        # cell witnesses retention of the field quantity.
+                        if units > ceiling or (slot == stack.slot and units < expected):
+                            return True
+                        continue
                     if units and ((item == name and (units != expected or slot != stack.slot))
                                   or (expected and slot == stack.slot and item != name)):
                         return True
@@ -1046,6 +1052,181 @@ def _retained_growth(name, options, states, starts, lo, hi, carried, remaining, 
     return x if entered else None
 
 
+def _return_panels(states, begin, stop, x, entry, departure):
+    """Bound the field sighting and the first storage visit to one trip."""
+    origin = (x.area, x.seed)
+    returned = stash = after_store = None
+    exchange = None
+    last_trade = departure
+    gap = None
+    for i in range(begin, stop):
+        s = states[i]
+        panel = s.get("panel")
+        if (s.get("login") or s.get("unreliable")
+                or i > begin and states[i - 1]["b"] != s["a"]):
+            return None
+        if stash and panel != "stash" and after_store is None:
+            after_store = s["a"]
+        if s["focus"] == "unobserved":
+            # A gap bracketed by the same instance before a positive
+            # sighting, or the same hub after storage, cannot add units.
+            if (i == begin or s["a"] < entry or panel or s.get("code") or i + 1 == stop
+                    or s["b"] > x.at and not stash):
+                return None
+            if gap is None:
+                gap = states[i - 1]
+            continue
+        if gap is not None:
+            if not gap.get("seed") or any(gap.get(k) != s.get(k) for k in ("code", "seed")):
+                return None
+            gap = None
+        if s["kind"] not in HOME:
+            if returned or panel or (s["code"], s.get("seed")) != origin:
+                return None
+        elif s["a"] <= x.at:
+            if panel or s["a"] >= entry:
+                return None
+        else:
+            returned = returned or s["a"]
+            if panel == "stash":
+                stash = stash or s["a"]
+            if panel in TRADE:
+                if panel not in ("exchange", "market") or (stash and panel == "exchange"):
+                    return None
+                if not stash:
+                    last_trade = s["b"]
+                    if panel == "exchange":
+                        exchange = exchange or s["a"]
+    if stash is not None:
+        return returned, exchange, last_trade, stash, after_store
+    return None
+
+
+def _field_portion(name, options, states, starts, frames, inventories, lo, hi, old, new,
+                   carried, remaining, ring, paired):
+    """Locate a witnessed increase before subsequent business at home.
+
+    A later payout or conversion can enlarge the receipt. It cannot locate
+    its excess on the map. Require independent before/after bag observations
+    and a matching transfer or retention. Never infer either wallet endpoint.
+    """
+    candidates = [x for x in options if lo < x.at < hi and x.field]
+    if len(candidates) != 1:
+        return []
+    x = candidates[0]
+    if not x.repeated or x.field != x.units or not x.seed or x.interrupted:
+        return []
+    entry = x.episode_start or x.entry
+    first = bisect_left(inventories, (entry,))
+    if not first:
+        return []
+    departure, bag = inventories[first - 1]
+    base = bag.get(name, 0)
+    gain = x.field - base
+    begin = bisect_right(starts, departure) - 1
+    stop = bisect_right(starts, hi)
+    if (not lo < departure < entry or base > carried or not 0 < gain <= new - old
+            or states[begin]["kind"] not in HOME):
+        return []
+    if base != carried:
+        # A previously carried stack must already be accounted for in
+        # storage. An empty bag alone could equally well reflect spending.
+        if not any(lo < t <= departure and tick and tick[2] == old - base
+                   for series in (ring, paired) for t, tick in series.items()):
+            return []
+
+    timing = _return_panels(states, begin, stop, x, entry, departure)
+    if not timing:
+        return []
+    returned, exchange, last_trade, stash, after_store = timing
+    # Follow only a nondecreasing bag into the first stash. A decrease
+    # before that, or an increase after storage, breaks this explanation.
+    peak = x.field
+    witnessed = bracketed = cleared = False
+    for j in range(first, len(inventories)):
+        at, counts = inventories[j]
+        if at > hi:
+            break
+        units = counts.get(name, 0)
+        if at < x.at:
+            if units != base:
+                return []
+        elif at < stash:
+            if units < peak or units > base + new - old:
+                return []
+            if units != peak and (not exchange or at < exchange):
+                return []
+            peak = units
+            if units == x.field and returned <= at and (not exchange or at <= exchange):
+                witnessed = True
+            if at >= last_trade and at >= returned:
+                bracketed = True
+        elif units != remaining:
+            return []
+        elif after_store is None or at <= after_store:
+            cleared = True
+    if remaining > peak or (after_store and not cleared):
+        return []
+
+    stored = replace(x, units=remaining)
+    for i in range(begin, stop):
+        s = states[i]
+        counts = s.get("bag_items")
+        qty = counts.get(name) if isinstance(counts, dict) else None
+        if s["a"] >= stash:
+            if after_store and s["a"] >= after_store:
+                if qty and qty != remaining:
+                    return []
+                if s.get("panel") and _panel_change(
+                        s, name, stored, after_store, hi, base, states[-1]["b"]):
+                    return []
+            continue
+        if _int(qty) and qty and (qty > peak or s["a"] >= x.at and qty < x.field
+                    or s["b"] <= x.at and qty != base):
+            return []
+        if s.get("panel") and _panel_change(
+                s, name, x, departure, stash, base, states[-1]["b"],
+                ceiling=peak if s["panel"] == "exchange" and peak > x.field else None):
+            return []
+    for j in range(bisect_left(frames, (departure,)), len(frames)):
+        at, _, mask, items, _ = frames[j]
+        if at > hi:
+            break
+        if at >= stash:
+            if after_store and at >= after_store and any(
+                    item == name and n and n != remaining for _, item, n in items):
+                return []
+            continue
+        expected = base if at < x.at else x.field
+        if expected and mask and mask[x.slot] == ".":
+            return []
+        for slot, item, units in items:
+            # A clear original cell can also bracket an unrelated panel.
+            # It cannot establish a larger pooled count or an empty bag.
+            if slot == x.slot and item == name and units == x.field and at >= returned:
+                if not exchange or at <= exchange:
+                    witnessed = True
+                if at >= last_trade and peak == x.field:
+                    bracketed = True
+            if slot == x.slot and expected and (item != name or units and units < expected):
+                return []
+            if item == name and units:
+                if exchange and at >= exchange and peak > x.field:
+                    if units > peak:
+                        return []
+                elif slot != x.slot or units != expected:
+                    return []
+    if not witnessed or not bracketed:
+        return []
+    parts = _consistent_return(name, x, ring, paired, lo, hi, old, new, carried, remaining,
+                               deposited=carried - base)
+    if parts:
+        basis = ("Field increase before exchange, later bag growth excluded"
+                 if peak > x.field else "Field increase before later hub activity")
+        parts[0].update(units=gain, basis=basis)
+    return parts
+
+
 def _return_difference(
     name,
     options,
@@ -1107,7 +1288,7 @@ def _return_difference(
     return _consistent_return(name, x, ring, paired, lo, hi, old, new, carried, remaining)
 
 
-def _consistent_return(name, x, ring, paired, lo, hi, old, new, carried, remaining):
+def _consistent_return(name, x, ring, paired, lo, hi, old, new, carried, remaining, *, deposited=0):
     # Missing samples are allowed. A contrary same-item observation is
     # not. Either source can veto a transfer, prior withdrawal or return.
     for at in ring.keys() & paired.keys():
@@ -1125,7 +1306,7 @@ def _consistent_return(name, x, ring, paired, lo, hi, old, new, carried, remaini
             if position is not None and (slot != position or reader != current and before != value):
                 return []
             position, reader = slot, current
-            if value < before or value > new - remaining or (at <= x.at and value != old - carried):
+            if value < before or value > new - remaining or (at <= x.at and value > old - carried + deposited):
                 return []
             if prior is not None and prior not in ([name, before, None], [name, value, None]):
                 return []
@@ -1374,6 +1555,9 @@ def project(states, rows, anchors, samples, prices, *, report_evidence=None):
                     if x:
                         parts = _consistent_return(name, x, tabs[name], paired[name],
                                                    lo, hi, old, new, carried, remaining)
+                if not parts:
+                    parts = _field_portion(name, stacks[name], states, starts, frames, inventories,
+                                           lo, hi, old, new, carried, remaining, tabs[name], paired[name])
             if not parts:
                 continue
             if new is None or parts[0].get("outflow"):
