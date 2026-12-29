@@ -55,6 +55,7 @@ class Marks:
         self.pending = []
         self.failures = {}
         self.legs = []
+        self.report = None
         self.identity = None
         self.folder = None
         self.error = ""
@@ -98,11 +99,44 @@ class Marks:
         if self.count and len(self.active) == self.count:
             return next(reversed(self.active.values()))
 
+    def receive(self, state):
+        """A later correction can remove facts. A missing file cannot."""
+        prior = self.report
+        if (prior and prior["attempt_id"] == state["attempt_id"]
+                and not {r["id"] for r in prior.get("reports", ())} <=
+                {r["id"] for r in state.get("reports", ())}):
+            return
+        self.report = state
+        if (self.folder and self.identity["plan_id"] == state.get("plan_id")
+                and not self.saving and state["revision"] > (self.revision or 0)):
+            self._read()  # Another view corrected a mark on this open plan.
+
+    @property
+    def facts(self):
+        r = self.report
+        if (r and self.identity and r["attempt_id"] == self.identity["attempt_id"]
+                and r.get("plan_id") in (None, self.identity["plan_id"])):
+            return r.get("facts", ())
+        return ()
+
+    @property
+    def reported_steps(self):
+        return {f["step"] - 1 for f in self.facts if f["field"] == "completed"
+                and f.get("value") is True and f.get("step")}
+
+    @property
+    def confirmed(self):
+        # Apply local clicks immediately. An older background snapshot cannot undo them.
+        whole = any(f["field"] == "completed" and f.get("value") is True
+                    and not f.get("step") for f in self.facts)
+        return bool(self.completed or whole or self.count and not self.error
+                    and len(self.active.keys() | self.reported_steps) == self.count)
+
     @property
     def next_step(self):
-        if self.completed:
+        if self.confirmed:
             return None
-        return next((i for i in range(self.count) if i not in self.active), None)
+        return next((i for i in range(self.count) if i not in self.active and i not in self.reported_steps), None)
 
     def _read(self):
         self.active, self.finish, self.revision, self.error = {}, None, 0, ""
@@ -151,7 +185,6 @@ class Marks:
             self.active[event["step"] - 1] = event
         else:
             del self.active[event["step"] - 1]
-            self.finish = None  # An explicit correction of a required step reopens the plan.
         self.revision += 1
 
     def _operation(self, i):
@@ -160,6 +193,9 @@ class Marks:
         return "undo" if i in self.active else "done"
 
     def target(self, i):
+        if ((i is None and self.confirmed and not self.finish)
+                or (type(i) is int and i in self.reported_steps and i not in self.active)):
+            return None
         if (self.folder and self.count and self.revision is not None
                 and (i is None or type(i) is int and 0 <= i < self.count)):
             action = self._operation(i)

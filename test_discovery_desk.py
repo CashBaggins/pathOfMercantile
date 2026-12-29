@@ -283,6 +283,9 @@ class Discovery(TestCase):
             self.click("mode", 2)
             self.assertEqual(view.rows(self.d.shelf.rows), [])
             self.click("tab", 2)
+            # An explicit reviewed report can be the latest completion for the same path.
+            # Select the older unknown outcome by its own scan to check its terms.
+            view.query = "2"
             self.assertEqual([i.source.scan for i in view.rows(self.d.shelf.rows)], [2])
             self.assertIsNone(view.rows(self.d.shelf.rows)[0].source.mark)
             self.click("toggle")

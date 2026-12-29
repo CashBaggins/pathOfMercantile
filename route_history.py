@@ -25,6 +25,7 @@ class Gain:
     gold: int | None
     net: tuple
     basis: str
+    confirmed: str = ""
 
     @property
     def rate(self):
@@ -58,7 +59,7 @@ class Attempt:
     def gain(self):
         w = self.result
         if w:
-            return Gain(w.mark, w.gold, w.net, w.basis)
+            return Gain(w.mark, w.gold, w.net, w.basis, w.confirmed)
 
 
 def pool(events):
@@ -94,7 +95,11 @@ class Route:
 
     @cached_property
     def wins(self):
-        return tuple(e for e in self.events if e.result and e.result.basis != "Completed")
+        return tuple(e for e in self.events if e.result and (e.result.confirmed or e.result.basis != "Completed"))
+
+    @cached_property
+    def positive(self):
+        return sum(e.result.basis == "Verified" and e.result.mark > 0 for e in self.wins)
 
     @cached_property
     def pooled(self):
@@ -112,8 +117,8 @@ class Route:
         if mode == "Last recheck":
             return next(iter(self.checks), None)
         if mode == "Completed":
-            return next((e for e in self.events if e.result and e.result.basis == mode), None)
-        return next((e for e in self.wins if mode != "Verified" or e.result.basis == mode), None)
+            return next((e for e in self.events if e.result and (e.result.confirmed or e.result.basis == mode)), None)
+        return next((e for e in self.wins if mode != "Verified" or (e.result.basis == mode and e.result.mark > 0)), None)
 
 
 @dataclass(frozen=True)
@@ -136,15 +141,13 @@ class Row:
             c = event.check
             return cls(route, event, event.quote, event.check_rate, c.quote, c.gold, event.gain, event.at)
         a = event.result
-        if mode == "Completed":
-            return cls(route, event, a, efficiency(a.quote, a.quoted_gold), a.quote, a.quoted_gold, None, a.at)
         gain = (route.pooled or event.gain) if mode == "Pooled" else event.gain
         return cls(route, event, a, gain.rate, gain.mark, gain.gold, gain, a.at)
 
     def order(self, sort):
         if sort == "Recent":
             return self.at
-        if sort == "Wins":
+        if sort in ("Wins", "Done"):
             return len(self.route.wins)
         if sort == "Found":
             return len(self.route.listings)
@@ -172,10 +175,14 @@ def assemble(quotes, outcomes, coverage):
                 if w and _matches(a, c, w):
                     linked = results.pop(identity)
             groups[key].append(Attempt(a, c, linked))
-    for w in results.values():
-        groups[circuit(w.route)].append(Attempt(None, None, w))
-
     routes = []
+    for w in results.values():
+        event = Attempt(None, None, w)
+        if w.route:
+            groups[circuit(w.route)].append(event)
+        else:
+            routes.append(Route((), (event,), 0))
+
     for key, rows in groups.items():
         # Count a scan once only if all cycle and Divine books were verified.
         # Funding, candidate retention and actual evaluation are distinct questions.

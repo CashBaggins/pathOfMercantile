@@ -329,6 +329,8 @@ class ArbitrageOverlay(tk.Toplevel):
         try:
             library_changed = self.desk.catalog.pending and self.desk.catalog.poll(self.desk)
             marks_changed = self.desk.marks.collect()
+            if marks_changed and self.trade_window and self.trade_window.winfo_exists():
+                self.trade_window.refresh()
             if self.desk.receive_journal() or library_changed or marks_changed:
                 self.update_actions()
                 self.update_display()
@@ -648,6 +650,21 @@ class ArbitrageOverlay(tk.Toplevel):
             self.desk.warn(message)
         print(f"Capture exited with code {code}.", flush=True)
 
+    def finished_quote(self):
+        d = self.desk
+        return bool(d and d.attempt_key and (d.marks.identity or {}).get("attempt_id") == d.attempt_key
+                    and d.marks.confirmed)
+
+    def progress_changed(self):
+        if self.desk:
+            d = self.desk
+            d.journal_at = 0
+            if d.journal_reader:
+                d.journal_reader.invalidate()
+            if d.shelf and d.shelf is d.catalog.pages.get("routes"):
+                d.shelf.loading = True
+                d.catalog.poll(d)
+
     def update_actions(self):
         """Only unsaved opportunities have manual logging and opt-out controls."""
         self.log_trade_button.pack_forget()
@@ -686,11 +703,12 @@ class ArbitrageOverlay(tk.Toplevel):
             key = self.desk.attempt_key
             keys = plans.available()
             reviewing = self.desk.view in ("route", "prices")
+            finished = focused and self.finished_quote()
             if hasattr(self, "plan_button"):
                 self.plan_button.pack_forget()
                 if keys and not (editing or self.desk.progress or reviewing):
                     opened = key if focused and key in keys else plans.key if plans.key in keys else keys[0]
-                    offer = (focused and opened == key and not plans.pinned(key) and not plans.problem
+                    offer = (focused and not finished and opened == key and not plans.pinned(key) and not plans.problem
                              and not any(plans.pinned(k) for k in keys))
                     self.plan_target = ("choice", key, "select") if offer else ("route", opened)
                     self.plan_button.config(text="Keep plan" if offer else f"Plans ({len(keys)})")
@@ -722,10 +740,18 @@ class ArbitrageOverlay(tk.Toplevel):
                 self.mode_button.config(text="Review quote" if self.desk.offer_refresh() and self.desk.record.get("profitable")
                                         else "Candidates" if self.desk.offer_refresh() else "Discovery")
                 self.mode_button.pack(side=tk.LEFT, before=self.scan_status, padx=(8, 0))
+            if finished:
+                self.history_button.config(text="Trade history")
+                self.dismiss_button.config(text="Close quote", bg=wallet_panel.GOLD, fg=BACKGROUND_COLOR)
+                if key not in plans.rows or saved:
+                    self.dismiss_button.pack(side=tk.RIGHT, before=self.scan_status)
+                return
         if SETTINGS.profile:
             label = "Trade history"
             if saved and not self.dismissed_timestamp:
                 label = "Review trade" if saved["Status"] == "Review" else "View trade"
+                if self.finished_quote() and saved["Status"] == "Review":
+                    label = "Check amounts"
             self.history_button.config(text=label)
         if self.dismissed_timestamp:
             return
@@ -975,7 +1001,7 @@ class ArbitrageOverlay(tk.Toplevel):
             if self.desk and self.desk.attempt_key in self.desk.plans.rows:
                 return
             print("Alert dismissed.", flush=True)
-            if self.desk:
+            if self.desk and not self.finished_quote():
                 try:
                     scan_planner.record_skip(PROFILE, self.alert_record)
                 except OSError as error:
@@ -1107,7 +1133,7 @@ class ArbitrageOverlay(tk.Toplevel):
             if not self.trade_window or not self.trade_window.winfo_exists():
                 screens = [win32api.GetMonitorInfo(m) for m, _, _ in win32api.EnumDisplayMonitors()]
                 self.trade_window = TradeWindow(self.master, PROFILE, overlay_work_area(screens),
-                                                on_saved=self.show_trade)
+                                                on_saved=self.show_trade, on_progress=self.progress_changed)
             self.trade_window.refresh(row)
             self.trade_window.lift()
         except (OSError, ValueError, KeyError, csv.Error) as exc:

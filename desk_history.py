@@ -6,6 +6,7 @@ import json
 import math
 
 import desk_assessment
+import desk_completion
 import scan_planner as planner
 import scan_protocol as files
 import trade_log
@@ -31,7 +32,7 @@ class Idea:
     at: datetime
     route: tuple
     markets: frozenset
-    quote: float
+    quote: float | None
     gold: int | None
     size: int | None = None
     verified: int = 0
@@ -45,6 +46,8 @@ class Idea:
     quoted_gold: int | None = None
     prep: int | None = None
     earlier: tuple = ()
+    confirmed: str = ""
+    outcome: str = ""
 
 
 def _time(stamp):
@@ -180,7 +183,7 @@ def opportunities(profile, *, coverage=None):
     return rows, skipped
 
 
-def _winner(row):
+def _winner(row, *, completed=False):
     alert = json.loads(row["Prediction"])
     loop = alert["best_loop"]
     key = trade_log.key(row)
@@ -220,7 +223,7 @@ def _winner(row):
     value = math.fsum(rates[name] * qty for name, qty in net.items())
     if not math.isfinite(value) or not math.isclose(value, float(row["MarkDiv"])):
         raise ValueError("Conflicting valuation")
-    if value <= 0:
+    if value <= 0 and not completed:
         return None
     quote = loop["profit_benchmark"]
     if not _positive(quote) or not math.isclose(quote, float(row["ProfitBenchmark"])):
@@ -316,6 +319,66 @@ def _additional(profile, ledger, counts):
     return rows
 
 
+def _from_plan(record, state):
+    """Recover only the route and its dependencies, never a payout, from a quote."""
+    loop = record["best_loop"]
+    route = tuple(edge["have"] for edge in loop["path"])
+    if (len(route) < 2 or len(set(route)) != len(route) or record.get("replay")
+            or (record.get("plan") or {}).get("mode", "refresh") != "refresh"):
+        raise ValueError("Unidentified route")
+    legs = [(o["give"], o["take"]) for o in loop["orders"]]
+    if not set(zip(route, route[1:] + route[:1])) <= set(legs):
+        raise ValueError("Mismatched path")
+    pairs = planner.dependencies(dict(route=route, legs=legs))
+    for item in record.get("plan", {}).get("candidates", ()):
+        if tuple(item["route"]) == route:
+            pairs.update(planner.dependencies(item))
+    return Idea(desk_completion.identity(record) + (state["id"],), record["scan_id"],
+                _time(record["timestamp"]), route, frozenset(pairs), loop.get("profit_benchmark"),
+                None, size=_amount(loop, "investment"), basis="Completed",
+                quoted_gold=_amount(loop, "gold_cost"), prep=_amount(loop, "funding_gold"))
+
+
+def _user_results(rows, entries, ledger, counts):
+    indexed = {row.identity[:3]: row for row in rows}
+    for key, (record, state) in entries.items():
+        prior = indexed.get(key)
+        # A targeted correction also supersedes the corresponding legacy assertion.
+        if prior and prior.basis == "Reported" and any(r["source"] == "reviewed" for r in state.get("reports", ())):
+            if not any(f["source"] == "reviewed" and f["field"] == "completed" for f in state["facts"]):
+                del indexed[key]
+                prior = None
+            elif not any(f["source"] == "reviewed" and f["field"] == "profit" for f in state["facts"]):
+                prior = indexed[key] = replace(prior, mark=None)
+        if not state["complete"]:
+            continue
+        counts["User"] += 1
+        try:
+            if "best_loop" not in record and key in ledger and ledger[key].get("Prediction"):
+                candidate = json.loads(ledger[key]["Prediction"])
+                if desk_completion.identity(candidate) == key:
+                    record = candidate
+            if prior and prior.basis == "Verified" and "best_loop" in record:
+                actual = json.loads(ledger[key]["Prediction"])
+                if record["best_loop"]["orders"] != actual["best_loop"]["orders"]:
+                    counts["Review"] += 1
+                    prior = None  # Never attribute economics from incompatible plans.
+                    del indexed[key]
+            idea = prior or _from_plan(record, state)
+            outcome = desk_completion.result(state) or ""
+            if prior and prior.basis == "Verified":
+                outcome = "profit" if prior.mark > 0 else "loss" if prior.mark < 0 else "break_even"
+            indexed[key] = replace(idea, confirmed=desk_completion.source(state), outcome=outcome)
+        except INVALID:
+            # Keep the attempt visible, without manufacturing a currency path.
+            counts["No route"] += 1
+            indexed[key] = Idea(key + (state["id"],), int(key[0]), _time(key[2]),
+                                (), frozenset(), None, None, basis="Completed",
+                                confirmed=desk_completion.source(state),
+                                outcome=desk_completion.result(state) or "")
+    return list(indexed.values())
+
+
 def winners(profile):
     """The local ledger is one reviewed source. Missing history is never a loss."""
     attempts = {}
@@ -327,6 +390,11 @@ def winners(profile):
     except INVALID:
         counts["Ledger unavailable"] += 1
         records = []
+    try:
+        entries = desk_completion.entries(profile)
+    except INVALID:
+        entries = {}
+        counts["Reports unavailable"] += 1
     for row in records:
         key = trade_log.key(row)
         if attempts.setdefault(key, row) != row:
@@ -347,7 +415,7 @@ def winners(profile):
             counts["Matched" if row.get("Status") == "Matched" else "Review"] += 1
         else:
             try:
-                item = _winner(row)
+                item = _winner(row, completed=key in entries and entries[key][1]["complete"])
                 if item:
                     rows.append(item)
             except INVALID:
@@ -356,5 +424,6 @@ def winners(profile):
         rows.extend(_additional(profile, attempts, counts))
     except INVALID:
         counts["Missing"] += 1
+    rows = _user_results(rows, entries, attempts, counts)
     counts.update(row.basis for row in rows)
     return sorted(rows, key=lambda row: row.at, reverse=True), counts

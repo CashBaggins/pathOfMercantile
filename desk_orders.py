@@ -1,5 +1,6 @@
 """At-a-glance quote evidence. Only the engine's focused orders are instructions."""
 import desk_assessment
+import desk_completion
 import desk_feedback
 import desk_observer
 import desk_review
@@ -172,23 +173,55 @@ def previous(d, record):
 
 
 def mark_line(p, marks, reference):
+    target = marks.target(None)
+    if target:
+        p.button(634, 311, 140, "Undo finish" if marks.finish else "Trade finished", target, not marks.finish)
     at = marks.next_step
     label = "Unmarked" if reference else "Next"
     action = f"{label}   {at+1}" if at is not None else "All marked"
-    note = "Your marks only    ·    Fills and settlement tracked separately"
+    note = "Your progress    ·    Fills tracked separately"
     if marks.active:
         last = next(reversed(marks.active.values()))
         seconds = last.get("elapsed_seconds")
         note = f"Last mark    Step {last['step']}"
         if seconds is not None and any(m["id"] == last["previous_mark"] for m in marks.active.values()):
             note += "    ·    " + duration(seconds) + " since prior mark"
-        note += "    ·    Fills tracked separately"
+    if marks.confirmed:
+        if marks.finish:
+            action, note = "Finished", "You confirmed the trade"
+        elif marks.reported_steps or len(marks.active) < marks.count:
+            action, note = "Finished", "Your report    ·    Details in Trade history"
+        else:
+            note = "Trade finished    ·    You marked every step"
+    elif marks.reported_steps:
+        note = "Your reported steps    ·    Edit in Trade history"
     if marks.saving:
         note = "Saving your marks    ·    Fills tracked separately"
     if not marks.folder:
         note = "No linked plan identity. Progress unavailable."
-    p.line(333, [(26, 110, f"Marked   {len(marks.active)}/{marks.count}", TEAL if marks.active else MUTED),
-                 (148, 106, action, GOLD, 16), (-774, 510, marks.error or note, AMBER if marks.error else MUTED, 14)])
+    count = len(marks.active.keys() | marks.reported_steps)
+    p.line(333, [(26, 110, f"Marked   {count}/{marks.count}", TEAL if count else MUTED),
+                 (148, 106, action, GOLD, 16), (264, 360, marks.error or note, AMBER if marks.error else MUTED, 14)])
+
+
+def bind(d, attempt, record, saved=False):
+    marks = d.marks
+    if marks.bind(d.plans.profile, attempt, record) and (marks.active or marks.reported_steps):
+        d.offset = marks.next_step if marks.next_step is not None else marks.count - 1
+        if not saved:
+            d.leg = d.offset
+    return marks.confirmed
+
+
+def finished_note(d, record):
+    result = desk_completion.result(dict(facts=d.marks.facts))
+    if result:
+        return f"Your report    ·    {result.replace('_', ' ')}    ·    See Trade history for details."
+    if desk_feedback.saved_for(d.saved or {}, record) and d.saved.get("Status") == "Verified":
+        return "Verified amounts in Trade history."
+    if d.paired or desk_feedback.saved_for(d.saved or {}, record):
+        return "Profit unverified. See Trade history for amounts and fees."
+    return "Profit unknown. A Currency check after collection can help account for the proceeds."
 
 
 def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=False, saved=None, reference=False):
@@ -199,12 +232,7 @@ def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=F
         size = 2 if any(not decision.fits(s, width) for row in values for s in row) else 4
         height = 100 // size
     else:
-        record, attempt = saved[:2] if saved else (d.record, d.attempt_key)
         marks = d.marks
-        if marks.bind(d.plans.profile, attempt, record) and marks.active:
-            d.offset = marks.next_step if marks.next_step is not None else len(orders) - 1
-            if not saved:
-                d.leg = d.offset
         width, columns = 174, (85, 268)
         lines = max(len(list(decision.split_lines(v, width))) for pair in values for v in pair)
         size = 4 if lines == 1 else 3 if lines == 2 else 2
@@ -230,11 +258,12 @@ def grid(p, d, orders, funding, report, now, *, prior=(), mismatch=None, model=F
         if not (model or saved):
             p.hits.append(((21, y-height//2, 698, y+height//2-1), ("leg", i)))
         if not model:
-            done = i in marks.active
+            done = i in marks.active or i in marks.reported_steps
             upcoming = not reference and i == marks.next_step
             if upcoming or not saved and d.leg == i:
                 p.draw.rectangle((21, y-height//2, 24, y+height//2-1), fill=GOLD if upcoming else BLUE)
-            p.button(704, y-16, 70, "Undo" if done else "Done", marks.target(i), upcoming and bool(marks.folder))
+            caption = "Undo" if i in marks.active else "Reported" if done else "Done"
+            p.button(704, y-16, 70, caption, marks.target(i), upcoming and bool(marks.folder))
         lead = f"{i+1}" + (" prep" if i < funding else "")
         ink = MUTED if model else TEAL if done else GOLD if upcoming else MUTED
         p.line(y, [(28, 52, lead, PINK if i == mismatch else ink),
@@ -328,6 +357,9 @@ def draw(p, d, now, age, expired, warning):
         title, color = "Wallet matched", TEAL
     elif activity:
         title = "Order activity   ·   Original quote" if assessment else "Order activity   ·   " + title
+    finished = bind(d, d.attempt_key, r)
+    if finished:
+        title, color = "Trade finished    ·    Original quote", TEAL
     if mismatch is not None:
         title, color = "Check editor    ·    " + title, PINK
     p.draw.rectangle((0, 0, 799, 100), fill=HEADER)
@@ -367,9 +399,9 @@ def draw(p, d, now, age, expired, warning):
     )
 
     net = desk_review.net(item) if assessment else "     ·     ".join(decision.net_lines(w.get("surplus"), orders))
-    if not decision.fits(net, 617, 13):
+    if not decision.fits(net, 470, 13):
         net = f"{len(w['surplus'])} currencies    ·    See Changes for all amounts"
-    p.line(311, [(26, 118, "FORECAST" if settled else "NET IF FILLED"), (153, 617, net, TEXT, 16)])
+    p.line(311, [(26, 118, "FORECAST" if settled else "NET IF FILLED"), (153, 470, net, TEXT, 16)])
     p.rule(347)
 
     models = evidence.get("models")
@@ -423,6 +455,9 @@ def draw(p, d, now, age, expired, warning):
             hint = ""
         elif state != "covered" or activity:
             hint = "Editor unavailable    ·    No fields verified"
+    if finished and not warning and not detail:
+        action = (activity[0] if activity else finished_note(d, r))
+        hint = feedback.reason if feedback else finished_note(d, r) if activity and not settled else ""
     if detail:
         if not decision.fits(hint, 742):
             hint = f"STOP   {mismatch+1}    Entered {terms(check['actual'])}    ·    {check['actual']['fee']:,} gold"
@@ -442,7 +477,7 @@ def draw(p, d, now, age, expired, warning):
                     ("Changes", ("page", "changes"), 74)]
     if models and not settled:
         controls.append(("Compare", ("page", "sizes"), 80 if assessment else 94))
-    if not settled or check:
+    if (not settled and not finished) or check:
         position = 0 if mismatch is not None or state == "covered" else len(controls)
         controls.insert(position, (f"Check {step+1} by hand", ("check_entry", step), 124 if assessment else 130))
     controls.append(("Order activity", ("page", "journal"), 113 if assessment else 126))

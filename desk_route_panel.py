@@ -119,7 +119,10 @@ def draw(p, d, now, *, archive=False):
         title = "Route observed · review"
     if history:
         title = "My steps"
-    from desk_orders import grid, previous
+    from desk_orders import bind, finished_note, grid, previous
+    finished = bind(d, key, original, saved=True)
+    if finished:
+        title = "Trade finished"
 
     p.draw.rectangle((0, 0, 799, 100), fill=HEADER)
     p.text(26, 18, f"{title}    /    Scan {original['scan_id']}", 21, GOLD, SERIF, limit=384)
@@ -138,8 +141,10 @@ def draw(p, d, now, *, archive=False):
         hint = "Original terms only    ·    Check existing orders before repeating a step"
     elif (d.saved or {}).get("Status") == "Review" and desk_feedback.saved_for(d.saved, original):
         hint = "Reference only    ·    Trade history has a draft for corrections"
+    if finished:
+        hint = "You confirmed completion    ·    Quoted terms below"
     p.line(114, [(26, 163, issued, MUTED), (210, 551, hint, AMBER)])
-    p.line(311, [(26, 118, "QUOTED NET"), (153, 617, amounts(winner["surplus"]), TEXT, 16)])
+    p.line(311, [(26, 118, "QUOTED NET"), (153, 470, amounts(winner["surplus"]), TEXT, 16)])
     p.rule(347)
     feedback = desk_feedback.describe(d, view, now, original)
     if newer_hold and not feedback:
@@ -162,6 +167,8 @@ def draw(p, d, now, *, archive=False):
         note = f"Collection unconfirmed on {outstanding} at last read. Check the exchange before reposting."
     if view and view.get("status") == "reconciled" and view.get("confidence") == "corroborated" and view.get("totals"):
         note = "Wallet matched   ·   " + amounts(view["totals"]["net"]) + "   ·   Check Trade history for saved totals."
+    if finished and not outstanding and (not view or view.get("status") != "reconciled"):
+        note = finished_note(d, original)
     if feedback:
         note = feedback.summary
         if d.view != "prices" and not pending:
@@ -209,7 +216,7 @@ def draw(p, d, now, *, archive=False):
     if len(keys) > 1 or keys and key not in keys:
         nxt = (keys.index(key) + 1) % len(keys) if key in keys else 0
         button(f"Next · {len(keys)}", ("route", keys[nxt]), 74)
-    if route.get("open") and not pending and not plans.problem:
+    if route.get("open") and not finished and not pending and not plans.problem:
         if disposition == "offered":
             button("Keep plan", ("choice", key, "select"), 89, not d.marks.active)
         button("Pass", ("choice", key, "pass"), 55)

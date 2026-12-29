@@ -24,12 +24,16 @@ def _pair(edge):
 def _div(v):
     if v is None:
         return "—"
-    return f"{v:.4f}" if v >= .0001 else "<0.0001"
+    if v < 0:
+        return f"({_div(-v)})"
+    return "<0.0001" if 0 < v < .0001 else f"{v:.4f}"
 
 
 def _rate(v):
     if v is None:
         return "—"
+    if v < 0:
+        return f"({_rate(-v)})"
     return "<0.01" if 0 < v < .005 else f"{v:.2f}"
 
 
@@ -59,7 +63,7 @@ def _result(p, x, y, gain):
     if not gain:
         note = ""
     elif gain.basis == "Completed":
-        note = "Unknown"
+        note = gain.confirmed or "Unknown"
     elif gain.rate is None:
         note = "Fee missing"
     else:
@@ -132,17 +136,17 @@ class Panel:
             self.hit((652, 8, 680, 38), "reset")
         p.button(694, 7, 83, "Back", ("library", "back"))
         if v.menu:
-            choices = ["Div / 1M", "Div", "Recent", "Found" if v.tab == "Opportunities" else "Wins"]
+            choices = ["Div / 1M", "Div", "Recent", "Found" if v.tab == "Opportunities" else "Done"]
             for i, key in enumerate(choices):
                 self.button(23+112*i, 50, 104, key, "sort", key, key == v.sort)
             return
         x = 21
         for mode in MODES[v.tab]:
             if mode == "Completed":
-                p.text(25, 66, "Completed · gain unknown", 14, MUTED)
+                p.text(25, 66, "Finished trades   ·   Latest per route", 14, MUTED)
                 break
             w = 120 if mode == "Last recheck" else 102 if mode == "Discovery" else 73
-            self.button(x, 50, w, mode, "mode", mode, v.mode == mode)
+            self.button(x, 50, w, "Latest" if mode == "Last win" else mode, "mode", mode, v.mode == mode)
             x += w+5
         self.button(265, 50, 121, f"Sort · {v.sort}", "menu")
         if v.picks:
@@ -159,9 +163,9 @@ class Panel:
             p.line(116, [(54, 228, "ROUTE · SCAN"), (-377, 55, "FOUND"), (-445, 61, "QUOTE"),
                          (-522, 68, "CHECK"), (-607, 76, "RESULT"), (-685, 65, "DIV"), (-756, 65, "GOLD")])
         else:
-            title = {"Pooled": "POOLED RETURN", "Completed": "QUOTED ONLY"}.get(v.mode, "LATEST WIN")
+            title = {"Pooled": "KNOWN RETURNS", "Verified": "VERIFIED GAINS"}.get(v.mode, "LATEST RESULT")
             _group(p, 366, 610, title)
-            p.line(116, [(54, 225, "ROUTE · TRADE"), (-344, 55, "WINS" if not completed else ""),
+            p.line(116, [(54, 225, "ROUTE · TRADE"), (-344, 55, "DONE"),
                          (-442, 88, "DIV / 1M"), (-522, 73, "DIV"), (-606, 77, "GOLD"),
                          (623, 132, "NET UNITS")])
         if not rows:
@@ -176,20 +180,21 @@ class Panel:
             y = 130+h//2+i*h
             selected = group.key in v.picks
             p.row(y, i, selected=selected, h=h)
-            self.hit((21, y-h//2, 51, y+h//2-1), "toggle", a)
-            self.hit((52, y-h//2, 779, y+h//2-1), "inside", row)
-            _checkbox(p, 27, y, selected)
-            p.text(768, y, "›", 17, MUTED)
+            if a.route:
+                self.hit((21, y-h//2, 51, y+h//2-1), "toggle", a)
+                self.hit((52, y-h//2, 779, y+h//2-1), "inside", row)
+                _checkbox(p, 27, y, selected)
+                p.text(768, y, "›", 17, MUTED)
             label = _ref(e) if opp else f"Scan {a.scan}"
             if v.mode == "Pooled" and len(group.wins) > 1:
                 label = "Latest " + str(a.scan)
             text = f"{label} · {row.at.astimezone():%b %d %H:%M}"
-            if not selected:
+            if a.route and not selected:
                 delta = v.delta(self.desk, source=a)
                 text += " · " + ("Check access" if delta is None else "Covered" if delta == 0
                                  else duration(delta)+(" more" if v.picks else ""))
             width = 249 if opp else 232
-            p.text(54, y-8, _route(a.route), 15, TEXT, BOLD, limit=width)
+            p.text(54, y-8, _route(a.route) or "Route unknown · Trade history", 15, TEXT, BOLD, limit=width)
             p.text(54, y+9, text, 13, MUTED, limit=width)
             if opp:
                 _number(p, 377, y, 61, f"{len(group.listings)}/{group.covered}", color=MUTED)
@@ -203,14 +208,19 @@ class Panel:
                 _number(p, 756, y, 66, quantity(row.gold), color=GOLD)
             else:
                 g = row.gain
-                if not completed:
-                    used = sum(w.gain.rate is not None for w in group.wins)
-                    note = f"{used} used" if v.mode == "Pooled" and used < len(group.wins) else ""
-                    _number(p, 344, y, 55, str(len(group.wins)), note)
-                source = "At alert" if completed else g.basis if row.rate is not None else "Fee missing"
-                _number(p, 442, y, 93, _rate(row.rate), source, TEXT, 18)
-                _number(p, 522, y, 72, _div(row.value),
-                        "Estimate" if g and g.basis in ("Reported", "Est. pool") else "", CYAN)
+                used = sum(w.gain.rate is not None for w in group.wins)
+                count = (sum(bool(t.result and (t.result.confirmed or t.result.basis == "Completed"))
+                             for t in group.events) if completed else len(group.wins))
+                note = f"{used} used" if v.mode == "Pooled" and used < count else ""
+                _number(p, 344, y, 55, str(count), note)
+                source = a.confirmed or g.basis
+                if a.confirmed and a.outcome in ("loss", "break_even"):
+                    source = "Loss" if a.outcome == "loss" else "Break-even"
+                _number(p, 442, y, 93, _rate(row.rate), source, PINK if (row.rate or 0) < 0 else TEXT, 18)
+                basis = "Estimate" if g.basis in ("Reported", "Est. pool") else g.basis
+                if g.mark is None:
+                    basis = "Unknown"
+                _number(p, 522, y, 72, _div(row.value), basis, PINK if (row.value or 0) < 0 else CYAN)
                 _number(p, 606, y, 78, quantity(row.gold), color=GOLD)
                 _net(p, 623, y, g.net if g else (), 135)
 
@@ -225,9 +235,7 @@ class Panel:
         self.button(635, 7, 143, "Remove route" if selected else "Add route", "toggle", a, not selected)
         self.button(20, 50, 113, "Comparison" if v.history else f"History ({len(events)})", "history")
         checks = f"{sum(bool(c.check_rate) for c in r.checks)}/{len(r.checks)} held" if r.checks else "No linked checks"
-        wins = f"{len(r.wins)} win" + ("" if len(r.wins) == 1 else "s")
-        if not r.wins:
-            wins = "Profit unknown" if r.pick("Completed") else "No known win"
+        wins = f"{len(r.wins)} done  ·  {r.positive} verified gains" if r.wins else "No verified gain"
         p.text(148, 66, f"{len(r.listings)}/{r.covered} found  ·  {checks}  ·  {wins}", 14, MUTED, limit=444)
         if v.history:
             _group(p, 284, 533, "DIV / 1M GOLD")
@@ -297,12 +305,15 @@ class Panel:
             stage(0, "Quote", "", message="No matching discovery on file.")
             stage(1, f"Alert {a.scan}", date, event.found_rate, a.quote, a.quoted_gold, a.size, a.prep)
         if w and w.mark is not None:
-            stage(2, "Result", w.basis, event.gain.rate, w.mark, w.gold,
+            stage(2, w.confirmed or "Result", w.basis, event.gain.rate, w.mark, w.gold,
                   before=event.check_rate if event.quote else event.found_rate)
         else:
-            stage(2, "Result", w.basis if w else "", message="No linked trade outcome" if not w else
-                  "Trade completed · Gain and gold spent unknown" if w.basis == "Completed" else
-                  "Win reported · Amount unknown")
+            detail = "No linked trade outcome"
+            if w:
+                detail = {"loss": "Loss reported", "break_even": "Break-even reported",
+                          "profit": "Gain reported"}.get(w.outcome, "Trade completed")
+                detail += "   ·   Amounts and fees unknown"
+            stage(2, "Result", (w.confirmed or w.basis) if w else "", message=detail)
 
     def review(self, items, start):
         p, v = self.p, self.view
@@ -382,8 +393,11 @@ class Panel:
         elif shelf.summary:
             counts = shelf.summary
             p.text(25, 314, "Select routes for a fresh discovery. Open a row to compare costs.", 15, TEXT, BOLD)
-            p.text(25, 340, f"{counts['Verified']} verified   ·   {counts['Reported']} reported   ·   "
-                   f"{counts['Reconstructed']} reconstructed   ·   Historical coverage incomplete", 13, MUTED)
+            note = (f"{counts['User']} confirmed by you   ·   {counts['No route']} without a route in Trade history"
+                    if counts['No route'] else
+                    f"{counts['User']} confirmed by you   ·   {counts['Verified']} verified results   ·   "
+                    "Dashes mean unknown. Only paired returns and fees enter the pool.")
+            p.text(25, 340, note, 13, MUTED, limit=748)
 
 
 def render(p, desk):

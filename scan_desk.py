@@ -15,6 +15,7 @@ import desk_choice_panel
 import desk_choices
 import desk_feedback
 import desk_journal
+import desk_completion
 import desk_holdings
 import desk_observer
 import desk_progress
@@ -91,7 +92,9 @@ def read_journal(reader, profile, identity, wallet):
             free = desk_journal.free_balances(profile, wallet)
     except (OSError, sqlite3.Error, csv.Error, KeyError, ValueError, TypeError, AttributeError):
         journal, health, paired = None, {"errors": ["Last reading only"]}, 0
-    return profile, identity, wallet, plans, journal, health, paired, free
+    answer = profile, identity, wallet, plans, journal, health, paired, free
+    report = desk_completion.current(profile, identity[6]) if len(identity) > 6 else None
+    return (*answer, report) if report is not None else answer
 
 
 class Desk:
@@ -215,8 +218,15 @@ class Desk:
     def journal_identity(self):
         # Reject a read begun before a local choice, even at the same result revision.
         details = "holdings" if self.picker is not None else self.view in ("journal", "exits")
+        quote = None
+        if self.view == "marks" and self.marked:
+            quote = self.marked[1]
+        elif self.view in ("route", "prices") and self.plans.key in self.plans.rows:
+            quote = self.plans.rows[self.plans.key][0]
+        elif self.attempt_key and (self.record.get("plan") or {}).get("mode") == "refresh":
+            quote = self.record
         return (self.attempt_key, self.plans.key, details, self.result, dict(self.plans.queued),
-                self.holdings_revision)
+                self.holdings_revision, quote)
 
     def receive_journal(self):
         reply = self.journal_reader.take()
@@ -242,15 +252,17 @@ class Desk:
         return changed
 
     def apply_journal(self, data):
-        profile, identity, wallet, plans, journal, health, paired, free = data
+        profile, identity, wallet, plans, journal, health, paired, free, *reports = data
         if identity != self.journal_identity():
             self.journal_at = 0
             return False
         def displayed():
             return (self.plans.key, self.plans.rows, self.plans.queued, self.plans.problem,
-                    self.journal, self.health, self.paired, self.free, self.funds_for)
+                    self.journal, self.health, self.paired, self.free, self.funds_for, self.marks.report)
 
         previous = displayed()
+        if reports:
+            self.marks.receive(reports[0])
         self.plans.apply(self, profile, plans)
         if journal is not None:
             self.journal = journal
@@ -433,7 +445,7 @@ class Desk:
                 self.record, self.ideas, self.choice = {}, [], None
                 self.block = "Updating scan result"
             if saved and saved.get("Status") == "Pending" and not dismissed:
-                self.block = "Review the pending trade or close the quote"
+                self.block = "Settlement pending · Close quote to continue"
             if self.record.get("reserved"):
                 self.gold = self.evidence.get("reservation") or "Some balances unavailable for sizing"
             elif self.record.get("search") and self.record["plan"]["mode"] != "consolidate":
@@ -567,7 +579,7 @@ class Desk:
         self.marks.bind(self.plans.profile, attempt, record)
         if self.marks.save(target, datetime.now(timezone.utc)):
             focus = self.marks.next_step
-            self.offset = target[2] if focus is None else focus
+            self.offset = focus if focus is not None else target[2] if target[2] is not None else self.offset
             if self.view == "main":
                 self.leg = self.offset
 
@@ -1074,8 +1086,11 @@ def render(desk, now=None):
         feedback = None
         if desk.saved.get("Status") == "Pending" and desk_feedback.saved_for(desk.saved, record):
             feedback = desk_feedback.current(desk, current)
+        finished = (desk_feedback.saved_for(desk.saved, record) and desk.attempt_key
+                    and record.get("best_loop", {}).get("orders")
+                    and desk_orders.bind(desk, desk.attempt_key, record, saved=True))
         image.paste(alert_panel.render(record, desk.saved, now=datetime.fromtimestamp(now).astimezone()
-                                       if now is not None else None, feedback=feedback), (0, 76))
+                                       if now is not None else None, feedback=feedback, finished=finished), (0, 76))
         if desk.sequence and desk.saved.get("Status") != "Pending":
             text(26, 337, "Trade history keeps this review. New discovery", 15, MUTED)
             button(488, 321, 130, "Recent", ("library", "Recent"))

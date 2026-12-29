@@ -47,7 +47,7 @@ def receipt(row):
             ("Value at scan prices", value)), note
 
 
-def render(alert, row=None, *, now=None, feedback=None):
+def render(alert, row=None, *, now=None, feedback=None, finished=False):
     """A saved trade replaces the quote. Only a pending attempt retains the order plan."""
     image = Image.new("RGB", (WIDTH, HEIGHT), BG)
     draw = ImageDraw.Draw(image)
@@ -69,6 +69,10 @@ def render(alert, row=None, *, now=None, feedback=None):
     else:
         draw.line((38, 21, 38, 27, 42, 29), fill=color, width=2)
     title = TITLES.get(status, "Focused quote" if alert.get("plan") else "Trade quote")
+    if finished:
+        title = "Trade finished  ·  " + {"Review": "Check amounts", "Pending": "Settlement pending",
+                                      "Verified": "Orders verified", "Matched": "Wallet matched",
+                                      "Confirmed": "Totals confirmed"}.get(status, "Your report")
     if row:
         clock = datetime.fromisoformat(row["UpdatedUTC"]).astimezone().strftime("%H:%M:%S")
         label = f"Scan {row['ScanID']}    ·    Saved {clock}"
@@ -102,7 +106,8 @@ def render(alert, row=None, *, now=None, feedback=None):
         reason = feedback.reason if feedback else "Check open orders and collections in game. A quote cannot confirm a fill."
         text(28, 96, summary, 18, TEXT, BOLD, limit=744)
         text(28, 137, reason, 16, MUTED, limit=744)
-        text(28, 178, "View trade shows the original plan. Done leaves this attempt pending.", 16, MUTED)
+        text(28, 178, "You confirmed completion. Amounts and fees are tracked separately." if finished else
+             "Trade history keeps this plan. Closing the quote leaves settlement pending.", 16, MUTED)
         return image
 
     loop = alert["best_loop"]
