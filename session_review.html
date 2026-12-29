@@ -1108,7 +1108,7 @@
             const source = origin ? (origin.source ? "Likely conversion of " + origin.spent + " × " + origin.source :
               "Estimated " + origin.outflow + " out, " + origin.units + " in") + " · see Exchange" :
               rise ? rise.basis + " · " + time(rise.seen) :
-              payout ? "Observed " + time(payout.observed) + " · origin unknown" : offset ? "Net after " + offset + " out · gross in Areas" : parts ? grade + parts.map(p => p.basis + " · " + time(p.observed_at) + (p.tab_at ? " → tab " + time(p.tab_at) : "")).join(" / ") : loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.seen;
+              payout ? "Observed " + time(payout.observed) + " · origin unknown" : offset ? "Net after " + offset + " out · gross in Areas" : parts ? grade + parts.map(p => p.basis + " · " + time(p.observed_at) + (p.tab_at ? " → tab " + time(p.tab_at) : "")).join(" / ") : loc?.basis ? loc.basis + (loc.observed_at == null ? "" : " · " + time(loc.observed_at)) : m.net_only ? "Net only · gross unresolved" : m.seen;
             return {
               t: m.t,
               group: m.confirmed == null ? "Estimated" : m.t === m.confirmed ? "At check" : "Earlier inventory",
@@ -1220,9 +1220,34 @@
       if (D.trading || econ?.windows?.length || econ?.merchant?.length || D.economy?.cash || D.economy?.origins?.length) {
         const box = $("economic");
         box.hidden = false;
-        if (D.trading) {
+        if (D.trading?.confirmations?.length) {
           const t = D.trading;
-          el("h3", "Trading earnings · " + div(t.marked_div) + " Div", null, box);
+          const outcomes = new Map(t.rows.map(r => [r.attempt_id, r]));
+          const sources = {all_steps: "Steps done", finish: "Trade finished", report: "Direct report"};
+          const reported = at => at ? new Date(at).toLocaleString("en-US", {
+            month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
+          }) : "—";
+          el("h3", t.confirmed_count ? "Completed · " + t.confirmed_count + " confirmed by Ted" :
+            "Trade details reported by Ted", null, box);
+          grid(box, ["Scan", "Execution", "Reported", "Source", "Reported details", "Measurement"],
+            t.confirmations.map(c => {
+              const result = outcomes.get(c.attempt_id);
+              const steps = c.steps.map(s => s.step).join(", ");
+              const details = c.facts.filter(f => f.field !== "completed").map(f =>
+                [f.step ? "Step " + f.step : "", f.field, f.qualifier, f.value, f.unit]
+                  .filter(v => v != null && v !== "").join(" ").replaceAll("_", " "));
+              const source = [...new Set(c.facts.map(f => f.source).filter(Boolean))].join(", ");
+              return [c.scan_id ?? "—", c.complete ? "Completed" : "Step or detail only",
+                reported(c.at), [sources[c.via], source].filter(Boolean).join(" · ") || "Player",
+                [steps && "Steps " + steps, ...details].filter(Boolean).join(" · ") || "—",
+                result?.marked_div == null ? "Unknown" :
+                  result.marked_div > 0 ? "Gain" : result.marked_div < 0 ? "Loss" : "Break-even"];
+            }));
+          el("p", "Times show when completion was reported. Reported figures stay separate from measured returns.", "note", box);
+        }
+        if (D.trading?.rows?.length) {
+          const t = D.trading;
+          el("h3", "Measured trading result · " + div(t.marked_div) + " Div", null, box);
           el("p", "At alert prices · " + t.settled_count + " settled · " + t.corroborated_count +
             " corroborated (" + div(t.corroborated_div) + " Div included) · " + t.unpriced + " unpriced", "note", box);
           grid(box, ["Scan", "Evidence", "Wallet change", "Div", "Net gold spent"],
@@ -1255,12 +1280,12 @@
         }
         if (econ?.windows?.length) {
           el("p", "Changes seen at the first paired wallet check after a scan, valued at closing prices. Unseen assets are excluded. " +
-            "A window can include other activity. Only the trade log can confirm an outcome.", "note", box);
-          grid(box, ["Scan", "Scan → check", "Wallet change", "Div", "Gold down", "Gold up", "Net spent", "Trade log"],
+            "A window can include other activity. Its net change alone cannot establish profit.", "note", box);
+          grid(box, ["Scan", "Scan → check", "Wallet change", "Div", "Gold down", "Gold up", "Net spent", "Wallet match"],
             econ.windows.map(w => [w.scan + (w.mixed ? " · mixed" : "") + (w.gap ? " · gold gap" : "") + (w.partial ? " · partial" : ""), time(w.start) + " → " + time(w.observed),
               w.indices.map(i => fmt(D.earnings[i].delta) + " " + D.earnings[i].item).join(" · "),
               w.value == null ? "—" : div(w.value), fmt(w.paid), fmt(w.returned), fmt(w.paid - w.returned),
-              w.trade?.split(" · ").at(-1) || "Unmatched"]));
+              w.trade?.split(" · ").at(-1) || "No match"]));
           el("p", "Parentheses show decreases. Gold columns sum observed movements. Gaps can hide charges and refunds." +
             (econ.cash ? " The statement estimates exchange costs and returns on previously unexplained lines." : ""), "note", box);
         }

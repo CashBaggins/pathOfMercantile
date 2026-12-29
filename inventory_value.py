@@ -8,7 +8,7 @@ import math
 from threading import Lock
 from observation_snapshot import read_snapshot
 
-from gold_activities import map_scene
+from gold_activities import activity, map_scene
 
 
 def receipt(row, current, unpack):
@@ -469,29 +469,73 @@ def first_checks(initial, events, audits):
     return first
 
 
-def settled(movements, before, after, stamp, first=(), bag=None):
-    """Move supported units to first sight. Leave the unexplained remainder at sync."""
+def _separate_legs(group, opening, proof, tabs):
+    """Can a map gain and a separate use of stock explain both directions?
+
+    The tab readings are minima. They can corroborate bag changes, never
+    supply a debit, a missing split, a wallet endpoint or a pickup by themselves.
+    """
+    if not tabs or len(proof) != len(group):
+        return False
+    gaining = group[0]["delta"] > 0
+    turn = next(i for i, m in enumerate(group) if (m["delta"] > 0) != gaining)
+    pivot = opening + sum(m["delta"] for m in group[:turn])
+    left, right = group[turn - 1]["t"], group[turn]["t"]
+    # Require separate storage evidence between the two legs, fresh after
+    # any intervening market access. Do not resolve competing quantities.
+    middle = [(at, n) for at, n in tabs if left < at < right]
+    if (not middle or pivot <= 0 or any(n != pivot for at, n in middle)
+            or middle[-1][0] <= proof[turn][1]):
+        return False
+    # Both legs must have their own coherent baseline. A withdrawal
+    # followed by a smaller bag is not itself evidence of consumption.
+    for lo, hi, stock in ((0, turn, opening), (turn, len(group), pivot)):
+        gaining = group[lo]["delta"] > 0
+        kind = activity(group[lo]["area"])
+        allowed = {"map", "unique map", "tower", "campaign area"} if gaining else {"town", "hideout"}
+        if kind not in allowed:
+            return False
+        carried = 0 if gaining else stock
+        for i in range(lo, hi):
+            m = group[i]
+            if (m["area"] != group[lo]["area"] or (m["delta"] > 0) != gaining
+                    or proof[i][0] != carried):
+                return False
+            carried += m["delta"]
+    return True
+
+
+def settled(movements, before, after, stamp, first=(), bag=None, *, proof=None, tabs=None):
+    """Move supported units to first sight. Live candidates have no receipt yet."""
     by_item = defaultdict(list)
     for m in movements:
         by_item[m["item"]].append(m)
     for item, group in by_item.items():
-        actual = after.get(item, 0) - before.get(item, 0)
         total = sum(m["delta"] for m in group)
-        # A previous session's total cannot contradict a change between two
-        # comparable bag reads today. Earlier spending can mask a pickup.
-        # Reject impossible opening stock and unsupported reversals.
-        observed = (item in first and after.get(item, 0) >= total
-                    and all(m["delta"] * total > 0 for m in group)
-                    and (actual or (total > 0 and (bag or {}).get(item, 0) >= total)))
-        supported = actual and (
-            total == actual
-            or (
-                abs(total) < abs(actual) and all(m["delta"] * actual > 0 for m in group)
-            )
-        )
-        if observed or supported:
-            for m in group:
-                yield dict(m, confirmed=stamp)
+        opening = before.get(item, 0)
+        one_way = all(m["delta"] * total > 0 for m in group)
+        if stamp is not None:
+            actual = after.get(item, 0) - opening
+            # A previous session's total cannot contradict a change between
+            # comparable bag reads today. Earlier spending can mask a pickup.
+            observed = (item in first and after.get(item, 0) >= total and one_way
+                        and (actual or (total > 0 and (bag or {}).get(item, 0) >= total)))
+            if not (observed or total == actual or
+                    (one_way and total * actual > 0 and abs(total) < abs(actual))):
+                continue  # performance() will retain the wallet residual
+
+        if not one_way and (not total or item in first or not _separate_legs(
+                group, opening, (proof or {}).get(item, ()), (tabs or {}).get(item, ()))):
+            # The raw bag changes are still available in bag_movements().
+            # A net match alone cannot confirm their timing, origin or gross.
+            if total:
+                yield dict(t=stamp if stamp is not None else group[-1]["t"],
+                           item=item, delta=total, confirmed=stamp, net_only=True,
+                           seen="Wallet check" if stamp is not None else "Bag net",
+                           area=None, scene=None)
+            continue
+        for m in group:
+            yield dict(m, confirmed=stamp)
 
 
 def add_context(s, trace):
@@ -532,6 +576,8 @@ def replay(states, initial, events, *, live, first=None):
     interrupted = False
     moves = []
     pending = Counter()
+    proof, tabs = defaultdict(list), defaultdict(list)
+    market = -float("inf")
     queue = iter(events)
     event = next(queue, None)
     last_end = None
@@ -551,7 +597,17 @@ def replay(states, initial, events, *, live, first=None):
                     keep = [m for m in moves if m["item"] not in confirmed
                             and wallet.get(m["item"], 0) == updated.get(m["item"], 0)]
                     moves = [m for m in moves if m["item"] in confirmed]
-                yield from settled(moves, wallet, updated, stamp, (first or {}).get(stamp, ()), settlement)
+                yield from settled(moves, wallet, updated, stamp, (first or {}).get(stamp, ()),
+                                   settlement, proof=proof, tabs=tabs)
+            kept = {m["item"] for m in keep}
+            for k in proof.keys() - kept:
+                del proof[k]
+                tabs.pop(k, None)
+            if kept and scope and scope.get("visible") and scope.get("visible_at") is not None:
+                at, visible = scope["visible_at"], scope["visible"]
+                for k in kept.intersection(visible["stash"].keys() | visible["bag"].keys()):
+                    n = visible["stash"].get(k) if k not in visible["bag"] else None
+                    tabs[k].append((at, n))
             moves = keep
             pending.clear()
             for m in moves:
@@ -567,6 +623,8 @@ def replay(states, initial, events, *, live, first=None):
         if s.get("login"):
             # A new login may expose another bag. Neither bag is a transfer receipt.
             moves.clear()
+            proof.clear()
+            tabs.clear()
             pending.clear()
             previous = None
             paired_scope = None
@@ -579,6 +637,8 @@ def replay(states, initial, events, *, live, first=None):
                 or s.get("unreliable") or map_scene(place[1])):
             interrupted = True
         view = json.loads(s["bag"]) if s.get("bag") else None
+        if s["panel"] in ("exchange", "market", "merchant", "purchase", "buyback"):
+            market = s["a"]
         if s["panel"] not in (None, "map") or (view and view["stash"]):
             if (
                 paired_scope is not None
@@ -624,6 +684,7 @@ def replay(states, initial, events, *, live, first=None):
                 if not delta or wallet.get(name, 0) + pending[name] + delta < 0:
                     continue
                 pending[name] += delta
+                proof[name].append((previous.get(name, 0), market))
                 exact = not interrupted and all(place[:2])
                 moves.append(
                     dict(
@@ -638,8 +699,8 @@ def replay(states, initial, events, *, live, first=None):
                 )
         previous, zone, interrupted = bag, place, bool(s.get("unreliable"))
         paired_scope = None
-    if live:
-        yield from moves
+    if live and moves:
+        yield from settled(moves, wallet, None, None, proof=proof, tabs=tabs)
 
 
 def matched_units(moves):
