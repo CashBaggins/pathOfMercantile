@@ -62,6 +62,13 @@ class View:
         for group in groups:
             if self.only and group.key not in self.picks or not _matches(group, query):
                 continue
+            if query.isdecimal() and self.tab != "Opportunities":
+                # Keep the selected attempt and its exact books even when other scans used this circuit.
+                events = tuple(e for e in group.events if e.result and e.result.scan == int(query))
+                group = routes.Route(group.key, events, group.covered)
+            if self.tab == "Winners":
+                # The row, drill-down and staged example must use the same qualifying attempts.
+                group = routes.Route(group.key, group.results(self.mode), group.covered)
             event = group.pick(self.mode)
             if event:
                 result.append(routes.Row.make(group, event, self.mode))
@@ -93,6 +100,8 @@ class View:
         # Do not let a bad additional pick invalidate an already good draft.
         picks = {} if clear else self.picks.copy()
         if source:
+            if not source.route or not source.markets:
+                raise ValueError("No route recorded for this attempt.")
             key = routes.circuit(source.route)
             if key in picks:
                 del picks[key]

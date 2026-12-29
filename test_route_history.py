@@ -124,6 +124,36 @@ class Comparisons(TestCase):
             view.select(d, extra=planner.book(A, V))
         self.assertIs(view.combined, before)
 
+    def test_mixed_route_counts_rates_latest_sort_and_scan_filter(self):
+        gain = replace(win(1), confirmed="Trade finished")
+        unknown = replace(win(2), mark=None, gold=None, net=(), basis="Completed", confirmed="All steps")
+        flat = replace(win(3), mark=0, confirmed="Your report")
+        loss = replace(win(4), mark=-1, confirmed="Your report", outcome="loss")
+        disputed = replace(win(5), mark=None, confirmed="Your report", basis="Disputed", outcome="profit")
+        other = [win(n, route=(E, D, A)) for n in (6, 7, 8)]
+        groups = history.assemble([], [gain, unknown, flat, loss, disputed, *other], {})
+        winners = View("Winners")
+        winners.sort = "Done"
+        high, low = winners.rows(groups)
+        self.assertEqual((high.count, low.count), (3, 2))
+        self.assertEqual((low.source.scan, low.value, low.gold, low.rate), (2, 1, 50000, 20))
+        self.assertEqual(low.route.positive, 1)
+        winners.mode = "Last win"
+        self.assertIsNone(winners.rows(groups)[1].rate)
+        winners.mode = "Verified"
+        self.assertEqual(winners.rows(groups)[1].count, 1)
+        self.assertEqual(winners.rows(groups)[1].source.scan, 1)
+        done = View("Completed")
+        done.sort = "Done"
+        first, second = done.rows(groups)
+        self.assertEqual((first.source.scan, first.count, second.count), (5, 5, 3))
+        for scan in ("3", "4", "5"):
+            done.query = winners.query = scan
+            self.assertEqual(done.rows(groups)[0].source.scan, int(scan))
+            for mode in ("Pooled", "Last win", "Verified"):
+                winners.mode = mode
+                self.assertFalse(winners.rows(groups))
+
     def test_recent_is_not_best_ever_and_missing_never_becomes_zero(self):
         a, b, c = idea(1, div=4), idea(2, div=.3), idea(3, (D, E, A), div=2)
         groups = history.assemble([a, b, c], [], {})

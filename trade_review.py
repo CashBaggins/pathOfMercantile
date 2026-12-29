@@ -4,6 +4,9 @@ import json
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+import desk_completion as completion
+import desk_poll
+import desk_observer
 import trade_log as log
 import wealth
 from wallet_panel import BG, HEADER, RULE, GOLD, TEXT, MUTED, TEAL, AMBER, WIDTH
@@ -41,9 +44,14 @@ def table(parent, headers, rows, highlight):
 
 
 class TradeWindow(tk.Toplevel):
-    def __init__(self, root, folder, work, *, on_saved=None):
+    def __init__(self, root, folder, work, *, on_saved=None, on_progress=None):
         super().__init__(root)
         self.folder = folder
+        self.on_progress = on_progress
+        self.reader = desk_poll.Reader("Trade history", completion.review, dated=True)
+        self.past = self.pending = False
+        self.rows, self.focused = [], []
+        self.selected = None
         self.on_saved = on_saved
         self.title("Trade history")
         self.configure(bg=BG, padx=15, pady=12)
@@ -58,9 +66,11 @@ class TradeWindow(tk.Toplevel):
         topbar.pack(fill="x", pady=(0, 10))
         tk.Label(topbar, text="Trade history", font=("Georgia", -24),
                  fg=GOLD, bg=BG).pack(side="left")
-        self.selector = ttk.Combobox(topbar, width=30, state="readonly", font=FONT)
+        self.more = button(topbar, "Past quotes", self.past_quotes)
+        self.more.pack(side="left", padx=14)
+        self.selector = ttk.Combobox(topbar, width=38, state="readonly", font=FONT)
         self.selector.pack(side="right", padx=4)
-        tk.Label(topbar, text="View trade", font=FONT, fg=MUTED, bg=BG).pack(side="right", padx=6)
+        button(topbar, "Refresh", self.refresh).pack(side="right")
         self.selector.bind("<<ComboboxSelected>>", lambda e: self.show())
         self.view = tk.Canvas(self, bg=BG, highlightthickness=0)
         scroll = ttk.Scrollbar(self, orient="vertical", command=self.view.yview)
@@ -72,17 +82,136 @@ class TradeWindow(tk.Toplevel):
         self.body.bind("<Configure>", lambda e: self.view.configure(scrollregion=self.view.bbox("all")))
         self.bind("<MouseWheel>", lambda e: self.view.yview_scroll(-int(e.delta/120), "units"))
 
+    def destroy(self):
+        self.reader.close()
+        super().destroy()
+
+    def past_quotes(self):
+        if not self.editing:
+            self.past = not self.past
+            self.more.configure(text="Trades only" if self.past else "Past quotes")
+            self.refresh()
+
     def refresh(self, selected=None):
         if self.editing:
             return
-        self.rows = log.history(self.folder)[::-1]
-        self.selector.configure(values=[
-            f"Scan {r['ScanID']}     {wealth.local_time(r.get('AlertUTC') or r['Timestamp'])}"
-            for r in self.rows])
+        self.selected = log.key(selected) if selected else None
+        if self.reader.request(self.folder, self.past):
+            self.after(35, self.receive)
+        else:
+            self.pending = True
+
+    def receive(self):
+        reply = self.reader.take()
+        if reply is None:
+            self.after(35, self.receive)
+            return
+        if self.pending:
+            self.pending = False
+            if self.reader.request(self.folder, self.past):
+                self.after(35, self.receive)
+            return
+        if self.editing:
+            return
+        if reply.error:
+            line(self.body, "History unavailable. Refresh to try again.", AMBER)
+            return
+        old = self.rows[self.selector.current()].key if self.rows and self.selector.current() >= 0 else None
+        self.rows, self.focused, self.warning = reply.value
+        self.selector.configure(values=[entry.label for entry in self.rows])
         if self.rows:
-            self.selector.current(next((i for i, r in enumerate(self.rows)
-                                        if selected and log.key(r) == log.key(selected)), 0))
+            self.selector.current(next((i for i, entry in enumerate(self.rows)
+                                        if entry.key == (self.selected or old)), 0))
+        else:
+            self.selector.set("")
         self.show()
+
+    def change(self, entry, action):
+        try:
+            action()
+        except (OSError, ValueError, KeyError, TypeError, StopIteration):
+            line(self.body, "Couldn't save that change. Refresh to check this attempt.", AMBER)
+            return
+        for w in self.body.winfo_children():
+            w.destroy()
+        line(self.body, "Saved    ·    Updating history", TEAL)
+        self.refresh()
+        self.selected = entry.key
+        if self.on_progress:
+            self.on_progress()
+
+    def unlinked_report(self, entry):
+        report = entry.unlinked
+        line(self.body, "Report saved    ·    Choose the exact attempt to link it", GOLD, BOLD)
+        line(self.body, "Original statement    ·    " + report["statement"], TEXT)
+        for fact in report["facts"]:
+            if fact.get("id"):
+                row = tk.Frame(self.body, bg=BG)
+                row.pack(fill="x")
+                button(row, "Undo", lambda fid=fact["id"]: self.change(
+                    entry, lambda: completion.declare(self.folder, None, undo=fid))).pack(side="right")
+                line(row, self.fact_label(fact))
+        if not self.focused:
+            line(self.body, "No archived focused quotes available. Your report remains saved.")
+            return
+        choices = ttk.Combobox(self.body, state="readonly", font=FONT, values=[
+            f"{e.label}    {e.route}" for e in self.focused])
+        choices.pack(fill="x", pady=8)
+        def link():
+            if choices.current() >= 0:
+                chosen = self.focused[choices.current()]
+                self.change(chosen, lambda: completion.reports.link(self.folder, report["id"], chosen.record))
+        button(self.body, "Link to selected quote", link).pack(anchor="w")
+
+    def progress(self, entry):
+        state, record = entry.state, entry.record
+        if state.get("complete"):
+            when = f"Reported {completion.clock(state['at'])}" if state.get("at") else "Report time unknown"
+            line(self.body, f"Trade finished    ·    {completion.source(state)}    ·    {when}", TEAL, BOLD)
+        if state.get("steps"):
+            steps = sorted(state["steps"], key=lambda s: s["step"])
+            line(self.body, "Completed steps    " + "   ·   ".join(str(s["step"]) for s in steps)
+                 + "      Report times can differ from fill times.")
+        for fact in state.get("facts", ()):
+            if fact["field"] != "completed":
+                line(self.body, self.fact_label(fact), TEXT)
+        corrections = []
+        if state.get("via") == "finish":
+            corrections.append(("Trade finished", lambda: completion.undo_mark(self.folder, record, None, state)))
+        for step in state.get("steps", ()):
+            if step.get("source") == "user_mark":
+                i = step["step"] - 1
+                corrections.append((f"Step {i+1}    ·    {completion.clock(step['at'])}",
+                                    lambda i=i: completion.undo_mark(self.folder, record, i, state)))
+        for f in state.get("facts", ()):
+            corrections.append((self.fact_label(f),
+                                lambda fid=f["id"]: completion.declare(self.folder, record, undo=fid)))
+        controls = tk.Frame(self.body, bg=BG)
+        controls.pack(fill="x", pady=5)
+        if not state.get("complete") and completion.reports and record and (state or
+                record.get("plan", {}).get("mode") == "refresh" and desk_observer.attempt(self.folder, record)):
+            button(controls, "Trade finished", lambda: self.change(
+                entry, lambda: completion.declare(self.folder, record))).pack(side="left", padx=(0, 12))
+        if corrections:
+            pick = ttk.Combobox(controls, state="readonly", width=45, font=FONT,
+                                values=[f"{i}   {v}" for i, (v, _) in enumerate(corrections, 1)])
+            pick.pack(side="left")
+            if len(corrections) == 1:
+                pick.current(0)
+            else:
+                pick.set("Choose a report or mark to correct")
+            def correct():
+                if pick.current() >= 0:
+                    self.change(entry, corrections[pick.current()][1])
+            button(controls, "Undo selected", correct).pack(side="left", padx=8)
+
+    @staticmethod
+    def fact_label(fact):
+        field = fact["field"].replace("_", " ").capitalize()
+        step = f"Step {fact['step']}   " if fact.get("step") else ""
+        value = " ".join(str(v) for v in (fact.get("qualifier"), fact["value"], fact.get("unit"))
+                         if v is not None) if fact["field"] != "completed" else ""
+        return f"{step}{field}   {value}    ·    {fact['source']}    ·    {completion.clock(fact.get('at'))}"
 
     def show(self):
         self.editing = False
@@ -90,17 +219,36 @@ class TradeWindow(tk.Toplevel):
         self.view.yview_moveto(0)
         for widget in self.body.winfo_children():
             widget.destroy()
+        if self.warning:
+            line(self.body, self.warning, AMBER)
         if not self.rows:
-            line(self.body, "No saved trades. See Order activity for unverified postings and pickups.")
+            line(self.body, "No saved trades. Past quotes lets you report completion on an earlier plan.")
             return
-        self.row = row = self.rows[self.selector.current()]
-        status = row.get("Status") or "Legacy estimate"
-        title = "Matched automatically" if status == "Matched" else status
-        line(self.body, f"Scan {row['ScanID']}    ·    {title}",
-             AMBER if status in ("Review", "Pending") else GOLD, BOLD)
-        line(self.body, row["Path"], TEXT, BOLD)
-        if not row.get("Prediction"):
-            line(self.body, "Legacy estimate only. There is no order breakdown for this alert.")
+        entry = self.rows[self.selector.current()]
+        if entry.unlinked:
+            self.unlinked_report(entry)
+            return
+        self.row = row = entry.ledger
+        status = (row or {}).get("Status")
+        title = {"Review": "Check amounts and fees", "Matched": "Wallet matched",
+                 "Pending": "Settlement pending"}.get(status, status or "Original quote")
+        if not row and entry.state:
+            title = "Your progress"
+        line(self.body, f"Scan {entry.key[0]}    ·    {title}", AMBER if status in ("Review", "Pending") else GOLD, BOLD)
+        line(self.body, entry.route, TEXT, BOLD)
+        self.progress(entry)
+        if row and row.get("MarkDiv") and status == "Verified":
+            amount = float(row["MarkDiv"])
+            measured = "profit" if amount > 0 else "loss" if amount < 0 else "break_even"
+            if completion.result(entry.state) not in (None, measured):
+                line(self.body, "Your result differs from the recorded return. Excluded from the return pool.", AMBER)
+        if not row or not row.get("Prediction"):
+            if entry.state.get("complete"):
+                line(self.body, "Settlement unverified. Reported details and original terms are kept separately.")
+            orders = entry.record.get("best_loop", {}).get("orders", [])
+            if orders:
+                table(self.body, ["Step", "Original quote", "Quoted gold"],
+                      [(i, log.describe(o), f"{o['fee']:,}") for i, o in enumerate(orders, 1)], 1)
             return
         self.plan = json.loads(row["Prediction"])["best_loop"]["orders"]
         table(self.body, ["Change", "Predicted", "Actual", "Difference"], log.comparison(row), 2)
