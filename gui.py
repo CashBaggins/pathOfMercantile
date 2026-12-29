@@ -39,7 +39,7 @@ import desk_sequence
 import sequence_panel
 import scan_planner
 import wallet_panel
-from wallet_feedback import current_check, full_currency
+from wallet_feedback import checked_hold, current_check, full_currency
 from currency_status import CurrencyFeed
 from ascan_settings import get_settings, read_json, matches_run
 
@@ -1301,12 +1301,16 @@ class WealthTrackerWindow(tk.Toplevel):
             status = "Reader retrying"
             if self.reader_status != status:
                 print(f"Currency reader paused. {exc}", flush=True)
+        note = None
         try:
             caption = wallet_panel.reader_caption(status, self.source.status, self.sync, reading, saved)
+            note = checked_hold(self.sync, reading, caption)
         except (AttributeError, TypeError, ValueError):
             caption = status  # Optional detail must never interrupt publication.
         redraw = (getattr(self, "reader_caption", None) != caption or previous_stamp != self.sync.last_read
-                  or previous_audit is not getattr(self.sync, "audit", None))
+                  or previous_audit is not getattr(self.sync, "audit", None)
+                  or note != getattr(self, "checked_note", None))
+        self.checked_note = note
         self.reader_status, self.reader_caption = status, caption
         if watch:
             watch.phase = "publish"
@@ -1317,7 +1321,7 @@ class WealthTrackerWindow(tk.Toplevel):
                 if coverage.get("panel") and self.sync.last_read:
                     tabs[coverage["panel"]] = self.sync.last_read
                 self.currency_feed.publish(self.report, caption, self.sync.last_read, bag=bag,
-                                           sightings=sightings, tabs=tabs, cells=cells)
+                                           sightings=sightings, tabs=tabs, cells=cells, checked_note=note)
             except Exception as exc:
                 interruption = "feed unavailable"
                 if not watch or watch.error != type(exc).__name__:
@@ -1414,6 +1418,7 @@ class WealthTrackerWindow(tk.Toplevel):
         self.first, _ = wallet_panel.history_range(len(self.report.history), self.first, available)
         image = wallet_panel.render(self.report, unit=self.unit, first=self.first, height=height, check=check,
                                     delayed=self.valuations.failed, full_stash=full_currency(self.sync),
+                                    checked_note=getattr(self, "checked_note", None),
                                     status=self.reader_caption, last_read=self.sync.last_read if self.sync else None)
         if self.scale < 1:
             image = image.resize((round(WINDOW_WIDTH * self.scale), round(height * self.scale)),

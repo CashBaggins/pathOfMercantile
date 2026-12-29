@@ -304,14 +304,14 @@ def segments(p, x, y, width, fraction, color):
             p.c.create_rectangle(left, y, left + extent, y + 10, fill=color, width=0)
 
 
-def metrics(p, left, right, color, *, equivalents=None):
+def metrics(p, left, right, color, *, equivalents=None, compact=False):
     for i, (x, (name, value)) in enumerate(zip((p.w - 140, p.w - 13), (left, right))):
-        p.text(x, 14, name, 13, LIGHT, "e", STRONG, fit=120)
-        p.text(x, 36, value, 24, RED if value.startswith("(") else color, "e", DEMI, fit=118)
+        p.text(x, 9 if compact else 14, name, 12 if compact else 13, LIGHT, "e", STRONG, fit=120)
+        p.text(x, 30 if compact else 36, value, 19 if compact else 24, RED if value.startswith("(") else color, "e", DEMI, fit=118)
         if equivalents is not None:
             amount = equivalents[i]
             ink = RED if amount is not None and amount < 0 else SUB
-            p.text(x, 62, exalted(amount), 16, ink, "e", FONT, fit=118)
+            p.text(x, 52 if compact else 62, exalted(amount), 14 if compact else 16, ink, "e", FONT, fit=118)
 
 
 def draw_wallet(p, board, now, error, elapsed, recorder_exit=None):
@@ -374,10 +374,13 @@ def stash_update(reading, tabs):
                key=lambda v: v["at"], default=None)
 
 
-def currency_footer(p, reading, now, state, color):
-    y = p.h-18
-    bag, tabs = currency_clocks(reading)
-    update = stash_update(reading, tabs)
+def currency_footer(p, reading, now, state, color, bag, tabs, update, detail):
+    y = p.h - (11 if detail else 18)
+    if detail:
+        excluded = " excluded" in state
+        if update and not excluded and not (state.startswith("Partial · ") or state == "Watching"):
+            detail = f"{update['held']} held · {detail}"
+        p.text(13, 72, detail, 15, LIGHT if excluded else AMBER, "w", LABEL, fit=475, limit=475)
     width = 125
     if update:
         age = short_age(now, update["at"])
@@ -406,6 +409,7 @@ def currency_reading(feed, board, last_full):
     session = (board.live or {}).get("id")
     if not session or feed.get("session") != session:
         reading.pop("currency_partial", None)
+        reading.pop("checked_note", None)
         if reading.get("state", "").startswith("Partial · "):
             reading["state"] = "Awaiting reader"
     if board.wallet.get("session", session) != session:
@@ -459,15 +463,28 @@ def draw_currency(p, reading, now, session=None):
         if state.startswith(("Watching", "Reading", "Saved", "Checked", "Bag"))
         else {"Away": SUB, "ascan offline": RED, "Reader offline": RED, "ascan failed": RED}.get(state, AMBER)
     )
-    p.icon("divine", 27, 29)
+    bag, tabs = currency_clocks(reading)
+    update = stash_update(reading, tabs)
+    note = reading.get("checked_note")
+    detail = update.get("detail") if update else None
+    if (isinstance(note, dict) and state.startswith(("Saved · ", "Checked · ")) and state.endswith(" held")
+            and reading.get("session") == session and (reading.get("last_read") or 0) >= max(tabs.values(), default=0)):
+        detail = note.get("text")
+        if note.get("excluded") is True:
+            state = state.replace(" held", " excluded")
+    if not isinstance(detail, str) or len(detail) > 160:
+        detail = None
+    sub_y = 52 if detail else 62
+    p.icon("divine", 27, 21 if detail else 29)
     total, ex = reading.get("total"), reading.get("total_ex")
-    p.text(52, 29, number(total, 2) + " Div" if total is not None else "—", 38, DIV, fit=172)
-    p.text(13, 62, f"{ex:,.2f} Ex" if ex is not None else "—", 16, SUB, fit=120)
+    p.text(52, 21 if detail else 29, number(total, 2) + " Div" if total is not None else "—",
+           30 if detail else 38, DIV, fit=172)
+    p.text(13, sub_y, f"{ex:,.2f} Ex" if ex is not None else "—", 14 if detail else 16, SUB, fit=120)
     estimated = reading.get("estimated")
     if reading.get("held") is not None:
         held, priced = reading["held"], reading["priced"]
         coverage = f"{priced}/{held} " + ("· Bag est." if estimated else "priced")
-        p.text(234, 62, coverage, 14, SUB if priced == held else AMBER, "e", LABEL, fit=96)
+        p.text(234, sub_y, coverage, 14, SUB if priced == held else AMBER, "e", LABEL, fit=96)
     match = session and session == reading.get("session")
     net = reading.get("session_div") if match else None
     change = reading.get("change_div") if match else None
@@ -481,6 +498,7 @@ def draw_currency(p, reading, now, session=None):
         ("SESSION NET", number(net, 2)),
         (label, number(change, 4)),
         DIV,
+        compact=bool(detail),
         equivalents=(
             reading.get("session_ex") if net is not None else None,
             reading.get("change_ex") if change is not None else None,
@@ -490,7 +508,7 @@ def draw_currency(p, reading, now, session=None):
         if (reading.get("missing") or reading.get("retained")) and state not in (
                 "ascan failed", "Reader stopped", "Reader offline", "Feed stale", "No feed"):
             state,color = ("Last value" if reading.get("retained") else "Partial value"),AMBER
-        currency_footer(p, reading, now.timestamp(), state, color)
+        currency_footer(p, reading, now.timestamp(), state, color, bag, tabs, update, detail)
     else:
         reading_footer(p, now, reading.get("last_read"), state, color, currency=True)
 

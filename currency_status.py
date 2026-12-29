@@ -62,7 +62,7 @@ class CurrencyFeed:
         else:
             self.continuous = False
 
-    def publish(self, report, state, last_read, *, bag=None, sightings=None, tabs=None, cells=None):
+    def publish(self, report, state, last_read, *, bag=None, sightings=None, tabs=None, cells=None, checked_note=None):
         mark = report.mark if report else {}
         now = time.monotonic()
         if bag is not None:
@@ -110,10 +110,20 @@ class CurrencyFeed:
             suffix = json.dumps(extra, allow_nan=False, separators=(",", ":")).encode("ascii")
             if len(payload) + len(suffix) - 1 <= self.SIZE:
                 payload = payload[:-1] + b"," + suffix[1:]
-        if mark.get("CurrencyPartial") and mark.get("SessionID"):
-            # Display-only. Never advance last_read, scope, bag evidence or periods.
-            extra = json.dumps(mark["CurrencyPartial"], separators=(",", ":")).encode("ascii")
+        update = mark.get("CurrencyPartial") if mark.get("SessionID") else None
+        if update:
+            # Optional text must never displace the accepted clock or any cell evidence.
+            extra = json.dumps(update, separators=(",", ":")).encode("ascii")
             extended = payload[:-1] + b',"currency_partial":' + extra + b"}"
+            if len(extended) > self.SIZE and "detail" in update:
+                clock = {k: v for k, v in update.items() if k != "detail"}
+                extra = json.dumps(clock, separators=(",", ":")).encode("ascii")
+                extended = payload[:-1] + b',"currency_partial":' + extra + b"}"
+            if len(extended) <= self.SIZE:
+                payload = extended
+        if checked_note:
+            note = json.dumps(checked_note, separators=(",", ":")).encode("ascii")
+            extended = payload[:-1] + b',"checked_note":' + note + b"}"
             if len(extended) <= self.SIZE:
                 payload = extended
         self.buffer[:] = payload.ljust(self.SIZE, b"\0")

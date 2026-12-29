@@ -39,7 +39,13 @@ def unit_at(x, y):
 
 def reader_caption(status, source, sync, reading, saved):
     """Describe only confirmed writes. A previous hold can outlive an open panel."""
-    if status in ("Reader retrying", "Audit open") or status.startswith(("Reading ", "Partial · ")):
+    if status.startswith("Partial · "):
+        # Before the matching receipt arrives, don't name a tentative icon as a known holding.
+        warnings = (getattr(sync, "audit", None) or {}).get("warnings", ())
+        if any("unverified unit" in w or "unit calibration" in w for w in warnings):
+            return "Partial · " + warnings[0].partition(" (")[0] + " held"
+        return status
+    if status in ("Reader retrying", "Audit open") or status.startswith("Reading "):
         return status
     if saved or (reading is not None and sync.matches >= 3 and not sync.pending):
         held = set(getattr(reading, "bag_aliases", ())) | set(getattr(reading, "unknown", ()))
@@ -58,7 +64,7 @@ def detail_height(check, height):
 
 
 def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Auto-save on", delayed=False,
-           last_read=None, check=None, full_stash=None):
+           last_read=None, check=None, full_stash=None, checked_note=None):
     """Use explicit pixel columns so changing numbers never shuffle the table."""
     im = Image.new("RGB", (WIDTH, height), BG)
     draw = ImageDraw.Draw(im)
@@ -110,24 +116,24 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
     else:
         update = None
     offset = detail_height(check, height)
-    if check:
-        reason = check.reason
-        if " (" in reason:
-            reason = reason.partition(" (")[0] + " · unclear stack"
-        if update and check.confirmed:
-            text(28, 60, "Currency stash   ·   " + reason, 15, AMBER, limit=282)
-            text(320, 60, f"{len(check.confirmed)} confirmed", 15, TEAL, limit=108)
-            text(496, 60, f"{check.blocked} held", 15, AMBER, SANS, "rm", 63)
-        else:
-            text(28, 60, f"{check.stamp}   {reason}", 15, AMBER, limit=282)
-            text(320, 60, check.summary, 15, MUTED, limit=185)
-        if offset:
-            for i, (name, side, seen, saved) in enumerate(check.examples):
-                x = 28 + i * 385
-                text(x, 101, name, 15, TEXT, BOLD, limit=154)
-                text(x+260, 101, f"{side} ≥{seen:,}", 15, AMBER, SANS, "rm", 100)
-                text(x+359, 101, f"Saved {saved:,}", 15, MUTED, SANS, "rm", 93)
-            rule(117)
+    excluded = checked_note and checked_note["excluded"]
+    detail = check.reason if check else (update or {}).get("detail")
+    accepted = detail and update and (not check or check.confirmed)
+    if checked_note:
+        checked = datetime.fromisoformat(last_read).astimezone().strftime("%H:%M:%S") if last_read else "—"
+        text(28, 60, checked_note["text"], 15, TEXT if excluded else AMBER, limit=470)
+        if excluded:
+            status = status.replace(" held", " excluded")
+        status += " · " + checked
+    elif accepted:
+        text(28, 60, detail, 15, AMBER, limit=384)
+        text(509, 60, f"{update['checked']} confirmed", 15, TEAL, SANS, "rm", 88)
+        text(567, 60, f"{update['held']} held", 15, AMBER, SANS, "rm", 52)
+        if status.startswith("Partial · "):
+            status = "Held · prior balance kept"
+    elif check:
+        text(28, 60, f"{check.stamp}   {check.reason}", 15, AMBER, limit=322)
+        text(505, 60, check.summary, 15, MUTED, SANS, "rm", 148)
     else:
         checked = datetime.fromisoformat(last_read).astimezone().strftime("%b %d   %H:%M:%S") if last_read else "—"
         if update:
@@ -138,8 +144,16 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
             text(260, 60, "Includes bag estimate", 15, AMBER)
         else:
             text(260, 60, "Balances saved   " + clock(view.saved), 15, MUTED)
+    if offset:
+        for i, (name, side, seen, saved) in enumerate(check.examples):
+            x = 28 + i * 385
+            text(x, 101, name, 15, TEXT, BOLD, limit=154)
+            text(x+260, 101, f"{side} ≥{seen:,}", 15, AMBER, SANS, "rm", 100)
+            text(x+359, 101, f"Saved {saved:,}", 15, MUTED, SANS, "rm", 93)
+        rule(117)
     if mark["missing"]:
-        text(633, 60, f"{len(mark['missing'])} unpriced", 15, AMBER, BOLD, "rm", 121)
+        right, room = (649, 74) if accepted and not checked_note else (633, 121)
+        text(right, 60, f"{len(mark['missing'])} unpriced", 15, AMBER, BOLD, "rm", room)
     for i, name in enumerate(("Div", "Ex")):
         x = SWITCH_X + i * 54
         active = unit == name
@@ -166,7 +180,7 @@ def render(view: WalletReport, *, unit="Div", first=0, height=HEIGHT, status="Au
     text(28, height-19, "Audit balances", 15, GOLD, BOLD)
     draw.line((141, height-15, 149, height-23), fill=GOLD, width=2)
     draw.line((142, height-23, 149, height-23, 149, height-16), fill=GOLD, width=2)
-    color = (TEAL if status in ("Checked", "Saved") else AMBER if status.endswith((" held", "· hold"))
+    color = (TEAL if status in ("Checked", "Saved") or excluded else AMBER if status.endswith((" held", "· hold"))
              or status.startswith(
         ("Check", "Held", "Partial ·", "Review", "Reader", "Covered", "Move", "Open")) else MUTED)
     while len(status) > 1 and draw.textlength(status, font=font(SANS, 11)) > 199:

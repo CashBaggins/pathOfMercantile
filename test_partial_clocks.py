@@ -53,7 +53,8 @@ class PartialClocks(unittest.TestCase):
             self.assertEqual(sample["tabs"], {"currency": iso(95)})
             self.assertIsNone(sample["session_ex"])
             self.assertFalse(sample["periods_ex"])
-            self.assertEqual(sample["currency_partial"], dict(at=at, checked=2, held=1))
+            self.assertEqual(sample["currency_partial"], dict(at=at, checked=2, held=1,
+                                                               detail="Tab · Unclear · Regal Orb slot"))
             self.assertEqual(report.wallet, wallet)
             self.assertFalse(report.history)  # unchanged receipts omitted from visible history
         board = md.read_board(fixture.path, datetime.fromtimestamp(131, timezone.utc), {}, [(90, 63)])
@@ -130,6 +131,33 @@ class PartialClocks(unittest.TestCase):
                 draw.reset_mock()
                 wallet_panel.render(view, height=height, full_stash=t + 1)
                 self.assertFalse(any(c.args[2].startswith("Partial") for c in draw.call_args_list))
+
+    def test_uncertain_and_shared_icons_are_distinct(self):
+        from wallet_feedback import checked_hold, hold_reason
+        from wallet_panel import reader_caption
+
+        warning = "Bag R2 C4 (Token · unverified unit)"
+        partial = latest_partial([visit(120, warnings=[warning])], 100, 130)
+        self.assertEqual(partial["detail"], "Bag R2 C4 · Icon uncertain · Token?")
+        self.assertIn(partial["detail"], labels(dict(currency_partial=partial, bag_at=None, state="Watching")))
+        self.assertIn("1 more", hold_reason([warning, "Extra 2 (unknown stack)"]))
+        self.assertIn("Count unclear", hold_reason(["Tab (Regal Orb · count)"]))
+        item = SimpleNamespace(bag_aliases=("Token",), unknown=(),
+                               diagnostics=("Bag R2 C4 Token · shared quest artwork",))
+        sync = SimpleNamespace(pending=True, matches=3, handled=item, audit=dict(warnings=[warning]))
+        self.assertNotIn("Token", reader_caption("Partial · Token held", "Reading", sync, item, False))
+        self.assertIsNone(checked_hold(sync, item, "Checked · 1 held"))
+        sync.pending = False
+        caption = "Checked · 1 held"
+        note = checked_hold(sync, item, caption)
+        feed = CurrencyFeed("test", buffer=bytearray(CurrencyFeed.SIZE))
+        feed.publish(SimpleNamespace(mark=dict(SessionID="s")), caption, iso(125), tabs={"currency": iso(125)},
+                     checked_note=note)
+        shown = " ".join(labels(feed.read()))
+        self.assertIn("Bag R2 C4 · Token · Shared quest icon · No action needed", shown)
+        self.assertIn("1 excluded", shown)
+        feed.publish(None, "Watching", iso(126))
+        self.assertNotIn("checked_note", feed.read())
 
     def test_only_accepted_currency_visits_can_advance(self):
         good = visit(115)
