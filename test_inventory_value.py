@@ -101,10 +101,9 @@ class Projections(unittest.TestCase):
             state(4, 7, area="Map B"),
         ]
         moves = self.run_bag(states)
-        self.assertEqual(
-            [(m["delta"], m["scene"], m["seen"]) for m in moves],
-            [(1, None, "Map B"), (-1, "Map B", "Map B")],
-        )
+        self.assertEqual(moves, [])  # An uncorroborated round trip has no booked flow.
+        raw = list(session_review.bag_movements(states))
+        self.assertEqual([(m["delta"], m["scene"]) for m in raw[1:]], [(1, "Map B"), (-1, "Map B")])
         self.assertEqual(iv.adjusted({E: 10}, moves), {E: 10})
         self.assertFalse(self.run_bag([state(1, 20), state(2, 1)]))
         self.assertFalse(
@@ -122,9 +121,10 @@ class Projections(unittest.TestCase):
         self.assertEqual(
             self.run_bag(states + [state(4, 2)], events=[(5, {E: 13}, {})]), []
         )
-        self.assertEqual(
-            len(self.run_bag(states + [state(4, 2)], events=[(5, {E: 12}, {})])), 3
-        )
+        mixed = states + [state(4, 2)]
+        self.assertEqual([m["delta"] for m in session_review.bag_movements(mixed)], [1, 2, -1])
+        net, = self.run_bag(mixed, events=[(5, {E: 12}, {})])
+        self.assertEqual((net["delta"], net["t"], net["area"], net["net_only"]), (2, 5, None, True))
 
     def test_window_cutoff_and_review_are_identical_before_and_after_sync(self):
         c = wealth._Changes(
