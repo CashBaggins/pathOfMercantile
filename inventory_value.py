@@ -585,6 +585,8 @@ def replay(states, initial, events, *, live, first=None):
     paired_scope = None
     interrupted = False
     moves = []
+    window = 0
+    recovery = {}
     pending = Counter()
     proof, tabs = defaultdict(list), defaultdict(list)
     market = -float("inf")
@@ -671,6 +673,11 @@ def replay(states, initial, events, *, live, first=None):
         if view.get("stash") is not False:
             raise ValueError("Ambiguous inventory source")
         bag = counts(view["counts"])
+        if previous is None or paired_scope is not None:
+            # Comparisons after a panel, gap or receipt cannot retract a
+            # pickup in a different bag window (possibly still awaiting sync).
+            window = len(moves)
+            recovery.clear()
         if previous is not None:
             names = previous.keys() | bag.keys()
             if paired_scope is not None:
@@ -690,18 +697,29 @@ def replay(states, initial, events, *, live, first=None):
                     # count guard, applied independently to each name.
                     names = {k for k in names if previous.get(k, 0) <= wallet.get(k, 0) + pending[k]}
             for name in sorted(names):
-                delta = bag.get(name, 0) - previous.get(name, 0)
+                prior = previous.get(name, 0)
+                current = bag.get(name, 0)
+                if name in recovery:
+                    # A partial rebound proves neither a pickup nor a spend.
+                    if current < recovery[name]:
+                        continue
+                    prior = recovery.pop(name)
+                delta = current - prior
                 if not delta:
                     continue
                 if wallet.get(name, 0) + pending[name] + delta < 0:
-                    # An unbookable fall in a carried stack must not create
-                    # income when it rebounds. Retain just its comparison
-                    # baseline until recovery or a break in bag continuity.
-                    # This local copy never becomes a wallet or a receipt.
-                    bag[name] = previous[name]
+                    # The fall exceeds recorded stock. It cannot fund a debit,
+                    # but contradicts the provisional rise in this same bag.
+                    # Roll this item back to its first comparable count. A
+                    # rebound to that count is not a fresh pickup.
+                    for i in range(len(moves) - 1, window - 1, -1):
+                        if moves[i]["item"] == name:
+                            prior, _ = proof[name].pop()
+                            pending[name] -= moves.pop(i)["delta"]
+                    recovery[name] = prior
                     continue
                 pending[name] += delta
-                proof[name].append((previous.get(name, 0), market))
+                proof[name].append((prior, market))
                 exact = not interrupted and all(place[:2])
                 moves.append(
                     dict(
