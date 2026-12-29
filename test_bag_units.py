@@ -103,6 +103,27 @@ class SingleUnits(unittest.TestCase):
                         self.assertNotEqual(result[2], units.SHARED)
                     self.assertEqual(self.check(tile), expected)
 
+    def test_bright_shared_art_requires_the_whole_unmarked_object(self):
+        name = "An Audience with the King"
+        self.assertIn(name, self.aliases)
+        for i, (dx, dy) in enumerate(((0, 1), (1, 0), (1, 1))):
+            with self.subTest(dx=dx, dy=dy):
+                tile = cv2.convertScaleAbs(expanded(self.reader, name, dx, dy), alpha=1.9)
+                self.assertEqual(self.check(tile, i), (name, None, units.SHARED))
+                # Same registered body in the cache, different count area.
+                marked = tile.copy()
+                marked[5:19, 8:15] = 255
+                self.assertNotEqual(self.check(marked, i)[2], units.SHARED)
+                self.assertEqual(self.check(tile, i), (name, None, units.SHARED))
+                region = tile[20:67, 2:67]
+                ranks = self.reader._rank_icons(region, None, 1, True)
+                for rival in (("Breachstone", .98, .50), (name, .94, .93)):
+                    with patch.object(self.reader, "_rank_icons", return_value=rival):
+                        self.assertIsNone(units.expanded_fit(self.reader, region, ranks))
+                # The recovery cannot be used to confirm a tradeable unit.
+                with patch.object(units, "references", return_value=(self.art, frozenset())):
+                    self.assertIsNone(units.expanded_fit(self.reader, region, ranks))
+
     def test_registration_needs_two_distinct_matching_winners(self):
         name = "Ancient Crisis Fragment"
         tile = expanded(self.reader, name, 1, 1)
@@ -187,6 +208,11 @@ class GuardedWallet(unittest.TestCase):
     def test_shared_item_preserves_previous_holding(self):
         name = sorted(units.references()[1])[0]
         self.exercise(synthetic(self.app.fake.reader, name), name, ct.BAG[9], {name: 2})
+
+    def test_bright_shared_art_leaves_unrelated_updates_available(self):
+        name = "An Audience with the King"
+        tile = cv2.convertScaleAbs(expanded(self.app.fake.reader, name, 0, 1), alpha=1.9)
+        self.exercise(tile, name, ct.BAG[4], {})
 
     def test_move_between_positions_and_restore_after_cover(self):
         a = self.app
