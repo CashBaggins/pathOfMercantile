@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 import math
+import re
 
 from inventory_value import ReceiptTimeline, _capture_time
 
@@ -43,6 +44,59 @@ def full_currency(sync):
     return _capture_time(coverage.get("views", {}).get("currency", {}).get("at"))
 
 
+_BAG_SLOT = r"Bag R[1-5] C(?:1[0-2]|[1-9])"
+
+
+def hold_reason(warnings):
+    """Summarize one physical slot. A blocked *balance* count is not a slot count."""
+    if not isinstance(warnings, (list, tuple)) or not warnings or not isinstance(warnings[0], str):
+        return ""
+    match = re.fullmatch(rf"({_BAG_SLOT}|Tab|Extra [1-9]\d?) (?:\(([^()\r\n]{{1,120}})\)|obscured)", warnings[0])
+    if not match:
+        return ""
+    place, detail = match.groups()
+    name, _, issue = (detail or "").partition(" · ")
+    if not detail:
+        label = "Slot covered"
+    elif name == "unknown stack":
+        label = "May be empty" if issue == "unverified vacancy" else "unknown item"
+    elif issue in ("unverified unit", "unit calibration", "icon", "highlighted", "unverified vacancy"):
+        why = {"unverified unit": "Icon uncertain", "unit calibration": "No icon reference",
+               "icon": "Icon unclear", "highlighted": "Highlighted", "unverified vacancy": "Empty slot unclear"}
+        item = name + (" slot" if place == "Tab" else "?")
+        label = f"{why[issue]} · {item}"
+    elif issue in ("digits", "count") or (not issue and place != "Tab"):
+        label = f"Count unclear · {name}"
+    elif issue.startswith(("over limit ", "abbreviated ", "decimal ")):
+        label = f"Check count · {name}"
+    else:
+        # Legacy fixed slots did not distinguish an icon failure from an unread count.
+        label = f"Unclear · {name} slot" if place == "Tab" else f"Unclear · {name}?"
+    more = f" · {len(warnings)-1} more" if len(warnings) > 1 else ""
+    return f"{place}{more} · {label}"
+
+
+def checked_hold(sync, reading, caption):
+    """Only a successful paired check can report an intentional shared-icon exclusion."""
+    if (not caption.endswith(" held") or not caption.startswith(("Saved · ", "Checked · "))
+            or reading is None or sync.pending or sync.matches < 3 or reading != sync.handled):
+        return None
+    if reading.unknown:
+        name = reading.unknown[0]
+        return dict(text=f"{reading.panel.title()} tab · Slot unclear · {name}", excluded=False)
+    if not reading.bag_aliases:
+        return None
+    name = reading.bag_aliases[0]
+    # Only use the location from that same observation, never a prior bag arrangement.
+    place = "Bag"
+    for diagnostic in reading.diagnostics:
+        slot = diagnostic.removesuffix(f" {name} · shared quest artwork")
+        if slot != diagnostic and re.fullmatch(_BAG_SLOT, slot):
+            place = slot
+            break
+    return dict(text=f"{place} · {name} · Shared quest icon · No action needed", excluded=True)
+
+
 def latest_partial(receipts, start, end):
     """Display evidence only. Search persisted visits, including unchanged checks.
 
@@ -68,7 +122,10 @@ def latest_partial(receipts, start, end):
             continue
         check = partial_check(audit, counts, written=written, after=audit.get("last_clear"))
         if check and check.confirmed:
-            return dict(at=at, checked=len(check.confirmed), held=check.blocked)
+            update = dict(at=at, checked=len(check.confirmed), held=check.blocked)
+            if check.blocked and check.reason != "Partial check":
+                update["detail"] = check.reason
+            return update
     return None
 
 
@@ -87,9 +144,7 @@ def partial_check(audit, saved, *, written, after):
         if scope.get("partial_at") != at or not isinstance(audit.get("blocked"), (list, tuple)):
             return None
         blocked = len(audit["blocked"])
-        warnings = audit.get("warnings")
-        reason = str(warnings[0]) if isinstance(warnings, (list, tuple)) and warnings else "Partial check"
-        reason = reason.replace(" (unknown stack)", " · unknown item")
+        reason = hold_reason(audit.get("warnings")) or "Partial check"
     elif panel in ("currency", "essence", "ritual", "runes") and not audit.get("warnings"):
         blocked, reason = None, panel.title()
     else:
