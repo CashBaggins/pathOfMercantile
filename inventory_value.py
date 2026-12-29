@@ -439,14 +439,15 @@ def covered(names, scope):
 
 def first_checks(initial, events, audits):
     """Each name needs its own session baseline. A price mark cannot supply one."""
-    if initial is None:
-        return {}  # The first recorded wallet is already the opening balance.
-    remaining = set(initial)
+    # The ledger is sparse. Even the first ever row can cover only part of
+    # the wallet. Retire a name on its own check (including a checked zero),
+    # not because a neighbouring stack established the first ledger row.
+    remaining = set(initial or ())
     for _, wallet, bag, _ in events:
         remaining.update(wallet or {})
         remaining.update(bag or {})
     first = {}
-    prior = initial
+    prior = initial or {}
     for t, wallet, _, scope in events:
         if scope and scope.get("invalid"):
             continue
@@ -457,8 +458,17 @@ def first_checks(initial, events, audits):
                                         if prior.get(k, 0) != wallet.get(k, 0))
         else:
             names = covered(remaining, scope)
-            if scope and t in audits:
-                names = names.intersection(_names(audits[t].get("stash")))
+            if wallet is None and not scope:
+                # An old unchanged checkpoint has no list of checked slots.
+                # It can repeat known holdings, not prove new names were empty.
+                names = names.intersection(prior)
+            elif wallet is not None and t in audits:
+                # A legacy total establishes its named holdings. Missing
+                # columns (and invalid audits) don't establish empty slots.
+                if scope:
+                    names = names.intersection(_names(audits[t].get("stash")))
+                else:
+                    names = names.intersection(receipt_evidence(audits[t], wallet)["observed"])
             if names:
                 first[t] = set(names)
                 remaining.difference_update(names)
@@ -681,7 +691,14 @@ def replay(states, initial, events, *, live, first=None):
                     names = {k for k in names if previous.get(k, 0) <= wallet.get(k, 0) + pending[k]}
             for name in sorted(names):
                 delta = bag.get(name, 0) - previous.get(name, 0)
-                if not delta or wallet.get(name, 0) + pending[name] + delta < 0:
+                if not delta:
+                    continue
+                if wallet.get(name, 0) + pending[name] + delta < 0:
+                    # An unbookable fall in a carried stack must not create
+                    # income when it rebounds. Retain just its comparison
+                    # baseline until recovery or a break in bag continuity.
+                    # This local copy never becomes a wallet or a receipt.
+                    bag[name] = previous[name]
                     continue
                 pending[name] += delta
                 proof[name].append((previous.get(name, 0), market))
@@ -724,9 +741,14 @@ def for_session(db, receipts, states, start, end, live, *, between=None):
     initial, events = anchors(db, receipts, start, end, states)
     audits = {t: a for t, _, a in receipts if a is not None and start <= t <= end}
     first = first_checks(initial, events, audits)
-    # Even with no older ledger, two comparable bag observations can establish
-    # an increase before the very first paired inventory row.
-    base = {} if initial is None and events and events[0][2] is not None else initial
+    # Standalone bag changes can precede even the first *partial* check.
+    # Start the comparison, not a zero wallet observation. Only confirmed
+    # splits can settle a change, and held names keep their pending evidence.
+    base = initial
+    if initial is None and events:
+        _, _, bag, scope = events[0]
+        if bag is not None or (scope and scope.get("panel") == _PARTIAL):
+            base = {}
     moves = list(replay(states, base, events, live=live, first=first))
     if between is not None and first:
         matched = matched_units(moves)
@@ -735,7 +757,9 @@ def for_session(db, receipts, states, start, end, live, *, between=None):
             current = previous if wallet is None else wallet
             # First-check credits are keyed by confirmation time. A duplicate
             # anchor must not turn the same matched units into a session gap.
-            if t in first and (t != last or previous != current):
+            # No residual to explain on the first ever row itself. Names
+            # still held there may have their first check on a later row.
+            if previous is not None and t in first and (t != last or previous != current):
                 gap = dict(residual(previous, current, audits.get(t), matched[t], first[t]))
                 if gap:
                     between[t] = gap
