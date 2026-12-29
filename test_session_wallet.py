@@ -61,6 +61,121 @@ class SessionWallet(unittest.TestCase):
         self.assertEqual(between, {t: v for t, v in c.between.items() if t >= 100})
         return mark, review
 
+    def partial(self, t, wallet, checked, held):
+        self.record(t, wallet, source="currency_partial", stash=checked, bag=dict.fromkeys(checked, 0),
+                    coverage=dict(panel="currency_partial", confirmed=list(checked),
+                                  partial_at=stamp(t), deferred=held), blocked=held)
+
+    def test_cold_partial_keeps_ownership_but_only_books_changes_from_known_quantities(self):
+        self.partial(110, {C: 4}, {C: 4, J: 0}, [E])
+        self.partial(120, {C: 6}, {C: 6}, [E, J])
+        self.record(130, {C: 6, E: 52, J: 3})
+        mark, rows = self.read()
+        self.assertEqual([(m["item"], m["delta"], m["t"]) for m in rows], [(C, 2, 120), (J, 3, 130)])
+        self.assertEqual(self.changes.between, {130: {E: 52}})
+        self.assertAlmostEqual(mark["TotalDiv"], 1.18)
+        self.assertEqual(mark["SessionEx"], 26)
+        self.assertEqual(mark["PeriodEx"]["League"], 26)
+        # Reopen the same history with no in-memory state.
+        self.changes = wealth._Changes(("now", 100, None), datetime.fromtimestamp(4000, timezone.utc))
+        for row in self.rows:
+            self.changes.observe(row)
+        self.assertEqual(self.read(), (mark, rows))
+        self.record(140, {C: 6, E: 47, J: 3})
+        self.assertEqual(self.read()[0]["SessionEx"], 21)
+
+    def test_empty_cold_hold_and_neutral_resolution_have_different_meanings(self):
+        self.partial(110, {}, {}, [E, C])
+        # Only E was checked at zero. An uncovered C is not a known zero.
+        scope = dict(panel="currency", deferred=[C])
+        self.db.execute("INSERT INTO currency_checks VALUES (?,?,?,?)",
+                        (stamp(120), stamp(121), "{}", json.dumps(scope)))
+        self.record(130, {C: 6, E: 5})
+        mark, rows = self.read()
+        self.assertEqual(self.changes.between, {130: {C: 6}})
+        self.assertEqual([(m["item"], m["delta"]) for m in rows], [(E, 5)])
+        self.assertEqual(mark["SessionEx"], 5)
+
+    def test_first_partial_after_map_keeps_independent_gain_before_later_deposit(self):
+        self.bag(101, 5)
+        self.bag(102, 7)
+        self.partial(110, {C: 1}, {C: 1}, [E])
+        self.assertEqual(self.read()[0]["SessionEx"], 2)
+        self.record(150, {C: 1, E: 12})
+        mark, rows = self.read()
+        self.assertEqual([(m["delta"], m["t"], m["confirmed"], m["area"]) for m in rows],
+                         [(2, 102, 150, "Map A")])
+        self.assertEqual(self.changes.between, {150: {E: 10}})
+        self.assertEqual((mark["SessionEx"], mark["ChangedAt"]), (2, 102))
+
+    def test_held_stock_rebound_and_gap_do_not_erase_independent_pickup(self):
+        self.partial(110, {C: 1}, {C: 1}, [E])
+        for t, n in enumerate((20, 2, 20, 2), 115):
+            self.bag(t, n)
+            self.assertFalse(self.read()[1])
+        # The gap must also end the earlier comparison.
+        self.bag(150, 0)
+        self.bag(151, 2)
+        self.record(160, {C: 1, E: 22})
+        mark, rows = self.read()
+        self.assertEqual([(m["t"], m["delta"]) for m in rows], [(151, 2)])
+        self.assertEqual(self.changes.between, {160: {E: 20}})
+        self.assertEqual(mark["SessionEx"], 2)
+
+    def test_dedicated_first_and_transfer_then_spend_and_gain(self):
+        essence = "Lesser Essence of Ice"
+        rates = {**RATES, essence: .01}
+        self.record(110, {essence: 2}, stash={essence: 2}, opening={essence: 2},
+                    coverage=dict(panel="essence", confirmed=[essence]))
+        self.partial(120, {essence: 2, E: 13}, {E: 13}, [C])
+        self.record(130, {essence: 2, E: 13, C: 3}, stash={E: 9, C: 3}, bag={E: 4},
+                    coverage=dict(panel="currency"))
+        mark, rows = self.read(rates)
+        self.assertFalse(rows)
+        self.assertIsNone(mark["ChangedAt"])
+        self.assertEqual(self.changes.between, {120: {E: 13}, 130: {C: 3}})
+        self.bag(140, 4)
+        self.bag(141, 1)
+        self.record(150, {essence: 2, E: 10, C: 3})
+        self.record(160, {essence: 2, E: 13, C: 3})
+        mark, rows = self.read(rates)
+        self.assertEqual([(m["delta"], m["t"]) for m in rows], [(-3, 141), (3, 160)])
+        self.assertEqual(mark["SessionEx"], 0)
+
+    def test_catalogue_growth_does_not_create_a_zero_from_legacy_columns(self):
+        self.record(20, {C: 1}, "Reference")
+        self.record(115, {C: 1, J: 0})
+        # A repeated page from that older catalogue has no record of E.
+        self.db.execute("INSERT INTO currency_checks VALUES (?,?,?,NULL)",
+                        (stamp(120), stamp(121), "{}"))
+        self.record(125, {C: 1, J: 2, E: 8})
+        self.record(130, {C: 1, J: 2, E: 11})
+        mark, rows = self.read()
+        self.assertEqual([(r["item"], r["delta"]) for r in rows], [(J, 2), (E, 3)])
+        self.assertEqual(self.changes.between, {125: {E: 8}})
+        self.assertAlmostEqual(mark["SessionEx"], 7)
+
+    def test_unknown_then_clear_is_not_a_trade_or_wallet_interval(self):
+        self.partial(110, {C: 2}, {C: 2}, [E])
+        self.record(125, {C: 2, E: 73})
+        mark, rows = self.read()
+        self.assertFalse(rows)
+        self.assertIsNone(mark["ChangedAt"])
+        self.assertEqual(mark["SessionEx"], 0)
+        self.assertAlmostEqual(mark["TotalDiv"], .93)
+        session = dict(start=100, seen=4000, id="now")
+        review = dict(earnings=rows, between_sessions=[
+            dict(t=t, items=d) for t, d in self.changes.between.items()])
+
+        def fixed(*args, prices):
+            prices.update(RATES)
+
+        with patch.object(session_review, "fixed_prices", fixed):
+            marks, receipts = earnings_history.timeline(None, self.rows, session, review)
+        self.assertEqual((marks[-1]["quantity_ex"], marks[-1]["unobserved_ex"]), (0, 73))
+        self.assertFalse(any(r["asset"] == E for r in
+                             earnings_history.wallet_intervals({}, session, receipts, [E])))
+
     def test_opening_spend_preserved_in_wealth_only_then_current_spending_counts(self):
         self.record(10, {E: 80, C: 2, J: 3}, "Reference")
         self.bag(120, 0)

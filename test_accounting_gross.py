@@ -25,6 +25,65 @@ def held(t, n, *, stored=True, at=None):
 
 
 class Gross(unittest.TestCase):
+    def test_larger_fall_retracts_only_the_unsupported_rise(self):
+        for opening in ({}, {E: 0}, {E: 1}):
+            for series in ((2, 5, 0), (3, 6, 1), (7, 9, 13, 5, 6),
+                           (8, 2, 8, 14, 3, 9, 6), (8, 10, 1, 7, 2, 7)):
+                with self.subTest(opening=opening, series=series):
+                    spans = [view(t, {E: n, OTHER: int(t >= 2)}) for t, n in enumerate(series, 1)]
+                    original = deepcopy(spans)
+                    receipt = (20, {E: 50, OTHER: 1}, {})
+                    for live, checks in ((True, []), (True, [receipt]), (False, [receipt])):
+                        moves = list(iv.replay(spans, opening, checks, live=live, first={20: {E}}))
+                        self.assertEqual([(m["item"], m["delta"], m["t"]) for m in moves],
+                                         [(OTHER, 1, 2)])
+                        self.assertEqual(iv.adjusted(opening, moves).get(E, 0), opening.get(E, 0))
+                    self.assertEqual(spans, original)
+
+    def test_decline_with_recorded_stock_can_still_be_a_real_net_spend(self):
+        spans = [bag(1, 2), bag(2, 5), bag(3, 1)]
+        for observed in (False, True):
+            checks = [(4, {E: 4}, {})] if observed else []
+            move, = iv.replay(spans, {E: 5}, checks, live=True)
+            self.assertEqual((move["delta"], move["area"], move["net_only"]), (-1, None, True))
+            self.assertEqual(move["confirmed"], 4 if observed else None)
+        self.assertFalse(list(iv.replay(spans, {}, [(4, {E: 42}, {})], live=False, first={4: {E}})))
+
+    def test_recovery_is_measured_from_the_supported_count_not_the_low_or_peak(self):
+        for series in ((7, 11, 1, 4, 10), (7, 0, 7, 10), (7, 10, 5, 8, 2, 10)):
+            spans = [bag(t, n) for t, n in enumerate(series)]
+            moves = list(iv.replay(spans, {}, [(12, {E: 40}, {})], live=False, first={12: {E}}))
+            self.assertEqual([(m["t"], m["delta"]) for m in moves], [(len(series) - 1, 3)])
+
+    def test_unobserved_gap_or_deposit_ends_only_the_current_comparison(self):
+        first = [bag(1, 2), bag(2, 5)]
+        reset = bag(3, 0, HOME, stash=True, panel="stash")
+        for spans in (first, first + [reset, bag(4, 8), bag(5, 11), bag(6, 0)],
+                      first + [bag(4, 8), bag(5, 11), bag(6, 0)]):
+            for checks in ([], [(8, {E: 20}, {})]):
+                moves = list(iv.replay(spans, {}, checks, live=True, first={8: {E}}))
+                self.assertEqual([(m["t"], m["delta"]) for m in moves], [(2, 3)])
+        for boundary in ([], [reset]):
+            spans = [bag(0, 2), bag(1, 5), bag(2, 0), *boundary, bag(4, 0), bag(5, 3)]
+            moves = list(iv.replay(spans, {}, [(8, {E: 20}, {})], live=False, first={8: {E}}))
+            self.assertEqual([(m["t"], m["delta"]) for m in moves], [(5, 3)])
+
+    def test_receipts_survive_later_reversal_and_wallet_gain_is_not_automatically_map_loot(self):
+        spans = [bag(1, 2), bag(2, 5), bag(3, 0, HOME, stash=True),
+                 bag(4, 5, HOME), bag(5, 1, HOME),
+                 bag(7, 8), bag(8, 11), bag(9, 0)]
+        checks = [(2.5, {E: 5}, {E: 5}), (5.5, {E: 1}, {E: 1}), (10, {E: 1}, {})]
+        moves = list(iv.replay(spans, {E: 2}, checks, live=False))
+        self.assertEqual([(m["t"], m["delta"], m["confirmed"]) for m in moves],
+                         [(2, 3, 2.5), (5, -4, 5.5)])
+
+        for opening in ({}, {E: 20}):
+            close = {E: opening.get(E, 0) + 3}
+            receipt = (10, close, {})
+            moves = list(iv.replay(spans[-3:], opening, [receipt], live=False))
+            ledger = iv.performance([(0, opening, None), receipt], moves, {})
+            self.assertEqual([(m["delta"], m["area"], m["t"]) for m in ledger], [(3, None, 10)])
+
     def test_single_peak_books_only_observed_net_on_both_paths(self):
         for initial, middle, final in [(0, 10, 2), (20, 2, 18), (20, 2, 20)]:
             states = [bag(1, initial), bag(2, middle), bag(3, final), bag(4, 0, HOME, stash=True)]
