@@ -12,6 +12,7 @@ import numpy as np
 import currency_tab as ct
 import currency_validation as validation
 import quantity_probe
+import stack_guard as guard
 import stack_proof as proof
 from stack_proof_review import propose
 from test_stack_guard import paint
@@ -47,6 +48,29 @@ class StackProofTests(unittest.TestCase):
             for text in ("037", "378", "46", "65", "52"):
                 value = self.read(paint(self.art, text, x=8))
                 self.assertIn(value, (None, int(text)) if text[0] != "0" else (None,))
+
+    def test_glints_inside_a_verified_loop_only(self):
+        with patch.object(proof, "profiles", return_value=self.bank):
+            for digit in "0689":
+                # Alter only the background inside the bowl. Never erase a
+                # stencil pixel, an open counter, or a plausible continuation.
+                tile = paint(self.art, digit+"7", x=8)
+                x, y, _ = guard._print(tile)[0]
+                interior = proof._glyph_interior(digit) & (proof.STENCILS[digit] < 0)
+                row, col = np.argwhere(interior)[0]
+                tile[y-1+row, x-1+col] = 255
+                with self.subTest(digit=digit):
+                    self.assertEqual(proof.glints(tile, guard._print(tile), 50),
+                                     proof.glints(paint(self.art, digit+"7", x=8),
+                                                  guard._print(tile), 50))
+                    if digit != "0":
+                        self.assertEqual(self.read(tile), int(digit+"7"))
+                    else:
+                        self.assertIsNone(self.read(tile))
+                    tile[7, 36] = 255
+                    self.assertIsNone(self.read(tile))
+        for digit in "123457":
+            np.testing.assert_array_equal(proof._glyph_interior(digit), proof.STENCILS[digit] >= 0)
 
     def test_suffix_and_excess_ink_are_vetoes(self):
         with patch.object(proof, "profiles", return_value=self.bank):

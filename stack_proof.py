@@ -56,19 +56,27 @@ def badge_seal(tile, name):
     return blake2b(tile[40:67, 39:67].tobytes(), digest_size=16).hexdigest()
 
 
-def glints(tile, marks, stop):
-    """Locations of neutral, bright pixels outside *painted* stencil pixels.
+@lru_cache(maxsize=10)
+def _glyph_interior(digit):
+    """Exclude only paint and spaces completely surrounded by a verified glyph.
 
-    Do not mask rectangles. A stray mark in a glyph hole or in the joining
-    column must have been visible as artwork in a reviewed reference.
+    Flood through diagonal gaps too. A glint in the bowl cannot extend the
+    word. Ink accessible from outside still requires an artwork witness.
     """
+    free = np.pad((STENCILS[digit] < 0).astype(np.uint8), 1, constant_values=1)
+    cv2.floodFill(free, None, (0, 0), 0, flags=8)
+    return (STENCILS[digit] >= 0) | (free[1:-1, 1:-1] != 0)
+
+
+def glints(tile, marks, stop):
+    """Neutral highlights still exposed outside complete, exact stencils."""
     top = tile[:28, :65]
     ink = cv2.inRange(top, (240,)*3, (255,)*3)
     ink[cv2.subtract(top.max(axis=2), top.min(axis=2)) > 4] = 0
     for x, y, digit in marks:
-        stencil = STENCILS[digit]
-        h, w = stencil.shape
-        ink[y-1:y-1+h, x-1:x-1+w][stencil >= 0] = 0
+        covered = _glyph_interior(digit)
+        h, w = covered.shape
+        ink[y-1:y-1+h, x-1:x-1+w][covered] = 0
     ink[:, stop:] = 0
     return int.from_bytes(np.packbits(ink).tobytes(), "little")
 
