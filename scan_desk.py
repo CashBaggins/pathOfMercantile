@@ -106,6 +106,7 @@ class Calculation:
         self.identity = self.key(profile, state)
         self.counts = self.missed = None
         self.waiting = self.logged = False
+        self.partial = ""
 
     @staticmethod
     def key(profile, state):
@@ -439,10 +440,21 @@ class Desk:
             last = desk_poll.processed(profile)
             stage = "Scan result"
             complete = done.get("latest_complete_scan", -1) == self.previous
+            # Incomplete OCR can still produce a ranked partial discovery.
+            # Only the watcher's terminal record establishes accepted coverage.
+            partial_work = (complete and done.get("status") == "incomplete"
+                            and done.get("session") == state.get("session")
+                            and done.get("service") == state.get("service")
+                            and state.get("phase") == "finished" and not state.get("handoff")
+                            and (not self.active or planner.discovery(self.active))
+                            and type(done.get("processed")) is int and type(done.get("expected")) is int
+                            and 0 < done["processed"] < done["expected"])
             if state.get("handoff") and complete:
                 self.note = f"Scan {self.previous}   ·   Early stop   ·   History only"
             elif self.partial and key[0] == self.previous:
                 self.note = f"Scan {self.previous}   ·   Partial discovery"
+            elif partial_work and last < self.previous:
+                self.note = f"Scan {self.previous}   ·   OCR {done['processed']}/{done['expected']}   ·   Partial"
             elif done.get("status") in ("recovered", "incomplete") and complete:
                 self.note = (f"Scan {self.previous}   ·   {done['status'].capitalize()} "
                              f"{done.get('processed', 0)}/{done.get('expected', 0)}   ·   History only")
@@ -476,9 +488,10 @@ class Desk:
                 elif last != self.previous:
                     self.progress = f"Scan {self.previous}    ·    Verifying captures and market depth"
                     if (not capturing and last < self.previous and planner.planned(state.get("session"))
-                            and state.get("phase") == "finished" and done.get("status") == "complete"
+                            and state.get("phase") == "finished" and (done.get("status") == "complete" or partial_work)
                             and (self.session is None or self.session == state["session"])):
                         self.show_calculation(profile, state, previous)
+                        self.calculation.partial = self.note if partial_work else ""
                 return
             self.active = None
             if self.view == "shortlist" and self.shortlist and not self.shortlist.key:
@@ -1142,8 +1155,11 @@ def render(desk, now=None):
                  "Keep PoE 2 focused and the controls clear until capture ends.", 17, MUTED)
         if plan:
             text(26, 223, compact(plan["pairs"]), 16, BLUE)
-        text(26, 323, "Ranking by quoted Div per million gold." if computing else
-             "Checking each captured order book.", 16, MUTED)
+        if desk.calculation and desk.calculation.partial:
+            text(26, 323, desk.calculation.partial + "   ·   Verified markets only", 16, MUTED)
+        else:
+            text(26, 323, "Ranking by quoted Div per million gold." if computing else
+                 "Checking each captured order book.", 16, MUTED)
         return image, hits
 
     if desk.view in ("journal","posting","exits"):
