@@ -9,6 +9,11 @@ import time
 
 import gold_persistence as gp
 
+try:
+    import gold_shadow
+except Exception:  # An older bundle without the optional comparison must still record.
+    gold_shadow = None
+
 
 class Ordered(gp.Recorder):
     """The queue includes the in-flight head through successful COMMIT."""
@@ -20,6 +25,7 @@ class Ordered(gp.Recorder):
         self.cv = threading.Condition()
         self.times = deque()
         self.high = self.high_bytes = self.high_memory = 0
+        self.shadow = None
         self.deadline = self.failure = self.result = None
         self.diagnostics = Notices(self)
         self.log = self.diagnostics.log
@@ -33,6 +39,7 @@ class Ordered(gp.Recorder):
         self.db = None
         self.thread.start()
         self.diagnostics.start()
+        self.shadow = gold_shadow.open_publisher(self) if gold_shadow else None
 
     def pump(self):
         # Session.update calls pump even for a coalesced heartbeat.
@@ -51,6 +58,17 @@ class Ordered(gp.Recorder):
         self.diagnostics.wake.set()
 
     def submit(self, at, read, rows, wallet, final=False):
+        if self.shadow is None:
+            return self._submit(at, read, rows, wallet, final)
+        # Withdraw the old comparison before admitting a wallet change. Only
+        # accepted observations can set a new revision. Never wait on disk.
+        gold_shadow.revoke(self, disable=final)
+        accepted = self._submit(at, read, rows, wallet, final)
+        if not final:
+            gold_shadow.sample(self, at, read, wallet, accepted)
+        return accepted
+
+    def _submit(self, at, read, rows, wallet, final):
         started = time.perf_counter()
         number = self.seq + 1  # Single producer. No caller-owned mutable data crosses over.
         packet = (self.session, self.owner, number, at, read, rows, wallet, final)
@@ -143,6 +161,8 @@ class Ordered(gp.Recorder):
             # An ownership/sequence violation is not a lock. Never let a
             # caller believe this worker closed its session successfully.
             self.failure = exc
+            if self.shadow is not None:
+                gold_shadow.revoke(self, disable=True)
             self.timing.count("writer_failure")
         finally:
             if self.spool:
@@ -150,6 +170,8 @@ class Ordered(gp.Recorder):
                 self.spool = None
 
     def close(self, timeout=.75):
+        if self.shadow is not None:
+            gold_shadow.revoke(self, disable=True)
         with self.cv:
             if self.deadline is None:
                 self.deadline = time.monotonic() + timeout

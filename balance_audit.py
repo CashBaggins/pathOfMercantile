@@ -117,8 +117,12 @@ class AuditWindow(tk.Toplevel):
             line("The last check has no matching detailed receipt. Saved balances are shown below.")
         else:
             line("Open a supported stash tab and inventory together for a few seconds.")
+        stacks = getattr(sync, "stacks", None)
+        if stacks and (stacks.view or stacks.labels or stacks.error):
+            from stack_review_ui import StackPanel
+            StackPanel(self, stacks)
         if review:
-            line("Enter the missing count at the top. Check the highlighted changes before saving. "
+            line("To edit saved totals separately, enter missing amounts in the table. "
                  "Held rows keep their saved amounts. A clear read is still required for funding.", AMBER)
             if review["verify"]:
                 tk.Checkbutton(self, variable=verified, bg=BG, fg=TEXT, font=strong,
