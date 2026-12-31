@@ -7,7 +7,7 @@ from contextlib import closing
 import json
 import sqlite3
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from hashlib import blake2b, sha256
 from io import BytesIO
@@ -29,6 +29,7 @@ import bag_units
 import dedicated_tabs
 import stash_coverage
 import wallet_review
+import stack_review
 import wallet_scope
 from ascan_settings import PROFILE, read_json
 
@@ -227,6 +228,8 @@ class Reading:
     # or positive amount for this name can be inferred from the bag.
     bag_aliases: tuple = ()
     scope: wallet_scope.Evidence | None = None
+    # Optional review pixels never change confirmation or the saved receipt.
+    stack_tiles: tuple = field(default=(), compare=False, repr=False)
 
     def scope_issue(self):
         """A zero requires two inspected locations. Bag-only scans use zero-filled
@@ -1172,6 +1175,7 @@ class Reader:
         stash, bag, warnings, diagnostics = Counter(), Counter(), [], []
 
         review_rows = []
+        stack_tiles = []
         aliases = []
 
         def visit(surface, origin, location, position, totals, fixed=None, slot=None):
@@ -1181,6 +1185,11 @@ class Reader:
             # Changed artwork can produce the same failure code and count.
             signature = blake2b(np.ascontiguousarray(tile), digest_size=12).digest() if issue else None
             if tab is not None:
+                if (screened and issue == "digits" and count is None and name
+                        and (not fixed or fixed == name)):
+                    held = stack_review.capture(self, tile, name, score, location, tab_layout, at)
+                    if held:
+                        stack_tiles.append(held)
                 stamp = signature
                 if warnings and totals is bag and not issue and (
                         count is None or count == 0 and self._vacant.get((position, None, True), (None, None, None))[2] == "g"):
@@ -1229,7 +1238,7 @@ class Reader:
         scope = [k for k in self.tracked if k not in aliases] if aliases else self.tracked
         return Reading({k: stash[k] for k in scope}, {k: bag[k] for k in scope},
                        tuple(warnings), tuple(diagnostics), paired=tab is not None,
-                       bag_aliases=tuple(sorted(aliases)),
+                       bag_aliases=tuple(sorted(aliases)), stack_tiles=tuple(stack_tiles),
                        scope=wallet_scope.evidence(review_rows, warnings, aliases, tab_layout, self._matches)
                        if screened and warnings else None,
                        review=wallet_review.evidence(review_rows, warnings, tab_layout)
@@ -1493,6 +1502,7 @@ class BalanceSync:
     def __init__(self, folder):
         self.folder = folder
         self.automatic = True
+        self.stacks = stack_review.Reviews(folder)
         self._edits = {}
         self.audit = wealth.last_read(folder, edits=self._edits)
         self.coverage = (self.audit or {}).get("coverage", {})
@@ -1587,6 +1597,10 @@ class BalanceSync:
                 blocked = sorted(set(self.audit["blocked"]) - set(self.coverage.get("bag_aliases", ())))
                 if len(blocked) == 1:
                     short = blocked[0].removesuffix(" Orb").removeprefix("Orb of ")
+                    if self.stacks.live and self.automatic:
+                        split = self.stacks.split(blocked[0])
+                        if split is not None:
+                            return f"Held · manual {sum(split)} {short}"
                     return f"Partial · {short} held"
                 return f"Partial · {len(blocked)} held"
             if len(warnings) == 2:
@@ -1647,8 +1661,10 @@ class BalanceSync:
             self.visit = None
             self.previous, self.matches = reading, 0
         if reading is None:
+            self.stacks.observe(None, 0, self.automatic)
             return False
         self.matches += 1
+        self.stacks.observe(reading, self.matches, self.automatic)
         if self.matches < 3:
             return False
         now = datetime.now(timezone.utc)
