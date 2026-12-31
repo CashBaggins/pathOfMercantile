@@ -1,5 +1,6 @@
 """Display and select one manual request in the existing desktop alert."""
 from datetime import datetime, timezone
+import json
 import time
 import sqlite3
 import csv
@@ -106,6 +107,7 @@ class Calculation:
         self.identity = self.key(profile, state)
         self.counts = self.missed = None
         self.waiting = self.logged = False
+        self.partial = ""
 
     @staticmethod
     def key(profile, state):
@@ -401,7 +403,8 @@ class Desk:
                 self.calculation = previous
                 self.progress = previous.label if previous else "Capture active" if capturing else ""
                 if self.shortlist:
-                    self.shortlist.poll({}, {})
+                    self.pause_preview(capturing and failure not in (
+                        "Updating scan state", "Waiting for coherent result"))
                 if capturing and self.active:
                     state = self.capture_state
                     self.check_pause(profile, state, state.get("last_scan_id"))
@@ -439,10 +442,21 @@ class Desk:
             last = desk_poll.processed(profile)
             stage = "Scan result"
             complete = done.get("latest_complete_scan", -1) == self.previous
+            # Incomplete OCR can still produce a ranked partial discovery.
+            # Only the watcher's terminal record establishes accepted coverage.
+            partial_work = (complete and done.get("status") == "incomplete"
+                            and done.get("session") == state.get("session")
+                            and done.get("service") == state.get("service")
+                            and state.get("phase") == "finished" and not state.get("handoff")
+                            and (not self.active or planner.discovery(self.active))
+                            and type(done.get("processed")) is int and type(done.get("expected")) is int
+                            and 0 < done["processed"] < done["expected"])
             if state.get("handoff") and complete:
                 self.note = f"Scan {self.previous}   ·   Early stop   ·   History only"
             elif self.partial and key[0] == self.previous:
                 self.note = f"Scan {self.previous}   ·   Partial discovery"
+            elif partial_work and last < self.previous:
+                self.note = f"Scan {self.previous}   ·   OCR {done['processed']}/{done['expected']}   ·   Partial"
             elif done.get("status") in ("recovered", "incomplete") and complete:
                 self.note = (f"Scan {self.previous}   ·   {done['status'].capitalize()} "
                              f"{done.get('processed', 0)}/{done.get('expected', 0)}   ·   History only")
@@ -476,9 +490,10 @@ class Desk:
                 elif last != self.previous:
                     self.progress = f"Scan {self.previous}    ·    Verifying captures and market depth"
                     if (not capturing and last < self.previous and planner.planned(state.get("session"))
-                            and state.get("phase") == "finished" and done.get("status") == "complete"
+                            and state.get("phase") == "finished" and (done.get("status") == "complete" or partial_work)
                             and (self.session is None or self.session == state["session"])):
                         self.show_calculation(profile, state, previous)
+                        self.calculation.partial = self.note if partial_work else ""
                 return
             self.active = None
             if self.view == "shortlist" and self.shortlist and not self.shortlist.key:
@@ -508,7 +523,7 @@ class Desk:
             self.prepare()
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
             if self.shortlist:
-                self.shortlist.poll({}, {})
+                self.pause_preview(capturing and isinstance(exc, (OSError, json.JSONDecodeError)))
             error = (stage, type(exc).__name__, getattr(exc, "winerror", None) or getattr(exc, "errno", None))
             if self.local_error != error:
                 print(f"[DESK] Unavailable {error}", flush=True)
@@ -519,6 +534,16 @@ class Desk:
             self.request = None
             if capturing and not self.progress:
                 self.progress = "Capture active"
+
+    def pause_preview(self, same_run):
+        # A missing desk read may keep the last confirmed run for display.
+        # The worker checks that run independently. A conflict retires it.
+        state = self.capture_state
+        if (same_run and planner.discovery(self.active) and state.get("phase") == "capturing"
+                and state["last_scan_id"] == self.active["previous"] + 1):
+            self.shortlist.poll(state, {})
+        else:
+            self.shortlist.poll({}, {})
 
     def show_calculation(self, profile, state, previous):
         self.calculation = previous or Calculation(profile, state)
@@ -902,9 +927,16 @@ def panel(height=HEIGHT):
         while size > 11 and draw.textlength(content, font=font(face, size)) > limit:
             size -= 1
         if draw.textlength(content, font=font(face, size)) > limit:
-            while content and draw.textlength(content+"…", font=font(face, size)) > limit:
-                content = content[:-1]
-            content += "…"
+            # The market list can be thousands of characters. Measure only
+            # logarithmically many prefixes when redrawing between previews.
+            lo, hi = 0, len(content)
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                if draw.textlength(content[:mid]+"…", font=font(face, size)) <= limit:
+                    lo = mid
+                else:
+                    hi = mid
+            content = content[:lo]+"…"
         draw.text((x, y), content, font=font(face, size), fill=color, anchor="rm" if right else "lm")
 
     def button(x, y, w, title, action, active=False):
@@ -927,7 +959,7 @@ def panel(height=HEIGHT):
 
 def render(desk, now=None):
     """Return the panel and its actual hit regions in unscaled design coordinates."""
-    desk.rendered_preview = None
+    desk.rendered_preview = desk.submitted_preview = None
     expanded = (not desk.progress and desk.edit is None and desk.picker is None and not desk.shelf
                 and (desk_observer.showing_orders(desk) or desk.view == "marks"
                      or desk.view in ("route", "prices") and desk.plans.key in desk.plans.rows))
@@ -1117,11 +1149,19 @@ def render(desk, now=None):
                  "Keep PoE focused. Finishing this market and saving the captured books.", 16, MUTED)
             text(26, 309, desk.block or desk.progress, 16, GOLD)
             return image, hits
-        if (desk.shortlist and desk.shortlist.preview and not desk.pause
-                and plan and planner.discovery(plan) and not desk.block):
-            desk.rendered_preview = desk.shortlist.preview
-            desk_shortlist.progress(paint, desk, desk.shortlist.preview, current)
-            return image, hits
+        if desk.shortlist and not desk.pause and planner.discovery(plan):
+            value = desk.shortlist.preview
+            if value and value["scan_id"] == plan["previous"] + 1:
+                waiting = desk.block or value.get("waiting")
+                desk.submitted_preview = value
+                if not waiting:
+                    desk.rendered_preview = value
+                desk_shortlist.progress(paint, desk, value, current, waiting)
+                return image, hits
+            if desk.shortlist.reason and not desk.block:
+                text(26, 128, desk.progress, 22, TEXT, BOLD)
+                text(26, 173, f"{desk.shortlist.reason}   ·   Discovery continues", 17, MUTED)
+                return image, hits
         text(26, 128, desk.progress, 22, TEXT, BOLD)
         if desk.pause:
             text(26, 173, "Close the exchange. Return to the trader with PoE focused.", 17, TEXT)
@@ -1142,8 +1182,11 @@ def render(desk, now=None):
                  "Keep PoE 2 focused and the controls clear until capture ends.", 17, MUTED)
         if plan:
             text(26, 223, compact(plan["pairs"]), 16, BLUE)
-        text(26, 323, "Ranking by quoted Div per million gold." if computing else
-             "Checking each captured order book.", 16, MUTED)
+        if desk.calculation and desk.calculation.partial:
+            text(26, 323, desk.calculation.partial + "   ·   Verified markets only", 16, MUTED)
+        else:
+            text(26, 323, "Ranking by quoted Div per million gold." if computing else
+                 "Checking each captured order book.", 16, MUTED)
         return image, hits
 
     if desk.view in ("journal","posting","exits"):

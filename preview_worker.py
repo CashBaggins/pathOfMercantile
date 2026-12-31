@@ -1,7 +1,9 @@
 """Read-only child process for a single desk capture or completed focused check."""
 from datetime import datetime, timezone
 from hashlib import sha256
+import json
 import os
+import sqlite3
 from multiprocessing import parent_process
 import time
 
@@ -73,7 +75,9 @@ def _manifest(shared, state, plan):
 
 def _inputs(profile, request, state):
     wallet = protocol.read(profile / "my_currency.json")
-    if not wallet or any(type(n) is not int or n < 0 for n in wallet.values()):
+    if not wallet:
+        raise Waiting("Checking wallet")
+    if any(type(n) is not int or n < 0 for n in wallet.values()):
         raise ValueError("Invalid balance")
     gold, pending, held = engine.funding_snapshot(profile, state, wallet)
     fees = protocol.read(ROOT / "currency_gold_lookup.json")
@@ -87,6 +91,54 @@ def _inputs(profile, request, state):
     )
 
 
+class Waiting(ValueError):
+    """A read failed without establishing a conflicting value."""
+
+
+def _delay(exc):
+    if str(exc) in (engine.trade_gold.OFFLINE, engine.trade_gold.REFRESH):
+        return "Checking gold"
+    if isinstance(exc, sqlite3.OperationalError):
+        return "Checking wallet"
+    if isinstance(exc, protocol.Offline):
+        return "Checking OCR"
+    if isinstance(exc, Waiting):
+        return str(exc)
+    if isinstance(exc, (OSError, json.JSONDecodeError)):
+        return "Checking evidence"
+    return None  # Contradictory input or identity failures revoke the old rows.
+
+
+def _preserved(before, after, frame, current):
+    """Only extend a verified prefix. Compare *all* its source books.
+
+    Each original choice was checked against the full request, including
+    funding, direct-sale comparisons and Divine marks. Extra rows can change
+    the ranking, never the terms of that observation. The CSV is shared by all
+    lots, so a changed CSV stamp alone proves neither addition nor replacement.
+    """
+    lots, (files, csv, omissions), inputs = before
+    ready, stamp, fresh = after
+    if (inputs != fresh or omissions != stamp[2]
+            or any(stamp[0][k] != files[k] for k in files.keys() & stamp[0].keys()
+                   if k.rsplit(".", 1)[0] in lots)):
+        return False
+    # A disappeared file is a gap. A replaced file is contradictory.
+    if csv == stamp[1]:
+        return True if lots <= ready else None
+    if current is None:
+        raise Waiting("Checking books")
+
+    absent = (lots - ready) | ((lots & set(frame.lot_id)) - set(current.lot_id))
+
+    def prefix(data):
+        return data.loc[data.lot_id.isin(lots - absent)].reset_index(drop=True)
+
+    if not prefix(frame).equals(prefix(current)):
+        return False
+    return None if absent else True
+
+
 class Discovery:
     """Coalesce arrivals into one immutable input. A slow pass cannot outrun newer evidence."""
 
@@ -96,12 +148,19 @@ class Discovery:
         self.reader = _Pixels()
         self.previous = None
         self.accepted = {}
+        self.frame = None
+        self.retry = False
+        self.note = lambda *args, **kwargs: None
+        self.stage = "preview"
 
     def _snapshot(self):
+        self.stage = "scan identity"
         _, request = _current(self.profile, self.shared, self.state)
         if not planner.discovery(request):
             raise ValueError("No discovery")
+        self.stage = "capture files"
         ready, stamp = _manifest(self.shared, self.state, self.plan)
+        self.stage = "funding"
         return ready, stamp, _inputs(self.profile, request, self.state)
 
     def _check(self, rows, scan, shared, league, **kwargs):
@@ -113,27 +172,33 @@ class Discovery:
 
     def update(self, publish):
         snapshot = self._snapshot()
-        if snapshot == self.previous:
+        if snapshot == self.previous and not self.retry:
             return
+        retry, self.retry = self.retry, False
         ready, stamp, inputs = snapshot
-        if self.previous:
-            # Let an independent earlier preview remain visible during additions.
-            # Withhold on revised capital, source replacement or vanished lots.
-            old, old_stamp, old_inputs = self.previous
-            if (
-                inputs != old_inputs
-                or not old < ready
-                or old_stamp[2] != stamp[2]
-                or any(stamp[0].get(k) != v for k, v in old_stamp[0].items())
-            ):
-                publish(None)
-        self.previous = None
-        if not ready:
-            return
-        frame = engine.load_and_filter_data(self.shared / "market_data.csv", self.state["last_scan_id"])
-        if frame is None:
+        if self.previous and inputs != self.previous[2]:
+            self.note("inputs_changed")
             publish(None)
+            self.previous = None
+        if not ready:
+            if self.previous:
+                raise Waiting("Checking books")
+            if retry:
+                publish(None)
             return
+        self.stage = "book verification"
+        path = self.shared / "market_data.csv"
+        scan = self.state["last_scan_id"]
+        frame = engine.load_and_filter_data(path, scan)
+        if frame is None:
+            raise Waiting("Checking books")
+        prior = _preserved(self.previous, snapshot, self.frame, frame) if self.previous else True
+        if prior is None:
+            publish(("hold", "Checking books"))
+        elif not prior:
+            self.note("books_changed")
+            publish(None)
+            self.previous = None
         evidence, rows = coverage.inspect(
             frame,
             self.state,
@@ -145,10 +210,27 @@ class Discovery:
             arriving=ready,
         )
         verified = datetime.now(timezone.utc).isoformat()
+        self.note("books_verified", usable=evidence["usable"], ready=len(ready))
+        self.stage = "scoring"
         result = preview_engine.discovery(rows, inputs, evidence)
-        if snapshot != self._snapshot():
-            publish(None)
-            return
+        self.note("computed", rows=len(result["items"]), revision=result["revision"])
+        latest = self._snapshot()
+        if snapshot != latest:
+            # A single extra CSV read only when it changed during scoring.
+            current = (engine.load_and_filter_data(path, scan)
+                       if stamp[1] != latest[1][1] and inputs == latest[2] else None)
+            stable = _preserved(snapshot, latest, frame, current)
+            if stable is None:
+                raise Waiting("Checking books")
+            if not stable:
+                self.note("inputs_changed" if inputs != latest[2] else "books_changed")
+                publish(None)
+                self.previous = None
+                return
+            self.note("prefix_retained", usable=evidence["usable"])
+        if prior is None and not result["items"]:
+            # Still allow an independent route if a previously seen lot vanished.
+            raise Waiting("Checking books")
         result["verified_utc"] = verified
         # First local acceptance of this exact depth, not the laptop's OCR clock.
         self.accepted = {
@@ -159,16 +241,18 @@ class Discovery:
         for item in result["items"]:
             for book in item["books"]:
                 book["verified_utc"] = self.accepted[book["lot_id"], book["depth"]]
+        if result["items"]:
+            self.note("eligible", revision=result["revision"], rows=len(result["items"]))
         publish(result)
         # A sharing violation can temporarily hide an otherwise complete
         # file. A stable directory timestamp alone cannot resolve that.
-        if not any(
+        self.previous, self.frame = snapshot, frame
+        self.retry = any(
             m["lot_id"] in ready
             and m["status"] == "excluded"
             and m["reason"] in ("Capture missing", "No OCR rows", "Invalid market rows")
             for m in evidence["markets"]
-        ):
-            self.previous = snapshot
+        )
 
 
 def _origin(profile, session, request):
@@ -237,9 +321,10 @@ def shelf(profile, shared, state, timestamp):
     return value
 
 
-def serve(pipe, profile, shared, state, timestamp):
+def serve(pipe, profile, shared, state, timestamp, *, events=False):
     """No backlog. Ignore transient file races and retry unfinished OCR."""
-    retryable = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError)
+    retryable = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError,
+                 sqlite3.OperationalError)
     task = None
     last_error = None
     parent = parent_process()
@@ -257,14 +342,25 @@ def serve(pipe, profile, shared, state, timestamp):
                 if not planner.discovery(request):
                     break
                 task = Discovery(profile, shared, state)
+                if events:
+                    task.note = lambda event, **data: pipe.send(("timing", event, data, protocol.clock()))
             task.update(pipe.send)
             last_error = None
         except retryable as error:
-            if str(error) != last_error:
-                print(f"[PREVIEW] Waiting for verified inputs ({error})", flush=True)
-                last_error = str(error)
-            pipe.send(None)
+            reason = _delay(error)
+            stage = task.stage if task else "recheck" if timestamp else "plan"
+            failure = (reason, type(error).__name__, type(error.__cause__).__name__, stage)
+            if failure != last_error:
+                print(f"[PREVIEW] Scan {state['last_scan_id']} {stage}: {reason or 'rejected'} "
+                      f"({failure[1]}, {failure[2]})", flush=True)
+                if task:
+                    task.note("waiting" if reason else "rejected", reason=reason or stage,
+                              error=failure[1], cause=failure[2])
+                last_error = failure
+            pipe.send(("hold", reason) if events and task and reason else None)
             if task:
-                task.previous = None
+                task.retry = True
+                if not reason:
+                    task.previous = None
         time.sleep(1)
     pipe.send("done")

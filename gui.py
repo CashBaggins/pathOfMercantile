@@ -317,8 +317,13 @@ class ArbitrageOverlay(tk.Toplevel):
             self.desk.sequence = desk_sequence.Feed(PROFILE, SETTINGS)
             self.desk.shortlist = desk_shortlist.connect(PROFILE, BASE_SHARED_DIR, SETTINGS.session)
             self.bind("<Destroy>", self.stop_editor_poll, add="+")
+            self.bind("<Unmap>", self.hide_preview_keys, add="+")
             self.after(100, self.poll_editor)
         self.update_loop()
+
+    def hide_preview_keys(self, event):
+        if event.widget is self:
+            disarm_preview(self, "hidden")
 
     def stop_editor_poll(self, event):
         if event.widget is self:
@@ -336,7 +341,15 @@ class ArbitrageOverlay(tk.Toplevel):
             marks_changed = self.desk.marks.collect()
             if marks_changed and self.trade_window and self.trade_window.winfo_exists():
                 self.trade_window.refresh()
-            if self.desk.receive_journal() or library_changed or marks_changed:
+            feed = self.desk.shortlist
+            # Consume the worker's in-memory notification on this existing Tk tick.
+            # A stalled file read must never stand between revocation and the desk.
+            preview_changed = (self.scan_process and feed and feed.service
+                               and feed.service.changed and not self.link and self.desk.progress
+                               and self.desk.capture_state.get("phase") == "capturing")
+            if preview_changed:
+                feed.poll(self.desk.capture_state, self.desk.record)
+            if self.desk.receive_journal() or library_changed or marks_changed or preview_changed:
                 self.update_actions()
                 self.update_display()
             key = desk_observer.editor_key(self.desk)
@@ -538,13 +551,20 @@ class ArbitrageOverlay(tk.Toplevel):
         # The hook captured the old object. A repaint cannot redirect this choice.
         if self.scan_process is None or self.desk.queued or self.desk.cancelling:
             return
+        preview_note(self, "key_pressed", snapshot, row=index, pressed=pressed)
+        if self.desk.pause or self.desk.block or not preview_current(self, snapshot):
+            preview_note(self, "key_rejected", snapshot, reason="revoked")
+            return
         try:
             pick = early_check.choose(snapshot, index, pressed)
             if not early_check.queue(PROFILE, self.desk.capture_state, pick):
+                preview_note(self, "key_rejected", snapshot, reason="closed")
                 self.desk.warn("Discovery closed · Select a result to recheck")
             else:
                 self.desk.queued = pick
+                preview_note(self, "key_queued", snapshot, row=index)
         except (OSError, ValueError, KeyError, TypeError, IndexError):
+            preview_note(self, "key_rejected", snapshot, reason="queue")
             self.desk.warn("Check not queued · Select a result after discovery")
         self.update_display()
 
@@ -554,7 +574,7 @@ class ArbitrageOverlay(tk.Toplevel):
             return
         win32event.SetEvent(event)
         self.desk.cancelling = True
-        self.preview_keys = None
+        disarm_preview(self, "cancel")
         self.update_display()
 
     def release_cancel(self):
@@ -638,7 +658,7 @@ class ArbitrageOverlay(tk.Toplevel):
             # mapping cannot bring the previous quote back in the interim.
             self.cursor.minimum = self.desk.active["previous"] + 1
         self.poller.invalidate()
-        self.preview_keys = None
+        disarm_preview(self, "capture ended")
         status = {0: "Capture ended. Check results.",
                   protocol.EXIT_CANCELLED: "Scan cancelled. Saved captures kept for history.",
                   protocol.Offline.exit_code: protocol.OFFLINE,
@@ -883,7 +903,8 @@ class ArbitrageOverlay(tk.Toplevel):
         # orders and all hotkey authority until a new observation arrives.
         self.link = reason
         self.packet = self.received = self.log_request = self.current_alert_data = None
-        self.preview_keys = self.display_trace = None
+        disarm_preview(self, "desk unavailable")
+        self.display_trace = None
         self.log_trade_button.config(state=tk.DISABLED)
         self.scan_status.config(text=reason)
         if self.last_error != (phase, error):
@@ -932,7 +953,7 @@ class ArbitrageOverlay(tk.Toplevel):
             self.update_display()
 
     def update_display(self):
-        self.preview_keys = None
+        disarm_preview(self, "redraw")
         if self.desk and self.desk.editor_feed:
             self.desk.rendered_check = None
             self.desk.editor_feed.select(desk_observer.editor_key(self.desk))
@@ -949,12 +970,18 @@ class ArbitrageOverlay(tk.Toplevel):
                 panel.thumbnail((self.canvas.winfo_width(), self.canvas.winfo_height()), Image.Resampling.LANCZOS)
             self.alert_photo = ImageTk.PhotoImage(panel, master=self.canvas)
             self.canvas.create_image(0, 0, image=self.alert_photo, anchor="nw")
-            if (self.scan_process and self.desk.rendered_preview and self.winfo_viewable()):
+            if self.scan_process and self.desk.submitted_preview and self.winfo_viewable():
+                preview_note(self, "canvas_submitted", self.desk.submitted_preview,
+                             held=not self.desk.rendered_preview)
+            if self.scan_process and self.desk.rendered_preview and self.winfo_viewable():
                 # Do not rebind a key while Tk is still replacing the rendered rows.
                 displayed = self.desk.rendered_preview
                 def ready():
-                    if self.desk.rendered_preview is displayed and self.scan_process and not self.editor:
+                    if (self.desk.rendered_preview is displayed and self.scan_process and not self.editor
+                            and not self.desk.cancelling and not self.desk.queued
+                            and self.winfo_viewable() and preview_current(self, displayed)):
                         self.preview_keys = displayed
+                        preview_note(self, "keys_armed", displayed, rows=len(displayed["items"]))
                 self.after_idle(ready)
             if (self.display_trace and not self.desk.progress and self.desk.record == self.alert_record
                     and self.desk.view == "main" and self.winfo_viewable()):
@@ -1772,6 +1799,28 @@ def shortcut_handler(action, pending):
     return handle
 
 
+def preview_note(overlay, event, snapshot, **fields):
+    if snapshot and "permit" in snapshot:
+        feed = overlay.desk.shortlist
+        if feed and feed.service:
+            feed.service.note(event, snapshot, **fields)
+
+
+def disarm_preview(overlay, reason):
+    prior, overlay.preview_keys = getattr(overlay, "preview_keys", None), None
+    if prior:
+        preview_note(overlay, "keys_disarmed", prior, reason=reason)
+
+
+def preview_current(overlay, snapshot):
+    if snapshot.get("waiting"):
+        return False
+    feed = getattr(getattr(overlay, "desk", None), "shortlist", None)
+    if "permit" not in snapshot:
+        return not feed  # detached replay
+    return feed and feed.service and feed.service.current(snapshot)
+
+
 def preview_foreground():
     hwnd = win32gui.GetForegroundWindow()
     pid = os.environ.get("POM_DESKTOP_GAME") or os.environ.get("POM_CAPTURE_PID")
@@ -1796,7 +1845,7 @@ def preview_handler(overlay, index, pending):
             taken = False
             snapshot = overlay.preview_keys
             if snapshot and index < len(snapshot["items"]):
-                if preview_foreground():
+                if preview_current(overlay, snapshot) and preview_foreground():
                     taken = True
                     pending.put((snapshot, index, early_check.now()))
         return not taken
