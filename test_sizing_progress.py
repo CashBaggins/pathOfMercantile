@@ -13,12 +13,17 @@ import arbitrage_opportunity as arb
 import sizing_progress
 
 
+class ProgressPath(type(Path())):
+    """Keep simulated locks away from concurrent wallet and journal writes."""
+
+
 class ProgressTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.profile = Path(folder.name)
         self.path = self.profile / "test.progress.json"
+        self.enterContext(patch.object(sizing_progress, "Path", ProgressPath))
         self.writer = sizing_progress.SizingProgress()
         self.clock = SimpleNamespace(monotonic=count().__next__)
         self.enterContext(patch.object(sizing_progress, "time", self.clock))
@@ -55,7 +60,7 @@ class ProgressTests(unittest.TestCase):
             replace(tmp, path)
             self.renames.put((path, json.loads(path.read_bytes())))
 
-        self.enterContext(patch.object(Path, "replace", track))
+        self.enterContext(patch.object(ProgressPath, "replace", track))
 
     def test_one_pending_sample_throttled_latest_wins(self):
         self.hold_first_sample()
@@ -112,7 +117,7 @@ class ProgressTests(unittest.TestCase):
             order.append("retired")
             retired.set()
 
-        with patch.object(Path, "replace", slow_replace):
+        with patch.object(ProgressPath, "replace", slow_replace):
             producer = Thread(target=size, daemon=True)
             producer.start()
             try:
@@ -139,7 +144,7 @@ class ProgressTests(unittest.TestCase):
             replace(tmp, path)
             recovered.set()
 
-        with patch.object(Path, "replace", locked_once), patch("builtins.print") as warn:
+        with patch.object(ProgressPath, "replace", locked_once), patch.object(sizing_progress, "print", create=True) as warn:
             with self.writer.attempt(self.path) as report:
                 report(1, 2, 1)
                 self.assertTrue(self.started.wait(5))
@@ -159,8 +164,8 @@ class ProgressTests(unittest.TestCase):
             unlink(tmp, **kwargs)
             done.set()
 
-        with patch.object(Path, "replace", side_effect=PermissionError("locked")) as replace, \
-                patch.object(Path, "unlink", cleaned), patch("builtins.print") as warn:
+        with patch.object(ProgressPath, "replace", side_effect=PermissionError("locked")) as replace, \
+                patch.object(ProgressPath, "unlink", cleaned), patch.object(sizing_progress, "print", create=True) as warn:
             with self.writer.attempt(self.path) as report:
                 report(1, 1, 1)
                 self.assertTrue(done.wait(5))
@@ -179,7 +184,8 @@ class ProgressTests(unittest.TestCase):
             return opened(*args, **kwargs)
 
         self.track_renames()
-        with patch.object(sizing_progress, "NamedTemporaryFile", fail_once), patch("builtins.print") as warn:
+        with patch.object(sizing_progress, "NamedTemporaryFile", fail_once), \
+                patch.object(sizing_progress, "print", create=True) as warn:
             with self.writer.attempt(self.path) as report:
                 report(1, 2, 0)
                 self.assertTrue(self.started.wait(5))
@@ -201,7 +207,7 @@ class ProgressTests(unittest.TestCase):
 
     def test_missing_worker_and_closed_console_cannot_mask_sizing_error(self):
         with patch.object(Thread, "start", side_effect=RuntimeError("unavailable")), \
-                patch("builtins.print", side_effect=BrokenPipeError):
+                patch.object(sizing_progress, "print", create=True, side_effect=BrokenPipeError):
             with self.assertRaisesRegex(ValueError, "invalid depth"), self.writer.attempt(self.path) as report:
                 report(1, 1, 0)
                 raise ValueError("invalid depth")
