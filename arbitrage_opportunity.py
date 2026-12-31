@@ -5,6 +5,7 @@ import scan_planner
 import discovery_coverage as coverage
 import trade_gold
 import portfolio
+from sizing_progress import SizingProgress
 import execution_options
 import execution_planning
 import stash_coverage
@@ -42,6 +43,7 @@ ROBUST_RATES_LOG_FILE = LOG_DIR / 'robust_rates_log.csv'
 BENCHMARK_CURRENCY = "Divine Orb"
 POLL_INTERVAL_SECONDS = 3 # How often to check for the flag file
 _arrivals = coverage.Arrivals()
+_sizing_progress = SizingProgress()
 # Define the investment fractions to test for optimal sizing
 # 1.0 = 100% of calculated capital
 # INVESTMENT_SCALES = [0.2, 0.4, 0.6, 0.8, 1.0] 
@@ -729,15 +731,6 @@ def funding_snapshot(profile, state, wallet):
 def live_portfolio(scan_id, state, checklist, league, oldest, request, books, paths, rates, fees,
                    wallet, scan_timestamp, rows=None, evidence=None):
     base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
-    last_update = 0
-
-    def report(i, total, count):
-        nonlocal last_update
-        if not last_update or time.monotonic() - last_update >= .15:
-            last_update = time.monotonic()
-            protocol.write(base.with_suffix(".progress.json"),
-                           dict(route=i, total=total, sizes=count))
-
     gold, pending, held = funding_snapshot(PROFILE, state, wallet)
     if not wallet or any(type(n) is not int or n < 0 for n in wallet.values()):
         raise ValueError("Check wallet quantities before sizing")
@@ -750,7 +743,8 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
     protocol.write(base.with_suffix(".input.json"), inputs)
     protocol.mark("sizing")
     pool = {}
-    result = portfolio_result(books, rates, fees, paths, inputs, report, discovery_pool=pool)
+    with _sizing_progress.attempt(base.with_suffix(".progress.json")) as report:
+        result = portfolio_result(books, rates, fees, paths, inputs, report, discovery_pool=pool)
     protocol.mark("revalidating")
     verify_live(state, checklist, league, oldest, request, evidence)
     latest, outstanding, recheck = funding_snapshot(PROFILE, state, wallet)

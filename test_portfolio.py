@@ -2,8 +2,11 @@
 import unittest
 import json
 from collections import Counter
+from math import nextafter, inf
+from unittest.mock import patch
 
 import arbitrage_opportunity as arb
+import execution_planning
 import portfolio
 import scan_planner as planner
 import trade_log
@@ -30,6 +33,48 @@ def route(*currencies):
 
 def run(books, wallet, gold, *paths):
     return portfolio.Exchange(books, RATES, FEES, wallet, gold).search(paths)
+
+
+class ValuationTests(unittest.TestCase):
+    def test_sale_is_a_separate_sweep_scoped_to_amount_and_book(self):
+        def market(first):
+            return execution_planning.PostedExchange(
+                {D: {E: pair([(first, first), (2, 4)], [])}}, {D: 1, E: 1}, FEES, {D: 2}, 10000)
+
+        first = market(3)
+        depth = first.depth[D, E]
+        self.assertEqual(first.fill(depth, 2), (2, 4))
+        self.assertEqual(portfolio.fill(depth, 2), (2, 5))
+        self.assertEqual(first.direct_premium({D: -2, E: 1}), 3)
+        self.assertEqual(first.direct_premium({D: -2, E: 4}), 3)
+        self.assertEqual(first._sale_fill.cache_info().hits, 1)
+        self.assertEqual(first.direct_premium({D: -1, E: 1}), 2)
+        # Account for the unsold remainder once, even beyond available depth.
+        self.assertEqual(first.direct_premium({D: -4, E: 1}), 4)
+        second = market(4)
+        self.assertEqual(second._sale_fill.cache_info().currsize, 0)
+        self.assertEqual(second.direct_premium({D: -2, E: 1}), 4)
+        self.assertEqual(first.direct_premium({D: -2, E: 1}), 3)
+
+    def test_profit_bounds_preserve_fee_flag_and_existing_cutoff(self):
+        m = portfolio.Exchange({}, {D: 1, E: 1, C: 1}, FEES, {C: 2}, 10000)
+        fund = [m.order(C, D, (2, 1))]
+        cycle = [m.order(D, E, (1, 3)), m.order(E, D, (3, 3))]
+        args = route(D, E), [(D, E), (E, D)], 1
+        with patch.object(m, "direct_premium", side_effect=AssertionError("unnecessary sale")):
+            self.assertIsNone(m.evaluate(*args, fund, cycle, 1))  # Loss consumes gross.
+            self.assertIsNone(m.evaluate(*args, [], cycle, 1e-12))
+            self.assertIsNone(m.evaluate(*args, fund, cycle[:1] + [m.order(E, D, (3, 2))], 2))
+            m.gold = 0
+            self.assertIsNone(m.evaluate(*args, fund, cycle, 1))
+            self.assertTrue(m.stats["over_budget"])
+        m.gold = 10000
+        above = nextafter(1e-12, inf)
+        self.assertEqual(m.evaluate(*args, [], cycle, above)["profit_benchmark"], above)
+        self.assertEqual(m.evaluate(*args, fund, cycle, 2)["profit_benchmark"], 1)
+        # Positive upper bounds are insufficient if a direct sale earns as much.
+        m.depth[C, D] = ((3, 2, 3),)
+        self.assertIsNone(m.evaluate(*args, fund, cycle, 2))
 
 
 class PortfolioTests(unittest.TestCase):
