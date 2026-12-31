@@ -915,9 +915,16 @@ def panel(height=HEIGHT):
         while size > 11 and draw.textlength(content, font=font(face, size)) > limit:
             size -= 1
         if draw.textlength(content, font=font(face, size)) > limit:
-            while content and draw.textlength(content+"…", font=font(face, size)) > limit:
-                content = content[:-1]
-            content += "…"
+            # The market list can be thousands of characters. Measure only
+            # logarithmically many prefixes when redrawing between previews.
+            lo, hi = 0, len(content)
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                if draw.textlength(content[:mid]+"…", font=font(face, size)) <= limit:
+                    lo = mid
+                else:
+                    hi = mid
+            content = content[:lo]+"…"
         draw.text((x, y), content, font=font(face, size), fill=color, anchor="rm" if right else "lm")
 
     def button(x, y, w, title, action, active=False):
