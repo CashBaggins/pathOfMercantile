@@ -25,6 +25,7 @@ class Feed:
         self.session, self.service = session, service
         self.choice_key = choice_key
         self.generation = -1
+        self.reason = ""
         self.latest = None
         self.failed = False
         self.preview = self.shelf = None
@@ -96,6 +97,7 @@ class Feed:
         """A worker response cannot replace an official result or stage anything."""
         self.preview = self.shelf = self.key = None
         value = self._snapshot(state, record)
+        self.reason = getattr(self.service, "reason", "") if state.get("phase") == "capturing" else ""
         scan = state.get("last_scan_id")
         if state.get("session") != self.session or type(scan) is not int:
             return
@@ -197,10 +199,11 @@ def _name(p, i, y, candidate, active, width):
         p.text(51, y+8, " ".join(lines[1:]), 14, color, BOLD, limit=width)
 
 
-def progress(p, desk, value, now):
+def progress(p, desk, value, now, waiting=None):
     p.text(26, 98, desk.progress, 17, TEXT, BOLD, limit=486)
-    p.text(774, 98, f"Preview   ·   {value['usable']}/{value['requested']} usable", 16, TEAL, BOLD,
-           right=True, limit=246)
+    label = "Last preview" if waiting else "Preview"
+    p.text(774, 98, f"{label}   ·   {value['usable']}/{value['requested']} usable", 16,
+           AMBER if waiting else TEAL, BOLD, right=True, limit=260)
     p.line(130, [(26, 284, "ROUTE"), (-402, 82, "QUOTE · DIV"), (-493, 88, "GOLD"),
                  (-583, 85, "DIV / M"), (-680, 90, "OLDEST"), (-774, 86, "EXIT AGE")])
     for i, item in enumerate(value["items"][:3]):
@@ -213,6 +216,13 @@ def progress(p, desk, value, now):
                    (-680, 88, _age(item.get("oldest_utc"), now), MUTED),
                    (-774, 85, _age(item.get("exit_utc"), now), MUTED)])
     p.rule(286)
+    if waiting:
+        age = _age(value.get("as_of_utc"), now)
+        when = "Last estimates" if age == "—" else (
+            f"Estimates at {datetime.fromtimestamp(desk_quotes.stamp(value['as_of_utc'])):%H:%M:%S}   ·   {age} ago")
+        p.text(26, 311, f"{waiting}   ·   Rechecks unavailable", 16, AMBER, BOLD, limit=748)
+        p.text(26, 339, f"{when}   ·   Discovery continues.", 15, MUTED)
+        return
     keys = "    ·    ".join(f"F{i+1}  {chr(65+i)}" for i in range(len(value["items"])))
     p.text(26, 311, f"{keys}     /     Stop after this market and recheck the chosen route", 16, TEXT, BOLD)
     p.text(26, 339, "Estimates only. Keep PoE focused. Discovery continues unless you choose.", 15, MUTED)

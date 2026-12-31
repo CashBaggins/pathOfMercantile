@@ -20,7 +20,7 @@ def fingerprint(value):
 
 def choose(preview, index, pressed):
     """Use the detached snapshot held at key-down, even if a new revision has arrived."""
-    if (preview.get("kind") != "discovery" or preview.get("advisory") is not True
+    if (preview.get("waiting") or preview.get("kind") != "discovery" or preview.get("advisory") is not True
             or preview["source_scan"] != preview["scan_id"] or not preview["revision"]
             or type(index) is not int or not 0 <= index < min(3, len(preview["items"]))):
         raise ValueError("No displayed discovery choice.")
@@ -191,6 +191,7 @@ class Handoff:
         if count == len(checkpoint.pairs):
             try:
                 if claim(self.path, {"closed": True}):
+                    protocol.mark("preview_closed")
                     return False
             except OSError:
                 return False  # Optional shortcuts cannot break an ordinary scan.
