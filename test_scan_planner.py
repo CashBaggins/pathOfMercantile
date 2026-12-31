@@ -217,6 +217,9 @@ class ManualScanTests(unittest.TestCase):
                          currency_want=b, timestamp_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")))
                 (self.root / "pending" / (lot+".png")).write_bytes(b"mock")
         self.queue.poll()
+        # The real watchdog keeps pulsing throughout OCR. A slow temporary
+        # disk can outlast the initial pulse before this simulated delivery.
+        protocol.write(pulse, dict(protocol.read(pulse), at=time.time()))
         self.poll()
         self.assertTrue(self.desk.progress)
         self.assertIsNone(self.desk.start())

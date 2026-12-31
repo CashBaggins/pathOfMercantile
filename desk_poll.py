@@ -4,12 +4,70 @@ from datetime import datetime
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 from typing import NamedTuple
+import json
 import os
 import time
 
 import scan_protocol as protocol
 from ascan_settings import matches_run
 from currency_status import STALE_SECONDS
+
+
+def desktop_file(path, default=None):
+    """Read one local JSON object without denying the publisher's atomic replace."""
+    if os.name != "nt":
+        return protocol.read(path, default)
+    import ctypes
+    import win32file as win
+
+    try:
+        # Python open() omits FILE_SHARE_DELETE. While Windows is replacing
+        # this name, the open can fail or hold up the writer. Read one version
+        # through a single read-only handle, even if its name changes.
+        share = win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE
+        handle = win.CreateFile(str(path), win.GENERIC_READ, share, None, win.OPEN_EXISTING, 0, None)
+        try:
+            data = win.ReadFile(handle, win.GetFileSize(handle))[1]
+        finally:
+            handle.Close()
+    except win.error as exc:
+        error = ctypes.WinError(exc.winerror)
+        if isinstance(error, FileNotFoundError) and default is not None:
+            return default
+        raise error from exc
+    obj = json.loads(data.decode("utf-8-sig"))
+    if not isinstance(obj, dict):
+        raise ValueError("Expected a desktop snapshot")
+    return obj
+
+
+def processed(profile):
+    number = desktop_file(profile / "live" / "last_processed.json", {}).get("last_processed_id", -1)
+    if type(number) is not int:
+        raise ValueError("Invalid analysis cursor")
+    return number
+
+
+def sizing_sample(reader, profile, path, scan):
+    # The local cursor can wake the full reader. It never accepts a result.
+    if reader:
+        reader.stage("analysis cursor")
+        try:
+            if processed(profile) >= scan:
+                return True, None
+        except (OSError, ValueError):
+            # Only a wake-up hint here. The full poll reports a broken
+            # cursor and blocks actions independently of these counters.
+            pass
+        reader.stage("sizing progress")
+    raw = desktop_file(path, {})
+    if not raw:
+        return False, None  # Expected while the watcher verifies the books.
+    route, total, sizes = (raw.get(k) for k in ("route", "total", "sizes"))
+    if (not all(type(n) is int for n in (route, total, sizes))
+            or not 1 <= route <= total or sizes < 0):
+        raise ValueError("Incomplete progress")
+    return False, (route, total, sizes)
 
 
 class _Discard(Exception):
@@ -202,6 +260,7 @@ def sample(reader, profile, shared, alert_path, paired, planned):
     if planned:
         reader.stage("run")
         if protocol.read(state_path, {}) != state:
+            reader.stage("run transition")
             raise ValueError("Run changed during read")
     return Snapshot(state, alert, inputs, at)
 

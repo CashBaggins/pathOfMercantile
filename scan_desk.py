@@ -33,7 +33,8 @@ import market_search
 import scan_planner as planner
 import scan_pause
 import scan_protocol as protocol
-from ascan_settings import expected_pairs, read_json
+from ascan_settings import expected_pairs
+from desk_poll import desktop_file as read_json
 from wallet_panel import WIDTH, BG, HEADER, TEXT, MUTED, RULE, TEAL, AMBER, GOLD, BLUE, SANS, BOLD, SERIF, font
 
 
@@ -97,8 +98,47 @@ def read_journal(reader, profile, identity, wallet):
     return (*answer, report) if report is not None else answer
 
 
+class Calculation:
+    """Display only. A new accepted run gets its own counter and callbacks."""
+    def __init__(self, profile, state):
+        self.scan = state["last_scan_id"]
+        self.path = planner.path(profile, state["session"], self.scan).with_suffix(".progress.json")
+        self.identity = self.key(profile, state)
+        self.counts = self.missed = None
+        self.waiting = self.logged = False
+
+    @staticmethod
+    def key(profile, state):
+        return profile, tuple(state.get(k) for k in ("session", "last_scan_id", "capture_id", "started", "service"))
+
+    def accept(self, counts, error=None):
+        old = self.counts
+        if old and counts and (counts[1] != old[1] or counts[0] < old[0] or counts[2] < old[2]):
+            counts, error = None, "inconsistent counters"
+        if counts:
+            self.counts, self.missed = counts, None
+        elif error or old:
+            if self.missed is None:
+                self.missed = time.monotonic()
+            if not self.logged:
+                print(f"[DESK] Scan {self.scan} local update unavailable ({error or 'missing progress'}).", flush=True)
+                self.logged = True
+
+    @property
+    def label(self):
+        if not self.counts:
+            return f"Scan {self.scan}    ·    Verifying captures and market depth"
+        route, total, sizes = self.counts
+        return f"Funding and sizing   ·   Route {route}/{total}   ·   {sizes:,} sizes tested"
+
+    @property
+    def delayed(self):
+        return self.missed is not None and time.monotonic() - self.missed >= desk_poll.STALE_SECONDS
+
+
 class Desk:
-    def __init__(self):
+    def __init__(self, session=None):
+        self.session = session
         # Only a deliberate fixed-basket selection populates crosses. A checklist
         # on the laptop is a capture baseline, never a desktop discovery choice.
         self.crosses = set()
@@ -139,6 +179,8 @@ class Desk:
         self.sale = 0
         self.detail = False
         self.note = self.progress = self.gold = ""
+        self.calculation = self.local_error = None
+        self.on_calculation = None
         self.block = "Checking laptop OCR"
         self.notice = ""
         self.notice_until = 0
@@ -336,11 +378,13 @@ class Desk:
         self.progress = self.block = self.note = self.gold = ""
         self.pause = None
         self.request = None
+        previous, self.calculation = self.calculation, None
+        if previous and (capturing or (inputs and previous.identity != Calculation.key(profile, inputs.state))):
+            previous = None
+        stage = "Local wallet"
         try:
             try:
                 current = read_json(profile / "my_currency.json")
-                if not isinstance(current, dict):
-                    raise ValueError("Invalid saved wallet")
             except (OSError, ValueError):
                 if self.picker is not None:
                     self.funds_for = None
@@ -354,7 +398,8 @@ class Desk:
             self.wallet = current
             if failure:
                 self.block = failure
-                self.progress = "Capture active" if capturing else ""
+                self.calculation = previous
+                self.progress = previous.label if previous else "Capture active" if capturing else ""
                 if self.shortlist:
                     self.shortlist.poll({}, {})
                 if capturing and self.active:
@@ -362,8 +407,12 @@ class Desk:
                     self.check_pause(profile, state, state.get("last_scan_id"))
                 return
             if inputs is None:
+                stage = "Shared files"
                 # Synchronous entry point for offline replays. Tk supplies a snapshot.
                 inputs = desk_poll.desk_inputs(profile, shared, protocol.read(shared / "run_state.json", {}))
+                if previous and previous.identity != Calculation.key(profile, inputs.state):
+                    previous = None
+            stage = "Scan state"
             config = inputs.config
             if self.baseline and config != self.baseline:
                 self.warn("Shared checklist changed · Selection kept")
@@ -386,7 +435,9 @@ class Desk:
                 held = self.interrupted_choice
                 if self.previous != held.result[0] or state.get("session", held.session) != held.session:
                     self.interrupted_choice = None
-            last = protocol.read(profile / "live" / "last_processed.json", {}).get("last_processed_id", -1)
+            stage = "Local analysis status"
+            last = desk_poll.processed(profile)
+            stage = "Scan result"
             complete = done.get("latest_complete_scan", -1) == self.previous
             if state.get("handoff") and complete:
                 self.note = f"Scan {self.previous}   ·   Early stop   ·   History only"
@@ -410,6 +461,11 @@ class Desk:
                 self.progress = "Preparing capture"
                 if state.get("handoff") and complete:
                     self.progress = f"Scan {self.previous}    ·    Saving history" if last != self.previous else "Preparing focused check"
+                elif not complete and previous and state.get("phase") == "finished" and not state.get("handoff"):
+                    # A missing receipt cannot revive capture or authorize a
+                    # result. Preserve only the same run's local counter.
+                    self.calculation, self.progress = previous, previous.label
+                    self.block = self.block or "Waiting for OCR status"
                 elif not complete:
                     size = len(state.get("pairs", ()))
                     processed, captured = inputs.processed, inputs.captured
@@ -419,12 +475,10 @@ class Desk:
                         self.check_pause(profile, state, self.previous)
                 elif last != self.previous:
                     self.progress = f"Scan {self.previous}    ·    Verifying captures and market depth"
-                    if planner.planned(state.get("session")):
-                        file = planner.path(profile, state["session"], self.previous)
-                        step = protocol.read(file.with_suffix(".progress.json"), {})
-                        if step:
-                            self.progress = (f"Funding and sizing   ·   Route {step['route']}/{step['total']}"
-                                             f"   ·   {step['sizes']:,} sizes tested")
+                    if (not capturing and last < self.previous and planner.planned(state.get("session"))
+                            and state.get("phase") == "finished" and done.get("status") == "complete"
+                            and (self.session is None or self.session == state["session"])):
+                        self.show_calculation(profile, state, previous)
                 return
             self.active = None
             if self.view == "shortlist" and self.shortlist and not self.shortlist.key:
@@ -452,13 +506,32 @@ class Desk:
                 stats = self.record["search"]
                 self.gold = f"{stats['routes']} routes   ·   {stats['sizes']:,} sizes   ·   {stats['funded']:,} prep plans"
             self.prepare()
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
             if self.shortlist:
                 self.shortlist.poll({}, {})
-            self.block = "Check shared files  ·  Run ascan --check"
+            error = (stage, type(exc).__name__, getattr(exc, "winerror", None) or getattr(exc, "errno", None))
+            if self.local_error != error:
+                print(f"[DESK] Unavailable {error}", flush=True)
+                self.local_error = error
+            self.block = failure or f"{stage} unavailable"
+            if previous and stage in ("Local wallet", "Local analysis status"):
+                self.calculation, self.progress = previous, previous.label
             self.request = None
             if capturing and not self.progress:
                 self.progress = "Capture active"
+
+    def show_calculation(self, profile, state, previous):
+        self.calculation = previous or Calculation(profile, state)
+        if self.on_calculation:
+            if previous is None:
+                self.on_calculation(self.calculation)
+        else:  # Offline replay without a Tk event loop.
+            try:
+                _, counts = desk_poll.sizing_sample(None, profile, self.calculation.path, self.previous)
+                self.calculation.accept(counts)
+            except (OSError, ValueError) as exc:
+                self.calculation.accept(None, type(exc).__name__)
+        self.progress = self.calculation.label
 
     def check_pause(self, profile, state, number):
         if number is None or not planner.planned(state.get("session")):
@@ -961,7 +1034,8 @@ def render(desk, now=None):
     status = desk.block or ("Stopping" if desk.cancelling else
                            "Waiting for scan result" if desk.waiting_recheck else
                            "Select a row to stage recheck" if desk.awaiting_choice and reviewing else
-                           "Input paused" if desk.pause else "Scanning" if desk.progress else
+                           "Input paused" if desk.pause else "Calculating" if desk.calculation else
+                           "Scanning" if desk.progress else
                            "Review only" if desk.review_only else
                            "Ctrl+Shift+F8    " + action if plan else "No search staged")
     text(774, 25, status, 15, AMBER if desk.block or desk.pause else TEAL, BOLD, right=True, limit=286)
@@ -1056,9 +1130,16 @@ def render(desk, now=None):
             if not desk.can_cancel:
                 button(622, 307, 152, "Cancel scan", "cancel_capture")
             return image, hits
-        computing = "sizing" in desk.progress or "Verifying" in desk.progress
-        text(26, 173, "Checking whole quantities, exchange fees and remaining liquidity." if computing else
-             "Keep PoE 2 focused and the controls clear until capture ends.", 17, MUTED)
+        computing = desk.calculation is not None or "Verifying" in desk.progress
+        if desk.calculation and desk.calculation.waiting:
+            text(26, 173, "Last local update. Waiting for the shared result.", 17, MUTED)
+        elif desk.calculation and desk.calculation.delayed:
+            text(26, 173, "Local progress delayed. Waiting for a verified result.", 17, AMBER)
+        elif desk.calculation and desk.block:
+            text(26, 173, "Local progress only. Waiting for a verified result.", 17, MUTED)
+        else:
+            text(26, 173, "Checking whole quantities, exchange fees and remaining liquidity." if computing else
+                 "Keep PoE 2 focused and the controls clear until capture ends.", 17, MUTED)
         if plan:
             text(26, 223, compact(plan["pairs"]), 16, BLUE)
         text(26, 323, "Ranking by quoted Div per million gold." if computing else

@@ -238,7 +238,7 @@ class ArbitrageOverlay(tk.Toplevel):
         self.saved_trade = None
         self.current_alert_data = None
         self.alert_record = {}
-        self.desk = scan_desk.Desk() if scan_planner.planned(SETTINGS.session) else None
+        self.desk = scan_desk.Desk(SETTINGS.session) if scan_planner.planned(SETTINGS.session) else None
         self.preview_keys = None
         self.dock = None
         self.desk_scale = 1
@@ -776,6 +776,8 @@ class ArbitrageOverlay(tk.Toplevel):
         self.link = "Checking shared files"
         if self.desk:
             self.desk.block = self.link
+            self.sizing_reader = desk_poll.Reader("Desk calculation", desk_poll.sizing_sample)
+            self.desk.on_calculation = self.read_calculation
         self.restore_pending = bool(SETTINGS.profile)
         self.last_error = None
 
@@ -783,8 +785,45 @@ class ArbitrageOverlay(tk.Toplevel):
         if event.widget is self:
             self.poller.close()
             if self.desk:
+                self.sizing_reader.close()
                 self.desk.journal_reader.close()
                 self.desk.catalog.reader.close()
+
+    def read_calculation(self, calc):
+        # Only the two small desktop files need the fast cadence. A blocked
+        # share cannot hold up progress, or gain authority from this reader.
+        if self.desk.calculation is not calc or self.scan_process is not None or calc.waiting:
+            return
+        if self.sizing_reader.request(PROFILE, calc.path, calc.scan):
+            self.after(30, self.deliver_calculation, calc)
+        self.after(175, self.read_calculation, calc)
+
+    def deliver_calculation(self, calc):
+        reply = self.sizing_reader.take()
+        if reply is None:
+            if self.sizing_reader.started is not None:
+                self.after(30, self.deliver_calculation, calc)
+            return
+        if self.desk.calculation is not calc or self.scan_process is not None:
+            return
+        delayed = calc.delayed
+        if reply.error:
+            calc.accept(None, (reply.phase, reply.error))
+        else:
+            calc.waiting, counts = reply.value
+            if calc.waiting:
+                # The watcher retired this scan. Read the *full* snapshot now.
+                if self.poller.started is None:
+                    self.begin_read()
+                else:
+                    # A snapshot begun before retirement can still have the
+                    # prior alert. Reuse the post-click fresh-read path.
+                    self.poller.invalidate()
+            else:
+                calc.accept(counts)
+        if self.desk.progress != calc.label or delayed or (calc.waiting and self.desk.block):
+            self.desk.progress = calc.label
+            self.update_display()
 
     def begin_read(self):
         if self.poller.request(PROFILE, BASE_SHARED_DIR, ARBITRAGE_ALERT_FILE,
@@ -801,24 +840,26 @@ class ArbitrageOverlay(tk.Toplevel):
             if self.desk:
                 update_views(self)
         finally:
-            sizing = self.desk and self.desk.progress.startswith(("Funding", "Verifying")) and self.scan_process is None
-            self.after(175 if sizing else POLL_INTERVAL_MS, self.update_loop)
+            self.after(POLL_INTERVAL_MS, self.update_loop)
 
     def deliver_read(self):
         result = self.poller.take()
         if result is None:
             if self.poller.started is not None:
                 self.after(90 if self.link else 30, self.deliver_read)
-            elif self.log_request:
+            elif self.log_request or (self.desk and self.desk.calculation and self.desk.calculation.waiting):
                 self.begin_read()
             return
         started, packet, error, phase = result
         if error:
-            self.unavailable("Check shared files", phase, error)
+            reason = "Updating scan state" if phase == "run transition" else "Check shared files"
+            self.unavailable(reason, phase, error)
             return
         try:
             record = self.cursor.accept(packet, SETTINGS.session) if SETTINGS.profile else packet.alert
         except (ValueError, TypeError, KeyError, AttributeError):
+            if self.desk:
+                self.desk.calculation = None
             self.unavailable("Waiting for coherent result", "identity")
             return
         if self.last_error:

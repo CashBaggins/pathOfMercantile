@@ -164,12 +164,96 @@ class Share(unittest.TestCase):
             cursor.accept(self.fetch()[1], "live")
 
     @unittest.skipUnless(os.name == "nt", "Windows client")
-    def test_planned_desktop_keeps_manual_choice_without_replaying_a_trigger(self):
-        import gui
-        import market_search
-        from test_scan_planner import BASE, SESSION, C, A
+    def calculation(self):
+        import scan_planner
+        from test_scan_planner import SESSION, BASE
 
+        self.state.update(session=SESSION, started=time.time())
+        self.receipt.update(session=SESSION)
+        protocol.write(self.run, self.state)
+        protocol.write(self.done, self.receipt)
+        protocol.write(self.alert, {})
         protocol.write(self.share / "trade_config.json", BASE)
+        self.marker = self.home / "live/last_processed.json"
+        protocol.write(self.marker, dict(last_processed_id=9))
+        self.file = scan_planner.path(self.home, SESSION, 10).with_suffix(".progress.json")
+        self.file.parent.mkdir()
+        self.step = dict(route=150, total=371, sizes=38400)
+        protocol.write(self.file, self.step)
+
+    @unittest.skipUnless(os.name == "nt", "Windows replacement sharing")
+    def test_local_snapshot_can_be_read_during_replacement(self):
+        import win32con
+        import win32file as win
+
+        self.calculation()
+        # Deterministic overlap with the DELETE access used during replacement.
+        handle = win.CreateFile(str(self.file), win32con.DELETE,
+                                win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+                                None, win.OPEN_EXISTING, 0, None)
+        try:
+            with self.assertRaises(PermissionError):
+                protocol.read(self.file)
+            self.assertEqual(desk_poll.desktop_file(self.file), self.step)
+        finally:
+            handle.Close()
+        self.file.unlink()  # No retained handle.
+
+    def test_local_miss_is_neither_lost_progress_nor_fresh_authority(self):
+        import scan_desk
+
+        self.calculation()
+        d = scan_desk.Desk()
+        d.journal_at = float("inf")
+
+        def poll():
+            d.poll(self.home, self.share, {}, None, None, False)
+            self.assertIsNone(d.start())
+            return d.progress
+
+        good = poll()
+        self.assertIn("Route 150/371", good)
+        self.done.unlink()
+        self.assertEqual(poll(), good)
+        self.assertIn("OCR status", d.block)
+        protocol.write(self.done, self.receipt)
+        for bad in ("{", "{}", '{"sizes": 10}', "[]", None,
+                    dict(self.step, sizes=True), dict(self.step, route=0), dict(self.step, route=372),
+                    dict(self.step, total=375), dict(self.step, route=149), dict(self.step, sizes=1)):
+            with self.subTest(bad=bad):
+                if bad is None:
+                    self.file.unlink()
+                else:
+                    self.file.write_text(json.dumps(bad) if isinstance(bad, dict) else bad)
+                self.assertEqual(poll(), good)
+                self.assertFalse(d.block)
+        d.calculation.missed -= desk_poll.STALE_SECONDS
+        self.assertTrue(d.calculation.delayed)
+        protocol.write(self.file, dict(self.step, route=170))
+        self.assertIn("Route 170", poll())
+        self.assertFalse(d.calculation.delayed)
+        d.session = "desk-another"
+        self.assertNotIn("Route", poll())
+        self.assertIsNone(d.calculation)
+        d.session = self.state["session"]
+        self.assertIn("Route 170", poll())
+        self.marker.write_text("{")
+        self.assertIn("Route 170", poll())
+        self.assertIn("Local analysis", d.block)
+        protocol.write(self.marker, dict(last_processed_id=9))
+        (self.home / "my_currency.json").write_text("{")
+        self.assertIn("Route 170", poll())
+        self.assertIn("wallet", d.block)
+        protocol.write(self.home / "my_currency.json", {})
+        protocol.write(self.run, dict(self.state, last_scan_id=11, capture_id="two"))
+        protocol.write(self.done, dict(self.receipt, latest_complete_scan=11))
+        self.assertIn("Verifying", poll())
+        self.assertNotIn("Route", d.progress)
+
+    def window(self):
+        import gui
+        from test_scan_planner import SESSION
+
         settings = SimpleNamespace(profile=self.home, session=SESSION)
         self.enterContext(patch.multiple(gui, SETTINGS=settings, PROFILE=self.home,
                                         BASE_SHARED_DIR=self.share, ARBITRAGE_ALERT_FILE=self.alert))
@@ -182,6 +266,15 @@ class Share(unittest.TestCase):
             w = gui.ArbitrageOverlay(root)
             w.withdraw()
         w.desk.sequence.poll = Mock()  # No research worker or live subscription.
+        return w
+
+    def test_planned_desktop_keeps_manual_choice_without_replaying_a_trigger(self):
+        import gui
+        import market_search
+        from test_scan_planner import BASE, C, A
+
+        protocol.write(self.share / "trade_config.json", BASE)
+        w = self.window()
         ui, reads, original = threading.get_ident(), [], Path.read_text
 
         def track(path, *args, **kw):
@@ -219,6 +312,111 @@ class Share(unittest.TestCase):
             self.assertTrue(reads)
             self.assertNotIn(ui, reads)
 
+    def test_sizing_while_disconnected_and_reconnecting(self):
+        import gui
+        self.calculation()
+        w = self.window()
+        self.enterContext(patch.object(w, "after"))
+        launch = self.enterContext(patch.object(gui.subprocess, "Popen"))
+
+        def share():
+            wait_for(lambda: not w.poller.answers.empty())
+            w.deliver_read()
+
+        def local():
+            wait_for(lambda: not w.sizing_reader.answers.empty())
+            w.deliver_calculation(calc)
+
+        w.begin_read()
+        share()
+        calc = w.desk.calculation
+        local()
+        self.assertIn("Route 150", w.desk.progress)
+        original = protocol.read
+        release, entered = threading.Event(), threading.Event()
+
+        def slow(path, *args):
+            if path == self.run:
+                entered.set()
+                release.wait(3)
+                raise ConnectionError
+            return original(path, *args)
+
+        with patch.object(protocol, "read", slow):
+            try:
+                w.begin_read()
+                self.assertTrue(entered.wait(2))
+                w.received -= desk_poll.STALE_SECONDS
+                w.update_loop()
+                self.assertIn("slow", w.desk.block)
+                protocol.write(self.file, dict(self.step, route=201))
+                w.read_calculation(calc)
+                local()
+                self.assertIn("Route 201", w.desk.progress)
+                self.assertFalse(w.desk.request)
+                w.trigger_scan()
+            finally:
+                release.set()
+            share()
+        self.assertIn("Check shared files", w.desk.block)
+        self.assertIsNone(w.current_alert_data)
+        self.assertIn("Route 201", w.desk.progress)
+        w.trigger_scan()
+        launch.assert_not_called()
+        # Retiring the cursor wakes a fresh full read. It cannot itself
+        # authorize an alert, even at the end of the route count.
+        protocol.write(self.marker, dict(last_processed_id=10))
+        protocol.write(self.alert, dict(session=self.state["session"], scan_id=10, profitable=False,
+                                       timestamp="2026-01-01T01:02:03+00:00"))
+        w.read_calculation(calc)
+        local()
+        self.assertIsNotNone(w.poller.started)
+        self.assertFalse(w.desk.record)
+        self.assertFalse(w.desk.start())
+        share()
+        self.assertFalse(w.desk.progress)
+        self.assertFalse(w.desk.block)
+        self.assertIsNone(w.desk.calculation)
+        self.assertEqual(w.desk.record["scan_id"], 10)
+        w.read_calculation(calc)
+        self.assertIsNone(w.sizing_reader.started)
+        launch.assert_not_called()
+
+    def test_retirement_racing_old_snapshot_and_late_progress(self):
+        self.calculation()
+        w = self.window()
+        self.enterContext(patch.object(w, "after"))
+
+        def receive():
+            wait_for(lambda: not w.poller.answers.empty())
+            w.deliver_read()
+
+        w.begin_read()
+        receive()
+        calc = w.desk.calculation
+        wait_for(lambda: not w.sizing_reader.answers.empty())
+        w.deliver_calculation(calc)
+        w.begin_read()
+        wait_for(lambda: not w.poller.answers.empty())  # Sampled before the result.
+        protocol.write(self.alert, dict(session=self.state["session"], scan_id=10, profitable=False,
+                                       timestamp="2026-01-01T01:02:03+00:00"))
+        protocol.write(self.marker, dict(last_processed_id=10))
+        w.read_calculation(calc)
+        wait_for(lambda: not w.sizing_reader.answers.empty())
+        w.deliver_calculation(calc)
+        receive()
+        self.assertIs(calc, w.desk.calculation)
+        self.assertIsNone(w.desk.start())
+        self.assertIsNotNone(w.poller.started)
+        receive()
+        self.assertEqual(w.desk.record["scan_id"], 10)
+        self.assertIsNone(w.desk.calculation)
+        late = desk_poll.Reply(time.monotonic(), (False, (300, 371, 90000)), None, "progress")
+        with patch.object(w.sizing_reader, "take", return_value=late):
+            w.deliver_calculation(calc)
+        self.assertFalse(w.desk.progress)
+        self.assertEqual(w.desk.record["scan_id"], 10)
+
     def test_changed_during_read_and_watchdog_unavailable(self):
         read = protocol.read
 
@@ -228,7 +426,9 @@ class Share(unittest.TestCase):
             return read(path, *args)
 
         with patch.object(protocol, "read", swap):
-            self.assertIsNone(self.fetch()[1])
+            result = self.fetch()
+            self.assertIsNone(result.value)
+            self.assertEqual(result.phase, "run transition")
         protocol.write(self.run, self.state)
         (self.share / "ocr_status.json").unlink()
         self.assertIn("OCR offline", self.fetch()[1].inputs.block)
