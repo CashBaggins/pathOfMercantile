@@ -4,14 +4,38 @@ import time
 from contextlib import closing
 from datetime import datetime, timezone
 
+try:
+    import gold_shadow
+except Exception:
+    gold_shadow = None
+
 READ_TTL = 120
 HEARTBEAT_TTL = 4
 REFRESH = "Show inventory with PoE focused until Gold Reserve updates, then rescan."
 OFFLINE = "Gold tracker unavailable. Check the desktop session, then rescan."
 
 
-def confirmed(folder, scan_started, *, now=None, manual_age=False):
-    """Read one consistent recorder checkpoint, including unchanged confirmations."""
+def confirmed(folder, scan_started, *, now=None, manual_age=False, stage=None):
+    """SQLite is authoritative. The comparison never supplies a result or retry."""
+    probe = None
+    if manual_age and stage and gold_shadow:
+        try:
+            probe = gold_shadow.begin(folder, scan_started, stage, HEARTBEAT_TTL)
+        except Exception:
+            pass
+    result = None
+    try:
+        result = _confirmed(folder, scan_started, now, manual_age, probe)
+        return result
+    finally:
+        if probe is not None:
+            try:
+                probe.finish(result)
+            except Exception:
+                pass
+
+
+def _confirmed(folder, scan_started, now, manual_age, probe):
     uri = (folder / "observations.sqlite3").resolve().as_uri() + "?mode=ro"
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as db:
@@ -19,6 +43,8 @@ def confirmed(folder, scan_started, *, now=None, manual_age=False):
             row = db.execute("""SELECT id,start,seen,ended,last_read FROM gold_sessions
                                 ORDER BY start DESC,rowid DESC LIMIT 1""").fetchone()
             now = time.time() if now is None else now
+            if probe is not None:
+                probe.row, probe.checked = row, now
             if not row or row[3] is not None:
                 raise ValueError(OFFLINE)
             session, start, seen, _, read = row
@@ -70,4 +96,6 @@ def confirmed(folder, scan_started, *, now=None, manual_age=False):
             return dict(balance=event[0], session=session,
                         confirmed_utc=confirmed_at.isoformat())
     except (sqlite3.Error, OSError, TypeError, OverflowError) as exc:
+        if probe is not None:
+            probe.error = exc
         raise ValueError(OFFLINE) from exc

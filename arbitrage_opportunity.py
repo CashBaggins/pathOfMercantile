@@ -718,9 +718,16 @@ class BalanceChanged(ValueError):
     pass
 
 
-def funding_snapshot(profile, state, wallet):
+def _scan_gold(profile, started, stage):
+    # An older gold reader has no stage keyword. Never retry an authoritative read.
+    if getattr(trade_gold, "gold_shadow", None) is None:
+        return trade_gold.confirmed(profile, started, manual_age=True)
+    return trade_gold.confirmed(profile, started, manual_age=True, stage=stage)
+
+
+def funding_snapshot(profile, state, wallet, *, stage="preview"):
     """Identical session, reservation and held-balance rules for preview and final sizing."""
-    gold = trade_gold.confirmed(profile, state["started"], manual_age=True)
+    gold = _scan_gold(profile, state["started"], stage)
     pending = [json.loads(r["Prediction"])["best_loop"]["orders"]
                for r in trade_log.history(profile) if r.get("Status") == "Pending"]
     eligible = stash_coverage.funding_counts(wallet, stash_coverage.latest(profile))
@@ -731,7 +738,7 @@ def funding_snapshot(profile, state, wallet):
 def live_portfolio(scan_id, state, checklist, league, oldest, request, books, paths, rates, fees,
                    wallet, scan_timestamp, rows=None, evidence=None):
     base = scan_planner.path(PROFILE, SETTINGS.session, scan_id)
-    gold, pending, held = funding_snapshot(PROFILE, state, wallet)
+    gold, pending, held = funding_snapshot(PROFILE, state, wallet, stage="sizing")
     if not wallet or any(type(n) is not int or n < 0 for n in wallet.values()):
         raise ValueError("Check wallet quantities before sizing")
     inputs = dict(wallet=wallet, gold=gold, pending=pending, held=held, request=request,
@@ -747,7 +754,7 @@ def live_portfolio(scan_id, state, checklist, league, oldest, request, books, pa
         result = portfolio_result(books, rates, fees, paths, inputs, report, discovery_pool=pool)
     protocol.mark("revalidating")
     verify_live(state, checklist, league, oldest, request, evidence)
-    latest, outstanding, recheck = funding_snapshot(PROFILE, state, wallet)
+    latest, outstanding, recheck = funding_snapshot(PROFILE, state, wallet, stage="final")
     current_fees = load_gold_costs(CURRENCY_GOLD_LOOKUP_FILE)
     if any(current_fees.get(k) != v for k, v in inputs["fees"].items()):
         raise ValueError("Exchange fees changed. Rescan.")
@@ -1225,7 +1232,7 @@ def retry_balance(state, current):
     except (ValueError, KeyError, TypeError, IndexError) as exc:
         return reject_scan(current, exc)
     try:
-        trade_gold.confirmed(PROFILE, state["started"], manual_age=True)
+        _scan_gold(PROFILE, state["started"], "retry")
     except ValueError:
         return
     # The normal path checks original frames, service, fees and balances again.
