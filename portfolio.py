@@ -101,6 +101,8 @@ class Exchange:
         self.stats = dict(routes=0, sizes=0, funded=0, over_budget=False)
         # Caches are per snapshot. Reuse a funding curve across route rotations.
         self.funding = lru_cache(maxsize=8192)(self._funding)
+        # Direct-sale comparisons sweep the original book, even for posted orders.
+        self._sale_fill = lru_cache(maxsize=8192)(fill)
         self.sources = lru_cache(maxsize=None)(self._sources)
         self.bridges = lru_cache(maxsize=None)(self._bridges)
 
@@ -330,7 +332,7 @@ class Exchange:
             value = -n * self.rates[source]
             for target, gain in delta.items():
                 if gain > 0 and (source, target) in self.depth:
-                    spent, got = fill(self.depth[source, target], -n)
+                    spent, got = self._sale_fill(self.depth[source, target], -n)
                     value = max(value, got * self.rates[target] + (-n - spent) * self.rates[source])
             premium += value + n * self.rates[source]
         return premium
@@ -341,13 +343,19 @@ class Exchange:
         if cost > self.gold:
             self.stats["over_budget"] = True
             return
-        change = net(orders)
-        marked = mark(change, self.rates)
         # A favorable mark on an inventory conversion is not trading income.
         # Limit attribution to the same stand-alone cycle and charge real funding losses.
         funding_change = mark(net(funding), self.rates)
+        bound = gross + min(0, funding_change)
+        if bound <= 1e-12:
+            return
+        change = net(orders)
+        marked = mark(change, self.rates)
+        # Direct premium is nonnegative, so neither upper bound can improve.
+        if marked <= 1e-12:
+            return
         premium = self.direct_premium(change)
-        profit = min(marked - premium, gross + min(0, funding_change))
+        profit = min(marked - premium, bound)
         if profit <= 1e-12:
             return
         start = edges[0][0]
